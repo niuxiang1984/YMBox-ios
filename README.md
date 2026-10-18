@@ -21,7 +21,15 @@ TVBox 将影视浏览、视频播放和离线下载放在同一个原生应用�
 
 Mac 下载后打开 DMG，将应用拖入“应用程序”。iPhone / iPad 的 IPA 未签名，需要自行签名后侧载。完整安装说明见 [使用指南](docs/getting-started.md#安装)。
 
-> TVBox 不内置影视资源或接口。请添加自己有权使用的内容来源。
+| 能力 | macOS | iPhone / iPad |
+|---|---:|---:|
+| CMS `type=0/1/4` | ✅ | ✅ |
+| CatVod Node 动态源 | 内置 | 内置，独立使用 |
+| Java/DEX `csp_*` JAR | 需兼容 Worker | 需外部 Gateway |
+
+iPhone / iPad 的 CatVod 独立运行方式与验证见
+[手机端脚本引擎说明](docs/ios-standalone-spider.md)。
+| 夸克账号与原生网盘解析 | ✅ | 暂未内置 |
 
 ## 功能
 

@@ -1468,7 +1468,7 @@ struct SettingsView: View {
 #if os(macOS)
         return source.api.hasPrefix("csp_") ? "JAR 暂不支持" : "运行组件不可用"
 #else
-        return SpiderGatewaySettings.isConfigured ? "Spider 配置不完整" : "需要 Gateway"
+        return source.api.hasPrefix("csp_") ? "Android JAR 需要兼容运行环境" : "Spider 配置不完整"
 #endif
     }
 }
