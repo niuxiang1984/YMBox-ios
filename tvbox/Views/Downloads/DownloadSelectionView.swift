@@ -17,6 +17,20 @@ struct DownloadSelectionView: View {
     @State private var notice: String?
     @State private var added = false
 
+    init(info: VodInfo, flag: String, selectedIndex: Int,
+         manager: OfflineDownloadManager, primary: Color = AppTheme.primary) {
+        self.info = info
+        self.flag = flag
+        self.selectedIndex = selectedIndex
+        self._manager = ObservedObject(wrappedValue: manager)
+        self.primary = primary
+        // 首帧即有线路/选中集，避免 onAppear 前网格闪空。
+        let initialFlag = info.playFlags.contains(flag) ? flag : (info.playFlags.first ?? flag)
+        self._chosenFlag = State(initialValue: initialFlag)
+        let count = info.playUrlMap[initialFlag]?.count ?? 0
+        self._selected = State(initialValue: (0..<count).contains(selectedIndex) ? [selectedIndex] : [])
+    }
+
     private var episodes: [VodInfo.Episode] { info.playUrlMap[chosenFlag] ?? [] }
     private var flags: [String] { info.playFlags }
 

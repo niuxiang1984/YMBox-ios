@@ -296,7 +296,7 @@ struct DetailView: View {
                         inlinePlayer(url: url)
                     }
 
-                    hero(size: size, topInset: topInset)
+                    hero(size: size, topInset: inlinePlayerVisible ? 0 : topInset)
 
                     if !viewModel.currentEpisodes.isEmpty {
                         episodeSection(pageWidth: size.width)
@@ -343,6 +343,10 @@ struct DetailView: View {
         #endif
     }
 
+    private var inlinePlayerVisible: Bool {
+        !showFullScreen && !isFullScreenDismissing && viewModel.isPlaying && viewModel.playUrl != nil
+    }
+
     private func inlinePlayer(url: String) -> some View {
         PlayerView(
             urlString: url,
@@ -375,7 +379,7 @@ struct DetailView: View {
                 // 标题居中 24/32 字重 800 最多 2 行（无 TMDB Logo 用文字）。
                 Text(displayName)
                     .font(.system(size: 24, weight: .heavy))
-                    .lineSpacing(8)
+                    .lineSpacing(3)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -383,7 +387,7 @@ struct DetailView: View {
                 if !synopsis.isEmpty {
                     Text(synopsis)
                         .font(.system(size: 14, weight: .medium))
-                        .lineSpacing(6)
+                        .lineSpacing(3)
                         .foregroundStyle(Color.primary.opacity(0.82))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .lineLimit(synopsisExpanded ? nil : 3)
@@ -1340,6 +1344,10 @@ private struct DetailBlurredBackground: View, Equatable {
     let pureBlackDark: Bool
 
     @Environment(\.colorScheme) private var colorScheme
+
+    static func == (lhs: DetailBlurredBackground, rhs: DetailBlurredBackground) -> Bool {
+        lhs.pic == rhs.pic && lhs.name == rhs.name && lhs.pureBlackDark == rhs.pureBlackDark
+    }
 
     private var surface: Color {
         if colorScheme == .dark {

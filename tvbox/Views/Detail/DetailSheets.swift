@@ -382,7 +382,6 @@ struct DetailSourceSwitchSheet: View {
     @State private var checkedKeys: Set<String> = []
     @State private var results: [Movie.Video] = []
     @State private var isSearching = false
-    @State private var hasSearched = false
     @State private var searchTask: Task<Void, Never>?
     @State private var searchGeneration = 0
 
@@ -501,7 +500,7 @@ struct DetailSourceSwitchSheet: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if hasSearched && results.isEmpty {
+        } else if results.isEmpty && !isSearching {
             Text("没有搜到其它片源")
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
@@ -576,7 +575,6 @@ struct DetailSourceSwitchSheet: View {
         searchGeneration += 1
         let generation = searchGeneration
         isSearching = true
-        hasSearched = false
         results = []
         let currentID = currentVideo.resourceID
         searchTask = Task { @MainActor in
@@ -590,7 +588,6 @@ struct DetailSourceSwitchSheet: View {
             guard !Task.isCancelled, searchGeneration == generation else { return }
             results = Self.otherSources(found, excluding: currentID)
             isSearching = false
-            hasSearched = true
         }
     }
 
