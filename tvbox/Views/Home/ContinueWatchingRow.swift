@@ -1,0 +1,120 @@
+import SwiftUI
+import SwiftData
+
+/// 继续观看：历史最多 12 条，16:9 卡约半屏宽，
+/// 左下「看到 mm:ss」胶囊，图下片名 + 第x集·x小时前。
+/// 字段来源 VodRecord：dataJson(VodPlaybackState: episodeIndex/progressSeconds)、
+/// playNote、updateTime；缺续播状态时降级用 playNote，皆缺只显示相对时间。
+struct ContinueWatchingRow: View {
+    /// 容器宽（首页传入），卡宽约半屏。
+    var containerWidth: CGFloat = 390
+    @Query(sort: \VodRecord.updateTime, order: .reverse)
+    private var records: [VodRecord]
+
+    var body: some View {
+        let items = Array(records.prefix(12))
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                HomeSectionHeader(title: "继续观看")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 12) {
+                        ForEach(items) { item in
+                            NavigationLink(value: video(from: item)) {
+                                card(item, width: cardWidth)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+        }
+    }
+
+    /// 竖屏约半屏一张（两列），宽屏上限 260。
+    private var cardWidth: CGFloat {
+        min(260, max(150, (containerWidth - 16 * 2 - 12) / 2))
+    }
+
+    private func card(_ item: VodRecord, width: CGFloat) -> some View {
+        let state = playbackState(from: item)
+        return VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .bottomLeading) {
+                CachedAsyncImage(url: URL.posterURL(from: item.vodPic)) { image in
+                    image.resizable().aspectRatio(contentMode: .fill)
+                } placeholder: {
+                    Rectangle().fill(Color.primary.opacity(0.08))
+                        .overlay(Image(systemName: "film.fill").foregroundStyle(.secondary))
+                }
+                .frame(width: width, height: width * 9 / 16)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                if let label = progressLabel(item, state: state) {
+                    Text(label)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.65), in: Capsule())
+                        .padding(8)
+                }
+            }
+            Text(item.vodName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Text(subtitle(item, state: state))
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(width: width, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private func progressLabel(_ item: VodRecord, state: VodPlaybackState?) -> String? {
+        if let state, state.progressSeconds > 0 {
+            return "看到 \(Self.timeText(state.progressSeconds))"
+        }
+        let note = item.playNote.trimmingCharacters(in: .whitespaces)
+        return note.isEmpty ? nil : note
+    }
+
+    private func subtitle(_ item: VodRecord, state: VodPlaybackState?) -> String {
+        let ago = Self.relativeText(item.updateTime)
+        if let state {
+            return "第\(state.episodeIndex + 1)集 · \(ago)"
+        }
+        return ago
+    }
+
+    private func playbackState(from item: VodRecord) -> VodPlaybackState? {
+        guard let data = item.dataJson.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(VodPlaybackState.self, from: data)
+    }
+
+    private func video(from item: VodRecord) -> Movie.Video {
+        Movie.Video(id: item.vodId, name: item.vodName, pic: item.vodPic, sourceKey: item.sourceKey)
+    }
+
+    static func timeText(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds))
+        if total >= 3600 {
+            return String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+        }
+        return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+
+    static func relativeText(_ date: Date) -> String {
+        let interval = Date().timeIntervalSince(date)
+        if interval < 60 { return "刚刚" }
+        if interval < 3600 { return "\(Int(interval / 60))分钟前" }
+        if interval < 86400 { return "\(Int(interval / 3600))小时前" }
+        if interval < 86400 * 30 { return "\(Int(interval / 86400))天前" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日"
+        return formatter.string(from: date)
+    }
+}

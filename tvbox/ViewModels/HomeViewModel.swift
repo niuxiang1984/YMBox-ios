@@ -9,6 +9,8 @@ struct HomeRecommendationSection: Identifiable, Codable {
     var videos: [Movie.Video] = []
     var isLoading = true
     var errorMessage: String?
+    /// 是否已尝试加载（懒加载分区未滚动到时为 false，显示骨架而非空态）。
+    var hasLoaded = true
     var id: String { sort.id }
     var isMixed: Bool { !contributingSorts.isEmpty }
     var isPopular: Bool {
@@ -16,14 +18,9 @@ struct HomeRecommendationSection: Identifiable, Codable {
         let popular = HomeViewModel.popularFilters(for: sort)
         return !popular.isEmpty && popular.allSatisfy { filters[$0.key] == $0.value }
     }
-    var title: String {
-        let name = HomeViewModel.recommendationFamilyName(for: sort.name) ?? sort.name
-        return isPopular ? "热门\(name)" : "\(name)推荐"
-    }
-    var subtitle: String {
-        if isMixed { return contributingSorts.map(\.name).joined(separator: " · ") + " · 分类混合推荐" }
-        return "\(sort.name) · " + (isPopular ? "按当前来源提供的热度排序" : "来自当前来源的分类内容")
-    }
+    /// 源分类直出：分区标题就是源声明的分类名，不再本地归组改名。
+    var title: String { sort.name }
+    var subtitle: String { isPopular ? "按当前来源提供的热度排序" : "" }
 }
 
 /// 首页 ViewModel
@@ -33,16 +30,16 @@ class HomeViewModel: ObservableObject {
     @Published var sorts: [MovieSort.SortData] = []
     /// 当前选中的分类。
     @Published var selectedSort: MovieSort.SortData?
-    var categoryGroups: [HomeCategoryGroup] { HomeCategoryGroup.groups(from: sorts) }
-    var selectedCategoryGroup: HomeCategoryGroup? {
-        categoryGroups.first { group in group.categories.contains { $0.id == selectedSort?.id } }
+    /// 源分类直出（不含合成“推荐”与 my0 推荐分类），普通布局 Tab 与沉浸分区共用。
+    var categorySorts: [MovieSort.SortData] {
+        sorts.filter { !$0.isRecommendation && $0.id != Self.recommendationSortID }
     }
-
-    @discardableResult
-    func selectCategoryGroup(_ group: HomeCategoryGroup) -> Task<Void, Never>? {
-        guard selectedCategoryGroup?.id != group.id, let category = group.defaultCategory else { return nil }
-        return selectSort(category)
+    /// my0/首页精选数据，作 Hero 轮播与精选货架。
+    var heroVideos: [Movie.Video] {
+        if !homeVideos.isEmpty { return homeVideos }
+        return recommendationSections.first(where: { !$0.videos.isEmpty })?.videos ?? []
     }
+    static let recommendationSortID = "my0"
 
     /// 首页推荐内容（对应"推荐"分类）。
     @Published var homeVideos: [Movie.Video] = []
@@ -63,84 +60,25 @@ class HomeViewModel: ObservableObject {
     @Published private(set) var sourceRecoveryMessage: String?
     private var lastSuccessfulSource: SourceBean?
     private var unavailableSource: SourceBean?
+    /// 当前生效筛选：仅源声明的 filters（合成年份/地区/类型维度已删除）。
     var activeFilters: [String: String] {
-        selectedSort?.isRecommendation == true ? recommendationFilters : selectedFilters
+        selectedSort?.isRecommendation == true ? [:] : selectedFilters
     }
-    var filteredHomeVideos: [Movie.Video] {
-        HomeBrowseFacet.matching(homeVideos, selections: recommendationFilters)
-    }
-    var visibleRecommendationSections: [HomeRecommendationSection] {
-        recommendationSections.map { section in
-            var section = section
-            if !section.isMixed {
-                section.videos = HomeBrowseFacet.matching(section.videos, selections: localRecommendationFilters(for: section.sort))
-            }
-            return section
-        }
-    }
+    var filteredHomeVideos: [Movie.Video] { homeVideos }
+    var visibleRecommendationSections: [HomeRecommendationSection] { recommendationSections }
     var displayedVideos: [Movie.Video] {
         selectedSort?.isRecommendation == true
-            ? Self.uniqueVideos(filteredHomeVideos + visibleRecommendationSections.flatMap(\.videos))
-            : HomeBrowseFacet.matching(categoryVideos, selections: localCategoryFilters)
+            ? Self.uniqueVideos(homeVideos + recommendationSections.flatMap(\.videos))
+            : categoryVideos
     }
+    /// 只展示当前分类源声明的筛选项；推荐态无筛选。
     var browseFilters: [MovieSort.SortFilter] {
-        if selectedSort?.isRecommendation == true {
-            let videos = homeVideos + recommendationSections.flatMap(\.videos)
-            return HomeBrowseFacet.allCases
-                .map { $0.filter(sorts: sorts, videos: videos, selected: recommendationFilters[$0.rawValue]) }
-                .filter { !$0.values.isEmpty }
-        }
-        guard let sort = selectedSort else { return [] }
-        var filters = sort.filters
-        for facet in HomeBrowseFacet.allCases {
-            if let value = selectedFilters[facet.rawValue],
-               !sort.filters.contains(where: { facet.recognizes($0) && $0.key == facet.rawValue && $0.values.contains(where: { $0.v == value }) }) {
-                filters.removeAll(where: facet.recognizes)
-            }
-            if !filters.contains(where: facet.recognizes) {
-                // 分类未声明该 facet 时，仅从本分类已加载影片合成（不并入全站声明值，
-                // 否则会把其它分类的选项泄漏进来，导致服务端筛选参数错配）。
-                let synthesized = facet.filter(sorts: [], videos: categoryVideos, selected: selectedFilters[facet.rawValue])
-                if !synthesized.values.isEmpty {
-                    filters.append(synthesized)
-                }
-            }
-        }
-        return filters
-    }
-    private var localCategoryFilters: [String: String] {
-        guard let sort = selectedSort else { return [:] }
-        var local: [String: String] = [:]
-        for facet in HomeBrowseFacet.allCases {
-            if let value = selectedFilters[facet.rawValue],
-               !sort.filters.contains(where: { facet.recognizes($0) && $0.key == facet.rawValue && $0.values.contains(where: { $0.v == value }) }) {
-                local[facet.rawValue] = value
-            } else if let declared = sort.filters.first(where: facet.recognizes) {
-                if currentSource()?.type == 0, let value = selectedFilters[declared.key],
-                   let option = declared.values.first(where: { $0.v == value }) {
-                    local[facet.rawValue] = facet.normalized(option.n)
-                }
-            } else if let value = selectedFilters[facet.rawValue] {
-                local[facet.rawValue] = value
-            }
-        }
-        return local
-    }
-    private func localRecommendationFilters(for sort: MovieSort.SortData) -> [String: String] {
-        recommendationFilters.filter { key, value in
-            guard let facet = HomeBrowseFacet(rawValue: key) else { return false }
-            return currentSource()?.type == 0 || facet.sourceSelection(in: sort, value: value) == nil
-        }
+        guard let sort = selectedSort, !sort.isRecommendation else { return [] }
+        return sort.filters.filter { !$0.values.isEmpty }
     }
     private func recommendationSourceFilters(for sort: MovieSort.SortData) -> [String: String] {
         guard currentSource()?.type != 0 else { return [:] }
-        var filters = Self.popularFilters(for: sort)
-        for facet in HomeBrowseFacet.allCases {
-            if let value = recommendationFilters[facet.rawValue], let selection = facet.sourceSelection(in: sort, value: value) {
-                filters[selection.key] = selection.value
-            }
-        }
-        return filters
+        return Self.popularFilters(for: sort)
     }
     typealias SortLoader = @MainActor (SourceBean) async throws -> (sorts: [MovieSort.SortData], homeVideos: [Movie.Video])
     typealias ListLoader = @MainActor (SourceBean, MovieSort.SortData, Int, [String: String]) async throws -> [Movie.Video]
@@ -229,37 +167,6 @@ class HomeViewModel: ObservableObject {
         homeLoadMessage = "已停止加载，已加载的内容仍可浏览"
     }
 
-    /// Sequential category samples keep the existing three-section concurrency limit.
-    private func mixedMoviePreview(_ plan: HomeRecommendationSection, source: SourceBean, budget: HomeLoadBudget) async -> HomeRecommendationSection {
-        var section = plan
-        var samples: [[Movie.Video]] = []
-        for sort in plan.contributingSorts {
-            guard !budget.isFinished, !Task.isCancelled, currentSource() == source else { break }
-            do {
-                let preview = try await categoryPreview(source: source, sort: sort,
-                    filters: recommendationSourceFilters(for: sort), budget: budget)
-                if sort.id == plan.sort.id { section.filters = preview.filters }
-                let videos = HomeBrowseFacet.matching(preview.videos, selections: localRecommendationFilters(for: sort))
-                samples.append(Self.uniqueVideos(videos))
-            } catch {
-                section.errorMessage = "部分分类未能加载，可刷新重试"
-            }
-        }
-        // Round-robin makes every populated category visible before taking more from one.
-        var videos: [Movie.Video] = []
-        var seen = Set<String>()
-        for index in 0..<(samples.map(\.count).max() ?? 0) {
-            for sample in samples where sample.indices.contains(index) {
-                let video = sample[index]
-                if seen.insert(video.id).inserted { videos.append(video) }
-            }
-            if videos.count >= 24 { break }
-        }
-        section.videos = Array(videos.prefix(24))
-        section.isLoading = false
-        return section
-    }
-
     /// 保留普通页面返回时的选择；设置页更换来源后必须重新加载分类。
     func refreshIfNeeded() async {
         guard sorts.isEmpty || loadedSource != currentSource() else { return }
@@ -339,7 +246,7 @@ class HomeViewModel: ObservableObject {
     ) {
         // 上游没有首页影片时，从分类补充内容，仍可进入推荐页。
         var allSorts = [MovieSort.SortData.home()]
-        allSorts.append(contentsOf: result.sorts.filter { !$0.isRecommendation })
+        allSorts.append(contentsOf: result.sorts.filter { !$0.isRecommendation && $0.id != Self.recommendationSortID })
 
         sorts = allSorts
         if loadedSource != source || !result.homeVideos.isEmpty {
@@ -371,30 +278,14 @@ class HomeViewModel: ObservableObject {
         return [:]
     }
 
-    nonisolated static func recommendationFamilyName(for name: String) -> String? {
-        HomeCategoryGroup.Family.matching(name)?.title
-    }
-
+    /// 源分类直出的分区顺序：保持源声明顺序（不含推荐/my0）。
     static func recommendationCategories(from sorts: [MovieSort.SortData]) -> [MovieSort.SortData] {
-        Array(orderedRecommendationCategories(from: sorts).prefix(4))
-    }
-
-    /// 主分区未覆盖的剩余分类聚合为"其他"混合推荐时使用的合成分类 ID。
-    static let othersSectionID = "__tvbox_home_others__"
-
-    private static func orderedRecommendationCategories(from sorts: [MovieSort.SortData]) -> [MovieSort.SortData] {
         var seen = Set<String>()
-        let categories = sorts.filter { !$0.isRecommendation && seen.insert($0.id).inserted }
-        // 电影优先；来源只提供叶子分类时也能识别动作片、喜剧片等电影内容。
-        var selected: [MovieSort.SortData] = []
-        for family in ["电影", "电视剧", "动漫", "综艺"] {
-            let candidates = categories.filter { recommendationFamilyName(for: $0.name) == family }
-            let match = candidates.first { [family, "连续剧", "动画", "影片"].contains($0.name) } ?? candidates.first
-            if let match { selected.append(match) }
-        }
-        selected.append(contentsOf: categories.filter { category in !selected.contains { $0.id == category.id } })
-        return selected
+        return sorts.filter { !$0.isRecommendation && $0.id != recommendationSortID && seen.insert($0.id).inserted }
     }
+
+    /// 旧“其他”混合分区 ID，仅保留常量兼容历史快照解码，不再生成该分区。
+    static let othersSectionID = "__tvbox_home_others__"
 
     /// 每次最多三路分类请求；小分页额外补一页，总量有界且不执行播放/网盘转存。
     func loadRecommendations(budget suppliedBudget: HomeLoadBudget? = nil) async {
@@ -403,53 +294,32 @@ class HomeViewModel: ObservableObject {
         defer { if suppliedBudget == nil { finishHomeLoad(budget) } }
         let requestID = UUID()
         recommendationRequestID = requestID
-        let movieLeaves = sorts.filter { Self.recommendationFamilyName(for: $0.name) == "电影" }
-        let hasMovieRoot = movieLeaves.contains { ["电影", "电影片", "電影", "影片"].contains($0.name) }
-        var mixedMoviePlanned = false
-        var plans = Self.recommendationCategories(from: sorts).compactMap { sort -> HomeRecommendationSection? in
-            var section = HomeRecommendationSection(sort: sort, filters: recommendationSourceFilters(for: sort))
-            if !hasMovieRoot, movieLeaves.count > 1, Self.recommendationFamilyName(for: sort.name) == "电影" {
-                guard !mixedMoviePlanned else { return nil }
-                mixedMoviePlanned = true
-                section.contributingSorts = Array(movieLeaves.prefix(3))
-            }
-            return section
-        }
-        // 主分区未覆盖的分类（纪录片、短剧、解说等）最多取三类聚合为"其他"，保持首页请求有界。
-        let usedIDs = Set(plans.flatMap { $0.isMixed ? $0.contributingSorts.map(\.id) : [$0.sort.id] })
-        var leftover = Self.orderedRecommendationCategories(from: sorts).filter { !usedIDs.contains($0.id) }
-        if mixedMoviePlanned {
-            leftover.removeAll { Self.recommendationFamilyName(for: $0.name) == "电影" }
-        }
-        if !leftover.isEmpty {
-            var others = HomeRecommendationSection(sort: .init(id: Self.othersSectionID, name: "其他"), filters: [:])
-            others.contributingSorts = Array(leftover.prefix(3))
-            plans.append(others)
-        }
+        // 源分类直出：每个源分类一个分区，保持源顺序。首屏先载前 4 个，
+        // 其余懒加载（滚动到时 loadSectionIfNeeded），避免多分类源请求爆炸。
+        let eagerCount = 4
         let previousSections = recommendationSections
-        recommendationSections = plans.map { plan in
-            var plan = plan
+        let plans = Self.recommendationCategories(from: sorts).enumerated().map { index, sort in
+            var plan = HomeRecommendationSection(sort: sort, filters: recommendationSourceFilters(for: sort))
             if let previous = previousSections.first(where: { $0.id == plan.id && $0.filters == plan.filters }) {
                 plan.videos = previous.videos
             }
+            plan.isLoading = index < eagerCount
+            plan.hasLoaded = index < eagerCount || !plan.videos.isEmpty
             return plan
         }
+        recommendationSections = plans
         isLoadingRecommendations = !plans.isEmpty
         defer {
             if recommendationRequestID == requestID { isLoadingRecommendations = false }
         }
         let loader = listLoader
         await withTaskGroup(of: HomeRecommendationSection.self) { group in
-            var iterator = plans.makeIterator()
+            var iterator = Array(plans.prefix(eagerCount)).makeIterator()
             func enqueue(_ plan: HomeRecommendationSection) {
                 group.addTask { @MainActor in
                     var section = plan
                     do {
                         try Task.checkCancellation()
-                        if plan.isMixed {
-                            section = await self.mixedMoviePreview(plan, source: source, budget: budget)
-                            return section
-                        }
                         let preview = try await self.categoryPreview(source: source, sort: plan.sort, filters: plan.filters, budget: budget)
                         section.filters = preview.filters
                         section.videos = Self.uniqueVideos(preview.videos)
@@ -472,6 +342,7 @@ class HomeViewModel: ObservableObject {
                         section.errorMessage = "暂时无法加载，请重试或切换来源"
                     }
                     section.isLoading = false
+                    section.hasLoaded = true
                     return section
                 }
             }
@@ -494,7 +365,7 @@ class HomeViewModel: ObservableObject {
         guard recommendationRequestID == requestID else { return }
         for index in recommendationSections.indices where recommendationSections[index].isLoading {
             recommendationSections[index].isLoading = false
-            recommendationSections[index].errorMessage = "加载已取消，请重试"
+            recommendationSections[index].hasLoaded = false
         }
         guard !Task.isCancelled, currentSource() == source else { return }
         if !homeVideos.isEmpty || recommendationSections.contains(where: { !$0.videos.isEmpty }) {
@@ -502,36 +373,77 @@ class HomeViewModel: ObservableObject {
             if recommendationFilters.isEmpty {
                 snapshotStore.save(source: source, sorts: sorts, videos: homeVideos, sections: recommendationSections)
             }
-        } else if recommendationFilters.isEmpty, selectedSort?.isRecommendation == true {
-            let attempted = Set(plans.flatMap { $0.isMixed ? $0.contributingSorts.map(\.id) : [$0.sort.id] })
-            for sort in Self.orderedRecommendationCategories(from: sorts) where !attempted.contains(sort.id) {
-                guard !budget.isFinished else { return }
-                guard recommendationRequestID == requestID, currentSource() == source, !Task.isCancelled else { return }
-                guard let preview = try? await categoryPreview(source: source, sort: sort, filters: recommendationSourceFilters(for: sort), budget: budget),
-                      !preview.videos.isEmpty else { continue }
-                guard recommendationRequestID == requestID, currentSource() == source, !Task.isCancelled else { return }
-                recommendationSections = [HomeRecommendationSection(sort: sort, filters: preview.filters,
-                    videos: Array(Self.uniqueVideos(preview.videos).prefix(24)), isLoading: false)]
-                lastSuccessfulSource = source
-                snapshotStore.save(source: source, sorts: sorts, videos: homeVideos, sections: recommendationSections)
-                return
-            }
+        } else if selectedSort?.isRecommendation == true,
+                  recommendationSections.allSatisfy({ $0.hasLoaded }) {
+            // 还有懒加载分区未尝试时不判源失效，滚动到时再逐个加载。
             guard !budget.isFinished else { return }
             await recoverUnavailableSource(source, homeRequest: homeRequestID, recommendationRequest: requestID,
                                            reason: "来源未返回影片，首页和分类内容均不可用", budget: budget)
         }
     }
 
+    /// 懒加载单个分区（滚动到时调用）；已加载/加载中/已报错不重复请求。
+    func loadSectionIfNeeded(_ sectionID: String) {
+        guard let index = recommendationSections.firstIndex(where: { $0.id == sectionID }),
+              !recommendationSections[index].hasLoaded,
+              !recommendationSections[index].isLoading,
+              recommendationSections[index].errorMessage == nil,
+              let source = currentSource(), loadedSource == source else { return }
+        recommendationSections[index].isLoading = true
+        let plan = recommendationSections[index]
+        Task { await loadSection(plan, source: source) }
+    }
+
+    /// 分区错误重试（只重载该分区）。
+    func retrySection(_ sectionID: String) {
+        guard let index = recommendationSections.firstIndex(where: { $0.id == sectionID }),
+              !recommendationSections[index].isLoading,
+              let source = currentSource(), loadedSource == source else { return }
+        recommendationSections[index].errorMessage = nil
+        recommendationSections[index].hasLoaded = false
+        loadSectionIfNeeded(sectionID)
+    }
+
+    private func loadSection(_ plan: HomeRecommendationSection, source: SourceBean) async {
+        let budget = HomeLoadBudget(seconds: homeBudgetSeconds, requestSeconds: homeRequestSeconds)
+        defer { budget.cancel() }
+        var section = plan
+        do {
+            let preview = try await categoryPreview(source: source, sort: plan.sort, filters: plan.filters, budget: budget)
+            section.filters = preview.filters
+            section.videos = Self.uniqueVideos(preview.videos)
+            if !section.videos.isEmpty, section.videos.count < 12 {
+                let pageFilters = section.filters
+                if let more = try? await budget.run({ try await self.listLoader(source, plan.sort, 2, pageFilters) }) {
+                    section.videos = Self.uniqueVideos(section.videos + more)
+                }
+            }
+            section.videos = Array(section.videos.prefix(24))
+        } catch is CancellationError {
+            section.hasLoaded = false
+        } catch {
+            section.errorMessage = "暂时无法加载，请重试或切换来源"
+            section.hasLoaded = true
+        }
+        section.isLoading = false
+        guard currentSource() == source,
+              let index = recommendationSections.firstIndex(where: { $0.id == section.id }),
+              recommendationSections[index].isLoading else { return }
+        if section.videos.isEmpty, section.errorMessage != nil {
+            section.videos = recommendationSections[index].videos
+        }
+        recommendationSections[index] = section
+        if !section.videos.isEmpty {
+            lastSuccessfulSource = source
+            snapshotStore.save(source: source, sorts: sorts, videos: homeVideos, sections: recommendationSections)
+        }
+    }
+
     @discardableResult
     func openRecommendation(_ section: HomeRecommendationSection) -> Task<Void, Never>? {
-        // "其他"分区使用合成分类 ID；"更多"回退到第一个真实贡献分类。
-        guard let sort = sorts.first(where: { $0.id == section.sort.id })
-            ?? sorts.first(where: { $0.id == section.contributingSorts.first?.id }) else { return nil }
+        guard let sort = sorts.first(where: { $0.id == section.sort.id }) else { return nil }
         selectedSort = sort
         selectedFilters = section.filters
-        for (key, value) in localRecommendationFilters(for: sort) {
-            selectedFilters[key] = value
-        }
         return reloadSelectedCategory()
     }
 
@@ -621,7 +533,7 @@ class HomeViewModel: ObservableObject {
         try Task.checkCancellation()
         if result.homeVideos.isEmpty {
             // 推荐展示数量不应限制来源可用性检查。
-            for sort in Self.orderedRecommendationCategories(from: result.sorts) {
+            for sort in Self.recommendationCategories(from: result.sorts) {
                 try Task.checkCancellation()
                 guard !budget.isFinished else { throw HomeLoadBudget.Failure.timedOut }
                 let filters = source.type == 0 ? [:] : Self.popularFilters(for: sort)
@@ -682,6 +594,7 @@ class HomeViewModel: ObservableObject {
         hasMore = true
         
         if sort.isRecommendation {
+            // 未载分区滚动到时懒加载；仅无分区时整组加载。
             guard recommendationSections.isEmpty else { return nil }
             return Task { await loadRecommendations() }
         } else {
@@ -691,45 +604,31 @@ class HomeViewModel: ObservableObject {
 
     @discardableResult
     func selectFilter(key: String, value: String) -> Task<Void, Never>? {
-        guard let sort = selectedSort,
+        guard let sort = selectedSort, !sort.isRecommendation,
               let filter = browseFilters.first(where: { $0.key == key }),
               value.isEmpty || filter.values.contains(where: { $0.v == value }),
-              (activeFilters[key] ?? "") != value else { return nil }
-        if sort.isRecommendation {
-            recommendationFilters[key] = value.isEmpty ? nil : value
-            return reloadRecommendations()
-        }
-        let previousLocal = localCategoryFilters
+              (selectedFilters[key] ?? "") != value else { return nil }
         selectedFilters[key] = value.isEmpty ? nil : value
-        let isDeclaredValue = sort.filters.contains { $0.key == key && $0.values.contains { $0.v == value } }
-        if (previousLocal[key] != nil && (value.isEmpty || !isDeclaredValue))
-            || !sort.filters.contains(where: { $0.key == key }) { return nil }
+        return reloadSelectedCategory()
+    }
+
+    /// 筛选弹层“确定”：整组替换（仅保留源声明项）后只重载一次。
+    @discardableResult
+    func applyFilters(_ selections: [String: String]) -> Task<Void, Never>? {
+        guard let sort = selectedSort, !sort.isRecommendation else { return nil }
+        let declared = selections.filter { key, value in
+            !value.isEmpty && sort.filters.contains { $0.key == key && $0.values.contains { $0.v == value } }
+        }
+        guard declared != selectedFilters else { return nil }
+        selectedFilters = declared
         return reloadSelectedCategory()
     }
 
     @discardableResult
     func clearFilters() -> Task<Void, Never>? {
-        guard !activeFilters.isEmpty else { return nil }
-        if selectedSort?.isRecommendation == true {
-            recommendationFilters = [:]
-            return reloadRecommendations()
-        }
-        let onlyLocal = selectedFilters.keys.allSatisfy { localCategoryFilters[$0] != nil }
+        guard !selectedFilters.isEmpty else { return nil }
         selectedFilters = [:]
-        return onlyLocal ? nil : reloadSelectedCategory()
-    }
-
-    private func reloadRecommendations() -> Task<Void, Never>? {
-        if !recommendationSections.isEmpty,
-           recommendationSections.allSatisfy({ !$0.isMixed && $0.filters == recommendationSourceFilters(for: $0.sort) }) {
-            return nil
-        }
-        recommendationRequestID = UUID()
-        isLoading = false
-        sourceRecoveryMessage = nil
-        recommendationSections = []
-        isLoadingRecommendations = true
-        return Task { await loadRecommendations() }
+        return reloadSelectedCategory()
     }
 
     private func reloadSelectedCategory() -> Task<Void, Never>? {

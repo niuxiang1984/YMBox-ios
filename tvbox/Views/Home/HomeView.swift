@@ -1,506 +1,570 @@
 import SwiftUI
+import SwiftData
 
-/// 首页 - 对应 Android 版 HomeActivity + UserFragment
+/// 首页双布局：沉浸（默认，Hero 轮播 + 继续观看 + 源分类货架）/ 普通（分类 Tab + 网格）。
+/// 布局持久化键 home_layout_mode = immersive / normal。
 struct HomeView: View {
     @StateObject private var viewModel = HomeViewModel(snapshotStore: .shared)
+    @StateObject private var apiConfig = ApiConfig.shared
     @EnvironmentObject var appState: AppState
-    @State private var categoryScrollAnchorId: String?
+    @Environment(\.modelContext) private var modelContext
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    
-    // 网格布局
-    #if os(iOS)
-    private let columns = [
-        GridItem(.adaptive(minimum: 100, maximum: 140), spacing: 10)
-    ]
-    #else
-    private let columns = [
-        GridItem(.adaptive(minimum: 140, maximum: 180), spacing: 16)
-    ]
-    #endif
-    
+    @Query(sort: \VodCollect.updateTime, order: .reverse)
+    private var favorites: [VodCollect]
+
+    @AppStorage("home_layout_mode") private var layoutMode = "immersive"
+    /// 仅绑定以便种子色变化时重绘（值本身不直接使用）。
+    @AppStorage("ym_seed_color_hex") private var seedColorHex = ""
+
+    @State private var heroColor: Color?
+    @State private var scrollOffset: CGFloat = 0
+    @State private var showSitePicker = false
+    @State private var showSearchSettings = false
+    @State private var showSettings = false
+    @State private var pendingSettingsAfterSitePicker = false
+    @State private var showFilterSheet = false
+    @State private var searchRequest: HomeSearchRequest?
+
+    private var isImmersive: Bool { layoutMode != "normal" }
+    private var favoriteKeys: Set<String> {
+        Set(favorites.map { HomeFavoriteKey.of(sourceKey: $0.sourceKey, vodId: $0.vodId) })
+    }
+    private var hasNoSubscription: Bool {
+        apiConfig.configUrl.isEmpty && apiConfig.sourceBeanList.isEmpty
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                // 顶部栏
-                headerBar
-
-                if viewModel.isLoadingHome || viewModel.homeLoadMessage != nil {
-                    HStack {
-                        if viewModel.isLoadingHome { ProgressView().controlSize(.small) }
-                        Text(viewModel.homeLoadMessage ?? "正在更新首页…")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        if viewModel.isLoadingHome {
-                            Button("停止加载") { viewModel.stopHomeLoading() }
-                                .font(.caption)
-                        }
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 6)
-                }
-                
-                if let message = viewModel.sourceRecoveryMessage {
-                    HStack(spacing: 12) {
-                        Text(message).font(.caption).foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                        if !viewModel.isLoading {
-                            Button("重试原来源") { Task { await viewModel.retryUnavailableSource() } }
-                                .font(.caption).foregroundStyle(.orange)
-                        }
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 6)
-                }
-
-                // 分类标签栏
-                if !viewModel.sorts.isEmpty {
-                    categoryTabBar
-                }
-                if let group = viewModel.selectedCategoryGroup, group.categories.count > 1 {
-                    HomeSubcategoryPicker(group: group, selectedID: viewModel.selectedSort?.id) { category in
-                        viewModel.selectSort(category)
+            GeometryReader { geometry in
+                ZStack(alignment: .top) {
+                    AnimatedMistBackground(heroColor: isImmersive ? heroColor : nil)
+                        .ignoresSafeArea()
+                        .id(seedColorHex)
+                    content(containerSize: geometry.size)
+                    VStack(spacing: 6) {
+                        topBar
+                        statusBanner
                     }
                 }
-                if !viewModel.browseFilters.isEmpty {
-                    HomeBrowseFilterBar(filters: viewModel.browseFilters, selections: viewModel.activeFilters) {
-                        viewModel.selectFilter(key: $0, value: $1)
-                    } clear: {
-                        viewModel.clearFilters()
-                    }
-                }
-                // 内容区
-                contentArea
             }
-            .background(AppTheme.primaryGradient)
+            .navigationDestination(for: Movie.Video.self) { video in
+                DetailView(video: video)
+            }
+            .navigationDestination(for: HomeCategoryRoute.self) { route in
+                CategoryListView(sort: route.sort, initialFilters: route.filters) { video in
+                    searchRequest = HomeSearchRequest(keyword: video.name, searchOnAppear: true)
+                }
+            }
         }
         .task {
             await viewModel.refreshIfNeeded()
+            syncSelectionWithLayout()
+        }
+        .onChange(of: layoutMode) { _, _ in syncSelectionWithLayout() }
+        .onChange(of: viewModel.categorySorts.map(\.id)) { _, _ in syncSelectionWithLayout() }
+        .sheet(isPresented: $showSitePicker, onDismiss: {
+            if pendingSettingsAfterSitePicker {
+                pendingSettingsAfterSitePicker = false
+                showSettings = true
+            }
+        }) {
+            SitePickerSheet(
+                onSelectSite: { site in
+                    ApiConfig.shared.setHomeSource(site)
+                    appState.currentSourceKey = site.key
+                    Task { await viewModel.refresh() }
+                },
+                onSwitchSubscription: {
+                    appState.currentSourceKey = ApiConfig.shared.homeSourceBean?.key ?? ""
+                    Task { await viewModel.refresh() }
+                },
+                onOpenConfigManagement: {
+                    pendingSettingsAfterSitePicker = true
+                    showSitePicker = false
+                }
+            )
+        }
+        .sheet(isPresented: $showSearchSettings) {
+            HomeSearchSettingsSheet()
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsView()
+                .environmentObject(appState)
+        }
+        .sheet(item: $searchRequest) { request in
+            SearchView(initialKeyword: request.keyword, searchOnAppear: request.searchOnAppear)
+        }
+        .sheet(isPresented: $showFilterSheet) {
+            HomeFilterSheet(filters: viewModel.browseFilters, selections: viewModel.activeFilters) { selections in
+                viewModel.applyFilters(selections)
+            }
         }
     }
-    
-    // MARK: - 顶部栏（源选择器）
-    
-    private var headerBar: some View {
-        HStack(spacing: 12) {
-            // 源切换按钮
-            Menu {
-                ForEach(ApiConfig.shared.sourceBeanList.filter { $0.isHomeEligible }) { source in
-                    Button {
-                        ApiConfig.shared.setHomeSource(source)
-                        Task { await viewModel.refresh() }
-                    } label: {
-                        HStack {
-                            Text(source.name)
-                            if source.key == ApiConfig.shared.homeSourceBean?.key {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "play.tv.fill")
-                        .font(.system(size: 14))
-                        .foregroundColor(.orange)
-                    Text(ApiConfig.shared.homeSourceBean?.name ?? "TVBox")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.primary)
+
+    /// 沉浸选中“推荐”，普通选中首个源分类（Tab 直出）。
+    private func syncSelectionWithLayout() {
+        if isImmersive {
+            if viewModel.selectedSort?.isRecommendation != true {
+                viewModel.selectSort(.home())
+            }
+        } else if viewModel.selectedSort?.isRecommendation != false,
+                  let first = viewModel.categorySorts.first {
+            viewModel.selectSort(first)
+        }
+    }
+
+    // MARK: - 顶栏（64 高悬浮玻璃胶囊）
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            Button { showSitePicker = true } label: {
+                HStack(spacing: 7) {
+                    Image("AppIcon")
+                        .resizable()
+                        .frame(width: 26, height: 26)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    Text(apiConfig.homeSourceBean?.name ?? "选择站点")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(.secondary)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
                 }
+                .padding(.horizontal, 10)
+                .frame(height: 40)
+                .frame(maxWidth: 240, alignment: .leading)
+                .contentShape(Capsule())
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            
-            Spacer()
+            .buttonStyle(.plain)
+            .glassCapsule()
+            .accessibilityLabel("当前站点：\(apiConfig.homeSourceBean?.name ?? "未选择")，点按切换")
+
+            Spacer(minLength: 0)
+
+            topBarIconButton(systemName: "ellipsis", rotated: true, label: "搜索设置") {
+                showSearchSettings = true
+            }
+            topBarIconButton(systemName: "magnifyingglass", rotated: false, label: "搜索") {
+                searchRequest = HomeSearchRequest(keyword: "", searchOnAppear: false)
+            }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 4)
-    }
-    
-    // MARK: - 分类标签栏
-    
-    private var categoryTabBar: some View {
-        HStack(spacing: 4) {
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(viewModel.categoryGroups) { group in
-                            Button {
-                                viewModel.selectCategoryGroup(group)
-                            } label: {
-                                BrowseChip(title: group.title, isSelected: viewModel.selectedCategoryGroup?.id == group.id)
-                            }
-                            .buttonStyle(.plain)
-                            .id(group.id)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                }
-                .onAppear {
-                    syncCategoryScrollAnchorIfNeeded()
-                    scrollCategoryBar(to: categoryScrollAnchorId, proxy: proxy, animated: false)
-                }
-                .onChange(of: viewModel.categoryGroups.map(\.id)) { oldValue, newValue in
-                    syncCategoryScrollAnchorIfNeeded()
-                    scrollCategoryBar(to: categoryScrollAnchorId, proxy: proxy, animated: false)
-                }
-                .onChange(of: viewModel.selectedCategoryGroup?.id) { oldId, newId in
-                    guard let newId else { return }
-                    categoryScrollAnchorId = newId
-                    scrollCategoryBar(to: newId, proxy: proxy)
-                }
-            }
-            Menu {
-                ForEach(viewModel.categoryGroups) { group in
-                    Button { viewModel.selectCategoryGroup(group) } label: {
-                        if viewModel.selectedCategoryGroup?.id == group.id {
-                            Label(group.title, systemImage: "checkmark")
-                        } else { Text(group.title) }
-                    }
-                }
-            } label: {
-                Image(systemName: "square.grid.2x2")
-                    .foregroundStyle(.orange)
-                    .frame(width: 44, height: 44)
-            }
-            .menuStyle(.borderlessButton)
-            .accessibilityLabel("全部分类")
-            .padding(.trailing, 12)
-        }
-        .padding(.bottom, 4)
+        .frame(height: 64)
     }
 
-    private func syncCategoryScrollAnchorIfNeeded() {
-        let groups = viewModel.categoryGroups
-        guard !groups.isEmpty else {
-            categoryScrollAnchorId = nil
-            return
+    private func topBarIconButton(systemName: String, rotated: Bool, label: String,
+                                  action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.primary)
+                .rotationEffect(.degrees(rotated ? 90 : 0))
+                .frame(width: 40, height: 40)
+                .contentShape(Circle())
         }
-        if let selectedID = viewModel.selectedCategoryGroup?.id {
-            categoryScrollAnchorId = selectedID
-        } else if !groups.contains(where: { $0.id == categoryScrollAnchorId }) {
-            categoryScrollAnchorId = groups.first?.id
+        .buttonStyle(.plain)
+        .glassCapsule()
+        .accessibilityLabel(label)
+    }
+
+    // MARK: - 状态条（加载提示 / 源失效恢复）
+
+    @ViewBuilder
+    private var statusBanner: some View {
+        if viewModel.isLoadingHome || viewModel.homeLoadMessage != nil {
+            HStack(spacing: 8) {
+                if viewModel.isLoadingHome { HomeLoadingDots() }
+                Text(viewModel.homeLoadMessage ?? "正在更新首页…")
+                    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 0)
+                if viewModel.isLoadingHome {
+                    Button("停止加载") { viewModel.stopHomeLoading() }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AppTheme.primary)
+                        .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .glassCapsule()
+            .padding(.horizontal, 16)
+        } else if let message = viewModel.sourceRecoveryMessage {
+            HStack(spacing: 8) {
+                Text(message).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
+                Spacer(minLength: 0)
+                if !viewModel.isLoading {
+                    Button("重试原来源") { Task { await viewModel.retryUnavailableSource() } }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AppTheme.primary)
+                        .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 36)
+            .glassCapsule()
+            .padding(.horizontal, 16)
         }
     }
 
-    private func scrollCategoryBar(to id: String?, proxy: ScrollViewProxy, animated: Bool = true) {
-        guard let id else { return }
-        
-        if animated && !reduceMotion {
-            withAnimation(.easeInOut(duration: 0.2)) {
-                proxy.scrollTo(id, anchor: .center)
-            }
+    // MARK: - 内容分发
+
+    @ViewBuilder
+    private func content(containerSize: CGSize) -> some View {
+        if hasNoSubscription && viewModel.sorts.isEmpty && !viewModel.isLoadingHome {
+            noSubscriptionState
+        } else if isImmersive {
+            immersiveContent(containerSize: containerSize)
         } else {
-            proxy.scrollTo(id, anchor: .center)
-        }
-    }
-    
-    // MARK: - 内容区
-    
-    private var contentArea: some View {
-        Group {
-            if viewModel.isLoading && viewModel.displayedVideos.isEmpty {
-                ScrollView {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("正在加载\(viewModel.selectedSort?.name ?? "分类")…").font(.callout)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 20)
-                    LazyVGrid(columns: columns, spacing: 16) {
-                        ForEach(0..<8) { _ in
-                            VodCardView(video: Movie.Video(name: "正在加载"))
-                                .redacted(reason: .placeholder)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .padding(20)
-                }
-            } else if viewModel.selectedSort?.isRecommendation == true, viewModel.errorMessage == nil {
-                recommendationContent
-            } else if let error = viewModel.errorMessage,
-                      viewModel.selectedSort?.isRecommendation == false
-                        ? viewModel.categoryVideos.isEmpty
-                        : viewModel.homeVideos.isEmpty {
-                VStack(spacing: 12) {
-                    Spacer()
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.largeTitle)
-                        .foregroundColor(.orange)
-                    Text(error)
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 40)
-                    
-                    // 如果是不支持的源类型，显示类型信息
-                    if let source = ApiConfig.shared.homeSourceBean, !source.isSupportedInSwift {
-                        Text("当前源类型: \(source.typeDescription)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    
-                    Button("重试") {
-                        Task { await viewModel.refresh() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                    Spacer()
-                }
-            } else if viewModel.selectedSort?.isRecommendation == false,
-                      !viewModel.isLoading,
-                      viewModel.errorMessage == nil,
-                      viewModel.categoryVideos.isEmpty {
-                VStack(spacing: 12) {
-                    Spacer()
-                    Image(systemName: "film.stack")
-                        .font(.largeTitle)
-                        .foregroundColor(.secondary)
-                    Text(viewModel.activeFilters.isEmpty ? "该分类暂无内容" : "暂无符合筛选条件的影片")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    Button("重新加载") {
-                        Task { await viewModel.refresh() }
-                    }
-                    .buttonStyle(.bordered)
-                    Spacer()
-                }
-            } else {
-                let videos = viewModel.displayedVideos
-                
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 16) {
-                        ForEach(videos) { video in
-                            NavigationLink(value: video) {
-                                VodCardView(video: video)
-                            }
-                            #if os(iOS)
-                            .buttonStyle(VodCardPressStyle())
-                            #else
-                            .buttonStyle(.plain)
-                            #endif
-                            .onAppear {
-                                Task { await viewModel.loadMoreIfNeeded(currentItem: video) }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 12)
-                    
-                    if videos.isEmpty, !viewModel.isLoading, !viewModel.activeFilters.isEmpty {
-                        VStack(spacing: 10) {
-                            Text("已加载内容中暂无符合条件的影片").foregroundStyle(.secondary)
-                            Button("重置筛选") { viewModel.clearFilters() }
-                        }.padding()
-                    }
-
-                    // 加载更多
-                    if viewModel.selectedSort?.isRecommendation != true {
-                        if viewModel.isLoading {
-                            ProgressView("加载更多…").padding()
-                        } else if let error = viewModel.errorMessage {
-                            VStack(spacing: 8) {
-                                Text(error).font(.caption).foregroundStyle(.secondary)
-                                Button("重试加载更多") { Task { await viewModel.retryCategoryPage() } }
-                            }.padding()
-                        } else if !viewModel.hasMore {
-                            Text("已显示全部内容").font(.caption).foregroundStyle(.secondary).padding()
-                        } else {
-                            Button("加载更多") { Task { await viewModel.loadMore() } }.padding()
-                        }
-                    }
-                }
-                .id(viewModel.selectedSort?.id)
-                .refreshable {
-                    await viewModel.refresh()
-                }
-            }
-        }
-        .navigationDestination(for: Movie.Video.self) { video in
-            if ApiConfig.shared.getSource(key: video.sourceKey)?.isRecommendationCatalog == true {
-                SearchView(initialKeyword: video.name, searchOnAppear: true,
-                           embeddedInNavigationStack: true)
-            } else {
-                DetailView(video: video)
-            }
+            normalContent
         }
     }
 
-    private var recommendationContent: some View {
+    private var noSubscriptionState: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            Image(systemName: "antenna.radiowaves.left.and.right")
+                .font(.system(size: 44)).foregroundStyle(.secondary)
+            Text("尚未配置订阅接口")
+                .font(.system(size: 17, weight: .semibold))
+            Text("添加订阅后即可浏览站点与影片")
+                .font(.system(size: 13)).foregroundStyle(.secondary)
+            Button {
+                showSettings = true
+            } label: {
+                Text("添加订阅")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 28)
+                    .frame(height: 44)
+                    .background(AppTheme.primary, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 64)
+    }
+
+    // MARK: - 沉浸布局
+
+    private func immersiveContent(containerSize: CGSize) -> some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 24) {
-                if !viewModel.filteredHomeVideos.isEmpty {
+            VStack(alignment: .leading, spacing: 22) {
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: HomeScrollOffsetKey.self,
+                        value: -proxy.frame(in: .named("homeScroll")).minY)
+                }
+                .frame(height: 0)
+
+                if !viewModel.heroVideos.isEmpty {
+                    HeroCarouselView(
+                        videos: Array(viewModel.heroVideos.prefix(8)),
+                        containerHeight: containerSize.height,
+                        scrollOffset: scrollOffset
+                    ) { color in
+                        heroColor = color
+                    }
+                } else if viewModel.isLoadingHome || viewModel.isLoading {
+                    heroSkeleton(containerHeight: containerSize.height)
+                } else if let error = viewModel.errorMessage {
+                    wholePageError(error, fill: false)
+                        .padding(.top, 96)
+                }
+
+                ContinueWatchingRow(containerWidth: containerSize.width)
+
+                if !viewModel.homeVideos.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
-                        Label("来源精选", systemImage: "star.fill")
-                            .font(.headline).foregroundStyle(.primary)
-                            .padding(.horizontal, 20)
-                        HomeRecommendationCards(videos: viewModel.filteredHomeVideos)
+                        HomeSectionHeader(title: "精选推荐")
+                        HomeShelfRow(videos: viewModel.homeVideos, favoriteKeys: favoriteKeys,
+                                     onToggleFavorite: toggleFavorite, onSearchSimilar: searchSimilar)
                     }
                 }
 
                 ForEach(viewModel.visibleRecommendationSections) { section in
-                    HomeRecommendationSectionView(section: section) {
-                        viewModel.openRecommendation(section)
-                    } retry: {
-                        Task { await viewModel.loadRecommendations() }
-                    }
+                    HomeRecommendationSectionView(
+                        section: section,
+                        more: {},
+                        retry: { viewModel.retrySection(section.id) },
+                        favoriteKeys: favoriteKeys,
+                        onToggleFavorite: toggleFavorite,
+                        onSearchSimilar: searchSimilar,
+                        allRoute: HomeCategoryRoute(sort: section.sort, filters: section.filters)
+                    )
+                    .onAppear { viewModel.loadSectionIfNeeded(section.id) }
                 }
 
-                if viewModel.isLoadingRecommendations {
-                    ProgressView("正在补充推荐内容…")
-                        .frame(maxWidth: .infinity).padding()
-                } else if viewModel.displayedVideos.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "film.stack").font(.largeTitle)
-                        Text(viewModel.activeFilters.isEmpty ? "当前来源暂无推荐内容" : "暂无符合筛选条件的推荐")
-                        if !viewModel.activeFilters.isEmpty {
-                            Button("重置筛选") { viewModel.clearFilters() }
-                        }
-                    }
-                    .frame(maxWidth: .infinity).padding(24)
+                if viewModel.visibleRecommendationSections.isEmpty
+                    && !viewModel.isLoadingHome && viewModel.errorMessage == nil
+                    && !viewModel.heroVideos.isEmpty {
+                    Text("暂无分类内容")
+                        .font(.system(size: 13)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
                 }
             }
-            .padding(.vertical, 16)
+            .padding(.bottom, 24)
         }
+        .coordinateSpace(name: "homeScroll")
+        .onPreferenceChange(HomeScrollOffsetKey.self) { scrollOffset = $0 }
+        .ignoresSafeArea(.container, edges: .top)
         .refreshable { await viewModel.refresh() }
     }
 
-}
-
-struct HomeRecommendationSectionView: View {
-    let section: HomeRecommendationSection
-    let more: () -> Void
-    let retry: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center) {
-                Label(section.title, systemImage: section.isPopular ? "flame.fill" : "film.stack")
-                    .font(.headline).foregroundStyle(section.isPopular ? .orange : .primary)
-                Spacer(minLength: 12)
-                Button(action: more) {
-                    Label("更多", systemImage: "chevron.right").font(.subheadline)
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.plain).foregroundStyle(.orange)
-                .accessibilityLabel("更多\(section.title)")
-            }
-            .padding(.horizontal, 20)
-            if !section.videos.isEmpty {
-                HomeRecommendationCards(videos: section.videos)
-            } else if section.isLoading {
-                ProgressView("正在加载\(section.sort.name)…")
-                    .frame(maxWidth: .infinity, minHeight: 100)
-            } else if section.errorMessage == nil {
-                Text("暂无匹配内容")
-                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20)
-            }
-            if let error = section.errorMessage {
-                HStack {
-                    Text(error).font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("重试", action: retry).frame(minHeight: 44)
-                }
-                .padding(.horizontal, 20)
-            }
-        }
-    }
-}
-
-private struct HomeRecommendationCards: View {
-    let videos: [Movie.Video]
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(alignment: .top, spacing: 14) {
-                ForEach(videos, id: \.resourceID) { video in
-                    NavigationLink(value: video) {
-                        VodCardView(video: video)
-                            .frame(width: 140)
+    private func heroSkeleton(containerHeight: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 22) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(height: min(560, max(360, containerHeight * 0.58)))
+                .overlay(HomeLoadingDots())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 12) {
+                HomeSectionHeader(title: "正在加载")
+                HStack(alignment: .top, spacing: HomeGrid.shelfSpacing) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        VodCardSkeleton().frame(width: HomeGrid.shelfCardWidth)
                     }
-                    #if os(iOS)
-                    .buttonStyle(VodCardPressStyle())
-                    #else
-                    .buttonStyle(.plain)
-                    #endif
+                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 16)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 4)
         }
     }
-}
 
-struct HomeBrowseFilterBar: View {
-    let filters: [MovieSort.SortFilter]
-    let selections: [String: String]
-    let select: (String, String) -> Void
-    let clear: () -> Void
+    // MARK: - 普通布局
 
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(filters, id: \.key) { filter in
-                    let selected = selections[filter.key] ?? ""
-                    let label = filter.values.first { $0.v == selected }?.n ?? "全部"
-                    Menu {
-                        Picker(filter.name, selection: Binding(
-                            get: { selections[filter.key] ?? "" },
-                            set: { select(filter.key, $0) }
-                        )) {
-                            if !filter.values.contains(where: { $0.v.isEmpty }) {
-                                Text("全部").tag("")
-                            }
-                            ForEach(filter.values, id: \.v) { Text($0.n).tag($0.v) }
+    private var normalContent: some View {
+        VStack(spacing: 0) {
+            Color.clear.frame(height: 64)
+            categoryTabBar
+            Divider()
+            normalGrid
+        }
+    }
+
+    private var categoryTabBar: some View {
+        HStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 18) {
+                        ForEach(viewModel.categorySorts) { sort in
+                            categoryTab(sort)
+                                .id(sort.id)
                         }
-                    } label: {
-                        BrowseChip(title: "\(filter.name) · \(label)", icon: "line.3.horizontal.decrease", isSelected: !selected.isEmpty)
                     }
-                    .menuStyle(.borderlessButton)
-                    .accessibilityLabel("\(filter.name)：\(label)")
+                    .padding(.horizontal, 16)
                 }
-                if !selections.isEmpty {
-                    Button("重置", action: clear)
-                        .buttonStyle(.plain).foregroundStyle(.orange)
-                        .frame(minHeight: 44)
+                .onChange(of: viewModel.selectedSort?.id) { _, newID in
+                    guard let newID else { return }
+                    if reduceMotion {
+                        proxy.scrollTo(newID, anchor: .center)
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            proxy.scrollTo(newID, anchor: .center)
+                        }
+                    }
                 }
             }
-            .padding(.horizontal, 16)
+            if !viewModel.browseFilters.isEmpty {
+                Button { showFilterSheet = true } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(viewModel.activeFilters.isEmpty ? .primary : AppTheme.primary)
+                            .frame(width: 44, height: 52)
+                        if !viewModel.activeFilters.isEmpty {
+                            Circle().fill(AppTheme.primary)
+                                .frame(width: 7, height: 7)
+                                .offset(x: -8, y: 12)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("筛选")
+            }
         }
-        .padding(.vertical, 4)
+        .frame(height: 52)
+    }
+
+    private func categoryTab(_ sort: MovieSort.SortData) -> some View {
+        let isSelected = viewModel.selectedSort?.id == sort.id
+        return Button {
+            viewModel.selectSort(sort)
+        } label: {
+            Text(sort.name)
+                .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? AppTheme.primary : .primary.opacity(0.75))
+                .lineLimit(1)
+                .frame(height: 49)
+                .overlay(alignment: .bottom) {
+                    Capsule()
+                        .fill(isSelected ? AppTheme.primary : Color.clear)
+                        .frame(height: 3)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    @ViewBuilder
+    private var normalGrid: some View {
+        if viewModel.categorySorts.isEmpty {
+            if viewModel.isLoadingHome || viewModel.isLoading {
+                ScrollView { HomeGridSkeleton().padding(.top, 14) }
+            } else if let error = viewModel.errorMessage {
+                wholePageError(error)
+            } else {
+                emptyState(text: "暂无分类")
+            }
+        } else if viewModel.isLoading && viewModel.categoryVideos.isEmpty {
+            ScrollView {
+                VStack(spacing: 14) {
+                    if let first = viewModel.browseFilters.first {
+                        inlineFilterRow(first)
+                    }
+                    HomeGridSkeleton()
+                }
+                .padding(.vertical, 12)
+            }
+        } else if let error = viewModel.errorMessage, viewModel.categoryVideos.isEmpty {
+            wholePageError(error)
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let first = viewModel.browseFilters.first {
+                        inlineFilterRow(first)
+                    }
+                    if viewModel.categoryVideos.isEmpty {
+                        emptyState(text: viewModel.activeFilters.isEmpty
+                                   ? "该分类暂无内容" : "暂无符合筛选条件的影片")
+                            .padding(.top, 40)
+                    } else {
+                        LazyVGrid(columns: HomeGrid.columns, spacing: HomeGrid.rowSpacing) {
+                            ForEach(viewModel.categoryVideos, id: \.resourceID) { video in
+                                HomeVideoCardLink(
+                                    video: video,
+                                    isFavorite: favoriteKeys.contains(HomeFavoriteKey.of(video)),
+                                    onToggleFavorite: toggleFavorite,
+                                    onSearchSimilar: searchSimilar
+                                )
+                                .onAppear {
+                                    Task { await viewModel.loadMoreIfNeeded(currentItem: video) }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, HomeGrid.horizontalPadding)
+                    }
+                    gridFooter
+                }
+                .padding(.vertical, 12)
+            }
+            .id(viewModel.selectedSort?.id)
+            .refreshable { await viewModel.refresh() }
+        }
+    }
+
+    private func inlineFilterRow(_ filter: MovieSort.SortFilter) -> some View {
+        HomeInlineFilterRow(
+            filter: filter,
+            selectedValue: viewModel.activeFilters[filter.key] ?? ""
+        ) { value in
+            viewModel.selectFilter(key: filter.key, value: value)
+        }
+    }
+
+    @ViewBuilder
+    private var gridFooter: some View {
+        if viewModel.isLoading && !viewModel.categoryVideos.isEmpty {
+            HomeLoadingDots().frame(maxWidth: .infinity).padding(.vertical, 6)
+        } else if let error = viewModel.errorMessage, !viewModel.categoryVideos.isEmpty {
+            HStack(spacing: 12) {
+                Text(error).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
+                Button("重试加载更多") { Task { await viewModel.retryCategoryPage() } }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(AppTheme.primary)
+                    .buttonStyle(.plain)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
+        } else if !viewModel.hasMore && !viewModel.categoryVideos.isEmpty {
+            Text("已显示全部内容")
+                .font(.system(size: 12)).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    // MARK: - 通用状态
+
+    private func wholePageError(_ error: String, fill: Bool = true) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.largeTitle).foregroundStyle(AppTheme.primary)
+            Text(error)
+                .font(.system(size: 14)).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            if let source = apiConfig.homeSourceBean, !source.isSupportedInSwift {
+                Text("当前源类型: \(source.typeDescription)")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 12) {
+                Button("重试") { Task { await viewModel.refresh() } }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppTheme.primary)
+                Button("切换站点") { showSitePicker = true }
+                    .buttonStyle(.bordered)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: fill ? .infinity : nil)
+        .padding(.vertical, fill ? 0 : 40)
+    }
+
+    private func emptyState(text: String) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "film.stack")
+                .font(.largeTitle).foregroundStyle(.secondary)
+            Text(text).font(.system(size: 14)).foregroundStyle(.secondary)
+            Button("重新加载") { Task { await viewModel.refresh() } }
+                .buttonStyle(.bordered)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: - 长按菜单动作
+
+    private func toggleFavorite(_ video: Movie.Video) {
+        if favoriteKeys.contains(HomeFavoriteKey.of(video)) {
+            CacheStore.shared.removeCollect(vodId: video.id, sourceKey: video.sourceKey, context: modelContext)
+        } else {
+            CacheStore.shared.addCollect(video, context: modelContext)
+        }
+    }
+
+    private func searchSimilar(_ video: Movie.Video) {
+        searchRequest = HomeSearchRequest(keyword: video.name, searchOnAppear: true)
     }
 }
 
+// MARK: - 路由与请求
 
-struct HomeSubcategoryPicker: View {
-    let group: HomeCategoryGroup
-    let selectedID: String?
-    let select: (MovieSort.SortData) -> Void
+struct HomeCategoryRoute: Hashable {
+    let sort: MovieSort.SortData
+    var filters: [String: String] = [:]
+}
 
-    var body: some View {
-        HStack {
-            Menu {
-                Picker("\(group.title)分类", selection: Binding(
-                    get: { selectedID ?? "" },
-                    set: { id in
-                        if let category = group.categories.first(where: { $0.id == id }) { select(category) }
-                    }
-                )) {
-                    ForEach(group.categories) { category in
-                        Text(category.name).tag(category.id)
-                    }
-                }
-            } label: {
-                let name = group.categories.first { $0.id == selectedID }?.name ?? "选择分类"
-                BrowseChip(title: "\(group.title)分类 · \(name)", icon: "square.grid.2x2", isSelected: true)
-            }
-            .menuStyle(.borderlessButton)
-            .accessibilityLabel("\(group.title)分类")
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 4)
+struct HomeSearchRequest: Identifiable {
+    let id = UUID()
+    let keyword: String
+    let searchOnAppear: Bool
+}
+
+private struct HomeScrollOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
 }
