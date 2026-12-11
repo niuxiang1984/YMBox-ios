@@ -42,6 +42,9 @@ struct PlayerGestureLayer: View {
     let currentTime: Double
     let duration: Double
 
+    /// 禁用手势控制（偏好设置）：开启后亮度/音量竖滑失效，横滑进度保留。
+    @AppStorage(HawkConfig.PREF_DISABLE_GESTURES) private var disableGestures = false
+
     // MARK: - State
     @State private var gestureMode: PlayerGestureMode = .none
     @State private var zoomScale: CGFloat = 1.0
@@ -193,6 +196,14 @@ struct PlayerGestureLayer: View {
                     translation: value.translation
                 )
                 guard mode != .none else { return }
+                if disableGestures {
+                    switch mode {
+                    case .adjustingBrightness, .adjustingVolume:
+                        return
+                    case .none, .seeking:
+                        break
+                    }
+                }
                 gestureMode = mode
                 switch mode {
                 case .seeking(let offset):

@@ -21,7 +21,8 @@ struct ContentView: View {
     @State private var selectedTab = ContentView.initialTab()
 
     private static func initialTab() -> Int {
-        guard AppSettings.defaultStartPageIsLive else { return 0 }
+        // 导航栏隐藏直播时，默认启动页为直播也回退首页，避免落到无入口的页面。
+        guard AppSettings.defaultStartPageIsLive, !AppSettings.hideLiveTab else { return 0 }
         #if os(iOS)
         return 2
         #else
@@ -34,6 +35,8 @@ struct ContentView: View {
     @State private var setupInputTarget: ApiInputTarget = .vod
     /// 种子色（首页批次写入）；绑定它使种子色变化时根视图重绘，tint 随 AppTheme.primary 更新。
     @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
+    /// 导航栏隐藏直播（偏好设置）：隐藏底栏/侧栏直播入口。
+    @AppStorage(HawkConfig.PREF_HIDE_LIVE_TAB) private var hideLiveTab = false
     #if os(iOS)
     /// 已访问过的主页签（保活挂载，保留各页状态；直播除外，见 iosMainView）。
     @State private var visitedTabs: Set<Int> = [ContentView.initialTab()]
@@ -52,6 +55,14 @@ struct ContentView: View {
             }
         }
         .tint(AppTheme.primary)
+        .onChange(of: hideLiveTab) { _, hidden in
+            // 隐藏直播时若正停在直播页，回首页，避免落到无入口的页面。
+            #if os(iOS)
+            if hidden, selectedTab == 2 { selectedTab = 0 }
+            #else
+            if hidden, selectedTab == 1 { selectedTab = 0 }
+            #endif
+        }
         .overlay(multiRepoSelectionOverlay)
         .overlay(alignment: .top) {
             networkStatusBanner
@@ -98,8 +109,10 @@ struct ContentView: View {
             List(selection: $selectedTab) {
                 Label("首页", systemImage: "house.fill")
                     .tag(0)
-                Label("直播", systemImage: "tv.fill")
-                    .tag(1)
+                if !hideLiveTab {
+                    Label("直播", systemImage: "tv.fill")
+                        .tag(1)
+                }
                 Label("搜索", systemImage: "magnifyingglass")
                     .tag(2)
                 Label("收藏", systemImage: "heart.fill")
@@ -200,7 +213,9 @@ struct ContentView: View {
         HStack(spacing: 4) {
             tabSlot(tab: 0, title: "首页", icon: "house.fill")
             tabSlot(tab: 1, title: "记录", icon: "clock.arrow.circlepath")
-            tabSlot(tab: 2, title: "直播", icon: "tv.fill")
+            if !hideLiveTab {
+                tabSlot(tab: 2, title: "直播", icon: "tv.fill")
+            }
             tabSlot(tab: 3, title: "追剧", icon: "calendar.badge.clock")
             tabSlot(tab: 4, title: "我的", icon: "person.fill")
         }

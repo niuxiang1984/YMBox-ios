@@ -964,7 +964,7 @@ struct VLCVodPlayerView: View {
     var onRetry: (() -> Void)? = nil
     @StateObject private var ownedController = VLCPlayerController()
     @StateObject private var chrome = PlayerChromeState()
-    @AppStorage("player_danmaku_on") private var danmakuOn = false
+    @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
     @State private var scrubPreviewSeconds: Double?
     @State private var startPlaybackTask: Task<Void, Never>?
     @State private var sleepPreventionOwner = UUID()

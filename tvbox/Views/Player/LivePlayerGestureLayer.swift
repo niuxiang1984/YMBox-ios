@@ -15,6 +15,9 @@ struct LivePlayerGestureLayer: View {
     let onToggleControls: () -> Void
     let onVolumeChanged: (CGFloat) -> Void
 
+    /// 禁用手势控制（偏好设置）：开启后亮度/音量竖滑失效。
+    @AppStorage(HawkConfig.PREF_DISABLE_GESTURES) private var disableGestures = false
+
     // MARK: - State
     @State private var gestureMode: LiveGestureMode = .none
     @State private var showIndicator = false
@@ -51,6 +54,7 @@ struct LivePlayerGestureLayer: View {
     private func dragGesture(in geometry: GeometryProxy) -> some Gesture {
         DragGesture(minimumDistance: 15)
             .onChanged { value in
+                guard !disableGestures else { return }
                 if gestureMode == .none {
                     dragStartX = value.startLocation.x
                     HapticManager.shared.lightImpact()

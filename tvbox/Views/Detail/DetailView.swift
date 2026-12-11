@@ -1181,6 +1181,8 @@ struct DetailView: View {
         )
         restoredState = playbackState
 
+        // 无痕模式（偏好设置）：不写播放历史，内存续播状态照常更新。
+        guard !AppSettings.incognitoMode else { return }
         let target = effectiveVideo
         Task { @MainActor in
             CacheStore.shared.addRecord(

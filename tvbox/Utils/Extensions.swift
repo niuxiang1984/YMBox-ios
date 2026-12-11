@@ -40,6 +40,18 @@ struct HawkConfig {
     static let PLAY_AUTO_NEXT = "play_auto_next"
     /// 长按倍速（2...10，默认 3，对齐 Android）。
     static let PLAY_LONG_PRESS_SPEED = "play_long_press_speed"
+    /// 无痕模式（默认关）：开启不写播放历史。
+    static let PREF_INCOGNITO = "pref_incognito_mode"
+    /// 禁用手势控制（默认关）：亮度/音量竖滑失效，横滑进度保留。
+    static let PREF_DISABLE_GESTURES = "pref_disable_gesture_control"
+    /// 导航栏隐藏直播（默认关）：底栏/侧栏直播入口隐藏。
+    static let PREF_HIDE_LIVE_TAB = "pref_hide_live_tab"
+    /// 收藏页布局列数：2 双列 / 3 三列（默认三列，对齐 Android）。
+    static let PREF_FAVORITES_COLUMNS = "pref_favorites_columns"
+    /// 弹幕开关（播放器内开关同键，默认开，对齐 Android）。
+    static let DANMAKU_ON = "player_danmaku_on"
+    /// 弹幕 API 地址（仅存储，暂无弹幕源渲染）。
+    static let DANMAKU_API = "player_danmaku_api"
 }
 
 /// 设置值读取（集中默认值与钳制，消费点统一走这里，避免各处默认不一致）。
@@ -72,6 +84,16 @@ enum AppSettings {
         return defaults.object(forKey: HawkConfig.PLAY_AUTO_NEXT) == nil
             ? true
             : defaults.bool(forKey: HawkConfig.PLAY_AUTO_NEXT)
+    }
+
+    /// 无痕模式（默认关）。
+    static var incognitoMode: Bool {
+        UserDefaults.standard.bool(forKey: HawkConfig.PREF_INCOGNITO)
+    }
+
+    /// 导航栏隐藏直播（默认关）。
+    static var hideLiveTab: Bool {
+        UserDefaults.standard.bool(forKey: HawkConfig.PREF_HIDE_LIVE_TAB)
     }
 
     /// 长按倍速（默认 3，钳制 2...10）。

@@ -9,17 +9,13 @@ struct FavoritesView: View {
     /// SwiftData 上下文，用于删除收藏并持久化。
     @Environment(\.modelContext) private var modelContext
     
-    #if os(iOS)
-    /// iOS 下卡片尺寸更紧凑，适配手机竖屏。
-    private let columns = [
-        GridItem(.adaptive(minimum: 120, maximum: 160), spacing: 12)
-    ]
-    #else
-    /// macOS 下卡片适度放大，提升桌面端可读性。
-    private let columns = [
-        GridItem(.adaptive(minimum: 140, maximum: 180), spacing: 16)
-    ]
-    #endif
+    /// 收藏页布局（偏好设置）：双列 / 三列，默认三列对齐 Android。
+    @AppStorage(HawkConfig.PREF_FAVORITES_COLUMNS) private var favoritesColumns = 3
+
+    private var columns: [GridItem] {
+        let count = favoritesColumns == 2 ? 2 : 3
+        return Array(repeating: GridItem(.flexible(), spacing: 12), count: count)
+    }
     
     var body: some View {
         favoritesContent

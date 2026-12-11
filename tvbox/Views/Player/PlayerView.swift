@@ -333,7 +333,7 @@ struct AVPlayerContentView: View {
     var onSwitchEngine: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     @AppStorage(HawkConfig.PLAY_SPEED) private var savedPlaybackRate = 1.0
-    @AppStorage("player_danmaku_on") private var danmakuOn = false
+    @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
     @StateObject private var chrome = PlayerChromeState()
     @State private var player: AVPlayer?
     @State private var playbackEndObserver: NSObjectProtocol?

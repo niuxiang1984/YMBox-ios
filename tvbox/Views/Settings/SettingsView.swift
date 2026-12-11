@@ -59,6 +59,18 @@ struct SettingsView: View {
     /// 长按倍速（默认 3，对齐 Android）。
     @AppStorage(HawkConfig.PLAY_LONG_PRESS_SPEED) private var longPressSpeed = 3.0
     /// 滑杆草稿：拖动中只改草稿，松手才落盘（见 SettingsSliderRow）。
+    /// 无痕模式（默认关）：开启不写播放历史。
+    @AppStorage(HawkConfig.PREF_INCOGNITO) private var incognitoMode = false
+    /// 禁用手势控制（默认关）：亮度/音量竖滑失效。
+    @AppStorage(HawkConfig.PREF_DISABLE_GESTURES) private var disableGestures = false
+    /// 导航栏隐藏直播（默认关）。
+    @AppStorage(HawkConfig.PREF_HIDE_LIVE_TAB) private var hideLiveTab = false
+    /// 收藏页布局列数：2 双列 / 3 三列（默认三列）。
+    @AppStorage(HawkConfig.PREF_FAVORITES_COLUMNS) private var favoritesColumns = 3
+    /// 弹幕开关（播放器内同键，默认开）。
+    @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
+    /// 弹幕 API 地址（仅存储，暂无弹幕源渲染）。
+    @AppStorage(HawkConfig.DANMAKU_API) private var danmakuAPI = ""
     @State private var skipIntroDraft: Double = 0
     @State private var skipOutroDraft: Double = 0
     @State private var longPressSpeedDraft: Double = 3
@@ -74,6 +86,7 @@ struct SettingsView: View {
         case historyLimit
         case defaultSpeed
         case playScale
+        case favoritesColumns
     }
 
     /// 默认倍速候选（与播放器内倍速档位一致）。
@@ -84,7 +97,7 @@ struct SettingsView: View {
     }
 
     private var defaultSpeedOptions: [SpeedOption] {
-        [0.5, 0.75, 1.0, 1.25, 1.5, 2.0].map(SpeedOption.init)
+        [0.5, 0.75, 1.0, 1.25, 1.5, 2.0].map { SpeedOption(value: $0) }
     }
 
     /// 当前默认倍速的最近档位（存储值可能来自播放器内选择）。
@@ -106,7 +119,7 @@ struct SettingsView: View {
                 VStack(spacing: 24) {
                     profileCard
 
-                    // 组1：四行跳转（偏好设置随偏好接通批次加入）
+                    // 组1：四行跳转
                     SectionCard(title: "") {
                         NavigationLink {
                             configSettingsView
@@ -144,6 +157,20 @@ struct SettingsView: View {
                                 title: "播放设置",
                                 subtitle: "播放核心和解码方式",
                                 value: viewModel.vodPlayerEngine.title,
+                                action: nil
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Divider().background(Color.primary.opacity(0.1))
+                        NavigationLink {
+                            preferenceSettingsView
+                        } label: {
+                            SettingsRow(
+                                icon: "slider.horizontal.3",
+                                title: "偏好设置",
+                                subtitle: "修改应用的使用偏好",
+                                value: "",
                                 action: nil
                             )
                         }
@@ -504,6 +531,103 @@ struct SettingsView: View {
         #endif
     }
 
+    // MARK: - 偏好设置子页（语言与布局 / 隐私与交互 / 播放与搜索 / 暂未支持）
+
+    private var preferenceSettingsView: some View {
+        ScrollView {
+            VStack(spacing: 24) {
+                SectionCard(title: "语言与布局") {
+                    SettingsRow(
+                        icon: "square.grid.2x2",
+                        title: "收藏页布局",
+                        value: favoritesColumns == 2 ? "双列" : "三列"
+                    ) {
+                        showingPicker = .favoritesColumns
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsHelpRow(
+                        text: "语言跟随系统，暂不支持在应用内切换。"
+                    )
+                }
+
+                SectionCard(title: "隐私与交互") {
+                    SettingsToggleRow(
+                        icon: "eye.slash",
+                        title: "无痕模式",
+                        subtitle: "开启后不写入播放历史",
+                        isOn: $incognitoMode
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsToggleRow(
+                        icon: "hand.raised",
+                        title: "禁用手势控制",
+                        subtitle: "播放时亮度/音量竖滑失效，横滑进度保留",
+                        isOn: $disableGestures
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsToggleRow(
+                        icon: "tv.slash",
+                        title: "导航栏隐藏直播",
+                        subtitle: "隐藏底栏直播入口",
+                        isOn: $hideLiveTab
+                    )
+                }
+
+                SectionCard(title: "播放与搜索") {
+                    SettingsToggleRow(
+                        icon: "text.bubble",
+                        title: "弹幕开关",
+                        subtitle: "与播放器内弹幕开关同步",
+                        isOn: $danmakuOn
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 16) {
+                            Image(systemName: "link")
+                                .font(.system(size: 16))
+                                .foregroundColor(.orange)
+                                .frame(width: 24)
+                            Text("弹幕API")
+                                .font(.body)
+                                .foregroundColor(.primary)
+                            Spacer()
+                        }
+                        TextField("请输入弹幕 API 地址", text: $danmakuAPI)
+                            .textFieldStyle(.plain)
+                            .font(.subheadline)
+                            #if os(iOS)
+                            .autocapitalization(.none)
+                            .keyboardType(.URL)
+                            #endif
+                            .padding(10)
+                            .background(Color.secondary.opacity(0.1))
+                            .cornerRadius(8)
+                            .padding(.leading, 40)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsHelpRow(
+                        text: "弹幕 API 仅保存地址，暂无弹幕源渲染；开启弹幕开关后播放器会提示暂无弹幕源。"
+                    )
+                }
+
+                SectionCard(title: "暂未支持") {
+                    SettingsHelpRow(
+                        text: "以下 Android 偏好项在 iOS 版暂无对应实现，不提供开关：历史合并（iOS 历史已默认按剧合并）、隐藏状态栏、禁用导航动画、自动换线、M3U8 净化、缓冲时间（VLC 缓冲策略见播放设置，系统内核由系统调度）、搜索线程（搜索按优先策略截断站源并发，无线程池）、媒体徽章（徽章图标包/添加徽章）。"
+                    )
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 24)
+        }
+        .background(AppTheme.primaryGradient.ignoresSafeArea())
+        .navigationTitle("偏好设置")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+    }
+
     // MARK: - 关于弹层
 
     private var aboutSheet: some View {
@@ -679,6 +803,19 @@ struct SettingsView: View {
                 itemTitle: { $0 == 1 ? "填充" : "适应" },
                 onSelect: { scale in
                     playScale = scale
+                    showingPicker = .none
+                },
+                onCancel: { showingPicker = .none }
+            )
+        case .favoritesColumns:
+            SelectionModal(
+                title: "收藏页布局",
+                icon: "square.grid.2x2.fill",
+                items: [3, 2],
+                selectedItem: favoritesColumns == 2 ? 2 : 3,
+                itemTitle: { $0 == 2 ? "双列" : "三列" },
+                onSelect: { columns in
+                    favoritesColumns = columns
                     showingPicker = .none
                 },
                 onCancel: { showingPicker = .none }
