@@ -525,14 +525,21 @@ class SourceService {
         return filterSearchResults(videos, keyword: keyword)
     }
     
-    /// 多源并发搜索
+    /// 多源并发搜索。`sources` 非 nil 时只搜指定站源（详情页换源勾选），
+    /// 不做优先截断；nil 时搜全部可搜索站源并按优先策略截断到 12 个。
     func searchAll(
         keyword: String,
+        sources explicitSources: [SourceBean]? = nil,
         onPartialResults: @escaping @MainActor ([Movie.Video]) -> Void = { _ in }
     ) async -> [Movie.Video] {
-        let searchableSources = await ApiConfig.shared.getSearchableSources()
-        let homeSource = await ApiConfig.shared.homeSourceBean
-        let sources = Self.prioritizedSearchSources(searchableSources, homeSource: homeSource)
+        let sources: [SourceBean]
+        if let explicitSources {
+            sources = explicitSources.filter { $0.isSearchable && $0.isSupportedInSwift }
+        } else {
+            let searchableSources = await ApiConfig.shared.getSearchableSources()
+            let homeSource = await ApiConfig.shared.homeSourceBean
+            sources = Self.prioritizedSearchSources(searchableSources, homeSource: homeSource)
+        }
 
         return await withTaskGroup(of: [Movie.Video].self) { group in
             for (index, source) in sources.enumerated() {

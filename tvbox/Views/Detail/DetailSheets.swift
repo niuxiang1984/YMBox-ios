@@ -366,3 +366,239 @@ struct DetailEpisodeSheet: View {
     }
 }
 
+// MARK: - 换源弹窗
+
+/// 换源弹窗（对齐 Android）：底部 62% 屏高，左栏 152 站源勾选列表，
+/// 右栏结果卡（海报 64×64 圆角 12、片名 16 SemiBold、备注 12）。
+/// 用 `SourceService.searchAll` 搜勾选站源，点结果切源重载详情。
+struct DetailSourceSwitchSheet: View {
+    let keyword: String
+    let currentVideo: Movie.Video
+    let primary: Color
+    let onSelect: (Movie.Video) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var sources: [SourceBean] = []
+    @State private var checkedKeys: Set<String> = []
+    @State private var results: [Movie.Video] = []
+    @State private var isSearching = false
+    @State private var hasSearched = false
+    @State private var searchTask: Task<Void, Never>?
+    @State private var searchGeneration = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("换源")
+                    .font(.system(size: 16, weight: .semibold))
+                Text(keyword)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    startSearch()
+                } label: {
+                    Text("搜索")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .frame(height: 34)
+                        .background(primary, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isSearching || checkedKeys.isEmpty)
+                .opacity(checkedKeys.isEmpty ? 0.45 : 1)
+
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color.primary)
+                        .frame(width: 34, height: 34)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            HStack(alignment: .top, spacing: 0) {
+                sourceList
+                    .frame(width: 152)
+                Divider()
+                resultList
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.fraction(0.62)])
+        .presentationDragIndicator(.visible)
+        #else
+        .frame(minWidth: 640, idealWidth: 760, minHeight: 460, idealHeight: 580)
+        #endif
+        .onAppear {
+            guard sources.isEmpty else { return }
+            let searchable = ApiConfig.shared.getSearchableSources()
+                .filter { $0.isSupportedInSwift }
+            sources = searchable
+            // 默认勾选与全局搜索相同的优先站源（上限 12），其余可手动勾选后重搜。
+            let prioritized = SourceService.prioritizedSearchSources(
+                searchable, homeSource: ApiConfig.shared.homeSourceBean
+            )
+            checkedKeys = Set(prioritized.map(\.key))
+            startSearch()
+        }
+        .onDisappear {
+            searchTask?.cancel()
+        }
+    }
+
+    private var sourceList: some View {
+        ScrollView(showsIndicators: false) {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                ForEach(sources) { source in
+                    let checked = checkedKeys.contains(source.key)
+                    Button {
+                        if checked {
+                            checkedKeys.remove(source.key)
+                        } else {
+                            checkedKeys.insert(source.key)
+                        }
+                    } label: {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                .font(.system(size: 17))
+                                .foregroundStyle(checked ? primary : Color.secondary)
+                            Text(source.name)
+                                .font(.system(size: 14, weight: checked ? .semibold : .regular))
+                                .foregroundStyle(Color.primary)
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(2)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(checked ? [.isSelected] : [])
+                }
+            }
+            .padding(.vertical, 8)
+        }
+    }
+
+    @ViewBuilder
+    private var resultList: some View {
+        if isSearching && results.isEmpty {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("正在搜索其它片源…")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if hasSearched && results.isEmpty {
+            Text("没有搜到其它片源")
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView(showsIndicators: false) {
+                LazyVStack(spacing: 10) {
+                    ForEach(results, id: \.resourceID) { result in
+                        resultCard(result)
+                    }
+                    if isSearching {
+                        ProgressView()
+                            .padding(.vertical, 8)
+                    }
+                }
+                .padding(12)
+            }
+        }
+    }
+
+    private func resultCard(_ result: Movie.Video) -> some View {
+        Button { onSelect(result) } label: {
+            HStack(alignment: .top, spacing: 12) {
+                CachedAsyncImage(url: URL.posterURL(from: result.pic)) { image in
+                    image.resizable().aspectRatio(contentMode: .fill)
+                } placeholder: {
+                    VodCardView.placeholderColor(for: result.name)
+                        .overlay(
+                            Text(VodCardView.placeholderInitial(for: result.name))
+                                .font(.system(size: 26, weight: .bold))
+                                .foregroundStyle(.white)
+                        )
+                }
+                .frame(width: 64, height: 64)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(result.name)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color.primary)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(2)
+                    if !result.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(result.note)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Text(ApiConfig.shared.getSource(key: result.sourceKey)?.name ?? result.sourceKey)
+                        .font(.system(size: 12))
+                        .foregroundStyle(primary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(10)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func startSearch() {
+        let checked = sources.filter { checkedKeys.contains($0.key) }
+        guard !checked.isEmpty else { return }
+        searchTask?.cancel()
+        searchGeneration += 1
+        let generation = searchGeneration
+        isSearching = true
+        hasSearched = false
+        results = []
+        let currentID = currentVideo.resourceID
+        searchTask = Task { @MainActor in
+            let found = await SourceService.shared.searchAll(
+                keyword: keyword,
+                sources: checked
+            ) { partial in
+                guard searchGeneration == generation else { return }
+                results = Self.otherSources(partial, excluding: currentID)
+            }
+            guard !Task.isCancelled, searchGeneration == generation else { return }
+            results = Self.otherSources(found, excluding: currentID)
+            isSearching = false
+            hasSearched = true
+        }
+    }
+
+    /// 排除当前源当前影片本身，并按资源标识去重。
+    private static func otherSources(_ videos: [Movie.Video], excluding currentID: String) -> [Movie.Video] {
+        var seen = Set<String>()
+        return videos.filter { video in
+            video.resourceID != currentID && seen.insert(video.resourceID).inserted
+        }
+    }
+}

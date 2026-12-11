@@ -49,6 +49,7 @@ struct DetailView: View {
     @State private var isCollected = false
     @State private var showDownloadSelection = false
     @State private var showEpisodeSheet = false
+    @State private var showSourceSwitch = false
     /// 换源后的当前影片；nil 表示仍是入参影片。
     @State private var switchedVideo: Movie.Video?
     /// 海报取色（整页 primary）；取不到时回退种子色。
@@ -59,6 +60,8 @@ struct DetailView: View {
     @State private var restoredState: VodPlaybackState?
     @State private var toastMessage: String?
     @State private var toastGeneration = 0
+    /// 收藏/追剧加入时的票根动画（文案区分两种加入）。
+    @State private var ticketCaption: String?
 
     /// 当前影片（换源后为新源影片，收藏/追剧/历史均以它为键）。
     private var effectiveVideo: Movie.Video { switchedVideo ?? video }
@@ -101,6 +104,9 @@ struct DetailView: View {
                 if let toastMessage {
                     toastView(toastMessage)
                 }
+                if let ticketCaption {
+                    ticketOverlay(caption: ticketCaption, size: geometry.size)
+                }
             }
         }
         #if os(iOS)
@@ -109,7 +115,8 @@ struct DetailView: View {
         .sheet(isPresented: $showDownloadSelection) {
             if let info {
                 DownloadSelectionView(info: info, flag: viewModel.selectedFlag,
-                                      selectedIndex: viewModel.selectedEpisodeIndex, manager: .shared)
+                                      selectedIndex: viewModel.selectedEpisodeIndex, manager: .shared,
+                                      primary: primary)
             }
         }
         .sheet(isPresented: $showEpisodeSheet) {
@@ -134,6 +141,17 @@ struct DetailView: View {
                 onSelectEpisode: { index in
                     showEpisodeSheet = false
                     playEpisode(index: index, afterSheetDismiss: true)
+                }
+            )
+        }
+        .sheet(isPresented: $showSourceSwitch) {
+            DetailSourceSwitchSheet(
+                keyword: displayName,
+                currentVideo: effectiveVideo,
+                primary: primary,
+                onSelect: { newVideo in
+                    showSourceSwitch = false
+                    switchSource(to: newVideo)
                 }
             )
         }
@@ -591,7 +609,7 @@ struct DetailView: View {
                     showToast("暂不支持")
                 }
                 fourKeyButton(icon: "arrow.left.arrow.right", label: "换源", tint: Color.primary) {
-                    showToast("暂不支持")
+                    showSourceSwitch = true
                 }
                 fourKeyButton(icon: "arrow.down.to.line", label: "下载", tint: Color.primary) {
                     if viewModel.currentEpisodes.isEmpty {
@@ -774,7 +792,7 @@ struct DetailView: View {
         .ignoresSafeArea(.container, edges: .top)
     }
 
-    // MARK: - Toast
+    // MARK: - Toast / 票根
 
     private func toastView(_ message: String) -> some View {
         VStack {
@@ -809,6 +827,114 @@ struct DetailView: View {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                 toastMessage = nil
             }
+        }
+    }
+
+    /// 收藏/追剧加入的简化全屏票根：取色底 + 海报/标题/简介/评分，
+    /// 弹簧入场后自动收起，点按任意处关闭。
+    private func ticketOverlay(caption: String, size: CGSize) -> some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+                .onTapGesture { dismissTicket() }
+
+            VStack(spacing: 0) {
+                CachedAsyncImage(url: URL.posterURL(from: displayPic)) { image in
+                    image.resizable().aspectRatio(contentMode: .fill)
+                } placeholder: {
+                    VodCardView.placeholderColor(for: displayName)
+                        .overlay(
+                            Text(VodCardView.placeholderInitial(for: displayName))
+                                .font(.system(size: 72, weight: .bold))
+                                .foregroundStyle(.white)
+                        )
+                }
+                .frame(height: 200)
+                .frame(maxWidth: .infinity)
+                .clipped()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(displayName)
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                    if let ratingText {
+                        HStack(spacing: 4) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Color(hex: "FFC107"))
+                            Text(ratingText)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.white)
+                            if !metaText.isEmpty {
+                                Text(metaText)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    if !synopsis.isEmpty {
+                        Text(synopsis)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .lineLimit(3)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+
+                // 票根撕线 + 加入文案。
+                HStack(spacing: 6) {
+                    ForEach(0..<24, id: \.self) { _ in
+                        Capsule().fill(Color.white.opacity(0.5))
+                            .frame(width: 6, height: 1.5)
+                    }
+                }
+                .padding(.horizontal, 12)
+
+                HStack(spacing: 8) {
+                    Image(systemName: caption.contains("收藏") ? "heart.fill" : "calendar.badge.checkmark")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text(caption)
+                        .font(.system(size: 15, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.vertical, 14)
+            }
+            .frame(width: min(320, max(size.width - 64, 240)))
+            .background(
+                LinearGradient(colors: [primary, primary.opacity(0.82)],
+                               startPoint: .top, endPoint: .bottom)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 20))
+            .shadow(color: .black.opacity(0.35), radius: 24, y: 10)
+            .onTapGesture { dismissTicket() }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .transition(
+            reduceMotion
+                ? .opacity
+                : .scale(scale: 0.82).combined(with: .opacity).combined(with: .offset(y: 40))
+        )
+        .zIndex(4)
+    }
+
+    private func showTicket(caption: String) {
+        withAnimation(reduceMotion ? .easeInOut(duration: 0.2)
+                                   : .spring(response: 0.45, dampingFraction: 0.82)) {
+            ticketCaption = caption
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_900_000_000)
+            dismissTicket()
+        }
+    }
+
+    private func dismissTicket() {
+        guard ticketCaption != nil else { return }
+        withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .easeInOut(duration: 0.25)) {
+            ticketCaption = nil
         }
     }
 
@@ -966,7 +1092,7 @@ struct DetailView: View {
             target.pic = displayPic
             CacheStore.shared.addCollect(target, context: modelContext)
             refreshCollectState()
-            showToast("已加入收藏")
+            showTicket(caption: "已加入收藏")
         }
     }
 
@@ -982,7 +1108,7 @@ struct DetailView: View {
                 pic: displayPic,
                 note: noteText
             )
-            showToast("已加入追剧")
+            showTicket(caption: "已加入追剧")
         }
     }
 
