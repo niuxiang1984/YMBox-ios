@@ -48,6 +48,7 @@ struct DetailView: View {
     @State private var lastPersistedProgress: Double = 0
     @State private var isCollected = false
     @State private var showDownloadSelection = false
+    @State private var showEpisodeSheet = false
     /// 换源后的当前影片；nil 表示仍是入参影片。
     @State private var switchedVideo: Movie.Video?
     /// 海报取色（整页 primary）；取不到时回退种子色。
@@ -110,6 +111,31 @@ struct DetailView: View {
                 DownloadSelectionView(info: info, flag: viewModel.selectedFlag,
                                       selectedIndex: viewModel.selectedEpisodeIndex, manager: .shared)
             }
+        }
+        .sheet(isPresented: $showEpisodeSheet) {
+            DetailEpisodeSheet(
+                title: displayName,
+                flags: viewModel.flags,
+                selectedFlag: viewModel.selectedFlag,
+                episodes: viewModel.currentEpisodes,
+                selectedIndex: viewModel.selectedEpisodeIndex,
+                isPlaying: viewModel.isPlaying,
+                qualityOptions: viewModel.qualityOptions,
+                selectedQualityId: viewModel.selectedQualityId,
+                primary: primary,
+                onSelectFlag: { flag in
+                    viewModel.selectFlag(flag)
+                    if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
+                },
+                onSelectQuality: { option in
+                    viewModel.selectQuality(option)
+                    if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
+                },
+                onSelectEpisode: { index in
+                    showEpisodeSheet = false
+                    playEpisode(index: index, afterSheetDismiss: true)
+                }
+            )
         }
         #if os(macOS)
         .toolbar((showFullScreen || pendingMacWindowFullScreen) ? .hidden : .visible, for: .windowToolbar)
@@ -255,17 +281,8 @@ struct DetailView: View {
                     hero(size: size, topInset: topInset)
 
                     if !viewModel.currentEpisodes.isEmpty {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("选集播放")
-                                .font(.system(size: 16, weight: .bold))
-                                .padding(.horizontal, 16)
-                            EpisodeListView(
-                                episodes: viewModel.currentEpisodes,
-                                selectedIndex: viewModel.selectedEpisodeIndex,
-                                onSelect: { index in playEpisode(index: index) }
-                            )
-                        }
-                        .padding(.top, 8)
+                        episodeSection(pageWidth: size.width)
+                            .padding(.top, 8)
                     } else if !viewModel.isLoading {
                         Text("暂无片源,可尝试换源或搜索")
                             .font(.system(size: 14))
@@ -608,6 +625,119 @@ struct DetailView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+
+    // MARK: - 选集
+
+    @AppStorage("detail_episode_descending") private var episodeDescending = false
+
+    /// 显示顺序的绝对集索引（倒序时反转）。
+    private var orderedEpisodeIndices: [Int] {
+        let indices = Array(viewModel.currentEpisodes.indices)
+        return episodeDescending ? indices.reversed() : indices
+    }
+
+    private func episodeSection(pageWidth: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "list.bullet.rectangle")
+                    .font(.system(size: 22, weight: .semibold))
+                Text("选集")
+                    .font(.system(size: 18, weight: .semibold))
+                Spacer()
+                // 排序钮文案为目标状态：正序时显「倒序」。
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        episodeDescending.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.system(size: 16, weight: .medium))
+                        Text(episodeDescending ? "正序" : "倒序")
+                            .font(.system(size: 14, weight: .medium))
+                    }
+                    .foregroundStyle(Color.primary)
+                    .frame(minHeight: 34)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Button { showEpisodeSheet = true } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 16, weight: .medium))
+                        Text("全部")
+                            .font(.system(size: 14, weight: .medium))
+                    }
+                    .foregroundStyle(Color.primary)
+                    .frame(minHeight: 34)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+
+            // 无 TMDB 单集数据 → 纯名卡：一屏一张横滑翻页，进页滚到当前集。
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 10) {
+                        ForEach(orderedEpisodeIndices, id: \.self) { index in
+                            episodeNameCard(index: index, width: max(pageWidth - 32, 120))
+                                .id(index)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.viewAligned)
+                .onAppear {
+                    scrollToCurrentEpisode(proxy)
+                }
+                .onChange(of: viewModel.selectedEpisodeIndex) { _, _ in
+                    scrollToCurrentEpisode(proxy)
+                }
+                .onChange(of: episodeDescending) { _, _ in
+                    scrollToCurrentEpisode(proxy)
+                }
+            }
+        }
+    }
+
+    private func scrollToCurrentEpisode(_ proxy: ScrollViewProxy) {
+        let target = viewModel.selectedEpisodeIndex
+        guard viewModel.currentEpisodes.indices.contains(target) else { return }
+        DispatchQueue.main.async {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                proxy.scrollTo(target, anchor: .center)
+            }
+        }
+    }
+
+    private func episodeNameCard(index: Int, width: CGFloat) -> some View {
+        let episode = viewModel.currentEpisodes[index]
+        let isCurrent = index == viewModel.selectedEpisodeIndex
+        return Button { playEpisode(index: index) } label: {
+            Text(episode.name)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(isCurrent ? primary : Color.primary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16)
+                        .strokeBorder(
+                            isCurrent ? primary : Color.primary.opacity(0.14),
+                            lineWidth: isCurrent ? 1.5 : 0.5
+                        )
+                )
+                .frame(width: width)
+                .contentShape(RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(episode.name)
+        .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
     }
 
     // MARK: - 状态（Loading / Empty）
