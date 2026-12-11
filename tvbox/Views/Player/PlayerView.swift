@@ -144,6 +144,8 @@ struct PlayerView: View {
     @State private var reloadToken = 0
     /// 最近播放位置：切内核/重试后从此处续播，而不是回到起始位置。
     @State private var lastKnownPosition: Double = 0
+    /// 已触发跳过片尾的地址（每集只触发一次；换集后由 urlString 变化重置）。
+    @State private var outroTriggeredURL: String?
 
     private var preferredEngine: PlayerEngine {
         let defaults = UserDefaults.standard
@@ -161,16 +163,34 @@ struct PlayerView: View {
     private var selectedEngine: PlayerEngine { overrideEngine ?? preferredEngine }
 
     private var childStartPosition: Double {
-        (overrideEngine != nil || reloadToken > 0)
-            ? max(lastKnownPosition, 0)
-            : startPosition
+        if overrideEngine != nil || reloadToken > 0 {
+            // 切内核/重试续播当前位置，不再套跳过片头。
+            return max(lastKnownPosition, 0)
+        }
+        // 跳过片头（播放设置）：起播点取续播进度与片头点较大者，
+        // 续播进度已过片头点时不回跳。系统/VLC/MPV 三内核共用此分发层。
+        return max(startPosition, Double(AppSettings.skipIntroSeconds))
     }
 
     private func handleProgress(_ seconds: Double, _ duration: Double?) {
         if abs(seconds - lastKnownPosition) > 1 {
             lastKnownPosition = seconds
         }
+        checkSkipOutro(seconds: seconds, duration: duration)
         onProgressChanged?(seconds, duration)
+    }
+
+    /// 跳过片尾（播放设置）：距尾达片尾点时走与播完相同的 onPlaybackEnded
+    /// 通道切集（自动连播关闭时详情页忽略，播到自然结束）。每集只触发一次；
+    /// 片尾点距片头不足 10 秒（短视频）不触发，避免起播即切集。
+    private func checkSkipOutro(seconds: Double, duration: Double?) {
+        let outro = Double(AppSettings.skipOutroSeconds)
+        guard outro > 0,
+              let duration, duration.isFinite, duration - outro > 10,
+              seconds >= duration - outro, seconds < duration,
+              outroTriggeredURL != urlString else { return }
+        outroTriggeredURL = urlString
+        onPlaybackEnded?()
     }
 
     private var alternateEngine: PlayerEngine? {
@@ -222,8 +242,8 @@ struct PlayerView: View {
                 )
             case .mpv:
                 #if os(macOS) && canImport(Libmpv)
-                MPVPlayerView(urlString: urlString, headers: headers, sourceSubtitles: sourceSubtitles, startPosition: startPosition,
-                              onProgressChanged: onProgressChanged, onPlaybackEnded: onPlaybackEnded,
+                MPVPlayerView(urlString: urlString, headers: headers, sourceSubtitles: sourceSubtitles, startPosition: childStartPosition,
+                              onProgressChanged: handleProgress, onPlaybackEnded: onPlaybackEnded,
                               onToggleFullScreen: onToggleFullScreen, canPlayNext: canPlayNext,
                               onPlayNext: onPlayNext, sharedController: mpvController)
                 #else
@@ -281,6 +301,7 @@ struct PlayerView: View {
             autoFallbackURL = nil
             reloadToken = 0
             lastKnownPosition = 0
+            outroTriggeredURL = nil
         }
     }
 
@@ -336,7 +357,10 @@ struct AVPlayerContentView: View {
     private var subtitles: SystemSubtitleController { sharedController?.subtitles ?? ownedSubtitles }
     @State private var sleepPreventionOwner = UUID()
     @State private var videoZoomScale: CGFloat = 1.0
-    @State private var aspectFill = false
+    /// 画面缩放（播放设置 PLAY_SCALE）：0 适应 / 1 填充，仅系统内核；
+    /// 播放器内切换与设置页共用同一键，跨集保留。
+    @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
+    private var aspectFill: Bool { playScaleRaw == 1 }
     // 音轨（audible 组）
     @State private var audioGroup: AVMediaSelectionGroup?
     @State private var audioOptions: [AVMediaSelectionOption] = []
@@ -511,7 +535,7 @@ struct AVPlayerContentView: View {
         }
         actions.onSelectAudioTrack = { selectAudioTrack(id: $0) }
         actions.onToggleAspect = {
-            aspectFill.toggle()
+            playScaleRaw = aspectFill ? 0 : 1
             chrome.showOSD(text: aspectFill ? "画面填充" : "画面适应")
         }
         #if os(iOS)
@@ -541,8 +565,10 @@ struct AVPlayerContentView: View {
     private func startBoost() {
         guard let player, player.rate > 0 else { return }
         isBoosting = true
-        player.rate = 2.0
-        chrome.showOSD(icon: "forward.fill", text: "2.0x", persistent: true)
+        // 长按倍速（播放设置，默认 3x）；不落盘、不覆盖默认倍速，松开恢复。
+        let speed = Float(AppSettings.longPressSpeed)
+        player.rate = speed
+        chrome.showOSD(icon: "forward.fill", text: String(format: "%.1fx", speed), persistent: true)
     }
 
     private func endBoost() {

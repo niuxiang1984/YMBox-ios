@@ -32,6 +32,14 @@ struct HawkConfig {
     static let SPIDER_GATEWAY_TOKEN = "spider_gateway_token"
     /// 默认启动页：0 点播（首页）/ 1 直播，对齐 Android 默认启动页。
     static let DEFAULT_START_PAGE = "default_start_page"
+    /// 跳过片头秒数（0 关闭，0...300）。
+    static let PLAY_SKIP_INTRO = "play_skip_intro_seconds"
+    /// 跳过片尾秒数（0 关闭，0...300）：距尾达此值自动切集。
+    static let PLAY_SKIP_OUTRO = "play_skip_outro_seconds"
+    /// 自动连播开关（默认开）：关则播完停住，手动下一集不受影响。
+    static let PLAY_AUTO_NEXT = "play_auto_next"
+    /// 长按倍速（2...10，默认 3，对齐 Android）。
+    static let PLAY_LONG_PRESS_SPEED = "play_long_press_speed"
 }
 
 /// 设置值读取（集中默认值与钳制，消费点统一走这里，避免各处默认不一致）。
@@ -46,6 +54,31 @@ enum AppSettings {
     /// 默认启动页是否为直播（默认点播）。
     static var defaultStartPageIsLive: Bool {
         UserDefaults.standard.integer(forKey: HawkConfig.DEFAULT_START_PAGE) == 1
+    }
+
+    /// 跳过片头秒数（0 关闭，钳制 0...300）。
+    static var skipIntroSeconds: Int {
+        min(max(UserDefaults.standard.integer(forKey: HawkConfig.PLAY_SKIP_INTRO), 0), 300)
+    }
+
+    /// 跳过片尾秒数（0 关闭，钳制 0...300）。
+    static var skipOutroSeconds: Int {
+        min(max(UserDefaults.standard.integer(forKey: HawkConfig.PLAY_SKIP_OUTRO), 0), 300)
+    }
+
+    /// 自动连播（默认开，与接通前恒开行为一致）。
+    static var autoPlayNext: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: HawkConfig.PLAY_AUTO_NEXT) == nil
+            ? true
+            : defaults.bool(forKey: HawkConfig.PLAY_AUTO_NEXT)
+    }
+
+    /// 长按倍速（默认 3，钳制 2...10）。
+    static var longPressSpeed: Double {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: HawkConfig.PLAY_LONG_PRESS_SPEED) != nil else { return 3 }
+        return min(max(defaults.double(forKey: HawkConfig.PLAY_LONG_PRESS_SPEED), 2), 10)
     }
 }
 

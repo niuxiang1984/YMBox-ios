@@ -48,6 +48,20 @@ struct SettingsView: View {
     @State private var configSwitchMessage: String?
     @State private var showingPicker: PickerType = .none
     @State private var showClearCacheConfirm = false
+    /// 默认倍速（绑 play_speed，播放器内选倍速写同一键）。
+    @AppStorage(HawkConfig.PLAY_SPEED) private var defaultPlaySpeed = 1.0
+    /// 画面缩放：0 适应 / 1 填充（系统内核，播放器内切换写同一键）。
+    @AppStorage(HawkConfig.PLAY_SCALE) private var playScale = 0
+    /// 自动连播（默认开）。
+    @AppStorage(HawkConfig.PLAY_AUTO_NEXT) private var autoPlayNext = true
+    @AppStorage(HawkConfig.PLAY_SKIP_INTRO) private var skipIntroSeconds = 0
+    @AppStorage(HawkConfig.PLAY_SKIP_OUTRO) private var skipOutroSeconds = 0
+    /// 长按倍速（默认 3，对齐 Android）。
+    @AppStorage(HawkConfig.PLAY_LONG_PRESS_SPEED) private var longPressSpeed = 3.0
+    /// 滑杆草稿：拖动中只改草稿，松手才落盘（见 SettingsSliderRow）。
+    @State private var skipIntroDraft: Double = 0
+    @State private var skipOutroDraft: Double = 0
+    @State private var longPressSpeedDraft: Double = 3
 
     enum PickerType {
         case none
@@ -58,6 +72,25 @@ struct SettingsView: View {
         case playTimeStep
         case startPage
         case historyLimit
+        case defaultSpeed
+        case playScale
+    }
+
+    /// 默认倍速候选（与播放器内倍速档位一致）。
+    private struct SpeedOption: Identifiable, Equatable {
+        let value: Double
+        var id: Double { value }
+        var title: String { String(format: "%.2gx", value) }
+    }
+
+    private var defaultSpeedOptions: [SpeedOption] {
+        [0.5, 0.75, 1.0, 1.25, 1.5, 2.0].map(SpeedOption.init)
+    }
+
+    /// 当前默认倍速的最近档位（存储值可能来自播放器内选择）。
+    private var selectedSpeedOption: SpeedOption {
+        defaultSpeedOptions.min(by: { abs($0.value - defaultPlaySpeed) < abs($1.value - defaultPlaySpeed) })
+            ?? SpeedOption(value: 1.0)
     }
 
     /// 应用版本（信息卡胶囊与关于弹层共用）。
@@ -358,7 +391,7 @@ struct SettingsView: View {
         #endif
     }
 
-    // MARK: - 播放设置子页（内核与画面；播放行为随播放接通批次加入）
+    // MARK: - 播放设置子页（内核与画面 / 播放行为 / 暂未支持说明区）
 
     private var playbackSettingsView: some View {
         ScrollView {
@@ -386,9 +419,74 @@ struct SettingsView: View {
                         }
                     }
                     Divider().background(Color.primary.opacity(0.1))
+                    SettingsRow(
+                        icon: "rectangle.arrowtriangle.2.inward",
+                        title: "画面缩放",
+                        subtitle: "仅系统内核，VLC 内核不生效",
+                        value: playScale == 1 ? "填充" : "适应"
+                    ) {
+                        showingPicker = .playScale
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
                     SettingsRow(icon: "forward", title: "快进步长", value: "\(viewModel.playTimeStep)秒") {
                         showingPicker = .playTimeStep
                     }
+                }
+
+                SectionCard(title: "播放行为") {
+                    SettingsRow(icon: "gauge.with.needle", title: "默认倍速", value: selectedSpeedOption.title) {
+                        showingPicker = .defaultSpeed
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsToggleRow(
+                        icon: "forward.end",
+                        title: "自动连播",
+                        subtitle: "播完自动播放下一集，关闭则停住",
+                        isOn: $autoPlayNext
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsSliderRow(
+                        icon: "forward.frame",
+                        title: "跳过片头",
+                        valueText: skipIntroDraft <= 0 ? "关闭" : "\(Int(skipIntroDraft)) 秒",
+                        draft: $skipIntroDraft,
+                        range: 0...300,
+                        step: 5
+                    ) {
+                        skipIntroSeconds = Int(skipIntroDraft)
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsSliderRow(
+                        icon: "backward.frame",
+                        title: "跳过片尾",
+                        valueText: skipOutroDraft <= 0 ? "关闭" : "\(Int(skipOutroDraft)) 秒",
+                        draft: $skipOutroDraft,
+                        range: 0...300,
+                        step: 5
+                    ) {
+                        skipOutroSeconds = Int(skipOutroDraft)
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsSliderRow(
+                        icon: "hand.tap",
+                        title: "长按倍速",
+                        valueText: String(format: "%.1fx", longPressSpeedDraft),
+                        draft: $longPressSpeedDraft,
+                        range: 2...10,
+                        step: 0.5
+                    ) {
+                        longPressSpeed = longPressSpeedDraft
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsHelpRow(
+                        text: "跳过片头：起播直接跳到片头点，续播进度已超过片头点时不回跳。跳过片尾：距片尾达设定秒数时自动切下一集（自动连播关闭时不切，播到自然结束；最后一集不切）。"
+                    )
+                }
+
+                SectionCard(title: "暂未支持") {
+                    SettingsHelpRow(
+                        text: "以下 Android 播放项在 iOS 版暂无对应实现，不提供开关：画面渲染、Anime4K 档位、内核预热、隧道模式、AAC 优先、音乐播放页、下一集预载与预载时长、边播边缓存、关闭播放器时清空视频缓存、缓存容量。缓存清理见设置主页「清除缓存」。"
+                    )
                 }
             }
             .padding(.horizontal, 20)
@@ -396,6 +494,11 @@ struct SettingsView: View {
         }
         .background(AppTheme.primaryGradient.ignoresSafeArea())
         .navigationTitle("播放设置")
+        .onAppear {
+            skipIntroDraft = Double(skipIntroSeconds)
+            skipOutroDraft = Double(skipOutroSeconds)
+            longPressSpeedDraft = longPressSpeed
+        }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -550,6 +653,32 @@ struct SettingsView: View {
                     historyLimit = limit
                     // 改小上限立即裁剪存量历史，不等下一次写入。
                     CacheStore.shared.trimHistory(limit: limit, context: modelContext)
+                    showingPicker = .none
+                },
+                onCancel: { showingPicker = .none }
+            )
+        case .defaultSpeed:
+            SelectionModal(
+                title: "默认倍速",
+                icon: "gauge.with.needle",
+                items: defaultSpeedOptions,
+                selectedItem: selectedSpeedOption,
+                itemTitle: { $0.title },
+                onSelect: { option in
+                    defaultPlaySpeed = option.value
+                    showingPicker = .none
+                },
+                onCancel: { showingPicker = .none }
+            )
+        case .playScale:
+            SelectionModal(
+                title: "画面缩放",
+                icon: "rectangle.arrowtriangle.2.inward",
+                items: [0, 1],
+                selectedItem: playScale,
+                itemTitle: { $0 == 1 ? "填充" : "适应" },
+                onSelect: { scale in
+                    playScale = scale
                     showingPicker = .none
                 },
                 onCancel: { showingPicker = .none }
@@ -1311,5 +1440,87 @@ struct SettingsHelpRow: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// 开关行：整行可点切换（开关本身不接收点击，避免与整行手势双触发）。
+struct SettingsToggleRow: View {
+    let icon: String
+    let title: String
+    var subtitle: String? = nil
+    @Binding var isOn: Bool
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Image(systemName: icon)
+                .font(.system(size: 16))
+                .foregroundColor(.orange)
+                .frame(width: 24)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.body)
+                    .foregroundColor(.primary)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer()
+
+            Toggle("", isOn: $isOn)
+                .labelsHidden()
+                .tint(AppTheme.primary)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .contentShape(Rectangle())
+        .onTapGesture { isOn.toggle() }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+        .accessibilityValue(isOn ? "开" : "关")
+        .accessibilityAddTraits(.isButton)
+    }
+}
+
+/// 滑杆行：拖动中只改草稿值，松手（onEditingChanged=false）才回调落盘。
+struct SettingsSliderRow: View {
+    let icon: String
+    let title: String
+    let valueText: String
+    @Binding var draft: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let onCommit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 16) {
+                Image(systemName: icon)
+                    .font(.system(size: 16))
+                    .foregroundColor(.orange)
+                    .frame(width: 24)
+                Text(title)
+                    .font(.body)
+                    .foregroundColor(.primary)
+                Spacer()
+                Text(valueText)
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            }
+            Slider(value: $draft, in: range, step: step) { editing in
+                if !editing {
+                    onCommit()
+                }
+            }
+            .tint(AppTheme.primary)
+            .padding(.leading, 40)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
     }
 }

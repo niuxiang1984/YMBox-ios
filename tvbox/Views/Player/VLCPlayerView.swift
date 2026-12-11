@@ -1182,8 +1182,10 @@ struct VLCVodPlayerView: View {
     private func startBoost() {
         guard controller.isPlaying else { return }
         isBoosting = true
-        controller.setRateTransient(2.0)
-        chrome.showOSD(icon: "forward.fill", text: "2.0x", persistent: true)
+        // 长按倍速（播放设置，默认 3x）；只改底层 rate 不落盘，松开恢复。
+        let speed = Float(AppSettings.longPressSpeed)
+        controller.setRateTransient(speed)
+        chrome.showOSD(icon: "forward.fill", text: String(format: "%.1fx", speed), persistent: true)
     }
 
     private func endBoost() {

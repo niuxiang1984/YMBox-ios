@@ -196,7 +196,7 @@ struct DetailView: View {
                     sourceSubtitles: viewModel.sourceSubtitles,
                     startPosition: viewModel.currentPlaybackSeconds(),
                     onProgressChanged: handlePlaybackProgress,
-                    onPlaybackEnded: playNextEpisodeIfNeeded,
+                    onPlaybackEnded: handlePlaybackEnded,
                     canPlayNext: canPlayNextEpisode,
                     onPlayNext: playNextEpisodeIfNeeded,
                     systemController: sharedSystemController,
@@ -234,7 +234,7 @@ struct DetailView: View {
                     sourceSubtitles: viewModel.sourceSubtitles,
                     startPosition: viewModel.currentPlaybackSeconds(),
                     onProgressChanged: handlePlaybackProgress,
-                    onPlaybackEnded: playNextEpisodeIfNeeded,
+                    onPlaybackEnded: handlePlaybackEnded,
                     canPlayNext: canPlayNextEpisode,
                     onPlayNext: playNextEpisodeIfNeeded,
                     systemController: sharedSystemController,
@@ -356,7 +356,7 @@ struct DetailView: View {
             sourceSubtitles: viewModel.sourceSubtitles,
             startPosition: viewModel.currentPlaybackSeconds(),
             onProgressChanged: handlePlaybackProgress,
-            onPlaybackEnded: playNextEpisodeIfNeeded,
+            onPlaybackEnded: handlePlaybackEnded,
             onToggleFullScreen: { openFullScreenPlayer() },
             canPlayNext: canPlayNextEpisode,
             onPlayNext: playNextEpisodeIfNeeded,
@@ -1271,6 +1271,13 @@ struct DetailView: View {
             )
             showTicket(caption: "已加入追剧")
         }
+    }
+
+    /// 播完/跳过片尾的自动切集入口：自动连播关闭时停住（手动下一集走
+    /// playNextEpisodeIfNeeded，不受此开关影响）。
+    private func handlePlaybackEnded() {
+        guard AppSettings.autoPlayNext else { return }
+        playNextEpisodeIfNeeded()
     }
 
     private func playNextEpisodeIfNeeded() {
