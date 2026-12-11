@@ -49,6 +49,9 @@ class DetailViewModel: ObservableObject {
     @Published var selectedQualityId: String = PlaybackQualityOption.autoIdentifier
     /// 播放器高频回调进度，不直接绑定 UI，避免高频刷新引发性能问题。
     private var realtimeProgressSeconds: Double = 0
+    /// 最近一次播放器回报的总时长（秒）；0 表示未知。
+    /// 写入历史续播状态，供详情页「继续播放」按百分比填充。
+    private(set) var lastKnownDurationSeconds: Double = 0
     private var verificationContext: SourceVerificationStore.Context?
     private var playbackEvidence = PlaybackProgressEvidence()
 
@@ -82,6 +85,15 @@ class DetailViewModel: ObservableObject {
         errorMessage = nil
         playbackNotice = nil
         vodInfo = nil
+        // 换源重载时清掉上一源的播放态，避免旧地址串到新详情。
+        isPlaying = false
+        playUrl = nil
+        playbackHeaders = [:]
+        sourceSubtitles = []
+        resumeSeconds = 0
+        realtimeProgressSeconds = 0
+        lastKnownDurationSeconds = 0
+        resetQualityState()
         defer { isLoading = false }
         
         do {
@@ -164,8 +176,10 @@ class DetailViewModel: ObservableObject {
         }
     }
     
-    /// 应用历史续播状态并自动继续播放
-    func applyPlaybackState(_ state: VodPlaybackState) {
+    /// 应用历史续播状态：恢复线路/集/进度。
+    /// 默认不自动播放（对齐 Android：进详情停在 Hero，点「继续播放」才播）；
+    /// `autoPlay` 为 true 时恢复后立即起播。
+    func applyPlaybackState(_ state: VodPlaybackState, autoPlay: Bool = false) {
         guard let info = vodInfo, !info.playFlags.isEmpty else { return }
         
         let fallbackFlag = info.playFlag.isEmpty ? info.playFlags[0] : info.playFlag
@@ -184,10 +198,26 @@ class DetailViewModel: ObservableObject {
         let progress = max(0, state.progressSeconds)
         resumeSeconds = progress
         realtimeProgressSeconds = progress
+        if let duration = state.durationSeconds, duration > 0 {
+            lastKnownDurationSeconds = duration
+        }
         let episodeURL = episodes[targetIndex].url
         updateQualityOptions(for: episodeURL, resetSelection: true)
+        if autoPlay {
+            isPlaying = true
+            beginPlayback(episodeID: episodeURL, flag: targetFlag)
+        }
+    }
+
+    /// 播放当前线路/集（历史恢复的集或第 1 集），保留续播进度不清零。
+    /// 已在播放会话中时不重复起播，返回是否已有可播剧集。
+    @discardableResult
+    func playCurrent() -> Bool {
+        guard let episode = vodInfo?.currentEpisode else { return false }
+        guard !isPlaying else { return true }
         isPlaying = true
-        beginPlayback(episodeID: episodeURL, flag: targetFlag)
+        beginPlayback(episodeID: episode.url, flag: selectedFlag)
+        return true
     }
     
     /// 选择清晰度
@@ -215,9 +245,12 @@ class DetailViewModel: ObservableObject {
         }
     }
 
-    func updatePlaybackProgress(seconds: Double) {
+    func updatePlaybackProgress(seconds: Double, duration: Double? = nil) {
         guard seconds.isFinite else { return }
         realtimeProgressSeconds = max(seconds, 0)
+        if let duration, duration.isFinite, duration > 0 {
+            lastKnownDurationSeconds = duration
+        }
     }
     
     /// 当前实时进度（不触发 UI 高频刷新）

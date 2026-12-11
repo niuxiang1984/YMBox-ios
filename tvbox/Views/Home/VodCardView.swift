@@ -125,25 +125,30 @@ struct VodCardView: View {
     // MARK: 无图首字占位
 
     /// 19 色占位色板（按片名稳定 hash 取色，同一影片每次同色）。
-    private static let placeholderPalette: [String] = [
+    /// 详情页 Hero / 演职员头像复用同一色板与 hash，保证同名同色。
+    static let placeholderPalette: [String] = [
         "C62828", "AD1457", "6A1B9A", "4527A0", "283593",
         "1565C0", "0277BD", "00838F", "00695C", "2E7D32",
         "558B2F", "9E9D24", "F9A825", "EF6C00", "D84315",
         "4E342E", "37474F", "00897B", "5E35B1"
     ]
 
-    private var placeholderColor: Color {
-        // 稳定 hash（不用 Swift hashValue，其种子每进程随机）。
+    private var placeholderColor: Color { Self.placeholderColor(for: video.name) }
+
+    private var placeholderInitial: String { Self.placeholderInitial(for: video.name) }
+
+    /// 按名称稳定 hash 取 19 色占位色（不用 Swift hashValue，其种子每进程随机）。
+    static func placeholderColor(for name: String) -> Color {
         var hash: UInt64 = 5381
-        for scalar in video.name.unicodeScalars {
+        for scalar in name.unicodeScalars {
             hash = hash &* 33 &+ UInt64(scalar.value)
         }
-        let palette = Self.placeholderPalette
-        return Color(hex: palette[Int(hash % UInt64(palette.count))])
+        return Color(hex: placeholderPalette[Int(hash % UInt64(placeholderPalette.count))])
     }
 
-    private var placeholderInitial: String {
-        let trimmed = video.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// 占位首字：去空白后首字符大写，空名回退「影」。
+    static func placeholderInitial(for name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let first = trimmed.first else { return "影" }
         return String(first).uppercased()
     }

@@ -18,6 +18,9 @@ struct VodPlaybackState: Codable {
     var episodeIndex: Int
     /// 播放进度（秒）。
     var progressSeconds: Double
+    /// 剧集总时长（秒），播放器回报后写入；旧记录无此字段，详情页
+    /// 「继续播放」填充百分比取不到时只变文案不填充。
+    var durationSeconds: Double? = nil
 }
 
 /// 视频收藏
