@@ -591,6 +591,10 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     /// 功能行文字按钮：倍速 / 选集 / 线路 / 清晰度 / 截图 / 画中画 / 全屏。
     @ViewBuilder
     private var functionButtons: some View {
+        if !isFullScreen {
+            // 内联形态无顶栏，字幕入口保留在功能行（胶囊形态）。
+            subtitleMenu()
+        }
         rateMenu
         if let context, isFullScreen {
             if let onShowEpisodes = context.onShowEpisodes {

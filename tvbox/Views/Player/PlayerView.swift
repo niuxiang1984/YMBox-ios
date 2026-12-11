@@ -142,6 +142,8 @@ struct PlayerView: View {
     @State private var overrideEngine: PlayerEngine?
     @State private var autoFallbackURL: String?
     @State private var reloadToken = 0
+    /// 最近播放位置：切内核/重试后从此处续播，而不是回到起始位置。
+    @State private var lastKnownPosition: Double = 0
 
     private var preferredEngine: PlayerEngine {
         let defaults = UserDefaults.standard
@@ -157,6 +159,19 @@ struct PlayerView: View {
     }
 
     private var selectedEngine: PlayerEngine { overrideEngine ?? preferredEngine }
+
+    private var childStartPosition: Double {
+        (overrideEngine != nil || reloadToken > 0)
+            ? max(lastKnownPosition, 0)
+            : startPosition
+    }
+
+    private func handleProgress(_ seconds: Double, _ duration: Double?) {
+        if abs(seconds - lastKnownPosition) > 1 {
+            lastKnownPosition = seconds
+        }
+        onProgressChanged?(seconds, duration)
+    }
 
     private var alternateEngine: PlayerEngine? {
         switch selectedEngine {
@@ -193,8 +208,8 @@ struct PlayerView: View {
                 AVPlayerContentView(
                     urlString: urlString,
                     headers: headers,
-                    startPosition: startPosition,
-                    onProgressChanged: onProgressChanged,
+                    startPosition: childStartPosition,
+                    onProgressChanged: handleProgress,
                     onPlaybackEnded: onPlaybackEnded,
                     onToggleFullScreen: onToggleFullScreen,
                     canPlayNext: canPlayNext,
@@ -218,8 +233,8 @@ struct PlayerView: View {
                 VLCVodPlayerView(
                     urlString: urlString,
                     headers: headers,
-                    startPosition: startPosition,
-                    onProgressChanged: onProgressChanged,
+                    startPosition: childStartPosition,
+                    onProgressChanged: handleProgress,
                     onPlaybackEnded: onPlaybackEnded,
                     onToggleFullScreen: onToggleFullScreen,
                     canPlayNext: canPlayNext,
@@ -264,6 +279,8 @@ struct PlayerView: View {
             // 换集/换线路后恢复设置内核，自动兜底重新计数。
             overrideEngine = nil
             autoFallbackURL = nil
+            reloadToken = 0
+            lastKnownPosition = 0
         }
     }
 
