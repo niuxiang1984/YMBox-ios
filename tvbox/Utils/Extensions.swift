@@ -160,27 +160,112 @@ extension Double {
 
 // MARK: - Design System (Merged from DesignSystem.swift)
 
+/// 全局主题：种子色（默认红 #D02020，可在外观设置中自定义）驱动主色与渐变。
+///
+/// `primary` 直接读 UserDefaults，不是响应式状态；需要随种子色变化重绘的
+/// 视图应同时绑定 `@AppStorage(AppTheme.seedColorStorageKey)` 触发刷新。
 struct AppTheme {
-    static let primaryGradient = LinearGradient(
-        colors: [
-            Color("ThemeGradientStart"),
-            Color("ThemeGradientMiddle"),
-            Color("ThemeGradientEnd")
-        ],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
-    
-    static let accentGradient = LinearGradient(
-        colors: [.orange, .red],
-        startPoint: .leading,
-        endPoint: .trailing
-    )
-    
+    /// 种子色在 UserDefaults 中的键（值为 6 位十六进制 RGB，如 "D02020"）。
+    static let seedColorStorageKey = "ym_seed_color_hex"
+    /// 纯黑深色开关在 UserDefaults 中的键。
+    static let pureBlackStorageKey = "ym_pure_black_dark"
+    /// 默认种子色：种子红 #D02020。
+    static let defaultSeedColorHex = "D02020"
+
+    /// 当前种子色十六进制值；存储值缺失或非法时回退默认红。
+    static var seedColorHex: String {
+        let stored = UserDefaults.standard.string(forKey: seedColorStorageKey) ?? ""
+        return normalizedSeedColorHex(stored) ?? defaultSeedColorHex
+    }
+
+    /// 主色：当前种子色。
+    static var primary: Color { Color(hex: seedColorHex) }
+
+    /// 主渐变（种子红系：深 → 种子 → 浅），供整页背景等大面积使用。
+    static var primaryGradient: LinearGradient {
+        LinearGradient(
+            colors: [shadedPrimary(0.62), shadedPrimary(0.85), primary],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    /// 强调渐变（种子红系：种子 → 提亮），供按钮、徽标等小面积使用。
+    static var accentGradient: LinearGradient {
+        LinearGradient(
+            colors: [primary, lightenedPrimary(0.28)],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+    }
+
     static let background = Color("ThemeBackground")
     static let glassBackgroud = Color.primary.opacity(0.1)
     static let cardRadius: CGFloat = 16
     static let glassRadius: CGFloat = 20
+
+    // MARK: 首页布局规格（对齐 Android 实测值，供首页批次引用）
+
+    /// 横向货架卡片宽度。
+    static let shelfCardWidth: CGFloat = 110
+    /// 横向货架卡片间距。
+    static let shelfSpacing: CGFloat = 12
+    /// 页面左右边距。
+    static let pageHorizontalMargin: CGFloat = 16
+    /// 网格列数。
+    static let gridColumnCount = 3
+    /// 网格横向间距。
+    static let gridHorizontalSpacing: CGFloat = 12
+    /// 网格纵向间距。
+    static let gridVerticalSpacing: CGFloat = 16
+
+    // MARK: 种子色派生
+
+    /// 规范化种子色：去 `#`、转大写，仅接受 6 位十六进制 RGB。
+    static func normalizedSeedColorHex(_ raw: String) -> String? {
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "#", with: "")
+            .uppercased()
+        guard cleaned.count == 6,
+              cleaned.allSatisfy({ $0.isHexDigit }) else { return nil }
+        return cleaned
+    }
+
+    /// 种子色按比例压暗（factor < 1）或提亮（factor > 1，钳制到 1）。
+    static func shadedPrimary(_ factor: Double) -> Color {
+        let (r, g, b) = seedComponents
+        return Color(
+            .sRGB,
+            red: min(1, r * factor),
+            green: min(1, g * factor),
+            blue: min(1, b * factor),
+            opacity: 1
+        )
+    }
+
+    /// 种子色向白色混合提亮（amount 为白色占比 0...1）。
+    static func lightenedPrimary(_ amount: Double) -> Color {
+        let (r, g, b) = seedComponents
+        let t = min(max(amount, 0), 1)
+        return Color(
+            .sRGB,
+            red: r + (1 - r) * t,
+            green: g + (1 - g) * t,
+            blue: b + (1 - b) * t,
+            opacity: 1
+        )
+    }
+
+    private static var seedComponents: (red: Double, green: Double, blue: Double) {
+        var value: UInt64 = 0
+        Scanner(string: seedColorHex).scanHexInt64(&value)
+        return (
+            Double((value >> 16) & 0xFF) / 255,
+            Double((value >> 8) & 0xFF) / 255,
+            Double(value & 0xFF) / 255
+        )
+    }
 }
 
 extension Color {

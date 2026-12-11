@@ -3,99 +3,158 @@ import SwiftUI
 // MARK: - VodCard Press Style (iOS only)
 
 #if os(iOS)
-/// 按压缩放动画样式 - 为 VodCard 提供触觉反馈式的按压效果
+/// 按压缩放样式：按压时缩至 0.97（对齐 Android 卡片按压规格），无阴影变化。
 struct VodCardPressStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1.0)
-            .opacity(configuration.isPressed ? 0.85 : 1)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: configuration.isPressed)
     }
 }
 #endif
 
-/// 视频卡片组件
+/// 视频卡片组件（对齐 Android 首页卡片规格）。
+///
+/// - 海报 2:3，无阴影；备注在右上角深色半透明圆角徽标中（字号 13）。
+/// - 评分型备注（纯数字 /「豆瓣8.5」等）只显示数字，其余备注原样显示。
+/// - 无图（加载中或失败）时显示 19 色 hash 首字占位：白粗首字，字号 = 卡宽 × 0.46。
+/// - 标题居中、14pt、单行，与海报间距 6。
+/// 卡片宽度由外部布局决定（货架 110 / 网格列宽，见 `AppTheme` 布局常量）。
 struct VodCardView: View {
     /// 卡片对应的视频数据。
     let video: Movie.Video
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// 悬停状态（主要用于 macOS 悬停放大动效）。
-    @State private var isHovered = false
-    
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // 封面图
-            ZStack(alignment: .bottomLeading) {
-                GeometryReader { geometry in
-                    CachedAsyncImage(url: URL.posterURL(from: video.pic)) { image in
-                        image
-                            .resizable()
-                            .aspectRatio(2/3, contentMode: .fill)
-                    } placeholder: {
-                        placeholderImage
-                    }
-                    .frame(width: geometry.size.width, height: geometry.size.height)
-                    .clipped()
-                }
-                .aspectRatio(2/3, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: AppTheme.cardRadius))
-                .shadow(color: .black.opacity(0.4), radius: 8, x: 0, y: 4)
-                
-                // 底部渐变叠加（用于保护备注文字）
-                if !video.note.isEmpty {
-                    LinearGradient(
-                        colors: [.black.opacity(0.8), .clear],
-                        startPoint: .bottom,
-                        endPoint: .center
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: AppTheme.cardRadius))
-                }
-                
-                // 备注标签
-                if !video.note.isEmpty {
-                    Text(video.note)
-                        .lineLimit(1)
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule().fill(Color.orange.opacity(0.9))
-                        )
-                        .padding(8)
-                }
-            }
-            // 悬停缩放只增强视觉反馈，不影响点击命中区域。
-            .scaleEffect(isHovered && !reduceMotion ? 1.025 : 1.0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isHovered)
-            .onHover { hovering in
-                isHovered = hovering
-            }
-            
-            // 标题
+        VStack(spacing: 6) {
+            poster
+            // 标题：居中 14pt 单行，上距由 VStack spacing 6 提供。
             Text(video.name)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.primary)
-                .lineLimit(2, reservesSpace: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 4)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, alignment: .center)
         }
         #if os(iOS)
         .frame(minWidth: 44, minHeight: 44)
         .contentShape(Rectangle())
         #endif
     }
-    
-    /// 海报占位图，避免图片加载失败导致卡片高度塌陷。
-    private var placeholderImage: some View {
-        RoundedRectangle(cornerRadius: AppTheme.cardRadius)
-            .fill(Color.primary.opacity(0.05))
-            .aspectRatio(2/3, contentMode: .fill)
+
+    // MARK: 海报
+
+    private var poster: some View {
+        GeometryReader { geometry in
+            // CachedAsyncImage 无失败回调：加载中与失败都走 placeholder，
+            // 因此占位即首字图，失败时自然停留在首字占位。
+            CachedAsyncImage(url: URL.posterURL(from: video.pic)) { image in
+                image
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } placeholder: {
+                placeholderImage(width: geometry.size.width)
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .clipped()
+        }
+        .aspectRatio(2 / 3, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: AppTheme.cardRadius))
+        .overlay(alignment: .topTrailing) {
+            if let note = displayNote {
+                Text(note)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(Color.black.opacity(0.7))
+                    )
+                    .padding(6)
+            }
+        }
+    }
+
+    // MARK: 备注解析
+
+    /// 徽标文案：评分型备注只显数字，其余原样；备注为空时不显示徽标。
+    private var displayNote: String? {
+        let note = video.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !note.isEmpty else { return nil }
+        return Self.ratingNumber(in: note) ?? note
+    }
+
+    /// 从评分型备注中提取数字：
+    /// 纯数字（"8.5"）、「豆瓣8.5」「豆瓣评分：8.5」「评分8.5」「8.5分」均返回 "8.5"；
+    /// 「更新至第20集」等非评分备注返回 nil（原样显示）。
+    static func ratingNumber(in note: String) -> String? {
+        // 找到第一个数字串（整数或一位小数形式，容忍多位小数）。
+        var number = ""
+        var prefix = ""
+        var suffixStart: String.Index?
+        var index = note.startIndex
+        while index < note.endIndex {
+            let character = note[index]
+            if character.isNumber || (character == "." && !number.isEmpty && !number.contains(".")) {
+                number.append(character)
+            } else if number.isEmpty {
+                prefix.append(character)
+            } else {
+                suffixStart = index
+                break
+            }
+            index = note.index(after: index)
+        }
+        // 去掉数字串尾随的小数点（如 "8."）。
+        while number.hasSuffix(".") { number.removeLast() }
+        guard !number.isEmpty, Double(number) != nil else { return nil }
+
+        let suffix = suffixStart.map { String(note[$0...]) } ?? ""
+        let trimmedPrefix = prefix.trimmingCharacters(in: .whitespaces)
+        let trimmedSuffix = suffix.trimmingCharacters(in: .whitespaces)
+
+        if trimmedPrefix.isEmpty && trimmedSuffix.isEmpty { return number }
+        if trimmedPrefix.contains("豆瓣") || trimmedPrefix.contains("评分") { return number }
+        if trimmedPrefix.isEmpty && trimmedSuffix == "分" { return number }
+        return nil
+    }
+
+    // MARK: 无图首字占位
+
+    /// 19 色占位色板（按片名稳定 hash 取色，同一影片每次同色）。
+    private static let placeholderPalette: [String] = [
+        "C62828", "AD1457", "6A1B9A", "4527A0", "283593",
+        "1565C0", "0277BD", "00838F", "00695C", "2E7D32",
+        "558B2F", "9E9D24", "F9A825", "EF6C00", "D84315",
+        "4E342E", "37474F", "00897B", "5E35B1"
+    ]
+
+    private var placeholderColor: Color {
+        // 稳定 hash（不用 Swift hashValue，其种子每进程随机）。
+        var hash: UInt64 = 5381
+        for scalar in video.name.unicodeScalars {
+            hash = hash &* 33 &+ UInt64(scalar.value)
+        }
+        let palette = Self.placeholderPalette
+        return Color(hex: palette[Int(hash % UInt64(palette.count))])
+    }
+
+    private var placeholderInitial: String {
+        let trimmed = video.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return "影" }
+        return String(first).uppercased()
+    }
+
+    private func placeholderImage(width: CGFloat) -> some View {
+        placeholderColor
             .overlay(
-                Image(systemName: "film.fill")
-                    .font(.system(size: 30))
-                    .foregroundColor(.secondary)
+                Text(placeholderInitial)
+                    .font(.system(size: width * 0.46, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
             )
     }
 }
