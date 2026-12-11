@@ -3,6 +3,8 @@ import SwiftUI
 /// 记录页：历史 / 收藏 / 下载三段，内嵌现有三个页面。
 /// 三个子页均不自带 NavigationStack（只有 navigationTitle/toolbar），
 /// 由本页统一提供导航栈，避免嵌套；标题随分段显示子页自身标题。
+/// 分段控件对齐 Android CapsuleSegmentedButton（Track 形态）：
+/// 胶囊轨道 + 图标文字，选中项种子色胶囊滑动。
 struct RecordsView: View {
     private enum Segment: Int, CaseIterable, Identifiable {
         case history
@@ -17,34 +19,39 @@ struct RecordsView: View {
             case .downloads: return "下载"
             }
         }
+        var icon: String {
+            switch self {
+            case .history: return "clock.arrow.circlepath"
+            case .favorites: return "heart"
+            case .downloads: return "arrow.down.circle"
+            }
+        }
     }
 
     @State private var segment: Segment = .history
+    /// 种子色键：选中胶囊随种子色即时重绘。
+    @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
+    @Namespace private var segmentNamespace
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("记录类型", selection: $segment) {
-                    ForEach(Segment.allCases) { item in
-                        Text(item.title).tag(item)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 6)
+                capsuleSegment
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
 
                 switch segment {
                 case .history:
                     HistoryView()
                 case .favorites:
-                    FavoritesView()
+                    FavoritesView(embeddedInRecords: true)
                 case .downloads:
                     DownloadsView(manager: .shared)
                 }
             }
             .background(AppTheme.background)
-            .navigationTitle("记录")
+            .navigationTitle(segment == .downloads ? "下载管理" : "记录")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             // 底栏悬浮胶囊占位，避免最后一行被遮挡。
@@ -53,5 +60,43 @@ struct RecordsView: View {
             }
             #endif
         }
+    }
+
+    /// 胶囊分段：轨道玻璃底，选中项种子色胶囊 + 白字，未选主文字色。
+    private var capsuleSegment: some View {
+        HStack(spacing: 4) {
+            ForEach(Segment.allCases) { item in
+                let selected = segment == item
+                Button {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        segment = item
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: item.icon)
+                            .font(.system(size: 14, weight: .medium))
+                        Text(item.title)
+                            .font(.system(size: 15, weight: selected ? .semibold : .regular))
+                    }
+                    .foregroundStyle(selected ? Color.white : Color.primary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .background {
+                        if selected {
+                            Capsule()
+                                .fill(AppTheme.primary)
+                                .matchedGeometryEffect(id: "recordsSegment", in: segmentNamespace)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
     }
 }
