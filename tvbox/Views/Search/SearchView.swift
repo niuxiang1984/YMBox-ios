@@ -6,6 +6,14 @@ struct SearchView: View {
     @StateObject private var viewModel: SearchViewModel
     @StateObject private var resourceChecks = ResourceListViewModel()
     @State private var onlyPlayable = false
+    /// 精准搜索开关（首页搜索设置弹层写入）：开启时只保留标题包含关键词的结果。
+    @AppStorage("search_precise") private var preciseSearch = false
+    /// 选定站源 key（逗号分隔，首页弹层写入）；非空时只搜这些站源（网盘聚合源除外，始终保留）。
+    @AppStorage("search_selected_source_keys") private var selectedSourceKeysRaw = ""
+    /// 最近一次提交的关键词，精准过滤以它为准（输入框后续编辑不影响已展示结果）。
+    @State private var submittedKeyword = ""
+    /// 选定站源模式下的搜索任务；新搜索/离开页面时取消。
+    @State private var scopedSearchTask: Task<Void, Never>?
     @State private var didSubmitInitialSearch = false
     private let searchOnAppear: Bool
     private let embeddedInNavigationStack: Bool
@@ -41,9 +49,10 @@ struct SearchView: View {
         .task {
             guard searchOnAppear, !didSubmitInitialSearch else { return }
             didSubmitInitialSearch = true
-            viewModel.submitSearch()
+            submitSearch()
         }
         .onDisappear {
+            scopedSearchTask?.cancel()
             viewModel.cancelSearch()
             resourceChecks.cancelChecking()
         }
@@ -54,6 +63,106 @@ struct SearchView: View {
         .onChange(of: viewModel.results.map(\.resourceID)) { _, _ in
             resourceChecks.retainResults(viewModel.results)
         }
+    }
+
+    // MARK: - 搜索设置接通（精准 / 选定站源）
+
+    private var selectedSourceKeys: Set<String> {
+        Set(selectedSourceKeysRaw.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty })
+    }
+
+    /// 统一提交入口：未选定站源走原多源聚合（含网盘聚合源，逻辑不变）；
+    /// 选定站源时只并发搜选定站源，并始终保留网盘聚合源（搜索页内功能不随 Tab 删除）。
+    private func submitSearch() {
+        let keyword = viewModel.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        submittedKeyword = keyword
+        scopedSearchTask?.cancel()
+        let selected = selectedSourceKeys
+        guard !keyword.isEmpty, !selected.isEmpty else {
+            viewModel.submitSearch()
+            return
+        }
+        let sources = ApiConfig.shared.sourceBeanList.filter {
+            $0.isSearchable && (selected.contains($0.key) || $0.isSearchOnly)
+        }
+        guard sources.contains(where: { selected.contains($0.key) }) else {
+            // 选定 key 全部失效（配置已更换）时回退全源搜索，避免搜不到任何结果。
+            viewModel.submitSearch()
+            return
+        }
+        viewModel.cancelSearch()
+        viewModel.isSearching = true
+        viewModel.errorMessage = nil
+        viewModel.results = []
+        viewModel.resourceKind = .all
+        recordSearchHistory(keyword)
+        scopedSearchTask = Task { @MainActor in
+            var collected: [Movie.Video] = []
+            await withTaskGroup(of: [Movie.Video].self) { group in
+                for source in sources {
+                    group.addTask {
+                        await Self.searchWithTimeout(source: source, keyword: keyword)
+                    }
+                }
+                for await videos in group {
+                    if Task.isCancelled { group.cancelAll(); break }
+                    guard !videos.isEmpty else { continue }
+                    collected.append(contentsOf: videos)
+                    viewModel.results = collected
+                }
+            }
+            guard !Task.isCancelled else { return }
+            viewModel.results = collected
+            if collected.isEmpty {
+                viewModel.errorMessage = "未找到相关内容"
+            }
+            viewModel.isSearching = false
+        }
+    }
+
+    /// 单源超时竞速（口径接近全源搜索：普通源放宽到12秒、网盘聚合25秒），
+    /// 避免某个慢源让「正在搜索」无限挂起；已到达的增量结果不受影响。
+    private static func searchWithTimeout(source: SourceBean, keyword: String) async -> [Movie.Video] {
+        await withTaskGroup(of: [Movie.Video].self) { group in
+            group.addTask {
+                (try? await SourceService.shared.search(sourceBean: source, keyword: keyword)) ?? []
+            }
+            group.addTask {
+                let seconds: UInt64 = source.isSearchOnly ? 25 : 12
+                try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                return []
+            }
+            let result = await group.next() ?? []
+            group.cancelAll()
+            return result
+        }
+    }
+
+    /// 选定站源模式绕过 SearchViewModel.search()，在此补记搜索历史（口径与 VM 一致：去重、最近在前、上限20）。
+    private func recordSearchHistory(_ keyword: String) {
+        var history = viewModel.searchHistory
+        history.removeAll { $0 == keyword }
+        history.insert(keyword, at: 0)
+        if history.count > 20 { history = Array(history.prefix(20)) }
+        viewModel.searchHistory = history
+        UserDefaults.standard.set(history, forKey: HawkConfig.SEARCH_HISTORY)
+    }
+
+    /// 精准搜索：标题（归一化后）完全/包含匹配关键词才保留；
+    /// 分组内任一资源标题命中即保留该组。未开启时不过滤。
+    private func matchesPreciseSetting(_ group: SearchResultGroup) -> Bool {
+        guard preciseSearch else { return true }
+        let needle = Self.normalizedForPrecise(submittedKeyword)
+        guard !needle.isEmpty else { return true }
+        if Self.normalizedForPrecise(group.title).contains(needle) { return true }
+        return group.resources.contains { Self.normalizedForPrecise($0.name).contains(needle) }
+    }
+
+    private static func normalizedForPrecise(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .filter { !$0.isWhitespace && !$0.isPunctuation }
     }
 
     private var searchContent: some View {
@@ -112,7 +221,7 @@ struct SearchView: View {
                     .foregroundColor(.primary)
                     .submitLabel(.search)
                     .onSubmit {
-                        viewModel.submitSearch()
+                        submitSearch()
                     }
                     #if os(iOS)
                     .autocapitalization(.none)
@@ -120,6 +229,7 @@ struct SearchView: View {
 
                 if !viewModel.keyword.isEmpty {
                     Button {
+                        scopedSearchTask?.cancel()
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                             viewModel.clearSearch()
                         }
@@ -140,7 +250,7 @@ struct SearchView: View {
             )
 
             Button {
-                viewModel.submitSearch()
+                submitSearch()
             } label: {
                 Text("搜索")
                     .font(.system(size: 15, weight: .bold))
@@ -185,7 +295,8 @@ struct SearchView: View {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     let groups = resourceChecks.sortedGroups(viewModel.filteredGroups, kind: viewModel.resourceKind,
                         cloudSourceKeys: Set(ApiConfig.shared.sourceBeanList.filter(\.isSearchOnly).map(\.key)), at: date).filter { group in
-                        !onlyPlayable || playableCount(in: group, at: date) > 0
+                        (!onlyPlayable || playableCount(in: group, at: date) > 0)
+                            && matchesPreciseSetting(group)
                     }
                     Text("\(groups.count) 部影视 · \(groups.reduce(0) { $0 + $1.resources.count }) 个资源")
                         .font(.headline)
@@ -207,7 +318,7 @@ struct SearchView: View {
                     if groups.isEmpty {
                         VStack(spacing: 12) {
                             Image(systemName: "line.3.horizontal.decrease.circle").font(.largeTitle)
-                            Text(resourceChecks.isChecking ? "正在逐个抽检，可用结果会陆续出现…" : (onlyPlayable ? "尚无抽检通过的资源，可检查资源或查看待确认来源" : "当前没有这类资源"))
+                            Text(resourceChecks.isChecking ? "正在逐个抽检，可用结果会陆续出现…" : (onlyPlayable ? "尚无抽检通过的资源，可检查资源或查看待确认来源" : (preciseSearch ? "精准搜索下没有标题完全匹配的结果，可在首页搜索设置中关闭精准" : "当前没有这类资源")))
                             Button("查看全部") {
                                 viewModel.resourceKind = .all
                                 onlyPlayable = false
@@ -308,7 +419,7 @@ struct SearchView: View {
                     ForEach(viewModel.searchHistory, id: \.self) { keyword in
                         Button {
                             viewModel.keyword = keyword
-                            viewModel.submitSearch()
+                            submitSearch()
                         } label: {
                             Text(keyword)
                                 .font(.subheadline)

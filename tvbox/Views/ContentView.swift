@@ -23,15 +23,26 @@ struct ContentView: View {
     @State private var showSetup = false
     /// 首次配置页历史回填目标输入框。
     @State private var setupInputTarget: ApiInputTarget = .vod
+    /// 种子色（首页批次写入）；绑定它使种子色变化时根视图重绘，tint 随 AppTheme.primary 更新。
+    @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
+    #if os(iOS)
+    /// 已访问过的主页签（保活挂载，保留各页状态；直播除外，见 iosMainView）。
+    @State private var visitedTabs: Set<Int> = [0]
+    /// 底栏选中指示胶囊滑动动画命名空间。
+    @Namespace private var tabIndicatorNamespace
+    #endif
     
     var body: some View {
-        Group {
+        // 读取种子色绑定，确保种子色变化时根视图重绘（tint/点缀随 AppTheme.primary 更新）。
+        let _ = seedColorHex
+        return Group {
             if appState.shouldShowMainInterface && !showSetup {
                 mainTabView
             } else {
                 setupView
             }
         }
+        .tint(AppTheme.primary)
         .overlay(multiRepoSelectionOverlay)
         .overlay(alignment: .top) {
             networkStatusBanner
@@ -69,40 +80,10 @@ struct ContentView: View {
     
     // MARK: - 主界面
     
-    /// 主体导航容器：iOS 使用 TabView，macOS 使用 NavigationSplitView。
+    /// 主体导航容器：iOS 使用自绘悬浮胶囊底栏，macOS 使用 NavigationSplitView 侧栏（不变）。
     private var mainTabView: some View {
         #if os(iOS)
-        TabView(selection: $selectedTab) {
-            configurationContent { HomeView() }
-                .tabItem {
-                    Label("首页", systemImage: "house.fill")
-                }
-                .tag(0)
-            
-            configurationContent {
-                LiveView(onExit: { selectedTab = 0 })
-            }
-                .tabItem {
-                    Label("直播", systemImage: "tv.fill")
-                }
-                .tag(1)
-            
-            configurationContent { SearchView() }
-                .tabItem {
-                    Label("搜索", systemImage: "magnifyingglass")
-                }
-                .tag(2)
-            
-            ProfileView()
-                .tabItem {
-                    Label("个人中心", systemImage: "person.fill")
-                }
-                .tag(3)
-        }
-        .tint(.orange)
-        .onChange(of: selectedTab) { _, _ in
-            HapticManager.shared.selection()
-        }
+        iosMainView
         #else
         NavigationSplitView(columnVisibility: $appState.splitViewVisibility) {
             List(selection: $selectedTab) {
@@ -148,6 +129,114 @@ struct ContentView: View {
         #endif
     }
     
+    #if os(iOS)
+    // MARK: - iOS 悬浮玻璃胶囊底栏（对齐项20/21/23）
+
+    /// 五槽：首页 / 记录 / 直播（正中动作项）/ 追剧 / 我的（直达设置）。
+    /// 自绘替代系统 TabView；页间左右滑切与各页 NavigationStack 返回手势冲突，
+    /// 故不做滑切，只靠底栏点击切换。搜索不再占 Tab，入口在首页，网盘聚合源保留在搜索页内。
+    private var iosMainView: some View {
+        ZStack(alignment: .bottom) {
+            iosPageStack
+            // 直播为全屏动作页，播放时隐藏底栏，退出经 onExit 回首页。
+            if selectedTab != 2 {
+                floatingTabBar
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: selectedTab)
+        .onChange(of: selectedTab) { _, newValue in
+            visitedTabs.insert(newValue)
+            HapticManager.shared.selection()
+        }
+    }
+
+    /// 各页保活挂载（首次访问后保留状态）；直播只在选中时挂载，
+    /// 避免未进入就加载频道/起播，离开即卸载触发其 onDisappear 清理。
+    private var iosPageStack: some View {
+        ZStack {
+            iosPage(tab: 0) { configurationContent { HomeView() } }
+            iosPage(tab: 1) { RecordsView() }
+            if selectedTab == 2 {
+                configurationContent {
+                    LiveView(onExit: { selectedTab = 0 })
+                }
+            }
+            iosPage(tab: 3) { FollowView(isActive: selectedTab == 3) }
+            iosPage(tab: 4) {
+                // 我的直达设置；底部留白避开悬浮底栏（SettingsView 不在本批次改动内）。
+                SettingsView()
+                    .safeAreaInset(edge: .bottom) {
+                        Color.clear.frame(height: 84)
+                    }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func iosPage<Content: View>(tab: Int, @ViewBuilder content: () -> Content) -> some View {
+        if visitedTabs.contains(tab) {
+            content()
+                .opacity(selectedTab == tab ? 1 : 0)
+                .allowsHitTesting(selectedTab == tab)
+                .accessibilityHidden(selectedTab != tab)
+        }
+    }
+
+    /// 悬浮玻璃胶囊：左右边距16、底距12、高64；仅选中项显示文字，
+    /// 选中指示胶囊以 matchedGeometryEffect 在槽位间滑动。
+    private var floatingTabBar: some View {
+        HStack(spacing: 4) {
+            tabSlot(tab: 0, title: "首页", icon: "house.fill")
+            tabSlot(tab: 1, title: "记录", icon: "clock.arrow.circlepath")
+            tabSlot(tab: 2, title: "直播", icon: "tv.fill")
+            tabSlot(tab: 3, title: "追剧", icon: "calendar.badge.clock")
+            tabSlot(tab: 4, title: "我的", icon: "person.fill")
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 64)
+        .glassCapsule()
+        .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
+    }
+
+    private func tabSlot(tab: Int, title: String, icon: String) -> some View {
+        let isSelected = selectedTab == tab
+        return Button {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                selectedTab = tab
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .semibold))
+                if isSelected {
+                    Text(title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .foregroundStyle(isSelected ? Color.white : Color.secondary)
+            .padding(.horizontal, isSelected ? 16 : 10)
+            .frame(height: 48)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(AppTheme.primary)
+                        .matchedGeometryEffect(id: "tabIndicator", in: tabIndicatorNamespace)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+    #endif
+
     /// 已保存接口的用户先进入主界面，等配置恢复成功再创建依赖来源的页面。
     @ViewBuilder
     private func configurationContent<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -175,7 +264,7 @@ struct ContentView: View {
             VStack {
                 HStack {
                     Circle()
-                        .fill(Color.orange.opacity(0.15))
+                        .fill(AppTheme.primary.opacity(0.15))
                         .frame(width: 300, height: 300)
                         .blur(radius: 80)
                         .offset(x: -100, y: -100)
@@ -197,7 +286,7 @@ struct ContentView: View {
                 VStack(spacing: 32) {
                     if appState.shouldShowMainInterface {
                         Button("返回首页") { showSetup = false }
-                            .buttonStyle(.plain).foregroundStyle(.orange)
+                            .buttonStyle(.plain).foregroundStyle(AppTheme.primary)
                             .padding(.top, 20)
                     }
                     // Logo 区域
@@ -241,7 +330,7 @@ struct ContentView: View {
                             
                             HStack {
                                 Image(systemName: "link")
-                                    .foregroundColor(.orange)
+                                    .foregroundColor(AppTheme.primary)
                                 TextField("请输入点播接口地址 (URL)", text: $settingsVM.vodApiUrl)
                                     .textFieldStyle(.plain)
                                     .foregroundColor(.primary)
@@ -259,7 +348,7 @@ struct ContentView: View {
                                     }
                                 } label: {
                                     Image(systemName: "doc.on.clipboard")
-                                        .foregroundColor(.orange)
+                                        .foregroundColor(AppTheme.primary)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -268,7 +357,7 @@ struct ContentView: View {
                             
                             HStack {
                                 Image(systemName: "tv")
-                                    .foregroundColor(.orange)
+                                    .foregroundColor(AppTheme.primary)
                                 TextField("请输入直播接口地址 (URL，可留空跟随点播)", text: $settingsVM.liveApiUrl)
                                     .textFieldStyle(.plain)
                                     .foregroundColor(.primary)
@@ -286,7 +375,7 @@ struct ContentView: View {
                                     }
                                 } label: {
                                     Image(systemName: "doc.on.clipboard")
-                                        .foregroundColor(.orange)
+                                        .foregroundColor(AppTheme.primary)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -478,13 +567,13 @@ struct ConfigRestoreView: View {
     var body: some View {
         VStack(spacing: 18) {
             Image(systemName: error == nil ? "play.tv.fill" : "wifi.exclamationmark")
-                .font(.system(size: 42)).foregroundStyle(.orange)
+                .font(.system(size: 42)).foregroundStyle(AppTheme.primary)
             if let error, !isLoading {
                 Text("暂时无法加载已保存的接口").font(.headline)
                 Text(error).font(.callout).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center).textSelection(.enabled)
                 HStack(spacing: 16) {
-                    Button("重试", action: retry).buttonStyle(.borderedProminent).tint(.orange)
+                    Button("重试", action: retry).buttonStyle(.borderedProminent).tint(AppTheme.primary)
                     Button("修改接口", action: edit).buttonStyle(.bordered)
                 }
             } else {
