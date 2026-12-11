@@ -17,8 +17,17 @@ struct ContentView: View {
     @EnvironmentObject var networkMonitor: NetworkMonitor
     /// 设置页 ViewModel。根视图复用它处理首次配置与多仓库选择。
     @StateObject private var settingsVM = SettingsViewModel()
-    /// 当前主标签索引。
-    @State private var selectedTab = 0
+    /// 当前主标签索引。初值按设置页「默认启动页」：点播=首页(0)，直播 iOS=2 / macOS=1。
+    @State private var selectedTab = ContentView.initialTab()
+
+    private static func initialTab() -> Int {
+        guard AppSettings.defaultStartPageIsLive else { return 0 }
+        #if os(iOS)
+        return 2
+        #else
+        return 1
+        #endif
+    }
     /// 已配置用户主动修改接口时显示输入页。
     @State private var showSetup = false
     /// 首次配置页历史回填目标输入框。
@@ -27,7 +36,7 @@ struct ContentView: View {
     @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
     #if os(iOS)
     /// 已访问过的主页签（保活挂载，保留各页状态；直播除外，见 iosMainView）。
-    @State private var visitedTabs: Set<Int> = [0]
+    @State private var visitedTabs: Set<Int> = [ContentView.initialTab()]
     /// 底栏选中指示胶囊滑动动画命名空间。
     @Namespace private var tabIndicatorNamespace
     #endif

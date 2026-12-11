@@ -30,6 +30,23 @@ struct HawkConfig {
     static let SEARCH_HISTORY = "search_history"
     static let SPIDER_GATEWAY_URL = "spider_gateway_url"
     static let SPIDER_GATEWAY_TOKEN = "spider_gateway_token"
+    /// 默认启动页：0 点播（首页）/ 1 直播，对齐 Android 默认启动页。
+    static let DEFAULT_START_PAGE = "default_start_page"
+}
+
+/// 设置值读取（集中默认值与钳制，消费点统一走这里，避免各处默认不一致）。
+/// 写入侧用 `@AppStorage(HawkConfig.xxx)` 绑同一键，默认值须与此处一致。
+enum AppSettings {
+    /// 历史记录上限（条）：30 / 50 / 100，默认 30，对齐 Android。
+    static var historyLimit: Int {
+        let stored = UserDefaults.standard.integer(forKey: HawkConfig.HISTORY_NUM)
+        return [30, 50, 100].contains(stored) ? stored : 30
+    }
+
+    /// 默认启动页是否为直播（默认点播）。
+    static var defaultStartPageIsLive: Bool {
+        UserDefaults.standard.integer(forKey: HawkConfig.DEFAULT_START_PAGE) == 1
+    }
 }
 
 /// 仅用于错误提示和日志展示，避免把 URL 中的凭据直接暴露给用户。

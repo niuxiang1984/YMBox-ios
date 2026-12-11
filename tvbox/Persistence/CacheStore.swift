@@ -206,8 +206,29 @@ actor CacheStore {
             }
             
             try context.save()
+            // 历史记录上限（设置页主页，默认 30）：写入后按最近播放裁剪。
+            trimHistory(limit: AppSettings.historyLimit, context: context)
         } catch {
             print("写入播放记录失败: \(error)")
+        }
+    }
+
+    /// 按最近播放时间裁剪历史到上限（设置页改上限时也调用，立即生效）。
+    @MainActor
+    func trimHistory(limit: Int, context: ModelContext) {
+        guard limit > 0 else { return }
+        do {
+            let descriptor = FetchDescriptor<VodRecord>(
+                sortBy: [SortDescriptor(\.updateTime, order: .reverse)]
+            )
+            let records = try context.fetch(descriptor)
+            guard records.count > limit else { return }
+            for record in records.dropFirst(limit) {
+                context.delete(record)
+            }
+            try context.save()
+        } catch {
+            print("裁剪播放记录失败: \(error)")
         }
     }
     

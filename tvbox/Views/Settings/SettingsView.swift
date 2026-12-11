@@ -1,6 +1,9 @@
 import SwiftUI
+import SwiftData
 
-/// 设置页 - 对应 Android 版 SettingActivity + ModelSettingFragment
+/// 设置页 - 对齐 Android 壳子「我的」主页结构：信息卡 + 配置管理/主题设置/
+/// 播放设置/偏好设置四跳转 + 默认启动页/历史上限/清除缓存/DOH + 关于弹层。
+/// Android 有而 iOS 无对应实现的项不做假开关，统一进各子页「暂未支持」说明区。
 struct SettingsView: View {
     enum ApiInputType {
         case vod
@@ -29,9 +32,14 @@ struct SettingsView: View {
     @ObservedObject private var sourceVerification = SourceVerificationStore.shared
     @StateObject private var verificationProbe = SourceVerificationProbe()
     @EnvironmentObject var appState: AppState
+    @Environment(\.modelContext) private var modelContext
+    /// 默认启动页：0 点播 / 1 直播（ContentView 启动时读同一键）。
+    @AppStorage(HawkConfig.DEFAULT_START_PAGE) private var defaultStartPage = 0
+    /// 历史记录上限：30 / 50 / 100（CacheStore 写入时读同一键裁剪）。
+    @AppStorage(HawkConfig.HISTORY_NUM) private var historyLimit = 30
     @State private var showApiInput = false
-    private enum ApiInputHost { case settings, savedConfigs }
-    @State private var apiInputHost: ApiInputHost = .settings
+    private enum ApiInputHost { case config, savedConfigs }
+    @State private var apiInputHost: ApiInputHost = .config
     @State private var editingApiType: ApiInputType = .vod
     @State private var originalApiValue = ""
     @State private var originalSpiderGatewayToken = ""
@@ -39,7 +47,8 @@ struct SettingsView: View {
     @State private var sourceSearchText = ""
     @State private var configSwitchMessage: String?
     @State private var showingPicker: PickerType = .none
-    
+    @State private var showClearCacheConfirm = false
+
     enum PickerType {
         case none
         case vodPlayer
@@ -47,164 +56,121 @@ struct SettingsView: View {
         case decode
         case vlcBuffer
         case playTimeStep
+        case startPage
+        case historyLimit
+    }
+
+    /// 应用版本（信息卡胶囊与关于弹层共用）。
+    private var appVersionText: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        return build.isEmpty ? version : "\(version) (\(build))"
     }
     
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 24) {
-                    // API 配置
-                    SectionCard(title: "数据源") {
-                        SettingsRow(
-                            icon: "plus.circle",
-                            title: "添加点播接口",
-                            value: viewModel.currentVodConfigLabel
-                        ) {
-                            beginEditingApi(.vod)
-                        }
-                        Divider().background(Color.primary.opacity(0.1))
+                    profileCard
+
+                    // 组1：四行跳转（偏好设置随偏好接通批次加入）
+                    SectionCard(title: "") {
                         NavigationLink {
-                            configPresetPickerView
+                            configSettingsView
                         } label: {
                             SettingsRow(
-                                icon: "list.bullet.rectangle.portrait",
-                                title: "我的点播配置",
-                                value: "\(viewModel.savedVodConfigs.count) 个",
+                                icon: "server.rack",
+                                title: "配置管理",
+                                subtitle: "导入或删除订阅源",
+                                value: viewModel.currentVodConfigLabel,
                                 action: nil
                             )
                         }
                         .buttonStyle(.plain)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         Divider().background(Color.primary.opacity(0.1))
-                        SettingsRow(
-                            icon: "tv",
-                            title: "直播接口地址",
-                            value: viewModel.liveApiUrl.isEmpty
-                                ? "跟随点播接口"
-                                : SensitiveURLRedactor.redact(viewModel.liveApiUrl)
-                        ) {
-                            beginEditingApi(.live)
-                        }
-#if !os(macOS)
-                        Divider().background(Color.primary.opacity(0.1))
-                        SettingsRow(
-                            icon: "shippingbox",
-                            title: "Spider Gateway",
-                            value: viewModel.spiderGatewayUrl.isEmpty
-                                ? "未配置"
-                                : SensitiveURLRedactor.redact(viewModel.spiderGatewayUrl)
-                        ) {
-                            beginEditingApi(.spiderGateway)
-                        }
-#endif
-                        Divider().background(Color.primary.opacity(0.1))
-                        SettingsHelpRow(
-                            text: "添加接口后会自动识别配置协议、站点协议和适配情况；加载成功的接口会保存到“我的点播配置”，以后可以直接切换或删除。"
-                        )
-                        Divider().background(Color.primary.opacity(0.1))
-                        if !apiConfig.sourceBeanList.isEmpty {
-                            NavigationLink {
-                                sourcePickerView
-                            } label: {
-                                SettingsRow(icon: "server.rack", title: "主页数据源", value: apiConfig.homeSourceBean?.name ?? "", action: nil)
-                            }
-                            .buttonStyle(.plain)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-#if os(macOS)
-                        Divider().background(Color.primary.opacity(0.1))
                         NavigationLink {
-                            CloudDriveSettingsView()
+                            themeSettingsView
                         } label: {
                             SettingsRow(
-                                icon: "externaldrive.badge.icloud",
-                                title: "网盘设置",
-                                value: CloudDriveCredentialStore.configuredCount == 0
-                                    ? "123 无需凭据"
-                                    : "已配置 \(CloudDriveCredentialStore.configuredCount) 项",
+                                icon: "paintpalette",
+                                title: "主题设置",
+                                subtitle: "修改应用的配色和效果",
+                                value: "",
                                 action: nil
                             )
                         }
                         .buttonStyle(.plain)
                         .frame(maxWidth: .infinity, alignment: .leading)
-#endif
-                    }
-                    
-                    SectionCard(title: "外观") {
-                        AppearanceSettingsView()
+                        Divider().background(Color.primary.opacity(0.1))
+                        NavigationLink {
+                            playbackSettingsView
+                        } label: {
+                            SettingsRow(
+                                icon: "play.rectangle",
+                                title: "播放设置",
+                                subtitle: "播放核心和解码方式",
+                                value: viewModel.vodPlayerEngine.title,
+                                action: nil
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
-                    // 播放设置
-                    SectionCard(title: "播放设置") {
-                        SettingsRow(icon: "play.rectangle", title: "点播播放器", value: viewModel.vodPlayerEngine.title) {
-                            if viewModel.playerEngineOptions.count > 1 {
-                                showingPicker = .vodPlayer
-                            }
+                    // 组2：启动页 / 历史上限 / 清除缓存 / DOH
+                    SectionCard(title: "") {
+                        SettingsRow(
+                            icon: "house",
+                            title: "默认启动页",
+                            value: defaultStartPage == 1 ? "直播" : "点播"
+                        ) {
+                            showingPicker = .startPage
                         }
                         Divider().background(Color.primary.opacity(0.1))
-                        SettingsRow(icon: "dot.radiowaves.left.and.right", title: "直播播放器", value: viewModel.livePlayerEngine.title) {
-                            if viewModel.playerEngineOptions.count > 1 {
-                                showingPicker = .livePlayer
-                            }
+                        SettingsRow(
+                            icon: "clock.arrow.circlepath",
+                            title: "历史记录上限",
+                            value: "\(historyLimit) 条"
+                        ) {
+                            showingPicker = .historyLimit
                         }
                         Divider().background(Color.primary.opacity(0.1))
-                        SettingsRow(icon: "cpu", title: "视频解码", value: viewModel.decodeMode.title) {
-                            showingPicker = .decode
-                        }
-                        if PlayerEngine.isVLCAvailable {
-                            Divider().background(Color.primary.opacity(0.1))
-                            SettingsRow(icon: "externaldrive.badge.wifi", title: "VLC缓冲", value: viewModel.vlcBufferMode.title) {
-                                showingPicker = .vlcBuffer
-                            }
-                        }
-                        Divider().background(Color.primary.opacity(0.1))
-                        SettingsRow(icon: "forward", title: "快进步长", value: "\(viewModel.playTimeStep)秒") {
-                            showingPicker = .playTimeStep
-                        }
-                    }
-                    
-                    // 功能
-                    SectionCard(title: "功能") {
-                        NavigationLink {
-                            HistoryView()
-                        } label: {
-                            SettingsRow(icon: "clock", title: "播放历史", value: "", action: nil)
-                        }
-                        .buttonStyle(.plain)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        Divider().background(Color.primary.opacity(0.1))
-                        NavigationLink {
-                            FavoritesView()
-                        } label: {
-                            SettingsRow(icon: "heart", title: "我的收藏", value: "", action: nil)
-                        }
-                        .buttonStyle(.plain)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    
-                    // 缓存
-                    SectionCard(title: "缓存") {
                         SettingsRow(icon: "trash", title: "清除缓存", value: viewModel.cacheSizeString) {
-                            viewModel.clearCache()
+                            showClearCacheConfirm = true
                         }
+                        Divider().background(Color.primary.opacity(0.1))
+                        SettingsRow(
+                            icon: "network",
+                            title: "DOH",
+                            subtitle: "DNS over HTTPS",
+                            value: "暂未支持",
+                            showsChevron: false,
+                            action: nil
+                        )
+                        Divider().background(Color.primary.opacity(0.1))
+                        SettingsHelpRow(
+                            text: "iOS 版暂无 DOH 机制，域名解析跟随系统网络设置；Android 的关闭/腾讯/阿里/360 选项在此不提供。"
+                        )
                     }
-                    
-                    // 关于
-                    SectionCard(title: "关于") {
-                        SettingsRow(icon: "info.circle", title: "版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—", action: nil)
-                        Divider().background(Color.primary.opacity(0.1))
-                        SettingsRow(icon: "globe", title: "站点数量", value: "\(apiConfig.sourceBeanList.count)", action: nil)
-                        Divider().background(Color.primary.opacity(0.1))
-                        SettingsRow(icon: "wand.and.stars", title: "解析数量", value: "\(apiConfig.parseBeanList.count)", action: nil)
-                        Divider().background(Color.primary.opacity(0.1))
-                        SettingsRow(icon: "tv", title: "直播分组", value: "\(apiConfig.liveChannelGroupList.count)", action: nil)
+
+                    // 组3：关于
+                    SectionCard(title: "") {
+                        SettingsRow(
+                            icon: "info.circle",
+                            title: "关于",
+                            subtitle: "查看详细信息",
+                            value: appVersionText
+                        ) {
+                            showAbout = true
+                        }
                     }
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 24)
             }
             .background(AppTheme.primaryGradient.ignoresSafeArea())
-            .navigationTitle("设置")
+            .navigationTitle(settingsHomeTitle)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
@@ -212,15 +178,284 @@ struct SettingsView: View {
             .task {
                 viewModel.refreshCurrentVodConfigInspectionIfAvailable()
             }
+            .confirmationDialog(
+                "清除缓存",
+                isPresented: $showClearCacheConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("清除", role: .destructive) {
+                    viewModel.clearCache()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将清除图片与网络缓存（当前 \(viewModel.cacheSizeString)），不影响配置、收藏与播放历史。")
+            }
+            .sheet(isPresented: $showAbout) {
+                aboutSheet
+            }
         }
         .overlay(pickerOverlay)
-        .sheet(isPresented: apiInputPresentation(for: .settings), onDismiss: {
-            if apiInputHost == .settings { viewModel.dismissConfigInspection() }
+    }
+
+    /// 主页标题对齐 Android「我的」；macOS 侧栏入口仍叫「设置」，标题随之。
+    private var settingsHomeTitle: String {
+        #if os(macOS)
+        return "设置"
+        #else
+        return "我的"
+        #endif
+    }
+
+    /// 顶部信息卡：图标 + 壹米影视 + 让观影成为一种享受 + 版本胶囊。
+    private var profileCard: some View {
+        HStack(spacing: 16) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(AppTheme.accentGradient)
+                    .frame(width: 60, height: 60)
+                Image(systemName: "play.tv.fill")
+                    .font(.system(size: 30))
+                    .foregroundStyle(.white)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("壹米影视")
+                    .font(.title3.bold())
+                    .foregroundColor(.primary)
+                Text("让观影成为一种享受")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+            Text("v\(appVersionText)")
+                .font(.caption.bold())
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(cornerRadius: 16)
+    }
+
+    // MARK: - 配置管理子页（原数据源分组整体移入，功能不丢）
+
+    private var configSettingsView: some View {
+        ScrollView {
+            VStack(spacing: 24) {
+                SectionCard(title: "数据源") {
+                    SettingsRow(
+                        icon: "plus.circle",
+                        title: "添加点播接口",
+                        value: viewModel.currentVodConfigLabel
+                    ) {
+                        beginEditingApi(.vod, host: .config)
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    NavigationLink {
+                        configPresetPickerView
+                    } label: {
+                        SettingsRow(
+                            icon: "list.bullet.rectangle.portrait",
+                            title: "我的点播配置",
+                            value: "\(viewModel.savedVodConfigs.count) 个",
+                            action: nil
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsRow(
+                        icon: "tv",
+                        title: "直播接口地址",
+                        value: viewModel.liveApiUrl.isEmpty
+                            ? "跟随点播接口"
+                            : SensitiveURLRedactor.redact(viewModel.liveApiUrl)
+                    ) {
+                        beginEditingApi(.live, host: .config)
+                    }
+#if !os(macOS)
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsRow(
+                        icon: "shippingbox",
+                        title: "Spider Gateway",
+                        value: viewModel.spiderGatewayUrl.isEmpty
+                            ? "未配置"
+                            : SensitiveURLRedactor.redact(viewModel.spiderGatewayUrl)
+                    ) {
+                        beginEditingApi(.spiderGateway, host: .config)
+                    }
+#endif
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsHelpRow(
+                        text: "添加接口后会自动识别配置协议、站点协议和适配情况；加载成功的接口会保存到“我的点播配置”，以后可以直接切换或删除。"
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    if !apiConfig.sourceBeanList.isEmpty {
+                        NavigationLink {
+                            sourcePickerView
+                        } label: {
+                            SettingsRow(icon: "server.rack", title: "主页数据源", value: apiConfig.homeSourceBean?.name ?? "", action: nil)
+                        }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+#if os(macOS)
+                    Divider().background(Color.primary.opacity(0.1))
+                    NavigationLink {
+                        CloudDriveSettingsView()
+                    } label: {
+                        SettingsRow(
+                            icon: "externaldrive.badge.icloud",
+                            title: "网盘设置",
+                            value: CloudDriveCredentialStore.configuredCount == 0
+                                ? "123 无需凭据"
+                                : "已配置 \(CloudDriveCredentialStore.configuredCount) 项",
+                            action: nil
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+#endif
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 24)
+        }
+        .background(AppTheme.primaryGradient.ignoresSafeArea())
+        .navigationTitle("配置管理")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .sheet(isPresented: apiInputPresentation(for: .config), onDismiss: {
+            if apiInputHost == .config { viewModel.dismissConfigInspection() }
         }) {
             apiInputSheet
         }
     }
-    
+
+    // MARK: - 主题设置子页（复用 AppearanceSettingsView + 液态玻璃说明）
+
+    private var themeSettingsView: some View {
+        ScrollView {
+            VStack(spacing: 24) {
+                SectionCard(title: "主题模式") {
+                    AppearanceSettingsView()
+                }
+                SectionCard(title: "应用效果") {
+                    SettingsHelpRow(
+                        text: "液态玻璃：iOS 版玻璃效果常开，底部导航与应用控件的玻璃材质跟随系统渲染，无单独开关；Android 的底部导航/应用控件开关在此不提供。"
+                    )
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 24)
+        }
+        .background(AppTheme.primaryGradient.ignoresSafeArea())
+        .navigationTitle("主题设置")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+    }
+
+    // MARK: - 播放设置子页（内核与画面；播放行为随播放接通批次加入）
+
+    private var playbackSettingsView: some View {
+        ScrollView {
+            VStack(spacing: 24) {
+                SectionCard(title: "内核与画面") {
+                    SettingsRow(icon: "play.rectangle", title: "点播播放器", value: viewModel.vodPlayerEngine.title) {
+                        if viewModel.playerEngineOptions.count > 1 {
+                            showingPicker = .vodPlayer
+                        }
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsRow(icon: "dot.radiowaves.left.and.right", title: "直播播放器", value: viewModel.livePlayerEngine.title) {
+                        if viewModel.playerEngineOptions.count > 1 {
+                            showingPicker = .livePlayer
+                        }
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsRow(icon: "cpu", title: "视频解码", value: viewModel.decodeMode.title) {
+                        showingPicker = .decode
+                    }
+                    if PlayerEngine.isVLCAvailable {
+                        Divider().background(Color.primary.opacity(0.1))
+                        SettingsRow(icon: "externaldrive.badge.wifi", title: "VLC缓冲", value: viewModel.vlcBufferMode.title) {
+                            showingPicker = .vlcBuffer
+                        }
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsRow(icon: "forward", title: "快进步长", value: "\(viewModel.playTimeStep)秒") {
+                        showingPicker = .playTimeStep
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 24)
+        }
+        .background(AppTheme.primaryGradient.ignoresSafeArea())
+        .navigationTitle("播放设置")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+    }
+
+    // MARK: - 关于弹层
+
+    private var aboutSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 24) {
+                    profileCard
+                    SectionCard(title: "版本信息") {
+                        SettingsRow(icon: "info.circle", title: "版本", value: appVersionText, showsChevron: false, action: nil)
+                        Divider().background(Color.primary.opacity(0.1))
+                        SettingsRow(icon: "globe", title: "站点数量", value: "\(apiConfig.sourceBeanList.count)", showsChevron: false, action: nil)
+                        Divider().background(Color.primary.opacity(0.1))
+                        SettingsRow(icon: "wand.and.stars", title: "解析数量", value: "\(apiConfig.parseBeanList.count)", showsChevron: false, action: nil)
+                        Divider().background(Color.primary.opacity(0.1))
+                        SettingsRow(icon: "tv", title: "直播分组", value: "\(apiConfig.liveChannelGroupList.count)", showsChevron: false, action: nil)
+                    }
+                    SectionCard(title: "免责声明") {
+                        SettingsHelpRow(
+                            text: "本应用仅为媒体播放工具，不提供、不存储任何影视内容；所有内容均来自用户自行配置的第三方接口，版权归原权利人所有。如有侵权，请联系内容提供方删除。本应用仅供学习交流，请勿用于商业用途，使用者需自行承担使用第三方接口的责任。"
+                        )
+                    }
+                    SectionCard(title: "上游项目") {
+                        if let url = URL(string: "https://github.com/shareu007/tvbox-Swift-macOS") {
+                            Link(destination: url) {
+                                SettingsRow(
+                                    icon: "link",
+                                    title: "tvbox-Swift",
+                                    subtitle: "上游开源项目（shareu007）",
+                                    value: "",
+                                    action: nil
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 24)
+            }
+            .background(AppTheme.primaryGradient.ignoresSafeArea())
+            .navigationTitle("关于")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showAbout = false }
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        #endif
+    }
+
     // MARK: - 选择器 Overlay
     
     @ViewBuilder
@@ -287,6 +522,34 @@ struct SettingsView: View {
                 itemTitle: { "\($0) 秒" },
                 onSelect: { step in
                     viewModel.setPlayTimeStep(step)
+                    showingPicker = .none
+                },
+                onCancel: { showingPicker = .none }
+            )
+        case .startPage:
+            SelectionModal(
+                title: "默认启动页",
+                icon: "house.fill",
+                items: [0, 1],
+                selectedItem: defaultStartPage,
+                itemTitle: { $0 == 1 ? "直播" : "点播" },
+                onSelect: { page in
+                    defaultStartPage = page
+                    showingPicker = .none
+                },
+                onCancel: { showingPicker = .none }
+            )
+        case .historyLimit:
+            SelectionModal(
+                title: "历史记录上限",
+                icon: "clock.arrow.circlepath",
+                items: [30, 50, 100],
+                selectedItem: historyLimit,
+                itemTitle: { "\($0) 条" },
+                onSelect: { limit in
+                    historyLimit = limit
+                    // 改小上限立即裁剪存量历史，不等下一次写入。
+                    CacheStore.shared.trimHistory(limit: limit, context: modelContext)
                     showingPicker = .none
                 },
                 onCancel: { showingPicker = .none }
@@ -511,7 +774,7 @@ struct SettingsView: View {
         )
     }
 
-    private func beginEditingApi(_ type: ApiInputType, host: ApiInputHost = .settings) {
+    private func beginEditingApi(_ type: ApiInputType, host: ApiInputHost = .config) {
         viewModel.dismissConfigInspection()
         configSwitchMessage = nil
         apiInputHost = host
@@ -952,11 +1215,13 @@ struct SectionCard<Content: View>: View {
     
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.subheadline)
-                .fontWeight(.bold)
-                .foregroundColor(.secondary)
-                .padding(.leading, 8)
+            if !title.isEmpty {
+                Text(title)
+                    .font(.subheadline)
+                    .fontWeight(.bold)
+                    .foregroundColor(.secondary)
+                    .padding(.leading, 8)
+            }
             
             VStack(alignment: .leading, spacing: 0) {
                 content()
@@ -970,7 +1235,9 @@ struct SectionCard<Content: View>: View {
 struct SettingsRow: View {
     let icon: String
     let title: String
+    var subtitle: String? = nil
     let value: String
+    var showsChevron: Bool = true
     let action: (() -> Void)?
     
     var body: some View {
@@ -993,10 +1260,18 @@ struct SettingsRow: View {
                 .foregroundColor(.orange)
                 .frame(width: 24)
             
-            Text(title)
-                .font(.body)
-                .foregroundColor(.primary)
-            
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.body)
+                    .foregroundColor(.primary)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
             Spacer()
             
             Text(value)
@@ -1004,9 +1279,11 @@ struct SettingsRow: View {
                 .foregroundColor(.secondary)
                 .lineLimit(1)
             
-            Image(systemName: "chevron.right")
-                .font(.system(size: 12, weight: .bold))
-                .foregroundColor(.secondary)
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(.secondary)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
