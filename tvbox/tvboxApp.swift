@@ -1,11 +1,30 @@
 import SwiftUI
 import SwiftData
 import Combine
+#if os(iOS)
+import UIKit
+#endif
 
 /// 应用入口。
 /// 负责初始化 SwiftData 容器，并将全局状态 `AppState` 注入到根视图。
+#if os(iOS)
+/// 仅承载播放页方向锁：supportedInterfaceOrientations 返回 PlayerOrientation.mask，
+/// 其余生命周期仍由 SwiftUI 管理。
+final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        MainActor.assumeIsolated { PlayerOrientation.mask }
+    }
+}
+#endif
+
 @main
 struct tvboxApp: App {
+    #if os(iOS)
+    @UIApplicationDelegateAdaptor(TVBoxAppDelegate.self) private var appDelegate
+    #endif
     /// 全局运行时状态（配置加载状态、当前源、分栏布局状态等）。
     @StateObject private var appState = AppState()
     /// 网络状态监控。

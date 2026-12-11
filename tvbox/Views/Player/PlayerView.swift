@@ -7,10 +7,10 @@ import AppKit
 import UIKit
 #endif
 
-/// 跨平台播放器：macOS 使用 AVPlayerView，避免 SwiftUI.VideoPlayer 在 macOS 的崩溃问题
+/// 跨平台播放器：macOS 使用 AVPlayerView； iOS 使用 AVPlayerLayer（PiP/画面比例需要 layer）。
 struct PlatformVideoPlayer: View {
     let player: AVPlayer
-    
+
     var body: some View {
         #if os(macOS)
         MacOSPlayerView(player: player)
@@ -23,7 +23,7 @@ struct PlatformVideoPlayer: View {
 #if os(macOS)
 private struct MacOSPlayerView: NSViewRepresentable {
     let player: AVPlayer
-    
+
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.controlsStyle = .none
@@ -32,15 +32,52 @@ private struct MacOSPlayerView: NSViewRepresentable {
         view.player = player
         return view
     }
-    
+
     func updateNSView(_ nsView: AVPlayerView, context: Context) {
         if nsView.player !== player {
             nsView.player = player
         }
     }
-    
+
     static func dismantleNSView(_ nsView: AVPlayerView, coordinator: ()) {
         nsView.player = nil
+    }
+}
+#else
+/// iOS AVPlayerLayer 渲染层：替代 SwiftUI VideoPlayer（其自带控制层与自绘 Chrome 冲突），
+/// 同时为 AVPictureInPictureController 提供 playerLayer。
+struct AVPlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+    var aspectFill: Bool = false
+    var onLayerReady: ((AVPlayerLayer) -> Void)? = nil
+
+    final class LayerView: UIView {
+        override static var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+
+    func makeUIView(context: Context) -> LayerView {
+        let view = LayerView()
+        view.backgroundColor = .black
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
+        onLayerReady?(view.playerLayer)
+        return view
+    }
+
+    func updateUIView(_ uiView: LayerView, context: Context) {
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
+        let gravity: AVLayerVideoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
+        if uiView.playerLayer.videoGravity != gravity {
+            uiView.playerLayer.videoGravity = gravity
+        }
+        onLayerReady?(uiView.playerLayer)
+    }
+
+    static func dismantleUIView(_ uiView: LayerView, coordinator: ()) {
+        uiView.playerLayer.player = nil
     }
 }
 #endif
@@ -53,7 +90,7 @@ final class SystemPlayerSessionController: ObservableObject {
     fileprivate var player: AVPlayer?
     fileprivate var mediaURLString: String?
     fileprivate var mediaHeaders: [String: String] = [:]
-    
+
     func setPlayer(_ newPlayer: AVPlayer, urlString: String, headers: [String: String]) {
         if player !== newPlayer {
             player?.pause()
@@ -63,7 +100,7 @@ final class SystemPlayerSessionController: ObservableObject {
         mediaURLString = urlString
         mediaHeaders = headers
     }
-    
+
     func stop() {
         subtitles.reset()
         let stoppingPlayer = player
@@ -81,7 +118,9 @@ final class SystemPlayerSessionController: ObservableObject {
     }
 }
 
-/// 视频播放器组件 - 对应 Android 版 PlayFragment
+/// 视频播放器组件 - 对应 Android 版 PlayFragment。
+/// 内核选择沿用设置；播放失败自动切另一内核重试一次（同一 URL 只自动切一次），
+/// 之后错误态提供重试/手动切内核/换线路。
 struct PlayerView: View {
     let urlString: String
     var headers: [String: String] = [:]
@@ -95,10 +134,16 @@ struct PlayerView: View {
     var systemController: SystemPlayerSessionController? = nil
     var vlcController: VLCPlayerController? = nil
     var mpvController: MPVPlayerController? = nil
+    /// 全屏宿主上下文（标题/集名/线路/选集入口等）；nil 为内联紧凑形态。
+    var chromeContext: PlayerChromeContext? = nil
     @AppStorage(HawkConfig.PLAY_TYPE_VOD) private var vodPlayTypeRaw = -1
     @AppStorage(HawkConfig.PLAY_TYPE) private var legacyPlayTypeRaw = PlayerEngine.system.rawValue
-    
-    private var selectedEngine: PlayerEngine {
+
+    @State private var overrideEngine: PlayerEngine?
+    @State private var autoFallbackURL: String?
+    @State private var reloadToken = 0
+
+    private var preferredEngine: PlayerEngine {
         let defaults = UserDefaults.standard
         let rawValue: Int
         if defaults.object(forKey: HawkConfig.PLAY_TYPE_VOD) != nil {
@@ -110,7 +155,37 @@ struct PlayerView: View {
         }
         return OfflinePlaybackPolicy.engine(for: URL(string: urlString), preferred: PlayerEngine.fromStoredValue(rawValue))
     }
-    
+
+    private var selectedEngine: PlayerEngine { overrideEngine ?? preferredEngine }
+
+    private var alternateEngine: PlayerEngine? {
+        switch selectedEngine {
+        case .system: return PlayerEngine.isVLCAvailable ? .vlc : nil
+        case .vlc: return .system
+        case .mpv: return .system
+        }
+    }
+
+    /// 内核报告播放失败：未自动切过则切另一内核重试一次。
+    private func handleEngineFailure() {
+        guard autoFallbackURL != urlString, let alternate = alternateEngine else { return }
+        autoFallbackURL = urlString
+        overrideEngine = alternate
+    }
+
+    private func switchEngineManually() {
+        guard let alternate = alternateEngine else { return }
+        autoFallbackURL = urlString
+        overrideEngine = alternate
+    }
+
+    private func retryCurrentEngine() {
+        // 先停共享会话，避免复用已失败的 item/media，再重建子视图。
+        systemController?.stop()
+        vlcController?.stop()
+        reloadToken += 1
+    }
+
     var body: some View {
         Group {
             switch selectedEngine {
@@ -124,7 +199,11 @@ struct PlayerView: View {
                     onToggleFullScreen: onToggleFullScreen,
                     canPlayNext: canPlayNext,
                     onPlayNext: onPlayNext,
-                    sharedController: systemController
+                    sharedController: systemController,
+                    chromeContext: chromeContext,
+                    onPlaybackFailed: handleEngineFailure,
+                    onSwitchEngine: alternateEngine == nil ? nil : switchEngineManually,
+                    onRetry: retryCurrentEngine
                 )
             case .mpv:
                 #if os(macOS) && canImport(Libmpv)
@@ -145,7 +224,11 @@ struct PlayerView: View {
                     onToggleFullScreen: onToggleFullScreen,
                     canPlayNext: canPlayNext,
                     onPlayNext: onPlayNext,
-                    sharedController: vlcController
+                    sharedController: vlcController,
+                    chromeContext: chromeContext,
+                    onPlaybackFailed: handleEngineFailure,
+                    onSwitchEngine: alternateEngine == nil ? nil : switchEngineManually,
+                    onRetry: retryCurrentEngine
                 )
             }
         }
@@ -167,24 +250,30 @@ struct PlayerView: View {
             #endif
         }
         .environment(\.colorScheme, .dark)
-        .id(selectedEngine.rawValue)
+        .environment(\.playerChromeNextEpisode, onPlayNext.map {
+            PlayerChromeNextEpisode(canPlayNext: canPlayNext, action: $0)
+        })
+        .id("\(selectedEngine.rawValue)-\(reloadToken)")
         .onAppear {
-            if selectedEngine != .system {
-                systemController?.stop()
-            }
-            if selectedEngine != .mpv { mpvController?.stop() }
-            if selectedEngine != .vlc {
-                vlcController?.stop()
-            }
+            stopOtherEngines()
         }
-        .onChange(of: selectedEngine) { _, newValue in
-            if newValue != .system {
-                systemController?.stop()
-            }
-            if newValue != .mpv { mpvController?.stop() }
-            if newValue != .vlc {
-                vlcController?.stop()
-            }
+        .onChange(of: selectedEngine) { _, _ in
+            stopOtherEngines()
+        }
+        .onChange(of: urlString) { _, _ in
+            // 换集/换线路后恢复设置内核，自动兜底重新计数。
+            overrideEngine = nil
+            autoFallbackURL = nil
+        }
+    }
+
+    private func stopOtherEngines() {
+        if selectedEngine != .system {
+            systemController?.stop()
+        }
+        if selectedEngine != .mpv { mpvController?.stop() }
+        if selectedEngine != .vlc {
+            vlcController?.stop()
         }
     }
 }
@@ -201,116 +290,99 @@ struct AVPlayerContentView: View {
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
     var sharedController: SystemPlayerSessionController? = nil
+    var chromeContext: PlayerChromeContext? = nil
+    var onPlaybackFailed: (() -> Void)? = nil
+    var onSwitchEngine: (() -> Void)? = nil
+    var onRetry: (() -> Void)? = nil
     @AppStorage(HawkConfig.PLAY_SPEED) private var savedPlaybackRate = 1.0
+    @AppStorage("player_danmaku_on") private var danmakuOn = false
+    @StateObject private var chrome = PlayerChromeState()
     @State private var player: AVPlayer?
     @State private var playbackEndObserver: NSObjectProtocol?
+    @State private var playbackFailedObserver: NSObjectProtocol?
     @State private var timeObserverToken: Any?
-    
+
     // UI 状态
     @State private var isPlaying = false
     @State private var currentTime: Double = 0
     @State private var duration: Double = 0
+    @State private var bufferedSeconds: Double?
+    @State private var bufferingText: String?
+    @State private var scrubPreviewSeconds: Double?
     @State private var volume: Double = 1.0
     @State private var rate: Float = 1.0
+    @State private var isBoosting = false
     @State private var isPreparing = true
     @State private var playbackError: String?
-    @State private var showControls = true
-    @State private var controlsTimer: Timer?
-    @State private var osdIcon: String?
-    @State private var osdOpacity: Double = 0
-    @State private var osdTimer: Timer?
-    @State private var isDraggingProgress = false
-    @State private var draggingSeconds: Double = 0
     @State private var playerObservers: [NSKeyValueObservation] = []
     @State private var ownedSubtitles = SystemSubtitleController()
     private var subtitles: SystemSubtitleController { sharedController?.subtitles ?? ownedSubtitles }
-    #if os(macOS)
     @State private var sleepPreventionOwner = UUID()
-    #endif
-    
     @State private var videoZoomScale: CGFloat = 1.0
+    @State private var aspectFill = false
+    // 音轨（audible 组）
+    @State private var audioGroup: AVMediaSelectionGroup?
+    @State private var audioOptions: [AVMediaSelectionOption] = []
+    @State private var selectedAudioTrackID: Int?
+    #if os(iOS)
+    @State private var playerLayer: AVPlayerLayer?
+    @State private var pipController: AVPictureInPictureController?
+    #endif
+
+    private var isFullScreen: Bool { chromeContext?.isFullScreen == true }
 
     var body: some View {
         ZStack {
-            Group {
-                if let player = player {
-                    PlatformVideoPlayer(player: player)
-                        #if os(iOS)
-                        .scaleEffect(videoZoomScale)
-                        #endif
-                } else {
-                    ZStack {
-                        Color.black
-                        ProgressView()
-                            .tint(.white)
-                    }
+            Color.black
+            if let player = player {
+                #if os(iOS)
+                AVPlayerLayerView(player: player, aspectFill: aspectFill) { layer in
+                    if playerLayer !== layer { playerLayer = layer }
                 }
-            }
-            #if !os(iOS)
-            .onTapGesture(count: 2) {
-                onToggleFullScreen?()
-            }
-            .onTapGesture(count: 1) {
-                togglePlayPauseWithOSD()
-            }
-            #endif
-
-            if isPreparing {
-                ProgressView()
-                    .tint(.white)
-            }
-            
-            if let error = playbackError {
-                VStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 36))
-                        .foregroundColor(.yellow)
-                    Text("播放失败")
-                        .font(.headline)
-                        .foregroundColor(.white)
-                    Text(error)
-                        .font(.caption)
-                        .foregroundColor(.white.opacity(0.7))
-                        .multilineTextAlignment(.center)
-                        .lineLimit(3)
-                }
-                .padding()
-            }
-
-            if let osdIcon = osdIcon {
-                Image(systemName: osdIcon)
-                    .font(.system(size: 60, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(30)
-                    .background(.ultraThinMaterial)
-                    .clipShape(Circle())
-                    .opacity(osdOpacity)
-                    .allowsHitTesting(false)
+                .scaleEffect(videoZoomScale)
+                #else
+                PlatformVideoPlayer(player: player)
+                #endif
             }
         }
+        #if !os(iOS)
+        .onTapGesture(count: 2) {
+            onToggleFullScreen?()
+        }
+        .onTapGesture(count: 1) {
+            chrome.toggleControls()
+        }
+        #endif
         #if os(iOS)
         .overlay {
             PlayerGestureLayer(
-                onSeek: { offset in seek(by: offset) },
-                onTogglePlayPause: { togglePlayPauseWithOSD() },
-                onToggleControls: { wakeUpControls() },
+                onSeekPreview: { scrubPreviewSeconds = $0 },
+                onSeekCommit: { seek(to: $0) },
+                onDoubleTap: handleDoubleTap,
+                onToggleControls: { chrome.toggleControls() },
                 onZoomChanged: { scale in
                     withAnimation(.easeInOut(duration: 0.2)) {
                         videoZoomScale = scale
                     }
                 },
+                onLongPressStart: startBoost,
+                onLongPressEnd: endBoost,
+                isLocked: chrome.locked,
                 currentTime: currentTime,
                 duration: duration
             )
         }
         #endif
-        .overlay(alignment: .bottom) {
-            GeometryReader { proxy in
-                if player != nil {
-                    playbackControls(containerWidth: proxy.size.width)
-                        .opacity(showControls ? 1.0 : 0.0)
-                        .animation(.easeInOut(duration: 0.3), value: showControls)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .overlay {
+            PlayerChromeOverlay(
+                state: chrome,
+                context: chromeContext,
+                model: chromeModel,
+                actions: chromeActions
+            ) {
+                SubtitleMenu(state: subtitles.state, iconOnly: isFullScreen) { selection in
+                    chrome.wake()
+                    subtitles.select(selection)
                 }
             }
         }
@@ -320,8 +392,8 @@ struct AVPlayerContentView: View {
                 onRight: { seek(by: seekStep) },
                 onTogglePlayPause: { togglePlayPause() },
                 onToggleFullScreen: { onToggleFullScreen?() },
-                onVolumeDown: { wakeUpControls(); adjustVolume(by: -volumeStep) },
-                onVolumeUp: { wakeUpControls(); adjustVolume(by: volumeStep) }
+                onVolumeDown: { chrome.wake(); adjustVolume(by: -volumeStep) },
+                onVolumeUp: { chrome.wake(); adjustVolume(by: volumeStep) }
             )
             .frame(width: 1, height: 1)
             .opacity(0.01)
@@ -329,14 +401,17 @@ struct AVPlayerContentView: View {
         }
         .onContinuousHover { phase in
             switch phase {
-            case .active(_): wakeUpControls()
+            case .active(_): chrome.wake()
             case .ended: break
             }
         }
         .onAppear {
+            PlayerAudioSession.activate()
             syncRateFromSettings()
             setupPlayer()
-            wakeUpControls()
+            chrome.wake()
+            chrome.setPlaying(isPlaying)
+            beginNowPlaying()
             #if os(macOS)
             PlaybackSleepPreventer.shared.setPlaybackActive(isPlaying, owner: sleepPreventionOwner)
             #endif
@@ -344,71 +419,240 @@ struct AVPlayerContentView: View {
         .onChange(of: urlString) { _, _ in
             syncRateFromSettings()
             setupPlayer()
-            wakeUpControls()
+            chrome.wake()
+            beginNowPlaying()
         }
         .onChange(of: headers) { _, _ in
             syncRateFromSettings()
             setupPlayer()
-            wakeUpControls()
+            chrome.wake()
         }
-        #if os(macOS)
         .onChange(of: isPlaying) { _, playing in
+            chrome.setPlaying(playing)
+            PlayerIdleTimer.shared.setActive(playing, owner: sleepPreventionOwner)
+            updateNowPlaying()
+            #if os(macOS)
             PlaybackSleepPreventer.shared.setPlaybackActive(playing, owner: sleepPreventionOwner)
+            #endif
         }
-        #endif
         .onDisappear {
             #if os(macOS)
             PlaybackSleepPreventer.shared.end(owner: sleepPreventionOwner)
             #endif
+            PlayerIdleTimer.shared.end(owner: sleepPreventionOwner)
+            PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
+            #if os(iOS)
+            if isFullScreen { PlayerOrientation.restore() }
+            #endif
             cleanupPlayer(keepSharedPlayer: sharedController != nil)
-            controlsTimer?.invalidate()
-            osdTimer?.invalidate()
         }
     }
-    
+
+    // MARK: - Chrome 模型/动作
+
+    private var chromeModel: PlayerChromeModel {
+        var model = PlayerChromeModel()
+        model.isPlaying = isPlaying
+        model.currentTime = scrubPreviewSeconds ?? currentTime
+        model.duration = duration
+        model.bufferedSeconds = bufferedSeconds
+        model.rate = rate
+        model.rates = Self.supportedPlaybackRates
+        model.isPreparing = isPreparing
+        model.bufferingText = bufferingText
+        model.errorMessage = playbackError
+        model.danmakuOn = danmakuOn
+        model.audioTracks = audioOptions.enumerated().map {
+            PlayerTrackChoice(id: $0.offset, name: $0.element.displayName)
+        }
+        model.selectedAudioTrackID = selectedAudioTrackID
+        model.aspectFill = aspectFill
+        #if os(iOS)
+        model.pictureInPictureAvailable = isFullScreen
+            && AVPictureInPictureController.isPictureInPictureSupported()
+        model.screenshotAvailable = isFullScreen
+        #endif
+        return model
+    }
+
+    private var chromeActions: PlayerChromeActions {
+        var actions = PlayerChromeActions()
+        actions.onTogglePlayPause = { togglePlayPauseWithOSD() }
+        actions.onSeekBy = { offset in
+            seek(by: offset)
+            chrome.showOSD(icon: offset < 0 ? "gobackward.10" : "goforward.10",
+                           text: offset < 0 ? "-10s" : "+10s")
+        }
+        actions.onSeekTo = { seek(to: $0) }
+        actions.onScrubbing = { scrubPreviewSeconds = $0 }
+        actions.onSelectRate = { setPlaybackRate($0) }
+        actions.onToggleFullScreen = onToggleFullScreen
+        actions.onToggleDanmaku = {
+            danmakuOn.toggle()
+            chrome.showOSD(icon: danmakuOn ? "text.bubble.fill" : "text.bubble",
+                           text: danmakuOn ? "弹幕已开启 · 暂无弹幕源" : "弹幕已关闭")
+        }
+        actions.onSelectAudioTrack = { selectAudioTrack(id: $0) }
+        actions.onToggleAspect = {
+            aspectFill.toggle()
+            chrome.showOSD(text: aspectFill ? "画面填充" : "画面适应")
+        }
+        #if os(iOS)
+        actions.onScreenshot = { takeScreenshot() }
+        actions.onPictureInPicture = { startPictureInPicture() }
+        actions.onRotate = { PlayerOrientation.rotate() }
+        #endif
+        actions.onRetry = onRetry
+        actions.onSwitchEngine = onSwitchEngine
+        actions.onInteract = { chrome.wake() }
+        return actions
+    }
+
+    private func handleDoubleTap(_ zone: PlayerDoubleTapZone) {
+        switch zone {
+        case .left:
+            seek(by: -10)
+            chrome.showOSD(icon: "gobackward.10", text: "-10s")
+        case .right:
+            seek(by: 10)
+            chrome.showOSD(icon: "goforward.10", text: "+10s")
+        case .center:
+            togglePlayPauseWithOSD()
+        }
+    }
+
+    private func startBoost() {
+        guard let player, player.rate > 0 else { return }
+        isBoosting = true
+        player.rate = 2.0
+        chrome.showOSD(icon: "forward.fill", text: "2.0x", persistent: true)
+    }
+
+    private func endBoost() {
+        guard isBoosting else { return }
+        isBoosting = false
+        chrome.clearOSD()
+        if let player, player.rate > 0 {
+            player.rate = rate
+        }
+    }
+
+    #if os(iOS)
+    private func startPictureInPicture() {
+        guard AVPictureInPictureController.isPictureInPictureSupported(),
+              let playerLayer else {
+            chrome.showOSD(text: "当前环境不支持画中画")
+            return
+        }
+        if pipController == nil {
+            pipController = AVPictureInPictureController(playerLayer: playerLayer)
+            pipController?.canStartPictureInPictureAutomaticallyFromInline = true
+        }
+        pipController?.startPictureInPicture()
+    }
+
+    private func takeScreenshot() {
+        guard let item = player?.currentItem else { return }
+        let generator = AVAssetImageGenerator(asset: item.asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 1, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
+        let time = item.currentTime()
+        generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { _, cgImage, _, result, _ in
+            Task { @MainActor in
+                if result == .succeeded, let cgImage {
+                    let message = await PlayerPhotoSaver.save(UIImage(cgImage: cgImage))
+                    chrome.showOSD(icon: "camera.fill", text: message)
+                } else {
+                    chrome.showOSD(icon: "camera.fill", text: "截图失败（当前流不支持抓帧）")
+                }
+            }
+        }
+    }
+    #endif
+
+    // MARK: - Now Playing
+
+    private func beginNowPlaying() {
+        PlayerNowPlaying.shared.begin(
+            owner: sleepPreventionOwner,
+            title: chromeContext?.title ?? "",
+            subtitle: chromeContext?.subtitle ?? "",
+            actions: PlayerRemoteActions(
+                onPlay: { if let player { playAtPreferredRate(player) } },
+                onPause: { player?.pause() },
+                onToggle: { togglePlayPause() },
+                onSeekBy: { seek(by: $0) },
+                onSeekTo: { seek(to: $0) },
+                onNext: onPlayNext,
+                onPrevious: chromeContext?.onPlayPrevious
+            )
+        )
+        updateNowPlaying()
+    }
+
+    private func updateNowPlaying() {
+        PlayerNowPlaying.shared.update(
+            owner: sleepPreventionOwner,
+            isPlaying: isPlaying,
+            elapsed: currentTime,
+            duration: duration,
+            rate: rate
+        )
+    }
+
+    // MARK: - 音轨
+
+    private func loadAudioTracks(for item: AVPlayerItem) {
+        Task { @MainActor in
+            let group = try? await item.asset.loadMediaSelectionGroup(for: .audible)
+            guard player?.currentItem === item else { return }
+            audioGroup = group
+            audioOptions = group?.options.filter(\.isPlayable) ?? []
+            if let group {
+                selectedAudioTrackID = item.currentMediaSelection
+                    .selectedMediaOption(in: group)
+                    .flatMap { audioOptions.firstIndex(of: $0) }
+            } else {
+                selectedAudioTrackID = nil
+            }
+        }
+    }
+
+    private func selectAudioTrack(id: Int) {
+        guard let item = player?.currentItem, let audioGroup,
+              audioOptions.indices.contains(id) else { return }
+        item.select(audioOptions[id], in: audioGroup)
+        selectedAudioTrackID = id
+        chrome.showOSD(icon: "waveform", text: audioOptions[id].displayName)
+    }
+
     private func setupPlayer() {
         guard let url = Self.sanitizedURL(from: urlString) else {
-            #if DEBUG
-            print("[AVPlayer] URL sanitization failed")
-            #endif
+            playbackError = "播放地址无效"
+            onPlaybackFailed?()
             return
         }
         let targetURLString = url.absoluteString
         let preferredRate = normalizedSavedPlaybackRate
         rate = preferredRate
         playbackError = nil
-        
+
         if let sharedController,
            sharedController.mediaURLString == targetURLString,
            sharedController.mediaHeaders == headers,
            let sharedPlayer = sharedController.player {
             cleanupPlayer(keepSharedPlayer: true)
-            // 强制重新关联 AVPlayerItem，修复从全屏退出后 VideoPlayer 黑屏问题。
-            // SwiftUI.VideoPlayer 在复用已有 AVPlayer 时可能无法正确连接视频渲染层，
-            // 通过 replaceCurrentItem 触发内部 layer 重新绑定。
-            #if os(iOS)
-            if let currentItem = sharedPlayer.currentItem {
-                let currentTime = sharedPlayer.currentTime()
-                let wasPlaying = sharedPlayer.rate != 0
-                sharedPlayer.replaceCurrentItem(with: nil)
-                sharedPlayer.replaceCurrentItem(with: currentItem)
-                sharedPlayer.seek(to: currentTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                    if wasPlaying {
-                        sharedPlayer.playImmediately(atRate: self.normalizedSavedPlaybackRate)
-                    }
-                }
-            }
-            #endif
             player = sharedPlayer
             applyPreferredPlaybackRate(to: sharedPlayer)
             bindPlayerObservers(for: sharedPlayer)
             reportProgress(for: sharedPlayer)
             return
         }
-        
+
         // 清理旧播放器
         cleanupPlayer()
-        
+
         // Spider 播放结果可能要求 User-Agent、Referer 或 Cookie。
         let options: [String: Any]? = headers.isEmpty
             ? nil
@@ -419,15 +663,17 @@ struct AVPlayerContentView: View {
         playerItem.preferredForwardBufferDuration = 0
         let newPlayer = AVPlayer(playerItem: playerItem)
         newPlayer.defaultRate = preferredRate
+        // 后台/锁屏继续播放（配合 UIBackgroundModes=audio）。
+        newPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         if let sharedController {
             sharedController.setPlayer(newPlayer, urlString: targetURLString, headers: headers)
         }
-        
+
         player = newPlayer
         bindPlayerObservers(for: newPlayer)
         startPlayback(for: newPlayer)
     }
-    
+
     /// 将原始 URL 字符串转换为合法的 URL，处理未编码的特殊字符。
     private static func sanitizedURL(from urlString: String) -> URL? {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -441,7 +687,7 @@ struct AVPlayerContentView: View {
         }
         return nil
     }
-    
+
     private func bindPlayerObservers(for player: AVPlayer) {
         playerObservers = [
             player.observe(\.timeControlStatus, options: [.new]) { p, _ in
@@ -459,8 +705,10 @@ struct AVPlayerContentView: View {
             player.observe(\.rate, options: [.new]) { p, _ in
                 let currentRate = p.rate
                 guard currentRate > 0 else { return }
-                let normalized = Self.normalizedPlaybackRate(from: currentRate)
                 DispatchQueue.main.async {
+                    // 长按 2 倍速不落盘、不覆盖用户倍速。
+                    guard !isBoosting else { return }
+                    let normalized = Self.normalizedPlaybackRate(from: currentRate)
                     rate = normalized
                     if abs(savedPlaybackRate - Double(normalized)) > 0.001 {
                         savedPlaybackRate = Double(normalized)
@@ -471,12 +719,14 @@ struct AVPlayerContentView: View {
         // 监听 AVPlayerItem 状态，捕获加载失败的具体原因
         if let item = player.currentItem {
             subtitles.bind(to: item)
+            loadAudioTracks(for: item)
             let itemObserver = item.observe(\.status, options: [.new]) { observedItem, _ in
                 if observedItem.status == .failed {
                     let errorDesc = observedItem.error?.localizedDescription ?? "未知错误"
                     DispatchQueue.main.async {
                         isPreparing = false
                         playbackError = errorDesc
+                        onPlaybackFailed?()
                     }
                 } else if observedItem.status == .readyToPlay {
                     DispatchQueue.main.async {
@@ -493,7 +743,7 @@ struct AVPlayerContentView: View {
         volume = Double(player.volume)
         rate = normalizedSavedPlaybackRate
     }
-    
+
     private func detachPlayerObservers() {
         if let token = timeObserverToken {
             player?.removeTimeObserver(token)
@@ -503,21 +753,25 @@ struct AVPlayerContentView: View {
             NotificationCenter.default.removeObserver(observer)
             playbackEndObserver = nil
         }
+        if let observer = playbackFailedObserver {
+            NotificationCenter.default.removeObserver(observer)
+            playbackFailedObserver = nil
+        }
         playerObservers.forEach { $0.invalidate() }
         playerObservers.removeAll()
     }
-    
+
     private func cleanupPlayer(keepSharedPlayer: Bool = false) {
         let currentPlayer = player
         detachPlayerObservers()
-        
+
         guard let currentPlayer else { return }
         if keepSharedPlayer, sharedController?.player === currentPlayer {
             player = nil
             return
         }
         subtitles.reset()
-        
+
         currentPlayer.pause()
         if sharedController?.player === currentPlayer {
             sharedController?.player = nil
@@ -529,10 +783,10 @@ struct AVPlayerContentView: View {
             currentPlayer.replaceCurrentItem(with: nil)
         }
     }
-    
+
     private func startPlayback(for player: AVPlayer) {
         let target = max(startPosition, 0)
-        
+
         if target > 0 {
             let seekTime = CMTime(seconds: target, preferredTimescale: 600)
             player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
@@ -543,7 +797,7 @@ struct AVPlayerContentView: View {
             playAtPreferredRate(player)
         }
     }
-    
+
     private func togglePlayPause() {
         guard let player = player else { return }
         if player.rate == 0 {
@@ -552,36 +806,16 @@ struct AVPlayerContentView: View {
             player.pause()
         }
     }
-    
+
     private func togglePlayPauseWithOSD() {
+        let willPlay = player?.rate == 0
         togglePlayPause()
-        showOSD(icon: isPlaying ? "pause.fill" : "play.fill")
+        chrome.showOSD(icon: willPlay ? "play.fill" : "pause.fill")
     }
-    
-    private func wakeUpControls() {
-        withAnimation { showControls = true }
-        controlsTimer?.invalidate()
-        controlsTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { _ in
-            withAnimation(.easeOut(duration: 0.5)) {
-                showControls = false
-            }
-        }
-    }
-    
-    private func showOSD(icon: String) {
-        osdIcon = icon
-        osdOpacity = 1.0
-        osdTimer?.invalidate()
-        osdTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { _ in
-            withAnimation(.easeOut(duration: 0.5)) {
-                osdOpacity = 0.0
-            }
-        }
-    }
-    
+
     private func observePlaybackEnd(for player: AVPlayer) {
         guard let item = player.currentItem else { return }
-        
+
         playbackEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
@@ -589,382 +823,79 @@ struct AVPlayerContentView: View {
         ) { _ in
             onPlaybackEnded?()
         }
+        playbackFailedObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { notification in
+            let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            isPreparing = false
+            playbackError = error?.localizedDescription ?? "播放中断"
+            onPlaybackFailed?()
+        }
     }
-    
+
     private func observePlaybackProgress(for player: AVPlayer) {
         let interval = CMTime(seconds: 1, preferredTimescale: 2)
         timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { _ in
             reportProgress(for: player)
         }
     }
-    
+
     private func reportProgress(for player: AVPlayer?) {
         guard let player else { return }
         let current = player.currentTime().seconds
         guard current.isFinite, current >= 0 else { return }
-        
-        if !isDraggingProgress {
+
+        if scrubPreviewSeconds == nil {
             self.currentTime = current
-            self.draggingSeconds = current
         }
-        
+
         let rawDuration = player.currentItem?.duration.seconds
         if let rawDuration, rawDuration.isFinite, rawDuration >= 0 {
             self.duration = rawDuration
         }
+        updateBufferingInfo(for: player)
+        updateNowPlaying()
         onProgressChanged?(current, duration > 0 ? duration : nil)
     }
-    
+
+    /// 缓冲段（loadedTimeRanges 末端）与网速（accessLog observedBitrate）/缓冲百分比。
+    private func updateBufferingInfo(for player: AVPlayer) {
+        guard let item = player.currentItem else { return }
+        let bufferedEnd = item.loadedTimeRanges
+            .map { $0.timeRangeValue.end.seconds }
+            .filter { $0.isFinite }
+            .max()
+        bufferedSeconds = bufferedEnd
+
+        var parts: [String] = []
+        if let event = item.accessLog()?.events.last, event.observedBitrate > 0 {
+            let mbps = event.observedBitrate / 1_000_000
+            parts.append(mbps >= 1
+                ? String(format: "%.1f Mbps", mbps)
+                : String(format: "%.0f Kbps", event.observedBitrate / 1_000))
+        }
+        if let bufferedEnd, duration > 0 {
+            let percent = Int(min(max(bufferedEnd / duration, 0), 1) * 100)
+            parts.append("已缓冲 \(percent)%")
+        }
+        bufferingText = parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     private var seekStep: Double {
         let saved = UserDefaults.standard.integer(forKey: HawkConfig.PLAY_TIME_STEP)
         return Double(saved > 0 ? saved : 10)
     }
 
     private var volumeStep: Double { 0.1 }
-    
-    private var progressUpperBound: Double {
-        max(duration, max(currentTime, 1))
-    }
 
-    private func playbackControls(containerWidth: CGFloat) -> some View {
-        #if os(iOS)
-        let controlWidth = containerWidth * 1.0
-        #else
-        let controlWidth = containerWidth * 0.7
-        #endif
-
-        return VStack(spacing: 0) {
-            #if os(iOS)
-            // iOS: 紧凑单行布局 — 进度条在上，按钮在下紧贴
-            // 进度条行
-            HStack(spacing: 8) {
-                Text(currentTime.durationString)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.8))
-                    .lineLimit(1)
-                
-                Slider(
-                    value: Binding(
-                        get: { isDraggingProgress ? draggingSeconds : currentTime },
-                        set: { 
-                            draggingSeconds = $0
-                            wakeUpControls()
-                        }
-                    ),
-                    in: 0...progressUpperBound,
-                    onEditingChanged: { editing in
-                        isDraggingProgress = editing
-                        wakeUpControls()
-                        if !editing {
-                            seek(to: draggingSeconds)
-                        }
-                    }
-                )
-                .accentColor(.white)
-                .disabled(duration <= 0)
-                
-                Text(duration.durationString)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.5))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
-            .padding(.bottom, 4)
-            
-            // 控制按钮行 — 紧凑排列
-            HStack(spacing: 0) {
-                // 左：倍速
-                playbackRateMenu
-                    .frame(minWidth: 36, alignment: .leading)
-                subtitleMenu.padding(.leading, 4)
-                
-                Spacer()
-                
-                // 中间：主控按钮
-                HStack(spacing: containerWidth < 420 ? 8 : 20) {
-                    Button {
-                        wakeUpControls()
-                        seek(by: -seekStep)
-                        showOSD(icon: "gobackward.\(Int(seekStep))")
-                    } label: {
-                        Image(systemName: "gobackward.\(Int(seekStep))")
-                            .font(.system(size: 16, weight: .medium))
-                            .frame(minWidth: 36, minHeight: 36)
-                    }
-                    .buttonStyle(.plain)
-                    
-                    Button {
-                        wakeUpControls()
-                        togglePlayPauseWithOSD()
-                    } label: {
-                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 20, weight: .bold))
-                            .frame(minWidth: 36, minHeight: 36)
-                    }
-                    .buttonStyle(.plain)
-                    
-                    Button {
-                        wakeUpControls()
-                        seek(by: seekStep)
-                        showOSD(icon: "goforward.\(Int(seekStep))")
-                    } label: {
-                        Image(systemName: "goforward.\(Int(seekStep))")
-                            .font(.system(size: 16, weight: .medium))
-                            .frame(minWidth: 36, minHeight: 36)
-                    }
-                    .buttonStyle(.plain)
-
-                    if let onPlayNext {
-                        Button {
-                            guard canPlayNext else { return }
-                            wakeUpControls()
-                            onPlayNext()
-                            showOSD(icon: "forward.end.fill")
-                        } label: {
-                            Image(systemName: "forward.end.fill")
-                                .font(.system(size: 16, weight: .medium))
-                                .frame(minWidth: 36, minHeight: 36)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canPlayNext)
-                        .opacity(canPlayNext ? 1 : 0.4)
-                    }
-                }
-                
-                Spacer()
-                
-                // 右：全屏
-                if let onToggleFullScreen {
-                    Button {
-                        wakeUpControls()
-                        onToggleFullScreen()
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 14, weight: .bold))
-                            .frame(minWidth: 36, minHeight: 36)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 6)
-            #else
-            // macOS: 保持两行布局
-            HStack(spacing: 12) {
-                Text(currentTime.durationString)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.9))
-                    .lineLimit(1)
-                    .frame(width: 62, alignment: .leading)
-                
-                Slider(
-                    value: Binding(
-                        get: { isDraggingProgress ? draggingSeconds : currentTime },
-                        set: { 
-                            draggingSeconds = $0
-                            wakeUpControls()
-                        }
-                    ),
-                    in: 0...progressUpperBound,
-                    onEditingChanged: { editing in
-                        isDraggingProgress = editing
-                        wakeUpControls()
-                        if !editing {
-                            seek(to: draggingSeconds)
-                        }
-                    }
-                )
-                .accentColor(.white)
-                .disabled(duration <= 0)
-                
-                Text(duration.durationString)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.6))
-                    .lineLimit(1)
-                    .frame(width: 62, alignment: .trailing)
-            }
-            .padding(.horizontal, 4)
-            
-            HStack(spacing: 0) {
-                HStack(spacing: 16) {
-                    playbackRateMenu
-                    subtitleMenu
-                }
-                .frame(width: 150, alignment: .leading)
-                
-                Spacer()
-                
-                HStack(spacing: 24) {
-                    Button {
-                        wakeUpControls()
-                        seek(by: -seekStep)
-                        showOSD(icon: "gobackward.\(Int(seekStep))")
-                    } label: {
-                        Image(systemName: "gobackward.\(Int(seekStep))")
-                            .font(.system(size: 18, weight: .medium))
-                    }
-                    .buttonStyle(.plain)
-                    
-                    Button {
-                        wakeUpControls()
-                        togglePlayPauseWithOSD()
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(Color.white.opacity(0.15))
-                                .frame(width: 38, height: 38)
-                            
-                            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 18, weight: .bold))
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    
-                    Button {
-                        wakeUpControls()
-                        seek(by: seekStep)
-                        showOSD(icon: "goforward.\(Int(seekStep))")
-                    } label: {
-                        Image(systemName: "goforward.\(Int(seekStep))")
-                            .font(.system(size: 18, weight: .medium))
-                    }
-                    .buttonStyle(.plain)
-
-                    if let onPlayNext {
-                        Button {
-                            guard canPlayNext else { return }
-                            wakeUpControls()
-                            onPlayNext()
-                            showOSD(icon: "forward.end.fill")
-                        } label: {
-                            Image(systemName: "forward.end.fill")
-                                .font(.system(size: 18, weight: .medium))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canPlayNext)
-                        .opacity(canPlayNext ? 1 : 0.4)
-                    }
-                }
-                
-                Spacer()
-                
-                HStack(spacing: 14) {
-                    HStack(spacing: 6) {
-                        Button {
-                            wakeUpControls()
-                            let newVolume = volume > 0 ? 0.0 : 1.0
-                            player?.volume = Float(newVolume)
-                            showOSD(icon: newVolume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        } label: {
-                            Image(systemName: volumeIconName)
-                                .font(.system(size: 14, weight: .bold))
-                                .frame(width: 20)
-                        }
-                        .buttonStyle(.plain)
-
-                        Slider(
-                            value: Binding(
-                                get: { volume },
-                                set: {
-                                    player?.volume = Float($0)
-                                    wakeUpControls()
-                                }
-                            ),
-                            in: 0...1.0
-                        )
-                        .accentColor(.white.opacity(0.8))
-                        .frame(width: 80)
-                    }
-                    
-                    if let onToggleFullScreen {
-                        Button {
-                            wakeUpControls()
-                            onToggleFullScreen()
-                        } label: {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 15, weight: .bold))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .frame(width: 150, alignment: .trailing)
-            }
-            .padding(.top, 8)
-            #endif
-        }
-        #if os(iOS)
-        .padding(.vertical, 2)
-        .foregroundColor(.white)
-        .background(
-            LinearGradient(
-                colors: [.clear, .black.opacity(0.6)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
-        .padding(.bottom, 0)
-        .frame(width: controlWidth)
-        #else
-        .padding(.horizontal, 24)
-        .padding(.vertical, 10)
-        .foregroundColor(.white)
-        .glassCard(cornerRadius: 18)
-        .padding(.horizontal, 20)
-        .padding(.bottom, 6)
-        .frame(width: controlWidth)
-        #endif
-        .environment(\.colorScheme, .dark)
-    }
-
-    private var subtitleMenu: some View {
-        SubtitleMenu(state: subtitles.state) { selection in
-            wakeUpControls()
-            subtitles.select(selection)
-        }
-    }
-
-    private var playbackRateMenu: some View {
-        Menu {
-            ForEach(Self.supportedPlaybackRates, id: \.self) { r in
-                Button {
-                    wakeUpControls()
-                    setPlaybackRate(r)
-                    showOSD(icon: "speedometer")
-                } label: {
-                    HStack {
-                        Text("\(String(format: "%.1f", r))x")
-                        if r == rate {
-                            Spacer()
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text("\(String(format: "%.1f", rate))x")
-                Image(systemName: "chevron.up")
-                    .font(.system(size: 8, weight: .bold))
-            }
-            .font(.system(size: 12, weight: .bold, design: .monospaced))
-            .foregroundColor(.white)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.white.opacity(0.12))
-            .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var volumeIconName: String {
-        if volume <= 0 { return "speaker.slash.fill" }
-        if volume < 0.5 { return "speaker.wave.1.fill" }
-        return "speaker.wave.2.fill"
+    private func normalizedSavedPlaybackRateValue() -> Float {
+        Self.normalizedPlaybackRate(from: Float(savedPlaybackRate))
     }
 
     private var normalizedSavedPlaybackRate: Float {
-        Self.normalizedPlaybackRate(from: Float(savedPlaybackRate))
+        normalizedSavedPlaybackRateValue()
     }
 
     private static func normalizedPlaybackRate(from raw: Float) -> Float {
@@ -982,7 +913,7 @@ struct AVPlayerContentView: View {
         savedPlaybackRate = Double(normalized)
         guard let player else { return }
         player.defaultRate = normalized
-        if player.rate > 0 {
+        if player.rate > 0, !isBoosting {
             player.rate = normalized
         }
     }
@@ -1008,19 +939,19 @@ struct AVPlayerContentView: View {
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
         player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
     }
-    
+
     private func seek(by offset: Double) {
         guard let player else { return }
-        
+
         let current = player.currentTime().seconds
         guard current.isFinite else { return }
         let wasPlaying = player.rate != 0 || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
-        
+
         var target = max(current + offset, 0)
         if let duration = player.currentItem?.duration.seconds, duration.isFinite {
             target = min(target, duration)
         }
-        
+
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600)) { _ in
             reportProgress(for: player)
             if wasPlaying {
@@ -1034,7 +965,7 @@ struct AVPlayerContentView: View {
         let current = Double(player.volume)
         let target = min(max(current + delta, 0), 1)
         player.volume = Float(target)
-        showOSD(icon: target <= 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+        chrome.showOSD(icon: target <= 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
     }
 }
 

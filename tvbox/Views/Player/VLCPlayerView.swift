@@ -69,6 +69,12 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     @Published var durationSeconds: Double = 0
     @Published var playbackRate: Float = 1.0
     @Published var volume: Int = defaultVolume
+    /// 点播错误态（统一错误层展示；直播不使用）。
+    @Published var playbackError: String?
+    @Published var audioTracks: [PlayerTrackChoice] = []
+    @Published var selectedAudioTrackID: Int?
+    @Published var videoTracks: [PlayerTrackChoice] = []
+    @Published var selectedVideoTrackID: Int?
     #if os(macOS)
     private let persistentDrawableView = NSView(frame: .zero)
     private weak var lastAttachedContainer: NSView?
@@ -163,6 +169,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         onPlaybackEnded: (() -> Void)?,
         onPlaybackFailed: (() -> Void)?
     ) {
+        PlayerAudioSession.activate()
         let targetURLString = url.absoluteString
         let isNewMedia = currentMediaURLString != targetURLString
             || currentMediaIsLive != isLive
@@ -170,6 +177,11 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         if isNewMedia {
             resetPlaybackRecoveryState()
             subtitles.reset()
+            playbackError = nil
+            audioTracks = []
+            videoTracks = []
+            selectedAudioTrackID = nil
+            selectedVideoTrackID = nil
         }
         syncDecodeModeFromSettings()
         syncBufferModeFromSettings()
@@ -311,6 +323,57 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         let id = player.currentVideoSubTitleIndex
         let selected = id >= 0 ? Int(id) : nil
         if subtitles.selectedTrackID != selected { subtitles.selectedTrackID = selected }
+    }
+
+    func selectAudioTrack(id: Int) {
+        mediaPlayer.currentAudioTrackIndex = Int32(id)
+        selectedAudioTrackID = id
+    }
+
+    func selectVideoTrack(id: Int) {
+        mediaPlayer.currentVideoTrackIndex = Int32(id)
+        selectedVideoTrackID = id
+    }
+
+    /// 长按倍速：只改底层 rate，不落盘；松开 restorePlaybackRate。
+    func setRateTransient(_ rate: Float) {
+        mediaPlayer.rate = rate
+    }
+
+    func restorePlaybackRate() {
+        mediaPlayer.rate = playbackRate
+    }
+
+    #if os(iOS)
+    /// VLC 抓帧到临时文件再读回；失败返回 nil（降级提示）。
+    func snapshotImage() -> UIImage? {
+        let path = NSTemporaryDirectory() + "vlc-snapshot-\(UUID().uuidString).png"
+        mediaPlayer.saveVideoSnapshot(at: path, withWidth: 0, andHeight: 0)
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              !data.isEmpty else { return nil }
+        return UIImage(data: data)
+    }
+    #endif
+
+    private func refreshTracks() {
+        guard let player = _mediaPlayer else { return }
+        let audio = SubtitleTrack.vlcTracks(
+            names: player.audioTrackNames as? [String] ?? [],
+            indexes: (player.audioTrackIndexes as? [NSNumber] ?? []).map(\.intValue)
+        ).map { PlayerTrackChoice(id: $0.id, name: $0.title) }
+        if audioTracks != audio { audioTracks = audio }
+        let audioID = player.currentAudioTrackIndex
+        let selectedAudio = audioID >= 0 ? Int(audioID) : nil
+        if selectedAudioTrackID != selectedAudio { selectedAudioTrackID = selectedAudio }
+        let video = SubtitleTrack.vlcTracks(
+            names: player.videoTrackNames as? [String] ?? [],
+            indexes: (player.videoTrackIndexes as? [NSNumber] ?? []).map(\.intValue)
+        ).map { PlayerTrackChoice(id: $0.id, name: $0.title) }
+        if videoTracks != video { videoTracks = video }
+        let videoID = player.currentVideoTrackIndex
+        let selectedVideo = videoID >= 0 ? Int(videoID) : nil
+        if selectedVideoTrackID != selectedVideo { selectedVideoTrackID = selectedVideo }
     }
 
     func togglePlayback() {
@@ -573,6 +636,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             cancelPendingVodBufferingConfirmation()
             setPlaybackStatus(preparing: false, playing: false)
             cancelBufferingFallbackTimer()
+            if !isLive {
+                playbackError = "VLC 播放失败（格式不支持或网络错误）"
+            }
             onPlaybackFailed?()
         case .stopped:
             isInBufferingState = false
@@ -612,6 +678,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     private func emitProgress() {
         refreshPlaybackFlags()
         refreshSubtitleTracks()
+        refreshTracks()
         guard !isLive else { return }
         let current = currentSeconds()
         guard current.isFinite, current >= 0 else { return }
@@ -762,6 +829,8 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
 
     private func handlePlayingState() {
+        playbackError = nil
+        refreshTracks()
         cancelPendingVodBufferingConfirmation()
         isInBufferingState = false
         cancelDelayedPreparingIndicator()
@@ -889,93 +958,89 @@ struct VLCVodPlayerView: View {
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
     var sharedController: VLCPlayerController? = nil
+    var chromeContext: PlayerChromeContext? = nil
+    var onPlaybackFailed: (() -> Void)? = nil
+    var onSwitchEngine: (() -> Void)? = nil
+    var onRetry: (() -> Void)? = nil
     @StateObject private var ownedController = VLCPlayerController()
-    @State private var isDraggingProgress = false
-    @State private var draggingSeconds: Double = 0
-    
-    @State private var showControls = true
-    @State private var controlsTimer: Timer?
-    @State private var osdIcon: String?
-    @State private var osdOpacity: Double = 0
-    @State private var osdTimer: Timer?
+    @StateObject private var chrome = PlayerChromeState()
+    @AppStorage("player_danmaku_on") private var danmakuOn = false
+    @State private var scrubPreviewSeconds: Double?
     @State private var startPlaybackTask: Task<Void, Never>?
-    #if os(macOS)
     @State private var sleepPreventionOwner = UUID()
-    #endif
-    
+    @State private var videoZoomScale: CGFloat = 1.0
+    @State private var isBoosting = false
+
     private var controller: VLCPlayerController {
         sharedController ?? ownedController
     }
-    
+
+    private var isFullScreen: Bool { chromeContext?.isFullScreen == true }
+
     var body: some View {
         ZStack {
+            Color.black
             VLCDrawableView(controller: controller)
-                .background(Color.black)
+                .scaleEffect(videoZoomScale)
             #if !os(iOS)
                 .onTapGesture(count: 2) {
                     onToggleFullScreen?()
                 }
                 .onTapGesture(count: 1) {
-                    togglePlaybackWithOSD()
+                    chrome.toggleControls()
                 }
             #endif
-            
-            if controller.isPreparing {
-                ProgressView()
-                    .tint(.white)
-            }
-            
-            if let osdIcon = osdIcon {
-                Image(systemName: osdIcon)
-                    .font(.system(size: 60, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(30)
-                    .background(.ultraThinMaterial)
-                    .clipShape(Circle())
-                    .opacity(osdOpacity)
-                    .allowsHitTesting(false)
-            }
         }
         #if os(iOS)
         .overlay {
             PlayerGestureLayer(
-                onSeek: { offset in controller.seek(by: offset) },
-                onTogglePlayPause: { togglePlaybackWithOSD() },
-                onToggleControls: { wakeUpControls() },
-                onZoomChanged: { _ in },
+                onSeekPreview: { scrubPreviewSeconds = $0 },
+                onSeekCommit: { controller.seek(to: $0) },
+                onDoubleTap: handleDoubleTap,
+                onToggleControls: { chrome.toggleControls() },
+                onZoomChanged: { scale in
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        videoZoomScale = scale
+                    }
+                },
+                onLongPressStart: startBoost,
+                onLongPressEnd: endBoost,
+                isLocked: chrome.locked,
                 currentTime: controller.currentTimeSeconds,
                 duration: controller.durationSeconds
             )
         }
         #endif
-        .overlay(alignment: .bottom) {
-            GeometryReader { proxy in
-                playbackControls(containerWidth: proxy.size.width)
-                    #if os(macOS)
-                    .padding(12)
-                    #endif
-                    .opacity(showControls ? 1.0 : 0.0)
-                    .animation(.easeInOut(duration: 0.3), value: showControls)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .overlay {
+            PlayerChromeOverlay(
+                state: chrome,
+                context: chromeContext,
+                model: chromeModel,
+                actions: chromeActions
+            ) {
+                SubtitleMenu(state: controller.subtitles, iconOnly: isFullScreen) { selection in
+                    chrome.wake()
+                    controller.selectSubtitle(selection)
+                }
             }
         }
         .overlay {
             KeyboardShortcutCaptureView(
-                onLeft: { wakeUpControls(); controller.seek(by: -seekStep); showOSD(icon: "gobackward.\(Int(seekStep))") },
-                onRight: { wakeUpControls(); controller.seek(by: seekStep); showOSD(icon: "goforward.\(Int(seekStep))") },
-                onTogglePlayPause: { wakeUpControls(); togglePlaybackWithOSD() },
-                onToggleFullScreen: { wakeUpControls(); onToggleFullScreen?() },
-                onDecreaseSpeed: { wakeUpControls(); controller.decreasePlaybackRate(); showOSD(icon: "tortoise.fill") },
-                onIncreaseSpeed: { wakeUpControls(); controller.increasePlaybackRate(); showOSD(icon: "hare.fill") },
+                onLeft: { chrome.wake(); controller.seek(by: -seekStep); chrome.showOSD(icon: "gobackward.\(Int(seekStep))") },
+                onRight: { chrome.wake(); controller.seek(by: seekStep); chrome.showOSD(icon: "goforward.\(Int(seekStep))") },
+                onTogglePlayPause: { chrome.wake(); togglePlaybackWithOSD() },
+                onToggleFullScreen: { chrome.wake(); onToggleFullScreen?() },
+                onDecreaseSpeed: { chrome.wake(); controller.decreasePlaybackRate(); chrome.showOSD(icon: "tortoise.fill") },
+                onIncreaseSpeed: { chrome.wake(); controller.increasePlaybackRate(); chrome.showOSD(icon: "hare.fill") },
                 onVolumeDown: {
-                    wakeUpControls()
+                    chrome.wake()
                     controller.setVolume(controller.volume - volumeStep)
-                    showOSD(icon: controller.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    chrome.showOSD(icon: controller.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
                 },
                 onVolumeUp: {
-                    wakeUpControls()
+                    chrome.wake()
                     controller.setVolume(controller.volume + volumeStep)
-                    showOSD(icon: controller.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    chrome.showOSD(icon: controller.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
                 }
             )
             .frame(width: 1, height: 1)
@@ -984,84 +1049,206 @@ struct VLCVodPlayerView: View {
         }
         .onContinuousHover { phase in
             switch phase {
-            case .active(_): wakeUpControls()
+            case .active(_): chrome.wake()
             case .ended: break
             }
         }
         .onAppear {
+            PlayerAudioSession.activate()
             startPlayback()
-            wakeUpControls()
+            chrome.wake()
+            chrome.setPlaying(controller.isPlaying)
+            beginNowPlaying()
             #if os(macOS)
             PlaybackSleepPreventer.shared.setPlaybackActive(controller.isPlaying, owner: sleepPreventionOwner)
             #endif
         }
         .onChange(of: urlString) { _, _ in
             startPlayback()
-            wakeUpControls()
+            chrome.wake()
+            beginNowPlaying()
         }
         .onChange(of: headers) { _, _ in
             startPlayback()
-            wakeUpControls()
+            chrome.wake()
         }
-        .onChange(of: controller.currentTimeSeconds) { _, newValue in
-            if !isDraggingProgress {
-                draggingSeconds = newValue
-            }
-        }
-        #if os(macOS)
         .onChange(of: controller.isPlaying) { _, playing in
+            chrome.setPlaying(playing)
+            PlayerIdleTimer.shared.setActive(playing, owner: sleepPreventionOwner)
+            updateNowPlaying()
+            #if os(macOS)
             PlaybackSleepPreventer.shared.setPlaybackActive(playing, owner: sleepPreventionOwner)
+            #endif
         }
-        #endif
+        .onChange(of: controller.currentTimeSeconds) { _, _ in
+            updateNowPlaying()
+        }
         .onDisappear {
             #if os(macOS)
             PlaybackSleepPreventer.shared.end(owner: sleepPreventionOwner)
+            #endif
+            PlayerIdleTimer.shared.end(owner: sleepPreventionOwner)
+            PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
+            #if os(iOS)
+            if isFullScreen { PlayerOrientation.restore() }
             #endif
             startPlaybackTask?.cancel()
             startPlaybackTask = nil
             if sharedController == nil {
                 controller.stop()
             }
-            controlsTimer?.invalidate()
-            osdTimer?.invalidate()
         }
     }
-    
-    private func wakeUpControls() {
-        withAnimation { showControls = true }
-        controlsTimer?.invalidate()
-        controlsTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { _ in
-            withAnimation(.easeOut(duration: 0.5)) {
-                showControls = false
+
+    // MARK: - Chrome 模型/动作
+    // 降级说明：VLC 无可靠缓冲段/网速（media stats 不稳定），缓冲层只显示指示器；
+    // PiP 需 AVPlayerLayer，VLC 不提供画中画按钮（切系统内核可用）。
+
+    private var chromeModel: PlayerChromeModel {
+        var model = PlayerChromeModel()
+        model.isPlaying = controller.isPlaying
+        model.currentTime = scrubPreviewSeconds ?? controller.currentTimeSeconds
+        model.duration = controller.durationSeconds
+        model.bufferedSeconds = nil
+        model.rate = controller.playbackRate
+        model.rates = VLCPlayerController.supportedPlaybackRates
+        model.isPreparing = controller.isPreparing
+        model.bufferingText = nil
+        model.errorMessage = controller.playbackError
+        model.danmakuOn = danmakuOn
+        model.audioTracks = controller.audioTracks
+        model.selectedAudioTrackID = controller.selectedAudioTrackID
+        model.videoTracks = controller.videoTracks
+        model.selectedVideoTrackID = controller.selectedVideoTrackID
+        model.aspectFill = nil
+        #if os(iOS)
+        model.screenshotAvailable = isFullScreen
+        #endif
+        return model
+    }
+
+    private var chromeActions: PlayerChromeActions {
+        var actions = PlayerChromeActions()
+        actions.onTogglePlayPause = { togglePlaybackWithOSD() }
+        actions.onSeekBy = { offset in
+            controller.seek(by: offset)
+            chrome.showOSD(icon: offset < 0 ? "gobackward.10" : "goforward.10",
+                           text: offset < 0 ? "-10s" : "+10s")
+        }
+        actions.onSeekTo = { controller.seek(to: $0) }
+        actions.onScrubbing = { scrubPreviewSeconds = $0 }
+        actions.onSelectRate = { controller.setPlaybackRate($0) }
+        actions.onToggleFullScreen = onToggleFullScreen
+        actions.onToggleDanmaku = {
+            danmakuOn.toggle()
+            chrome.showOSD(icon: danmakuOn ? "text.bubble.fill" : "text.bubble",
+                           text: danmakuOn ? "弹幕已开启 · 暂无弹幕源" : "弹幕已关闭")
+        }
+        actions.onSelectAudioTrack = { id in
+            controller.selectAudioTrack(id: id)
+            if let name = controller.audioTracks.first(where: { $0.id == id })?.name {
+                chrome.showOSD(icon: "waveform", text: name)
             }
         }
-    }
-    
-    private func showOSD(icon: String) {
-        osdIcon = icon
-        osdOpacity = 1.0
-        osdTimer?.invalidate()
-        osdTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { _ in
-            withAnimation(.easeOut(duration: 0.5)) {
-                osdOpacity = 0.0
+        actions.onSelectVideoTrack = { id in
+            controller.selectVideoTrack(id: id)
+            if let name = controller.videoTracks.first(where: { $0.id == id })?.name {
+                chrome.showOSD(icon: "film", text: name)
             }
         }
+        #if os(iOS)
+        actions.onScreenshot = { takeScreenshot() }
+        actions.onRotate = { PlayerOrientation.rotate() }
+        #endif
+        actions.onRetry = onRetry
+        actions.onSwitchEngine = onSwitchEngine
+        actions.onInteract = { chrome.wake() }
+        return actions
     }
-    
+
+    private func handleDoubleTap(_ zone: PlayerDoubleTapZone) {
+        switch zone {
+        case .left:
+            controller.seek(by: -10)
+            chrome.showOSD(icon: "gobackward.10", text: "-10s")
+        case .right:
+            controller.seek(by: 10)
+            chrome.showOSD(icon: "goforward.10", text: "+10s")
+        case .center:
+            togglePlaybackWithOSD()
+        }
+    }
+
+    private func startBoost() {
+        guard controller.isPlaying else { return }
+        isBoosting = true
+        controller.setRateTransient(2.0)
+        chrome.showOSD(icon: "forward.fill", text: "2.0x", persistent: true)
+    }
+
+    private func endBoost() {
+        guard isBoosting else { return }
+        isBoosting = false
+        chrome.clearOSD()
+        controller.restorePlaybackRate()
+    }
+
+    #if os(iOS)
+    private func takeScreenshot() {
+        guard let image = controller.snapshotImage() else {
+            chrome.showOSD(icon: "camera.fill", text: "截图失败（当前流不支持抓帧）")
+            return
+        }
+        Task { @MainActor in
+            let message = await PlayerPhotoSaver.save(image)
+            chrome.showOSD(icon: "camera.fill", text: message)
+        }
+    }
+    #endif
+
+    // MARK: - Now Playing（与 AV 共用会话/远程命令）
+
+    private func beginNowPlaying() {
+        PlayerNowPlaying.shared.begin(
+            owner: sleepPreventionOwner,
+            title: chromeContext?.title ?? "",
+            subtitle: chromeContext?.subtitle ?? "",
+            actions: PlayerRemoteActions(
+                onPlay: { if !controller.isPlaying { controller.togglePlayback() } },
+                onPause: { if controller.isPlaying { controller.togglePlayback() } },
+                onToggle: { controller.togglePlayback() },
+                onSeekBy: { controller.seek(by: $0) },
+                onSeekTo: { controller.seek(to: $0) },
+                onNext: onPlayNext,
+                onPrevious: chromeContext?.onPlayPrevious
+            )
+        )
+        updateNowPlaying()
+    }
+
+    private func updateNowPlaying() {
+        PlayerNowPlaying.shared.update(
+            owner: sleepPreventionOwner,
+            isPlaying: controller.isPlaying,
+            elapsed: controller.currentTimeSeconds,
+            duration: controller.durationSeconds,
+            rate: controller.playbackRate
+        )
+    }
+
     private func togglePlaybackWithOSD() {
+        let willPlay = !controller.isPlaying
         controller.togglePlayback()
-        showOSD(icon: controller.isPlaying ? "pause.fill" : "play.fill")
+        chrome.showOSD(icon: willPlay ? "play.fill" : "pause.fill")
     }
-    
+
     private func startPlayback() {
         guard let url = Self.sanitizedURL(from: urlString) else {
-            #if DEBUG
-            print("[VLC] URL sanitization failed")
-            #endif
+            controller.playbackError = "播放地址无效"
+            onPlaybackFailed?()
             return
         }
         let targetStartPosition = max(startPosition, 0)
-        draggingSeconds = targetStartPosition
         startPlaybackTask?.cancel()
         startPlaybackTask = Task { @MainActor in
             // 先让出一个主线程周期，避免点击瞬间布局与播放器初始化竞争。
@@ -1074,11 +1261,11 @@ struct VLCVodPlayerView: View {
                 headers: headers,
                 onProgressChanged: onProgressChanged,
                 onPlaybackEnded: onPlaybackEnded,
-                onPlaybackFailed: nil
+                onPlaybackFailed: onPlaybackFailed
             )
         }
     }
-    
+
     /// 将原始 URL 字符串转换为合法的 URL，处理未编码的特殊字符。
     private static func sanitizedURL(from urlString: String) -> URL? {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1091,376 +1278,13 @@ struct VLCVodPlayerView: View {
         }
         return nil
     }
-    
+
     private var seekStep: Double {
         let saved = UserDefaults.standard.integer(forKey: HawkConfig.PLAY_TIME_STEP)
         return Double(saved > 0 ? saved : 10)
     }
 
     private var volumeStep: Int { 10 }
-    
-    private var progressUpperBound: Double {
-        max(controller.durationSeconds, max(controller.currentTimeSeconds, 1))
-    }
-    
-    private var currentDisplaySeconds: Double {
-        isDraggingProgress ? draggingSeconds : controller.currentTimeSeconds
-    }
-    
-    private var totalDisplayText: String {
-        controller.hasValidDuration ? controller.durationSeconds.durationString : "--:--"
-    }
-    
-    private func playbackControls(containerWidth: CGFloat) -> some View {
-        #if os(iOS)
-        let controlWidth = containerWidth * 1.0
-        #else
-        let controlWidth = containerWidth * 0.7
-        #endif
-
-        return VStack(spacing: 0) {
-            #if os(iOS)
-            // iOS: 紧凑单行布局 — 进度条在上，按钮在下紧贴
-            HStack(spacing: 8) {
-                Text(currentDisplaySeconds.durationString)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.8))
-                    .lineLimit(1)
-                
-                Slider(
-                    value: Binding(
-                        get: { isDraggingProgress ? draggingSeconds : controller.currentTimeSeconds },
-                        set: { 
-                            draggingSeconds = $0
-                            wakeUpControls()
-                        }
-                    ),
-                    in: 0...progressUpperBound,
-                    onEditingChanged: { editing in
-                        isDraggingProgress = editing
-                        wakeUpControls()
-                        if !editing {
-                            controller.seek(to: draggingSeconds)
-                        }
-                    }
-                )
-                .accentColor(.white)
-                .disabled(!controller.hasValidDuration)
-                
-                Text(totalDisplayText)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.5))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
-            .padding(.bottom, 4)
-            
-            // 控制按钮行 — 紧凑排列
-            HStack(spacing: 0) {
-                // 左：倍速
-                playbackRateMenu
-                    .frame(minWidth: 36, alignment: .leading)
-                subtitleMenu.padding(.leading, 4)
-                
-                Spacer()
-                
-                // 中间：主控按钮
-                HStack(spacing: containerWidth < 420 ? 8 : 20) {
-                    Button {
-                        wakeUpControls()
-                        controller.seek(by: -seekStep)
-                        showOSD(icon: "gobackward.\(Int(seekStep))")
-                    } label: {
-                        Image(systemName: "gobackward.\(Int(seekStep))")
-                            .font(.system(size: 16, weight: .medium))
-                            .frame(minWidth: 36, minHeight: 36)
-                    }
-                    .buttonStyle(.plain)
-                    
-                    Button {
-                        wakeUpControls()
-                        togglePlaybackWithOSD()
-                    } label: {
-                        Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 20, weight: .bold))
-                            .frame(minWidth: 36, minHeight: 36)
-                    }
-                    .buttonStyle(.plain)
-                    
-                    Button {
-                        wakeUpControls()
-                        controller.seek(by: seekStep)
-                        showOSD(icon: "goforward.\(Int(seekStep))")
-                    } label: {
-                        Image(systemName: "goforward.\(Int(seekStep))")
-                            .font(.system(size: 16, weight: .medium))
-                            .frame(minWidth: 36, minHeight: 36)
-                    }
-                    .buttonStyle(.plain)
-
-                    if let onPlayNext {
-                        Button {
-                            guard canPlayNext else { return }
-                            wakeUpControls()
-                            onPlayNext()
-                            showOSD(icon: "forward.end.fill")
-                        } label: {
-                            Image(systemName: "forward.end.fill")
-                                .font(.system(size: 16, weight: .medium))
-                                .frame(minWidth: 36, minHeight: 36)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canPlayNext)
-                        .opacity(canPlayNext ? 1 : 0.4)
-                    }
-                }
-                
-                Spacer()
-                
-                // 右：全屏
-                if let onToggleFullScreen {
-                    Button {
-                        wakeUpControls()
-                        onToggleFullScreen()
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 14, weight: .bold))
-                            .frame(minWidth: 36, minHeight: 36)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 6)
-            #else
-            // macOS: 保持两行布局
-            HStack(spacing: 12) {
-                Text(currentDisplaySeconds.durationString)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.9))
-                    .lineLimit(1)
-                    .frame(width: 62, alignment: .leading)
-                
-                Slider(
-                    value: Binding(
-                        get: { isDraggingProgress ? draggingSeconds : controller.currentTimeSeconds },
-                        set: { 
-                            draggingSeconds = $0
-                            wakeUpControls()
-                        }
-                    ),
-                    in: 0...progressUpperBound,
-                    onEditingChanged: { editing in
-                        isDraggingProgress = editing
-                        wakeUpControls()
-                        if !editing {
-                            controller.seek(to: draggingSeconds)
-                        }
-                    }
-                )
-                .accentColor(.white)
-                .disabled(!controller.hasValidDuration)
-                
-                Text(totalDisplayText)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.6))
-                    .lineLimit(1)
-                    .frame(width: 62, alignment: .trailing)
-            }
-            .padding(.horizontal, 4)
-            
-            HStack(spacing: 0) {
-                HStack(spacing: 16) {
-                    playbackRateMenu
-                    subtitleMenu
-                }
-                .frame(width: 150, alignment: .leading)
-                
-                Spacer()
-                
-                HStack(spacing: 24) {
-                    Button {
-                        wakeUpControls()
-                        controller.seek(by: -seekStep)
-                        showOSD(icon: "gobackward.\(Int(seekStep))")
-                    } label: {
-                        Image(systemName: "gobackward.\(Int(seekStep))")
-                            .font(.system(size: 18, weight: .medium))
-                    }
-                    .buttonStyle(.plain)
-                    
-                    Button {
-                        wakeUpControls()
-                        togglePlaybackWithOSD()
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(Color.white.opacity(0.15))
-                                .frame(width: 38, height: 38)
-                            
-                            Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 18, weight: .bold))
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    
-                    Button {
-                        wakeUpControls()
-                        controller.seek(by: seekStep)
-                        showOSD(icon: "goforward.\(Int(seekStep))")
-                    } label: {
-                        Image(systemName: "goforward.\(Int(seekStep))")
-                            .font(.system(size: 18, weight: .medium))
-                    }
-                    .buttonStyle(.plain)
-
-                    if let onPlayNext {
-                        Button {
-                            guard canPlayNext else { return }
-                            wakeUpControls()
-                            onPlayNext()
-                            showOSD(icon: "forward.end.fill")
-                        } label: {
-                            Image(systemName: "forward.end.fill")
-                                .font(.system(size: 18, weight: .medium))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canPlayNext)
-                        .opacity(canPlayNext ? 1 : 0.4)
-                    }
-                }
-                
-                Spacer()
-                
-                HStack(spacing: 14) {
-                    HStack(spacing: 6) {
-                        Button {
-                            wakeUpControls()
-                            controller.toggleMute()
-                            showOSD(icon: controller.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        } label: {
-                            Image(systemName: volumeIconName)
-                                .font(.system(size: 14, weight: .bold))
-                                .frame(width: 20)
-                        }
-                        .buttonStyle(.plain)
-
-                        Slider(
-                            value: Binding(
-                                get: { Double(controller.volume) },
-                                set: {
-                                    controller.setVolume(Int($0.rounded()))
-                                    wakeUpControls()
-                                }
-                            ),
-                            in: 0...200,
-                            step: 1
-                        )
-                        .accentColor(.white.opacity(0.8))
-                        .frame(width: 80)
-                    }
-                    
-                    if let onToggleFullScreen {
-                        Button {
-                            wakeUpControls()
-                            onToggleFullScreen()
-                        } label: {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 15, weight: .bold))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .frame(width: 150, alignment: .trailing)
-            }
-            .padding(.top, 8)
-            #endif
-        }
-        #if os(iOS)
-        .padding(.vertical, 2)
-        .foregroundColor(.white)
-        .background(
-            LinearGradient(
-                colors: [.clear, .black.opacity(0.6)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
-        .padding(.bottom, 0)
-        .frame(width: controlWidth)
-        #else
-        .padding(.horizontal, 24)
-        .padding(.vertical, 10)
-        .foregroundColor(.white)
-        .glassCard(cornerRadius: 18)
-        .padding(.horizontal, 20)
-        .padding(.bottom, 6)
-        .frame(width: controlWidth)
-        #endif
-        .environment(\.colorScheme, .dark)
-    }
-    
-    private var subtitleMenu: some View {
-        SubtitleMenu(state: controller.subtitles) { selection in
-            wakeUpControls()
-            controller.selectSubtitle(selection)
-        }
-    }
-
-    private var playbackRateMenu: some View {
-        Menu {
-            ForEach(VLCPlayerController.supportedPlaybackRates, id: \.self) { rate in
-                Button {
-                    wakeUpControls()
-                    controller.setPlaybackRate(rate)
-                    showOSD(icon: "speedometer")
-                } label: {
-                    HStack {
-                        Text(playbackRateLabel(rate))
-                        if rate == controller.playbackRate {
-                            Spacer()
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(playbackRateLabel(controller.playbackRate))
-                Image(systemName: "chevron.up")
-                    .font(.system(size: 8, weight: .bold))
-            }
-            .font(.system(size: 12, weight: .bold, design: .monospaced))
-            .foregroundColor(.white)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.white.opacity(0.12))
-            .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-    
-    private func playbackRateLabel(_ rate: Float) -> String {
-        if rate.rounded() == rate {
-            return "\(Int(rate))x"
-        }
-        if (rate * 10).rounded() == rate * 10 {
-            return "\(String(format: "%.1f", rate))x"
-        }
-        return "\(String(format: "%.2f", rate))x"
-    }
-
-    private var volumeIconName: String {
-        switch controller.volume {
-        case ...0:
-            return "speaker.slash.fill"
-        case 1...66:
-            return "speaker.wave.1.fill"
-        default:
-            return "speaker.wave.2.fill"
-        }
-    }
 }
 
 struct VLCLivePlayerView: View {
@@ -1523,6 +1347,7 @@ struct VLCLivePlayerView: View {
         .overlay(alignment: .bottom) {
             liveControlsOverlay
                 .opacity(showControls ? 1.0 : 0.0)
+                .allowsHitTesting(showControls)
                 .animation(.easeInOut(duration: 0.3), value: showControls)
         }
         #endif
