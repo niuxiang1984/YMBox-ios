@@ -2,6 +2,8 @@ import SwiftUI
 
 struct SubtitleMenu: View {
     @ObservedObject var state: SubtitleState
+    /// 顶栏动作形态：42 盒 / 28 图标（对齐 Android PlayerActionIcons）；默认胶囊文字形态。
+    var iconOnly: Bool = false
     var onSelect: (SubtitleSelection) -> Void
 
     var body: some View {
@@ -22,13 +24,21 @@ struct SubtitleMenu: View {
                 }
             }
         } label: {
-            Label("字幕", systemImage: "captions.bubble")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(Color.white.opacity(0.12))
-                .clipShape(Capsule())
+            if iconOnly {
+                Image(systemName: "captions.bubble")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 42, height: 42)
+                    .contentShape(Rectangle())
+            } else {
+                Label("字幕", systemImage: "captions.bubble")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(Capsule())
+            }
         }
         .buttonStyle(.plain)
         .fixedSize()

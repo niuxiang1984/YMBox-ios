@@ -1,5 +1,6 @@
 #if os(iOS)
 import SwiftUI
+import UIKit
 
 // MARK: - Gesture Mode Enum
 
@@ -11,17 +12,31 @@ enum PlayerGestureMode: Equatable {
     case adjustingVolume(delta: CGFloat)
 }
 
+/// 双击区域：左/右快退快进，中间暂停/播放。
+enum PlayerDoubleTapZone {
+    case left, center, right
+}
+
 // MARK: - PlayerGestureLayer
 
-/// 播放器手势交互层 - 覆盖在播放器上方的透明手势识别层
-/// 支持水平滑动快进快退、左侧垂直滑动调节亮度、右侧垂直滑动调节音量、
-/// 双击暂停/播放、捏合缩放
+/// 播放器手势交互层（对齐 Android player/gesture/VideoGestureHandler）：
+/// - 单击显隐控制栏（等双击窗口 300ms 后确认，与 Android doubleTapTimeoutMs 一致）
+/// - 双击左/右区快退/快进、中间暂停；长按 500ms 起 2 倍速，松开恢复
+/// - 横滑进度预览（松开落地）；左半竖滑真写 UIScreen.brightness，
+///   右半竖滑真改系统音量（MPVolumeView 滑杆，见 PlayerSystemVolume）
+/// - 捏合缩放 1~3；锁定态只响应单击（闪现解锁钮）
 struct PlayerGestureLayer: View {
     // MARK: - Callbacks
-    let onSeek: (Double) -> Void
-    let onTogglePlayPause: () -> Void
+    /// 横滑预览目标秒数；nil 表示预览结束。
+    var onSeekPreview: (Double?) -> Void = { _ in }
+    /// 横滑松开落地（目标秒数）。
+    let onSeekCommit: (Double) -> Void
+    let onDoubleTap: (PlayerDoubleTapZone) -> Void
     let onToggleControls: () -> Void
     let onZoomChanged: (CGFloat) -> Void
+    var onLongPressStart: () -> Void = {}
+    var onLongPressEnd: () -> Void = {}
+    var isLocked: Bool = false
 
     // MARK: - Properties
     let currentTime: Double
@@ -30,10 +45,14 @@ struct PlayerGestureLayer: View {
     // MARK: - State
     @State private var gestureMode: PlayerGestureMode = .none
     @State private var zoomScale: CGFloat = 1.0
-    @State private var showIndicator = false
     @State private var dragStartX: CGFloat = 0
+    @State private var dragStartTime: Double = 0
+    @State private var startBrightness: CGFloat = 0.5
+    @State private var startVolume: CGFloat = 0.5
+    @State private var longPressing = false
+    @State private var dragMoved = false
 
-    // MARK: - Pure Computation Functions
+    // MARK: - Pure Computation Functions（既有单测覆盖，勿改签名）
 
     /// 根据起始位置和滑动方向确定手势类型
     static func classifyGesture(
@@ -100,61 +119,105 @@ struct PlayerGestureLayer: View {
         GeometryReader { geometry in
             Color.clear
                 .contentShape(Rectangle())
-                .gesture(dragGesture(in: geometry))
-                .gesture(pinchGesture)
-                .onTapGesture(count: 2) {
-                    HapticManager.shared.lightImpact()
-                    onTogglePlayPause()
-                }
-                .onTapGesture(count: 1) {
-                    onToggleControls()
-                }
+                .gesture(tapGestures(in: geometry))
+                .simultaneousGesture(dragGesture(in: geometry))
+                .simultaneousGesture(longPressGesture)
+                .simultaneousGesture(pinchGesture)
                 .overlay { gestureIndicatorOverlay }
         }
+    }
+
+    // MARK: - Tap Gestures
+
+    private func tapGestures(in geometry: GeometryProxy) -> some Gesture {
+        let single = SpatialTapGesture(count: 1).onEnded { _ in
+            onToggleControls()
+        }
+        let double = SpatialTapGesture(count: 2).onEnded { value in
+            guard !isLocked else {
+                onToggleControls()
+                return
+            }
+            HapticManager.shared.lightImpact()
+            let x = value.location.x
+            let width = geometry.size.width
+            if x < width / 3 {
+                onDoubleTap(.left)
+            } else if x > width * 2 / 3 {
+                onDoubleTap(.right)
+            } else {
+                onDoubleTap(.center)
+            }
+        }
+        // 单击等双击失败后才触发（Android tapPending + 300ms 窗口的等价行为）。
+        return single.exclusively(before: double)
+    }
+
+    // MARK: - Long Press（2 倍速）
+
+    private var longPressGesture: some Gesture {
+        LongPressGesture(minimumDuration: 0.5)
+            .onChanged { pressing in
+                guard pressing, !isLocked, !dragMoved, gestureMode == .none else { return }
+                longPressing = true
+                HapticManager.shared.lightImpact()
+                onLongPressStart()
+            }
+            .onEnded { _ in
+                guard longPressing else { return }
+                longPressing = false
+                onLongPressEnd()
+            }
     }
 
     // MARK: - Drag Gesture
 
     private func dragGesture(in geometry: GeometryProxy) -> some Gesture {
-        DragGesture(minimumDistance: 5)
+        DragGesture(minimumDistance: 12)
             .onChanged { value in
-                if gestureMode == .none {
+                guard !isLocked, !longPressing else { return }
+                if !dragMoved {
+                    dragMoved = true
                     dragStartX = value.startLocation.x
-                    HapticManager.shared.lightImpact()
+                    dragStartTime = currentTime
+                    startBrightness = UIScreen.main.brightness
+                    startVolume = CGFloat(PlayerSystemVolume.current)
                 }
-
+                // 边缘起手交给系统手势（Android edge IGNORE）。
+                if dragStartX < 16 || dragStartX > geometry.size.width - 16 {
+                    return
+                }
                 let mode = Self.classifyGesture(
                     startX: dragStartX,
                     containerWidth: geometry.size.width,
                     translation: value.translation
                 )
-
-                if mode != .none {
-                    gestureMode = mode
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showIndicator = true
-                    }
-                }
-            }
-            .onEnded { value in
-                switch gestureMode {
+                guard mode != .none else { return }
+                gestureMode = mode
+                switch mode {
                 case .seeking(let offset):
                     let target = Self.computeSeekTarget(
-                        currentTime: currentTime,
-                        offset: offset,
-                        duration: duration
-                    )
-                    onSeek(target - currentTime)
-                case .adjustingBrightness, .adjustingVolume:
-                    break
+                        currentTime: dragStartTime, offset: offset, duration: max(duration, dragStartTime))
+                    onSeekPreview(target)
+                case .adjustingBrightness(let delta):
+                    UIScreen.main.brightness = Self.clampAdjustment(
+                        currentValue: startBrightness, delta: delta)
+                case .adjustingVolume(let delta):
+                    let target = Self.clampAdjustment(currentValue: startVolume, delta: delta)
+                    PlayerSystemVolume.set(Float(target))
                 case .none:
                     break
                 }
-
-                gestureMode = .none
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showIndicator = false
+            }
+            .onEnded { _ in
+                if case .seeking(let offset) = gestureMode {
+                    let target = Self.computeSeekTarget(
+                        currentTime: dragStartTime, offset: offset, duration: max(duration, dragStartTime))
+                    onSeekPreview(nil)
+                    onSeekCommit(target)
                 }
+                gestureMode = .none
+                dragMoved = false
             }
     }
 
@@ -163,24 +226,14 @@ struct PlayerGestureLayer: View {
     private var pinchGesture: some Gesture {
         MagnifyGesture()
             .onChanged { value in
+                guard !isLocked else { return }
                 let newScale = Self.clampZoom(scale: value.magnification * zoomScale)
                 onZoomChanged(newScale)
-                gestureMode = .none
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showIndicator = true
-                }
             }
             .onEnded { value in
-                let finalScale = Self.clampZoom(scale: value.magnification * zoomScale)
-                if finalScale < 1.0 {
-                    zoomScale = 1.0
-                } else {
-                    zoomScale = finalScale
-                }
+                guard !isLocked else { return }
+                zoomScale = Self.clampZoom(scale: value.magnification * zoomScale)
                 onZoomChanged(zoomScale)
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showIndicator = false
-                }
             }
     }
 
@@ -188,17 +241,28 @@ struct PlayerGestureLayer: View {
 
     @ViewBuilder
     private var gestureIndicatorOverlay: some View {
-        if showIndicator {
+        if gestureMode != .none {
             VStack(spacing: 8) {
                 indicatorIcon
                 indicatorText
+                if case .adjustingBrightness = gestureMode {
+                    adjustmentBar(value: UIScreen.main.brightness)
+                }
+                if case .adjustingVolume = gestureMode {
+                    adjustmentBar(value: CGFloat(PlayerSystemVolume.current))
+                }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
-            .background(.ultraThinMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .opacity(showIndicator ? 1 : 0)
-            .animation(.easeInOut(duration: 0.2), value: showIndicator)
+            .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+            .allowsHitTesting(false)
+        }
+    }
+
+    private func adjustmentBar(value: CGFloat) -> some View {
+        ZStack(alignment: .leading) {
+            Capsule().fill(Color.white.opacity(0.3)).frame(width: 120, height: 4)
+            Capsule().fill(Color.white).frame(width: 120 * min(max(value, 0), 1), height: 4)
         }
     }
 
@@ -214,7 +278,8 @@ struct PlayerGestureLayer: View {
                 .font(.title2)
                 .foregroundColor(.yellow)
         case .adjustingVolume:
-            Image(systemName: "speaker.wave.2.fill")
+            Image(systemName: PlayerSystemVolume.current <= 0
+                  ? "speaker.slash.fill" : "speaker.wave.2.fill")
                 .font(.title2)
                 .foregroundColor(.white)
         case .none:
@@ -227,27 +292,16 @@ struct PlayerGestureLayer: View {
         switch gestureMode {
         case .seeking(let offset):
             let target = Self.computeSeekTarget(
-                currentTime: currentTime,
-                offset: offset,
-                duration: duration
-            )
-            Text(formatTime(target))
+                currentTime: dragStartTime, offset: offset, duration: max(duration, dragStartTime))
+            Text("\(formatTime(target))  \(offset >= 0 ? "+" : "")\(Int(offset))s")
+                .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                .foregroundColor(.white)
+        case .adjustingBrightness:
+            Text("\(Int(UIScreen.main.brightness * 100))%")
                 .font(.caption)
                 .foregroundColor(.white)
-        case .adjustingBrightness(let delta):
-            let percentage = Int(Self.clampAdjustment(
-                currentValue: UIScreen.main.brightness,
-                delta: delta
-            ) * 100)
-            Text("\(percentage)%")
-                .font(.caption)
-                .foregroundColor(.white)
-        case .adjustingVolume(let delta):
-            let percentage = Int(Self.clampAdjustment(
-                currentValue: 0.5,
-                delta: delta
-            ) * 100)
-            Text("\(percentage)%")
+        case .adjustingVolume:
+            Text("\(Int(PlayerSystemVolume.current * 100))%")
                 .font(.caption)
                 .foregroundColor(.white)
         case .none:
@@ -255,19 +309,8 @@ struct PlayerGestureLayer: View {
         }
     }
 
-    // MARK: - Helpers
-
     private func formatTime(_ seconds: Double) -> String {
-        let totalSeconds = Int(max(0, seconds))
-        let hours = totalSeconds / 3600
-        let minutes = (totalSeconds % 3600) / 60
-        let secs = totalSeconds % 60
-
-        if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, secs)
-        } else {
-            return String(format: "%02d:%02d", minutes, secs)
-        }
+        Int(max(0, seconds)).durationString
     }
 }
 #endif

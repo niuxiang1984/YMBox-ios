@@ -1,0 +1,956 @@
+import SwiftUI
+#if os(iOS)
+import AVKit
+import UIKit
+#endif
+
+// MARK: - 播放页共享 Chrome（对齐 Android 壳子 ui/player）
+//
+// 量值来源（ymbox-latest 只读参考）：
+// - PlayerTopBar.kt：渐变黑 0.65→0.28(0.45)→0，高 140；返回图标 30；
+//   标题 bold、副标题白 72%；右侧动作盒 42、图标 28，间距 8；
+//   竖屏动作行移到底栏（portraitActions）。
+// - PlayerBottomBar.kt：渐变 0→0.35(0.5)→0.7；边距 16（宽屏 48）；
+//   进度轨 5、拇指半径 6→拖动 9，底轨白 30%、缓冲白 40%、进度白 95%；
+//   时间白字、宽 48（带小时位 66）；步进 10s；胶囊底黑 20%。
+// - PlayerActionsDelegate.kt：控制栏空闲自动隐藏 10s；
+//   VideoPlayerController.kt：锁定按钮 3s 后隐藏；PlayerOverlay.kt：OSD 提示 1s。
+// - PlayerLayers.kt：缓冲指示居中、网速文字在其下方；侧边按钮左旋转/右锁。
+// dp→pt 1:1。种子色仅用于选中态（清晰度/音轨勾选、弹幕开启），不覆盖 Android 白字规格。
+
+/// 宿主（详情页）传给播放器的上下文。nil 表示内联紧凑形态（无顶栏）。
+struct PlayerChromeContext {
+    var title: String = ""
+    /// 集名 · 线路名，显示在标题下方（白 72%）。
+    var subtitle: String = ""
+    var isFullScreen: Bool = false
+    var onClose: (() -> Void)? = nil
+    /// 打开选集弹窗（内含线路 chip 与清晰度）。
+    var onShowEpisodes: (() -> Void)? = nil
+    /// 打开线路选择（与选集同一弹窗时可与 onShowEpisodes 相同）。
+    var onShowLines: (() -> Void)? = nil
+    var qualityOptions: [PlayerQualityChoice] = []
+    var selectedQualityID: String = ""
+    var onSelectQuality: ((String) -> Void)? = nil
+    var canPlayPrevious: Bool = false
+    var onPlayPrevious: (() -> Void)? = nil
+}
+
+struct PlayerQualityChoice: Identifiable, Equatable {
+    let id: String
+    let name: String
+}
+
+/// 音轨/视频轨选项（AV audible 组、VLC currentAudioTrackIndex 等统一成此形态）。
+struct PlayerTrackChoice: Identifiable, Equatable {
+    let id: Int
+    let name: String
+}
+
+/// 双内核共用的控制栏状态：显隐/锁定/OSD 与各自计时，避免两份复制。
+@MainActor
+final class PlayerChromeState: ObservableObject {
+    /// Android idleHideMillis = 10_000。
+    static let autoHideInterval: TimeInterval = 10
+    /// Android LOCK_HIDE_DELAY_MS = 3_000。
+    static let lockButtonHideInterval: TimeInterval = 3
+    /// Android seek/slide hint delay = 1_000。
+    static let osdInterval: TimeInterval = 1
+
+    @Published var showControls = true
+    @Published var locked = false
+    @Published var lockButtonVisible = false
+    @Published var osdIcon: String?
+    @Published var osdText: String?
+
+    private var hideTimer: Timer?
+    private var lockTimer: Timer?
+    private var osdTimer: Timer?
+    /// 暂停时不自动隐藏（Android paused 时 removeCallbacks(idleHideRunnable)）。
+    private var autoHideEnabled = true
+
+    deinit {
+        hideTimer?.invalidate()
+        lockTimer?.invalidate()
+        osdTimer?.invalidate()
+    }
+
+    func setPlaying(_ playing: Bool) {
+        autoHideEnabled = playing
+        if playing {
+            restartHideTimer()
+        } else {
+            hideTimer?.invalidate()
+            if !locked { showControls = true }
+        }
+    }
+
+    /// 显示控制栏并重置自动隐藏计时（锁定态只闪现解锁钮）。
+    func wake() {
+        if locked {
+            showLockButtonTemporarily()
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.25)) { showControls = true }
+        restartHideTimer()
+    }
+
+    /// 单击显隐切换（Android toggleControls）。
+    func toggleControls() {
+        if locked {
+            showLockButtonTemporarily()
+            return
+        }
+        if showControls {
+            hide()
+        } else {
+            wake()
+        }
+    }
+
+    func hide() {
+        hideTimer?.invalidate()
+        withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
+    }
+
+    func lock() {
+        locked = true
+        hideTimer?.invalidate()
+        withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
+        showLockButtonTemporarily()
+    }
+
+    func unlock() {
+        locked = false
+        lockTimer?.invalidate()
+        lockButtonVisible = false
+        wake()
+    }
+
+    func showLockButtonTemporarily() {
+        withAnimation(.easeInOut(duration: 0.2)) { lockButtonVisible = true }
+        lockTimer?.invalidate()
+        lockTimer = Timer.scheduledTimer(withTimeInterval: Self.lockButtonHideInterval, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                withAnimation(.easeInOut(duration: 0.3)) { self?.lockButtonVisible = false }
+            }
+        }
+    }
+
+    /// 顶部提示 OSD；persistent 为长按倍速等持续状态，松开时 clearOSD。
+    func showOSD(icon: String? = nil, text: String? = nil, persistent: Bool = false) {
+        osdIcon = icon
+        osdText = text
+        osdTimer?.invalidate()
+        guard !persistent else { return }
+        osdTimer = Timer.scheduledTimer(withTimeInterval: Self.osdInterval, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.clearOSD() }
+        }
+    }
+
+    func clearOSD() {
+        osdTimer?.invalidate()
+        withAnimation(.easeOut(duration: 0.3)) {
+            osdIcon = nil
+            osdText = nil
+        }
+    }
+
+    private func restartHideTimer() {
+        hideTimer?.invalidate()
+        guard autoHideEnabled, showControls, !locked else { return }
+        hideTimer = Timer.scheduledTimer(withTimeInterval: Self.autoHideInterval, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.hide() }
+        }
+    }
+}
+
+/// 双内核统一的播放状态快照（值类型，视图每帧构造）。
+struct PlayerChromeModel {
+    var isPlaying = false
+    var currentTime: Double = 0
+    var duration: Double = 0
+    /// 已缓冲到的秒数（AV loadedTimeRanges；VLC 无可靠值时 nil，不画缓冲段）。
+    var bufferedSeconds: Double? = nil
+    var rate: Float = 1
+    var rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    var isPreparing = false
+    /// 缓冲层副文案：网速 / 缓冲百分比，能取才传。
+    var bufferingText: String? = nil
+    var errorMessage: String? = nil
+    var danmakuOn = false
+    var audioTracks: [PlayerTrackChoice] = []
+    var selectedAudioTrackID: Int? = nil
+    var videoTracks: [PlayerTrackChoice] = []
+    var selectedVideoTrackID: Int? = nil
+    /// 画面填充（AV videoGravity resizeAspectFill）；nil 表示该内核不支持切换。
+    var aspectFill: Bool? = nil
+    var pictureInPictureAvailable = false
+    var screenshotAvailable = false
+}
+
+/// 双内核统一的动作回调；nil 的动作不渲染对应按钮（降级不做假 UI）。
+struct PlayerChromeActions {
+    var onTogglePlayPause: () -> Void = {}
+    var onSeekBy: (Double) -> Void = { _ in }
+    var onSeekTo: (Double) -> Void = { _ in }
+    /// 进度条拖动预览（跟随显示），松开走 onSeekTo。
+    var onScrubbing: ((Double?) -> Void)? = nil
+    var onSelectRate: (Float) -> Void = { _ in }
+    var onToggleFullScreen: (() -> Void)? = nil
+    var onToggleDanmaku: (() -> Void)? = nil
+    var onSelectAudioTrack: ((Int) -> Void)? = nil
+    var onSelectVideoTrack: ((Int) -> Void)? = nil
+    var onToggleAspect: (() -> Void)? = nil
+    var onScreenshot: (() -> Void)? = nil
+    var onPictureInPicture: (() -> Void)? = nil
+    var onRotate: (() -> Void)? = nil
+    var onRetry: (() -> Void)? = nil
+    var onSwitchEngine: (() -> Void)? = nil
+    /// 任意交互后调用，重置自动隐藏计时。
+    var onInteract: () -> Void = {}
+}
+
+// MARK: - 覆盖层
+
+struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
+    @ObservedObject var state: PlayerChromeState
+    var context: PlayerChromeContext?
+    var model: PlayerChromeModel
+    var actions: PlayerChromeActions
+    @ViewBuilder var subtitleMenu: () -> SubtitleMenuView
+
+    private var isFullScreen: Bool { context?.isFullScreen == true }
+    private var controlsHitTesting: Bool { state.showControls && !state.locked }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = proxy.size.width
+            let portraitActions = isFullScreen && width < 560
+            ZStack {
+                // 顶栏（内联无顶栏；竖屏动作行下移到底栏，对齐 Android portraitActions）
+                if let context, isFullScreen {
+                    VStack(spacing: 0) {
+                        topBar(context: context, showActions: !portraitActions, width: width)
+                        Spacer()
+                    }
+                    .opacity(state.showControls && !state.locked ? 1 : 0)
+                    .allowsHitTesting(controlsHitTesting)
+                }
+
+                // 底栏：隐形时禁用点击（修复旧版 opacity 0 仍可点）
+                VStack(spacing: 0) {
+                    Spacer()
+                    bottomBar(width: width, portraitActions: portraitActions)
+                }
+                .opacity(state.showControls && !state.locked ? 1 : 0)
+                .allowsHitTesting(controlsHitTesting)
+
+                sideButtons(width: width)
+                osdLayer
+                bufferingLayer
+                if let error = model.errorMessage {
+                    errorLayer(message: error)
+                }
+                if model.danmakuOn, state.showControls, !state.locked, isFullScreen {
+                    // 无弹幕源/渲染的诚实空态：只在控制栏可见时提示，不做假弹幕。
+                    VStack {
+                        Text("弹幕已开启 · 暂无弹幕源")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(Color.black.opacity(0.45), in: Capsule())
+                            .padding(.top, 76)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .animation(.easeInOut(duration: 0.25), value: state.showControls)
+            .animation(.easeInOut(duration: 0.25), value: state.locked)
+        }
+    }
+
+    // MARK: 顶栏
+
+    private func topBar(context: PlayerChromeContext, showActions: Bool, width: CGFloat) -> some View {
+        let edge: CGFloat = width >= 600 ? 48 : 16
+        return ZStack(alignment: .top) {
+            LinearGradient(
+                stops: [
+                    .init(color: .black.opacity(0.65), location: 0),
+                    .init(color: .black.opacity(0.28), location: 0.45),
+                    .init(color: .clear, location: 1)
+                ],
+                startPoint: .top, endPoint: .bottom
+            )
+            .frame(height: 140)
+            .allowsHitTesting(false)
+
+            HStack(alignment: .top, spacing: 8) {
+                Button {
+                    actions.onInteract()
+                    context.onClose?()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 30, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回")
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(context.title)
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if !context.subtitle.isEmpty {
+                        Text(context.subtitle)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.72))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.leading, 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if showActions {
+                    actionIconsRow
+                }
+            }
+            .padding(.horizontal, edge)
+            .padding(.top, 12)
+            .padding(.bottom, 5)
+        }
+    }
+
+    /// 右侧动作：投屏 / 字幕 / 弹幕 / 音轨 / 画面（盒 42、图标 28、间距 8）。
+    private var actionIconsRow: some View {
+        HStack(spacing: 8) {
+            #if os(iOS)
+            PlayerRoutePickerView()
+                .frame(width: 42, height: 42)
+                .accessibilityLabel("投屏")
+            #endif
+            subtitleMenu()
+                .frame(width: 42, height: 42)
+            if let onToggleDanmaku = actions.onToggleDanmaku {
+                topActionButton(
+                    icon: model.danmakuOn ? "text.bubble.fill" : "text.bubble",
+                    label: "弹幕",
+                    tinted: model.danmakuOn
+                ) {
+                    actions.onInteract()
+                    onToggleDanmaku()
+                }
+            }
+            audioTrackMenu
+            videoTrackMenu
+        }
+    }
+
+    private func topActionButton(icon: String, label: String, tinted: Bool = false,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 22, weight: .medium))
+                .foregroundStyle(tinted ? AppTheme.primary : .white)
+                .frame(width: 42, height: 42)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    @ViewBuilder
+    private var audioTrackMenu: some View {
+        if let onSelect = actions.onSelectAudioTrack {
+            Menu {
+                if model.audioTracks.isEmpty {
+                    Text("暂无可选音轨")
+                } else {
+                    ForEach(model.audioTracks) { track in
+                        Button {
+                            actions.onInteract()
+                            onSelect(track.id)
+                        } label: {
+                            if track.id == model.selectedAudioTrackID {
+                                Label(track.name, systemImage: "checkmark")
+                            } else {
+                                Text(track.name)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "waveform")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 42, height: 42)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("音轨")
+        }
+    }
+
+    @ViewBuilder
+    private var videoTrackMenu: some View {
+        if actions.onSelectVideoTrack != nil || actions.onToggleAspect != nil
+            || (context?.qualityOptions.count ?? 0) > 1 {
+            Menu {
+                if let aspectFill = model.aspectFill, let onToggleAspect = actions.onToggleAspect {
+                    Button {
+                        actions.onInteract()
+                        onToggleAspect()
+                    } label: {
+                        Label(aspectFill ? "画面：填充（点按切适应）" : "画面：适应（点按切填充）",
+                              systemImage: aspectFill ? "rectangle.fill" : "rectangle")
+                    }
+                }
+                if let onSelect = actions.onSelectVideoTrack {
+                    if model.videoTracks.isEmpty {
+                        Text("暂无可选视频轨")
+                    } else {
+                        ForEach(model.videoTracks) { track in
+                            Button {
+                                actions.onInteract()
+                                onSelect(track.id)
+                            } label: {
+                                if track.id == model.selectedVideoTrackID {
+                                    Label(track.name, systemImage: "checkmark")
+                                } else {
+                                    Text(track.name)
+                                }
+                            }
+                        }
+                    }
+                }
+                if let context, context.qualityOptions.count > 1,
+                   let onSelectQuality = context.onSelectQuality {
+                    Divider()
+                    ForEach(context.qualityOptions) { option in
+                        Button {
+                            actions.onInteract()
+                            onSelectQuality(option.id)
+                        } label: {
+                            if option.id == context.selectedQualityID {
+                                Label("清晰度 \(option.name)", systemImage: "checkmark")
+                            } else {
+                                Text("清晰度 \(option.name)")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "film")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 42, height: 42)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("画面")
+        }
+    }
+
+    // MARK: 底栏
+
+    private func bottomBar(width: CGFloat, portraitActions: Bool) -> some View {
+        let edge: CGFloat = width >= 600 ? 48 : 16
+        let timeWidth: CGFloat = model.duration >= 3600 ? 66 : 48
+        return VStack(spacing: 0) {
+            if portraitActions {
+                HStack(spacing: 8) {
+                    actionIconsRow
+                    Spacer(minLength: 0)
+                }
+                .padding(.bottom, 8)
+            }
+
+            HStack(spacing: 10) {
+                Text(model.currentTime.durationString)
+                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .frame(width: timeWidth, alignment: .leading)
+                PlayerSeekBar(
+                    currentTime: model.currentTime,
+                    duration: model.duration,
+                    bufferedSeconds: model.bufferedSeconds,
+                    onScrubbing: { seconds in
+                        actions.onInteract()
+                        actions.onScrubbing?(seconds)
+                    },
+                    onCommit: { seconds in
+                        actions.onInteract()
+                        actions.onSeekTo(seconds)
+                    }
+                )
+                Text(model.duration > 0 ? model.duration.durationString : "--:--")
+                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .frame(width: timeWidth, alignment: .trailing)
+            }
+
+            if width >= 700 || !isFullScreen {
+                HStack(spacing: 12) {
+                    transportCapsule
+                    Spacer(minLength: 8)
+                    functionButtons
+                }
+                .padding(.top, 6)
+            } else {
+                // 窄屏（竖屏全屏）两行排布，不溢出：传输行 + 功能行横滚。
+                HStack(spacing: 12) {
+                    transportCapsule
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 6)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) { functionButtons }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, edge)
+        .padding(.top, 10)
+        .padding(.bottom, isFullScreen ? 14 : 6)
+        .background(
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .black.opacity(0.35), location: 0.5),
+                    .init(color: .black.opacity(0.7), location: 1)
+                ],
+                startPoint: .top, endPoint: .bottom
+            )
+        )
+        .foregroundStyle(.white)
+    }
+
+    /// 传输行胶囊：黑半透明底（Android OVERLAY_PILL_ALPHA 0.2），
+    /// 顺序对齐 Android：后退10 / 播放暂停 / 前进10 / 上一集 / 下一集。
+    private var transportCapsule: some View {
+        HStack(spacing: 4) {
+            transportButton(icon: "gobackward.10", label: "后退10秒") {
+                actions.onSeekBy(-10)
+            }
+            transportButton(icon: model.isPlaying ? "pause.fill" : "play.fill",
+                            label: model.isPlaying ? "暂停" : "播放", size: 26) {
+                actions.onTogglePlayPause()
+            }
+            transportButton(icon: "goforward.10", label: "前进10秒") {
+                actions.onSeekBy(10)
+            }
+            if let context, isFullScreen, context.onPlayPrevious != nil {
+                transportButton(icon: "backward.end.fill", label: "上一集") {
+                    context.onPlayPrevious?()
+                }
+                .disabled(!context.canPlayPrevious)
+                .opacity(context.canPlayPrevious ? 1 : 0.4)
+            }
+            if let onPlayNext = nextEpisodeAction {
+                transportButton(icon: "forward.end.fill", label: "下一集") {
+                    onPlayNext()
+                }
+                .disabled(!canPlayNext)
+                .opacity(canPlayNext ? 1 : 0.4)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 2)
+        .background(Color.black.opacity(0.2), in: Capsule())
+    }
+
+    // 上下集经 context 注入下一集动作（与上一集同源），见 PlayerChromeNextEpisode 环境值。
+    @Environment(\.playerChromeNextEpisode) private var nextEpisode
+    private var nextEpisodeAction: (() -> Void)? { nextEpisode?.action }
+    private var canPlayNext: Bool { nextEpisode?.canPlayNext ?? false }
+
+    private func transportButton(icon: String, label: String, size: CGFloat = 20,
+                                 action: @escaping () -> Void) -> some View {
+        Button {
+            actions.onInteract()
+            action()
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    /// 功能行文字按钮：倍速 / 选集 / 线路 / 清晰度 / 截图 / 画中画 / 全屏。
+    @ViewBuilder
+    private var functionButtons: some View {
+        rateMenu
+        if let context, isFullScreen {
+            if let onShowEpisodes = context.onShowEpisodes {
+                functionButton("选集") { onShowEpisodes() }
+            }
+            if let onShowLines = context.onShowLines {
+                functionButton("线路") { onShowLines() }
+            }
+            if context.qualityOptions.count > 1, let onSelectQuality = context.onSelectQuality {
+                Menu {
+                    ForEach(context.qualityOptions) { option in
+                        Button {
+                            actions.onInteract()
+                            onSelectQuality(option.id)
+                        } label: {
+                            if option.id == context.selectedQualityID {
+                                Label(option.name, systemImage: "checkmark")
+                            } else {
+                                Text(option.name)
+                            }
+                        }
+                    }
+                } label: {
+                    functionLabel(qualityLabel(context: context))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        if model.screenshotAvailable, let onScreenshot = actions.onScreenshot {
+            functionButton("截图") { onScreenshot() }
+        }
+        if model.pictureInPictureAvailable, let onPiP = actions.onPictureInPicture {
+            functionButton("画中画") { onPiP() }
+        }
+        if let onToggleFullScreen = actions.onToggleFullScreen {
+            Button {
+                actions.onInteract()
+                onToggleFullScreen()
+            } label: {
+                Image(systemName: isFullScreen
+                      ? "arrow.down.right.and.arrow.up.left"
+                      : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isFullScreen ? "退出全屏" : "全屏")
+        }
+    }
+
+    private func qualityLabel(context: PlayerChromeContext) -> String {
+        let name = context.qualityOptions.first(where: { $0.id == context.selectedQualityID })?.name
+        return name.map { "清晰度 \($0)" } ?? "清晰度"
+    }
+
+    private var rateMenu: some View {
+        Menu {
+            ForEach(model.rates, id: \.self) { rate in
+                Button {
+                    actions.onInteract()
+                    actions.onSelectRate(rate)
+                } label: {
+                    if rate == model.rate {
+                        Label(Self.rateLabel(rate), systemImage: "checkmark")
+                    } else {
+                        Text(Self.rateLabel(rate))
+                    }
+                }
+            }
+        } label: {
+            functionLabel(Self.rateLabel(model.rate))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("倍速")
+    }
+
+    static func rateLabel(_ rate: Float) -> String {
+        if rate.rounded() == rate { return "\(Int(rate))x" }
+        if (rate * 10).rounded() == rate * 10 { return String(format: "%.1fx", rate) }
+        return String(format: "%.2fx", rate)
+    }
+
+    private func functionButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            actions.onInteract()
+            action()
+        } label: {
+            functionLabel(title)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func functionLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+    }
+
+    // MARK: 侧边按钮（左旋转 / 右锁，对齐 Android PlayerSideButtons）
+
+    @ViewBuilder
+    private func sideButtons(width: CGFloat) -> some View {
+        if isFullScreen {
+            let edge: CGFloat = width >= 600 ? 48 : 16
+            HStack {
+                if let onRotate = actions.onRotate, state.showControls, !state.locked {
+                    sideButton(icon: "rectangle.portrait.rotate", label: "旋转屏幕") {
+                        actions.onInteract()
+                        onRotate()
+                    }
+                }
+                Spacer()
+                if state.locked {
+                    if state.lockButtonVisible {
+                        sideButton(icon: "lock.fill", label: "解锁") {
+                            state.unlock()
+                        }
+                    }
+                } else if state.showControls {
+                    sideButton(icon: "lock.open.fill", label: "锁定") {
+                        state.lock()
+                    }
+                }
+            }
+            .padding(.horizontal, edge)
+            .frame(maxHeight: .infinity, alignment: .center)
+        }
+    }
+
+    private func sideButton(icon: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(Color.black.opacity(0.35), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    // MARK: OSD / 缓冲 / 错误
+
+    @ViewBuilder
+    private var osdLayer: some View {
+        if state.osdIcon != nil || state.osdText != nil {
+            VStack {
+                HStack(spacing: 10) {
+                    if let icon = state.osdIcon {
+                        Image(systemName: icon)
+                            .font(.system(size: 20, weight: .semibold))
+                    }
+                    if let text = state.osdText {
+                        Text(text)
+                            .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.55), in: Capsule())
+                .padding(.top, isFullScreen ? 64 : 12)
+                Spacer()
+            }
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private var bufferingLayer: some View {
+        if model.isPreparing, model.errorMessage == nil {
+            VStack(spacing: 14) {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(1.4)
+                if let text = model.bufferingText, !text.isEmpty {
+                    Text(text)
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white)
+                }
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    private func errorLayer(message: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 36))
+                .foregroundStyle(.yellow)
+            Text("播放失败")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+            Text(message)
+                .font(.system(size: 13))
+                .foregroundStyle(.white.opacity(0.75))
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
+            HStack(spacing: 10) {
+                if let onRetry = actions.onRetry {
+                    errorButton("重试") { onRetry() }
+                }
+                if let onSwitchEngine = actions.onSwitchEngine {
+                    errorButton("切换内核") { onSwitchEngine() }
+                }
+                if let onShowLines = context?.onShowLines {
+                    errorButton("换线路") { onShowLines() }
+                }
+            }
+            .padding(.top, 4)
+        }
+        .padding(20)
+        .frame(maxWidth: 420)
+        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal, 24)
+    }
+
+    private func errorButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            actions.onInteract()
+            action()
+        } label: {
+            Text(title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.16), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - 下一集环境值（避免 context 与既有 onPlayNext 参数重复）
+
+struct PlayerChromeNextEpisode {
+    var canPlayNext: Bool
+    var action: () -> Void
+}
+
+private struct PlayerChromeNextEpisodeKey: EnvironmentKey {
+    static let defaultValue: PlayerChromeNextEpisode? = nil
+}
+
+extension EnvironmentValues {
+    var playerChromeNextEpisode: PlayerChromeNextEpisode? {
+        get { self[PlayerChromeNextEpisodeKey.self] }
+        set { self[PlayerChromeNextEpisodeKey.self] = newValue }
+    }
+}
+
+// MARK: - 自定义进度条
+
+/// 轨 5 / 拇指半径 6→9 / 缓冲段 / 拖动时间气泡 / 拖动跟随（对齐 PlayerSeekRow）。
+struct PlayerSeekBar: View {
+    var currentTime: Double
+    var duration: Double
+    var bufferedSeconds: Double?
+    var onScrubbing: (Double?) -> Void
+    var onCommit: (Double) -> Void
+
+    @State private var dragging = false
+    @State private var dragSeconds: Double = 0
+
+    private var displaySeconds: Double { dragging ? dragSeconds : currentTime }
+    private var progress: CGFloat {
+        guard duration > 0 else { return 0 }
+        return CGFloat(min(max(displaySeconds / duration, 0), 1))
+    }
+    private var bufferedProgress: CGFloat {
+        guard duration > 0, let bufferedSeconds else { return 0 }
+        return CGFloat(min(max(bufferedSeconds / duration, 0), 1))
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = max(proxy.size.width, 1)
+            let thumbRadius: CGFloat = dragging ? 9 : 6
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.30))
+                    .frame(height: 5)
+                if bufferedProgress > 0 {
+                    Capsule()
+                        .fill(Color.white.opacity(0.40))
+                        .frame(width: width * bufferedProgress, height: 5)
+                }
+                if progress > 0 {
+                    Capsule()
+                        .fill(Color.white.opacity(0.95))
+                        .frame(width: max(width * progress, 5), height: 5)
+                }
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: thumbRadius * 2, height: thumbRadius * 2)
+                    .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 2))
+                    .offset(x: width * progress - thumbRadius)
+                if dragging {
+                    Text(dragSeconds.durationString)
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.75), in: Capsule())
+                        .offset(x: bubbleOffset(width: width), y: -34)
+                        .fixedSize()
+                }
+            }
+            .frame(height: 30)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard duration > 0 else { return }
+                        dragging = true
+                        dragSeconds = min(max(Double(value.location.x / width) * duration, 0), duration)
+                        onScrubbing(dragSeconds)
+                    }
+                    .onEnded { _ in
+                        guard duration > 0, dragging else { return }
+                        dragging = false
+                        onScrubbing(nil)
+                        onCommit(dragSeconds)
+                    }
+            )
+            .opacity(duration > 0 ? 1 : 0.5)
+        }
+        .frame(height: 30)
+        .accessibilityLabel("播放进度")
+        .accessibilityValue("\(displaySeconds.durationString) / \(duration.durationString)")
+    }
+
+    private func bubbleOffset(width: CGFloat) -> CGFloat {
+        let center = width * progress
+        return min(max(center - 34, 0), max(width - 68, 0))
+    }
+}
+
+// MARK: - AirPlay 投屏按钮
+
+#if os(iOS)
+/// 系统 AirPlay 路由选择器（投屏）。AVPlayer 与 VLC 共用系统路由。
+struct PlayerRoutePickerView: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.tintColor = .white
+        view.activeTintColor = UIColor(AppTheme.primary)
+        view.prioritizesVideoDevices = true
+        return view
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+#endif
