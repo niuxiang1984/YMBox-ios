@@ -28,8 +28,7 @@ class LiveViewModel: ObservableObject {
     private var didRestoreLastChannel = false
 
     init() {
-        let stored = UserDefaults.standard.string(forKey: HawkConfig.LIVE_UNLOCKED_GROUPS) ?? ""
-        unlockedGroups = Set(stored.components(separatedBy: ",").filter { !$0.isEmpty })
+        // 解锁状态仅本次页面会话有效（对齐 Android），不持久化。
         bindLiveChannelGroups()
     }
 
@@ -60,10 +59,6 @@ class LiveViewModel: ObservableObject {
     func unlock(group: LiveChannelGroup, password: String) -> Bool {
         guard password == group.groupPassword else { return false }
         unlockedGroups.insert(group.groupName)
-        UserDefaults.standard.set(
-            unlockedGroups.sorted().joined(separator: ","),
-            forKey: HawkConfig.LIVE_UNLOCKED_GROUPS
-        )
         expandedGroups.insert(group.groupIndex)
         return true
     }
@@ -240,6 +235,15 @@ class LiveViewModel: ObservableObject {
             }
         }
 
+        // 其次台名包含 CCTV1 的未锁定频道（对齐 Android 默认频道规则）。
+        for (groupIndex, group) in groups.enumerated() where !needsPassword(group) {
+            if let channelIndex = group.channels.firstIndex(where: {
+                $0.channelName.uppercased().contains("CCTV1")
+            }) {
+                selectChannel(groupIndex: groupIndex, channelIndex: channelIndex)
+                return
+            }
+        }
         // 默认第一组（加密未解锁则找第一个可进分组）第一台。
         let groupIndex = groups.firstIndex { !needsPassword($0) && !$0.channels.isEmpty } ?? 0
         guard groups[groupIndex].channels.indices.contains(0) else {

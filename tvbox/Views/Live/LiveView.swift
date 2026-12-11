@@ -16,6 +16,7 @@ struct LiveView: View {
     @AppStorage(HawkConfig.PLAY_TYPE_LIVE) private var livePlayTypeRaw = -1
     @AppStorage(HawkConfig.PLAY_TYPE) private var legacyPlayTypeRaw = PlayerEngine.system.rawValue
     @AppStorage(HawkConfig.LIVE_SHOW_TIME) private var showTime = false
+    @AppStorage(HawkConfig.LIVE_SHOW_SPEED) private var showSpeed = false
     @AppStorage(HawkConfig.LIVE_REVERSE) private var reverseChannel = false
     @AppStorage(HawkConfig.LIVE_CROSS_GROUP) private var crossGroup = false
     @AppStorage(HawkConfig.LIVE_SCALE) private var liveScale = 0
@@ -38,6 +39,8 @@ struct LiveView: View {
     @State private var timeoutTask: Task<Void, Never>?
     @State private var playbackStarted = false
     @State private var nowText = ""
+    @State private var overlayVisible = true
+    @State private var autoSwitchCount = 0
     private let clockTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
     @State private var playerTimeControlObserver: NSKeyValueObservation?
     #if os(macOS)
@@ -69,7 +72,12 @@ struct LiveView: View {
             }
 
             if viewModel.channelGroups.isEmpty {
-                emptyState
+                if ApiConfig.shared.isLoaded {
+                    emptyState
+                } else {
+                    ProgressView()
+                        .controlSize(.large)
+                }
             } else {
                 readyContent
             }
@@ -227,6 +235,7 @@ struct LiveView: View {
                     Spacer()
                     cornerButtons
                 }
+                .opacity(!isFullScreen || overlayVisible ? 1 : 0)
                 Spacer()
                 HStack {
                     Spacer()
@@ -252,7 +261,21 @@ struct LiveView: View {
         }
         .clipped()
         .simultaneousGesture(channelSwipeGesture)
-        .onTapGesture { vlcInteractionToken &+= 1 }
+        .onTapGesture {
+            vlcInteractionToken &+= 1
+            // 非全屏单击进全屏；全屏单击切换 OSD（对齐 Android）。
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if isFullScreen {
+                    overlayVisible.toggle()
+                } else {
+                    isFullScreen = true
+                    overlayVisible = true
+                }
+            }
+        }
+        .onLongPressGesture {
+            showSettingsSheet = true
+        }
     }
 
     @ViewBuilder
@@ -276,7 +299,10 @@ struct LiveView: View {
                     onToggleFullScreen: {
                         withAnimation(.easeInOut(duration: 0.2)) { isFullScreen.toggle() }
                     },
-                    onPlaybackStarted: { playbackStarted = true }
+                    onPlaybackStarted: {
+                        playbackStarted = true
+                        autoSwitchCount = 0
+                    }
                 )
                 .id("vlc-live-\(url)-\(viewModel.currentChannel?.id ?? "")-\(reloadToken)")
             }
@@ -292,8 +318,8 @@ struct LiveView: View {
                 let dx = value.translation.width
                 let dy = value.translation.height
                 guard abs(dx) > 60, abs(dx) > abs(dy) * 1.5 else { return }
-                // 左滑下一台、右滑上一台；反转开启时互换。
-                let goNext = (dx < 0) != reverseChannel
+                // 右滑下一台、左滑上一台（对齐 Android；换台反转只影响自动切台）。
+                let goNext = dx > 0
                 HapticManager.shared.lightImpact()
                 if goNext {
                     viewModel.nextChannel(crossGroup: crossGroup)
@@ -370,11 +396,11 @@ struct LiveView: View {
                     }
                 }
                 Spacer().frame(height: 6)
-                Text(epgLine(viewModel.currentEpg, fallback: "暂无节目预告信息"))
+                Text(epgLine(viewModel.currentEpg, fallback: fallbackEpgLine))
                     .font(.system(size: 13))
                     .lineLimit(1)
                 Spacer().frame(height: 2)
-                Text(epgLine(viewModel.nextEpg, fallback: ""))
+                Text(epgLine(viewModel.nextEpg, fallback: viewModel.currentEpg == nil ? "暂无节目预告信息" : ""))
                     .font(.system(size: 13))
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -388,6 +414,12 @@ struct LiveView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
+    }
+
+    /// 无 EPG 数据时伪造整点时段（对齐 Android 信息区）。
+    private var fallbackEpgLine: String {
+        let hour = Calendar.current.component(.hour, from: Date())
+        return String(format: "%02d:00-%02d:00  精彩节目", hour, (hour + 1) % 24)
     }
 
     private func epgLine(_ epg: Epginfo?, fallback: String) -> String {
@@ -469,6 +501,7 @@ struct LiveView: View {
         let selected = group.groupIndex == viewModel.selectedGroupIndex
             && channel.channelIndex == viewModel.selectedChannelIndex
         return Button {
+            guard !selected else { return }
             HapticManager.shared.lightImpact()
             viewModel.selectChannel(
                 groupIndex: group.groupIndex,
@@ -480,27 +513,11 @@ struct LiveView: View {
                     .font(.system(size: 12))
                     .foregroundColor(.secondary)
                     .frame(width: 36, alignment: .leading)
-                if let logoUrl = URL.posterURL(from: channel.logo) {
-                    AsyncImage(url: logoUrl) { image in
-                        image.resizable().scaledToFit()
-                    } placeholder: {
-                        Color.clear
-                    }
-                    .frame(width: 28, height: 28)
-                }
                 Text(channel.channelName)
                     .font(.system(size: 15, weight: selected ? .bold : .regular))
                     .foregroundColor(selected ? AppTheme.primary : .primary)
                     .lineLimit(1)
                 Spacer()
-                if channel.sourceNum > 1 {
-                    Text("\(channel.sourceNum)")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().stroke(Color.secondary.opacity(0.4), lineWidth: 0.5))
-                }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
@@ -593,10 +610,10 @@ struct LiveView: View {
                     }
                 }
                 Section("播放解码") {
-                    settingRow(title: "硬解", selected: selectedEngine == .system) {
+                    settingRow(title: "硬解码", selected: selectedEngine == .system) {
                         livePlayTypeRaw = PlayerEngine.system.rawValue
                     }
-                    settingRow(title: "软解", selected: selectedEngine == .vlc) {
+                    settingRow(title: "软解码", selected: selectedEngine == .vlc) {
                         livePlayTypeRaw = PlayerEngine.vlc.rawValue
                     }
                 }
@@ -612,6 +629,7 @@ struct LiveView: View {
                 }
                 Section("偏好设置") {
                     Toggle("显示时间", isOn: $showTime)
+                    Toggle("显示网速", isOn: $showSpeed)
                     Toggle("换台反转", isOn: $reverseChannel)
                     Toggle("跨选分类", isOn: $crossGroup)
                 }
@@ -764,7 +782,7 @@ struct LiveView: View {
         guard !failedSourceIndices.contains(failedIndex) else { return }
         failedSourceIndices.insert(failedIndex)
         guard failedSourceIndices.count < channel.sourceNum else {
-            allSourcesFailed = true
+            autoMoveToNextChannel()
             return
         }
         for _ in 0..<channel.sourceNum {
@@ -774,7 +792,21 @@ struct LiveView: View {
                 return
             }
         }
-        allSourcesFailed = true
+        autoMoveToNextChannel()
+    }
+
+    /// 全部线路失败后自动切台（换台反转开则上一台；连切 20 台仍失败才停住报错）。
+    private func autoMoveToNextChannel() {
+        autoSwitchCount += 1
+        guard autoSwitchCount <= 20 else {
+            allSourcesFailed = true
+            return
+        }
+        if reverseChannel {
+            viewModel.previousChannel(crossGroup: crossGroup)
+        } else {
+            viewModel.nextChannel(crossGroup: crossGroup)
+        }
     }
 
     #if os(macOS)

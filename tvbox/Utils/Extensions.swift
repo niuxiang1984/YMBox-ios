@@ -66,8 +66,6 @@ struct HawkConfig {
     static let LIVE_SCALE = "live_player_scale"
     /// 上次观看直播频道标识（分组名@@频道名）。
     static let LIVE_LAST_CHANNEL = "live_last_channel"
-    /// 已解锁直播分组名集合（逗号分隔，仅本机）。
-    static let LIVE_UNLOCKED_GROUPS = "live_unlocked_groups"
 }
 
 /// 设置值读取（集中默认值与钳制，消费点统一走这里，避免各处默认不一致）。

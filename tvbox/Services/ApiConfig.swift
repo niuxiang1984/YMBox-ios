@@ -686,7 +686,7 @@ class ApiConfig: ObservableObject {
             .first { !$0.isEmpty } ?? ""
         liveSourceNames = lives.enumerated().map { index, live in
             let name = live.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return name.isEmpty ? "源\(index + 1)" : name
+            return name.isEmpty ? "线路\(index + 1)" : name
         }
         
         for (index, live) in lives.enumerated() {
