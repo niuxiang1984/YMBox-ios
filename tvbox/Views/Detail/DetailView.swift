@@ -202,7 +202,8 @@ struct DetailView: View {
                     systemController: sharedSystemController,
                     vlcController: sharedVLCController,
                     mpvController: sharedMPVController,
-                    onCloseRequested: closeMacFullScreenOverlay
+                    onCloseRequested: closeMacFullScreenOverlay,
+                    hostContext: fullScreenHostContext
                 )
                 .ignoresSafeArea()
                 .transition(.opacity)
@@ -242,7 +243,8 @@ struct DetailView: View {
                     onCloseRequested: {
                         isFullScreenDismissing = true
                         showFullScreen = false
-                    }
+                    },
+                    hostContext: fullScreenHostContext
                 )
             } else {
                 // Spider 解析中先全屏占位，地址到达后自动切到播放器；解析失败可关闭。
@@ -1111,6 +1113,56 @@ struct DetailView: View {
         viewModel.selectedEpisodeIndex + 1 < viewModel.currentEpisodes.count
     }
 
+    private var canPlayPreviousEpisode: Bool {
+        viewModel.selectedEpisodeIndex > 0
+    }
+
+    private func playPreviousEpisode() {
+        var moved = false
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+            moved = viewModel.playPrevious()
+        }
+        if moved {
+            saveHistoryForCurrentEpisode()
+        }
+    }
+
+    /// 全屏播放页宿主上下文：标题/集名/线路 + 选集弹窗数据（播放中切集切线切清晰度）。
+    private var fullScreenHostContext: FullScreenHostContext {
+        let episodeName = viewModel.vodInfo?.currentEpisode?.name
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return FullScreenHostContext(
+            title: displayName,
+            episodeName: episodeName.isEmpty
+                ? "第\(viewModel.selectedEpisodeIndex + 1)集" : episodeName,
+            flagName: viewModel.selectedFlag,
+            flags: viewModel.flags,
+            episodes: viewModel.currentEpisodes,
+            selectedIndex: viewModel.selectedEpisodeIndex,
+            isPlaying: viewModel.isPlaying,
+            qualityOptions: viewModel.qualityOptions,
+            selectedQualityId: viewModel.selectedQualityId,
+            primary: primary,
+            canPlayPrevious: canPlayPreviousEpisode,
+            onPlayPrevious: playPreviousEpisode,
+            onSelectFlag: { flag in
+                viewModel.selectFlag(flag)
+                if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
+            },
+            onSelectQuality: { option in
+                viewModel.selectQuality(option)
+                if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
+            },
+            onSelectEpisode: { index in
+                guard index != viewModel.selectedEpisodeIndex else { return }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                    viewModel.selectEpisode(index: index)
+                }
+                saveHistoryForCurrentEpisode()
+            }
+        )
+    }
+
     private func saveHistoryForCurrentEpisode(progressOverride: Double? = nil) {
         let episodeName = viewModel.vodInfo?.currentEpisode?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let episodeLabel = episodeName.isEmpty ? "第\(viewModel.selectedEpisodeIndex + 1)集" : episodeName
@@ -1439,7 +1491,27 @@ private struct DetailFlowLayout: Layout {
     }
 }
 
-/// 全屏播放器
+/// 全屏播放页宿主上下文（详情页下传；下载页等无宿主时为 nil）。
+struct FullScreenHostContext {
+    var title: String
+    var episodeName: String
+    var flagName: String
+    var flags: [String]
+    var episodes: [VodInfo.Episode]
+    var selectedIndex: Int
+    var isPlaying: Bool
+    var qualityOptions: [PlaybackQualityOption]
+    var selectedQualityId: String
+    var primary: Color
+    var canPlayPrevious: Bool
+    var onPlayPrevious: () -> Void
+    var onSelectFlag: (String) -> Void
+    var onSelectQuality: (PlaybackQualityOption) -> Void
+    var onSelectEpisode: (Int) -> Void
+}
+
+/// 全屏播放器：顶栏/底栏由共享 PlayerChrome 渲染（随控制栏显隐），
+/// 选集/线路/清晰度弹窗在此呈现，播放中可打开切集切线。
 struct FullScreenPlayerView: View {
     let urlString: String
     var headers: [String: String] = [:]
@@ -1453,7 +1525,45 @@ struct FullScreenPlayerView: View {
     var vlcController: VLCPlayerController? = nil
     var mpvController: MPVPlayerController? = nil
     var onCloseRequested: (() -> Void)? = nil
+    var hostContext: FullScreenHostContext? = nil
     @Environment(\.dismiss) private var dismiss
+    @State private var showEpisodeSheet = false
+
+    private func close() {
+        if let onCloseRequested {
+            onCloseRequested()
+        } else {
+            dismiss()
+        }
+    }
+
+    private var chromeContext: PlayerChromeContext {
+        var context = PlayerChromeContext()
+        context.title = hostContext?.title ?? ""
+        if let hostContext {
+            context.subtitle = [hostContext.episodeName, hostContext.flagName]
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+            if !hostContext.episodes.isEmpty {
+                context.onShowEpisodes = { showEpisodeSheet = true }
+                context.onShowLines = { showEpisodeSheet = true }
+            }
+            context.qualityOptions = hostContext.qualityOptions.map {
+                PlayerQualityChoice(id: $0.id, name: $0.name)
+            }
+            context.selectedQualityID = hostContext.selectedQualityId
+            context.onSelectQuality = { id in
+                if let option = hostContext.qualityOptions.first(where: { $0.id == id }) {
+                    hostContext.onSelectQuality(option)
+                }
+            }
+            context.canPlayPrevious = hostContext.canPlayPrevious
+            context.onPlayPrevious = hostContext.onPlayPrevious
+        }
+        context.isFullScreen = true
+        context.onClose = close
+        return context
+    }
 
     var body: some View {
         ZStack {
@@ -1466,38 +1576,35 @@ struct FullScreenPlayerView: View {
                 startPosition: startPosition,
                 onProgressChanged: onProgressChanged,
                 onPlaybackEnded: onPlaybackEnded,
-                onToggleFullScreen: {
-                    if let onCloseRequested {
-                        onCloseRequested()
-                    } else {
-                        dismiss()
-                    }
-                },
+                onToggleFullScreen: close,
                 canPlayNext: canPlayNext,
                 onPlayNext: onPlayNext,
                 systemController: systemController,
                 vlcController: vlcController,
-                mpvController: mpvController
+                mpvController: mpvController,
+                chromeContext: chromeContext
             )
                 .ignoresSafeArea()
-
-            VStack {
-                HStack {
-                    Button {
-                        if let onCloseRequested {
-                            onCloseRequested()
-                        } else {
-                            dismiss()
-                        }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.title2)
-                            .foregroundColor(.white.opacity(0.8))
+        }
+        .sheet(isPresented: $showEpisodeSheet) {
+            if let hostContext {
+                DetailEpisodeSheet(
+                    title: hostContext.title,
+                    flags: hostContext.flags,
+                    selectedFlag: hostContext.flagName,
+                    episodes: hostContext.episodes,
+                    selectedIndex: hostContext.selectedIndex,
+                    isPlaying: hostContext.isPlaying,
+                    qualityOptions: hostContext.qualityOptions,
+                    selectedQualityId: hostContext.selectedQualityId,
+                    primary: hostContext.primary,
+                    onSelectFlag: hostContext.onSelectFlag,
+                    onSelectQuality: hostContext.onSelectQuality,
+                    onSelectEpisode: { index in
+                        showEpisodeSheet = false
+                        hostContext.onSelectEpisode(index)
                     }
-                    Spacer()
-                }
-                .padding()
-                Spacer()
+                )
             }
         }
     }
