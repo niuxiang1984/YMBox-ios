@@ -24,6 +24,10 @@ class SearchViewModel: ObservableObject {
     @Published var searchHistory: [String] = []
     /// 搜索失败或空结果提示。
     @Published var errorMessage: String?
+    /// 热搜榜（豆瓣当日热门，对齐 Android；当日缓存，失败回退旧缓存）。
+    @Published private(set) var hotSearch: [String] = []
+    /// 输入建议（爱奇艺 suggest，对齐 Android；空输入时清空、显示热搜）。
+    @Published private(set) var suggest: [String] = []
     
     /// 源数据服务（负责多源并发搜索）。
     private let sourceService = SourceService.shared
@@ -31,11 +35,13 @@ class SearchViewModel: ObservableObject {
     private var latestSearchRequestId: UUID = UUID()
     /// 当前搜索任务；新搜索会取消旧任务，避免后台继续占用连接。
     private var searchTask: Task<Void, Never>?
+    private var suggestTask: Task<Void, Never>?
     
     /// 初始化时同步加载本地历史记录，确保搜索页首次渲染即可展示。
     init(keyword: String = "") {
         self.keyword = keyword
         loadSearchHistory()
+        fetchHotSearch()
     }
 
     /// 提交搜索并取消尚未完成的旧请求。
@@ -142,5 +148,96 @@ class SearchViewModel: ObservableObject {
     func removeFromHistory(_ keyword: String) {
         searchHistory.removeAll { $0 == keyword }
         UserDefaults.standard.set(searchHistory, forKey: HawkConfig.SEARCH_HISTORY)
+    }
+}
+
+// MARK: - 热搜 / 建议（对齐 Android SearchViewModel）
+
+extension SearchViewModel {
+    private static var hotCacheKey: String { "search_hot_cache" }
+    private static var hotDayKey: String { "search_hot_day" }
+
+    /// 拉取豆瓣当日热门作热搜榜：当日缓存命中直接用，失败回退旧缓存。
+    func fetchHotSearch() {
+        let today = Self.dayFormatter.string(from: Date())
+        let defaults = UserDefaults.standard
+        if defaults.string(forKey: Self.hotDayKey) == today,
+           let cached = defaults.string(forKey: Self.hotCacheKey) {
+            let titles = Self.parseHotTitles(cached)
+            if !titles.isEmpty { hotSearch = titles; return }
+        }
+        Task { @MainActor [weak self] in
+            let year = Calendar.current.component(.year, from: Date())
+            let url = "https://movie.douban.com/j/new_search_subjects?sort=U&range=0,10&tags=&playable=1&start=0&year_range=\(year),\(year)"
+            if let body = await Self.fetchText(url, referer: "https://movie.douban.com/") {
+                let titles = Self.parseHotTitles(body)
+                if !titles.isEmpty {
+                    defaults.set(body, forKey: Self.hotCacheKey)
+                    defaults.set(today, forKey: Self.hotDayKey)
+                    self?.hotSearch = titles
+                    return
+                }
+            }
+            if let cached = defaults.string(forKey: Self.hotCacheKey) {
+                self?.hotSearch = Self.parseHotTitles(cached)
+            }
+        }
+    }
+
+    /// 输入变化时拉建议（调用方负责 120ms 防抖与单字不延迟，口径同 Android）。
+    func fetchSuggest(_ text: String) {
+        suggestTask?.cancel()
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { suggest = []; return }
+        suggestTask = Task { @MainActor [weak self] in
+            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? trimmed
+            let body = await Self.fetchText("https://suggest.video.iqiyi.com/?if=mobile&key=\(encoded)", timeout: 2)
+            guard !Task.isCancelled, let body else { return }
+            self?.suggest = Self.parseSuggest(body)
+        }
+    }
+
+    func clearSuggest() {
+        suggestTask?.cancel()
+        suggest = []
+    }
+
+    private static var dayFormatter: DateFormatter {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.locale = Locale(identifier: "zh_CN")
+        return formatter
+    }
+
+    private static func fetchText(_ urlString: String, referer: String? = nil, timeout: TimeInterval = 10) async -> String? {
+        guard let url = URL(string: urlString) else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        if let referer { request.setValue(referer, forHTTPHeaderField: "Referer") }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false
+        else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func parseHotTitles(_ json: String) -> [String] {
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = object["data"] as? [[String: Any]] else { return [] }
+        return items.prefix(20).compactMap { item in
+            (item["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        }
+    }
+
+    private static func parseSuggest(_ json: String) -> [String] {
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = object["data"] as? [[String: Any]] else { return [] }
+        return items.prefix(20).compactMap { item in
+            let name = item["name"] as? String ?? ""
+            let title = item["title"] as? String ?? ""
+            if !name.isEmpty { return name }
+            return title.isEmpty ? nil : title
+        }
     }
 }
