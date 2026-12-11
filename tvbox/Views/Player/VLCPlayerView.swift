@@ -1294,6 +1294,8 @@ struct VLCLivePlayerView: View {
     var activityToken: Int = 0
     var onPlaybackFailed: (() -> Void)? = nil
     var onToggleFullScreen: (() -> Void)? = nil
+    /// 首次进入播放状态回调（直播超时换源用）。
+    var onPlaybackStarted: (() -> Void)? = nil
     @StateObject private var controller = VLCPlayerController()
     private var volumeStep: Int { 10 }
     
@@ -1388,11 +1390,12 @@ struct VLCLivePlayerView: View {
         .onChange(of: activityToken) { _, _ in
             wakeUpControls()
         }
-        #if os(macOS)
         .onChange(of: controller.isPlaying) { _, playing in
+            if playing { onPlaybackStarted?() }
+            #if os(macOS)
             PlaybackSleepPreventer.shared.setPlaybackActive(playing, owner: sleepPreventionOwner)
+            #endif
         }
-        #endif
         .onDisappear {
             #if os(macOS)
             PlaybackSleepPreventer.shared.end(owner: sleepPreventionOwner)
@@ -1889,8 +1892,10 @@ struct VLCVodPlayerView: View {
 
 struct VLCLivePlayerView: View {
     let urlString: String
+    var activityToken: Int = 0
     var onPlaybackFailed: (() -> Void)? = nil
     var onToggleFullScreen: (() -> Void)? = nil
+    var onPlaybackStarted: (() -> Void)? = nil
     
     var body: some View {
         Color.black
