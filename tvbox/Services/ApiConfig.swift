@@ -21,6 +21,10 @@ class ApiConfig: ObservableObject {
     @Published var homeSourceBean: SourceBean?
     @Published var parseBeanList: [ParseBean] = []
     @Published var liveChannelGroupList: [LiveChannelGroup] = []
+    /// 直播源声明的 EPG 地址模板（lives[].epg，含 {name}/{date} 占位）；空为无 EPG 数据源。
+    @Published var liveEpgAddress: String = ""
+    /// 直播多源名称（lives[].name 列表，供直播设置「多源切换」展示）。
+    @Published var liveSourceNames: [String] = []
     @Published var dohList: [(name: String, url: String)] = []
     @Published var isLoaded: Bool = false
     @Published var configUrl: String = ""
@@ -655,6 +659,8 @@ class ApiConfig: ObservableObject {
                 liveChannelGroupList = parsedGroups
             } else {
                 liveChannelGroupList = []
+                liveEpgAddress = ""
+                liveSourceNames = []
             }
         }
     }
@@ -675,6 +681,13 @@ class ApiConfig: ObservableObject {
     ) async -> [LiveChannelGroup] {
         var mergedGroups: [String: LiveChannelGroup] = [:]
         var remoteLiveTargets: [(order: Int, url: String)] = []
+        // EPG 地址以直播源字段为准：取第一个非空 lives[].epg，不内置第三方默认源。
+        liveEpgAddress = lives.compactMap { $0.epg?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? ""
+        liveSourceNames = lives.enumerated().map { index, live in
+            let name = live.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return name.isEmpty ? "源\(index + 1)" : name
+        }
         
         for (index, live) in lives.enumerated() {
             guard activeLoadToken == loadToken else { return [] }
@@ -744,7 +757,9 @@ class ApiConfig: ObservableObject {
         if isM3U {
             var currentName = ""
             var currentGroup = "默认"
-            
+            var currentLogo = ""
+            var currentTvgId = ""
+
             for line in lines {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 if trimmed.hasPrefix("#EXTINF:") {
@@ -752,23 +767,24 @@ class ApiConfig: ObservableObject {
                     if let nameRange = trimmed.range(of: ",", options: .backwards) {
                         currentName = String(trimmed[nameRange.upperBound...]).trimmingCharacters(in: .whitespaces)
                     }
-                    currentGroup = "默认"
-                    if let groupMatch = trimmed.range(of: "group-title=\"") {
-                        let afterGroup = trimmed[groupMatch.upperBound...]
-                        if let endQuote = afterGroup.firstIndex(of: "\"") {
-                            currentGroup = String(afterGroup[..<endQuote])
-                        }
-                    }
+                    currentGroup = Self.m3uAttribute("group-title", in: trimmed) ?? "默认"
+                    currentLogo = Self.m3uAttribute("tvg-logo", in: trimmed) ?? ""
+                    currentTvgId = Self.m3uAttribute("tvg-id", in: trimmed) ?? ""
+                    let tvgName = Self.m3uAttribute("tvg-name", in: trimmed) ?? ""
+                    if currentName.isEmpty { currentName = tvgName }
                 } else if Self.isLiveStreamUrl(trimmed) {
                     if !currentName.isEmpty {
                         appendChannel(
                             named: currentName,
                             urls: [trimmed],
-                            logo: "",
+                            logo: currentLogo,
+                            tvgId: currentTvgId,
                             to: currentGroup,
                             groups: &groups
                         )
                         currentName = ""
+                        currentLogo = ""
+                        currentTvgId = ""
                     }
                 }
             }
@@ -826,9 +842,11 @@ class ApiConfig: ObservableObject {
             for channel in group.channels {
                 appendChannel(
                     named: channel.channelName,
-                    urls: channel.channelUrls,
+                    urls: zip(channel.channelUrls, channel.sourceNames + Array(repeating: "", count: channel.channelUrls.count))
+                        .map { $0.1.isEmpty ? $0.0 : "\($0.0)$\($0.1)" },
                     logo: channel.logo,
-                    to: group.groupName,
+                    tvgId: channel.tvgId,
+                    to: group.isPassword ? "\(group.groupName)_\(group.groupPassword)" : group.groupName,
                     groups: &groups
                 )
             }
@@ -839,21 +857,39 @@ class ApiConfig: ObservableObject {
         named channelName: String,
         urls: [String],
         logo: String,
+        tvgId: String = "",
         to groupName: String,
         groups: inout [String: LiveChannelGroup]
     ) {
         let normalizedName = Self.normalizeChannelName(channelName)
         guard !normalizedName.isEmpty else { return }
-        
-        let validUrls = Self.uniqueLiveUrls(urls)
+
+        // 线路可写成 url$name（Android 同口径），拆出线路名与地址。
+        var splitUrls: [String] = []
+        var splitNames: [String] = []
+        for raw in urls {
+            let parts = raw.components(separatedBy: "$")
+            splitUrls.append(parts.first ?? raw)
+            splitNames.append(parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : "")
+        }
+        let validUrls = Self.uniqueLiveUrls(splitUrls)
         guard !validUrls.isEmpty else { return }
-        
-        let normalizedGroupName = Self.normalizeGroupName(groupName)
+        let validNames = validUrls.map { url -> String in
+            guard let idx = splitUrls.firstIndex(where: { Self.normalizeLiveUrl($0) == url }),
+                  idx < splitNames.count else { return "" }
+            return splitNames[idx]
+        }
+
+        // 分组名可写成「分组名_密码」（Android 同口径）。
+        let (rawGroupName, groupPassword) = Self.splitGroupPassword(groupName)
+        let normalizedGroupName = Self.normalizeGroupName(rawGroupName)
         if groups[normalizedGroupName] == nil {
-            groups[normalizedGroupName] = LiveChannelGroup(
+            var newGroup = LiveChannelGroup(
                 groupName: normalizedGroupName,
                 groupIndex: groups.count
             )
+            newGroup.groupPassword = groupPassword
+            groups[normalizedGroupName] = newGroup
         }
         
         guard var group = groups[normalizedGroupName] else { return }
@@ -863,10 +899,11 @@ class ApiConfig: ObservableObject {
         }) {
             var existing = group.channels[existingIndex]
             var existingUrls = Set(existing.channelUrls.map(Self.normalizeLiveUrl))
-            for url in validUrls {
+            for (offset, url) in validUrls.enumerated() {
                 let normalizedUrl = Self.normalizeLiveUrl(url)
                 if !existingUrls.contains(normalizedUrl) {
                     existing.channelUrls.append(url)
+                    existing.sourceNames.append(offset < validNames.count ? validNames[offset] : "")
                     existingUrls.insert(normalizedUrl)
                 }
             }
@@ -874,11 +911,14 @@ class ApiConfig: ObservableObject {
             if existing.logo.isEmpty && !trimmedLogo.isEmpty {
                 existing.logo = trimmedLogo
             }
+            if existing.tvgId.isEmpty { existing.tvgId = tvgId }
             group.channels[existingIndex] = existing
         } else {
             var item = LiveChannelItem(channelName: normalizedName, channelIndex: group.channels.count)
             item.channelUrls = validUrls
+            item.sourceNames = validNames
             item.logo = logo.trimmingCharacters(in: .whitespacesAndNewlines)
+            item.tvgId = tvgId
             group.channels.append(item)
         }
         
@@ -886,17 +926,47 @@ class ApiConfig: ObservableObject {
     }
     
     private func sortedGroups(from groups: [String: LiveChannelGroup]) -> [LiveChannelGroup] {
-        groups.values
+        var nextChannelNum = 1
+        return groups.values
             .sorted { $0.groupIndex < $1.groupIndex }
-            .map { group in
+            .enumerated()
+            .map { groupOffset, group in
                 var reindexedGroup = group
+                reindexedGroup.groupIndex = groupOffset
                 reindexedGroup.channels = group.channels.enumerated().map { index, channel in
                     var reindexedChannel = channel
                     reindexedChannel.channelIndex = index
+                    reindexedChannel.channelNum = nextChannelNum
+                    nextChannelNum += 1
+                    // 线路名补齐：无名线路显示「源N」（Android 同口径）。
+                    reindexedChannel.sourceNames = channel.channelUrls.indices.map { i in
+                        let name = i < channel.sourceNames.count
+                            ? channel.sourceNames[i].trimmingCharacters(in: .whitespaces) : ""
+                        return name.isEmpty ? "源\(i + 1)" : name
+                    }
                     return reindexedChannel
                 }
                 return reindexedGroup
             }
+    }
+
+    /// 拆「分组名_密码」：仅当下划线后非空时视为密码。
+    static func splitGroupPassword(_ raw: String) -> (name: String, password: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let idx = trimmed.firstIndex(of: "_") else { return (trimmed, "") }
+        let name = String(trimmed[..<idx]).trimmingCharacters(in: .whitespaces)
+        let password = String(trimmed[trimmed.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, !password.isEmpty else { return (trimmed, "") }
+        return (name, password)
+    }
+
+    /// 取 m3u #EXTINF 属性值（key="value"）。
+    static func m3uAttribute(_ key: String, in line: String) -> String? {
+        guard let range = line.range(of: "\(key)=\"") else { return nil }
+        let after = line[range.upperBound...]
+        guard let end = after.firstIndex(of: "\"") else { return nil }
+        let value = String(after[..<end]).trimmingCharacters(in: .whitespaces)
+        return value.isEmpty ? nil : value
     }
     
     private func resolveLiveUrl(_ urlString: String, baseConfigUrl: String) -> String {

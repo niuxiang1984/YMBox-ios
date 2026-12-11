@@ -52,6 +52,22 @@ struct HawkConfig {
     static let DANMAKU_ON = "player_danmaku_on"
     /// 弹幕 API 地址（仅存储，暂无弹幕源渲染）。
     static let DANMAKU_API = "player_danmaku_api"
+    /// 直播显示时间（默认关，对齐 Android 偏好设置）。
+    static let LIVE_SHOW_TIME = "live_show_time"
+    /// 直播显示网速（默认关；网速采样未接通时仅存开关）。
+    static let LIVE_SHOW_SPEED = "live_show_speed"
+    /// 直播换台反转（默认关）：上下滑/横滑换台方向取反。
+    static let LIVE_REVERSE = "live_reverse_channel"
+    /// 直播跨选分类（默认关）：换台到组边界是否跨分组循环。
+    static let LIVE_CROSS_GROUP = "live_cross_group"
+    /// 直播超时换源秒数（5/10/15/20/25/30，默认 10）。
+    static let LIVE_TIMEOUT = "live_connect_timeout"
+    /// 直播画面比例（0 默认/1 16:9/2 4:3/3 填充/4 原始/5 裁剪）。
+    static let LIVE_SCALE = "live_player_scale"
+    /// 上次观看直播频道标识（分组名@@频道名）。
+    static let LIVE_LAST_CHANNEL = "live_last_channel"
+    /// 已解锁直播分组名集合（逗号分隔，仅本机）。
+    static let LIVE_UNLOCKED_GROUPS = "live_unlocked_groups"
 }
 
 /// 设置值读取（集中默认值与钳制，消费点统一走这里，避免各处默认不一致）。

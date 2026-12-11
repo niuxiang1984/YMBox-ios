@@ -12,8 +12,10 @@ struct LiveChannelGroup: Codable, Identifiable, Hashable {
     var groupIndex: Int = 0
     /// 分组下频道列表。
     var channels: [LiveChannelItem] = []
-    /// 是否为加密分组（当前实现仅保留字段，未启用密码校验）。
-    var isPassword: Bool = false
+    /// 分组密码（配置中以「分组名_密码」形式声明，空为无密码）。
+    var groupPassword: String = ""
+    /// 是否为加密分组。
+    var isPassword: Bool { !groupPassword.isEmpty }
     
     init(groupName: String = "", groupIndex: Int = 0) {
         self.groupName = groupName
@@ -35,8 +37,19 @@ struct LiveChannelItem: Codable, Identifiable, Hashable {
     var sourceIndex: Int = 0
     /// 可用线路总数。
     var sourceNum: Int { channelUrls.count }
-    /// 台标地址（预留）。
+    /// 台标地址（m3u tvg-logo / 内嵌 channels logo）。
     var logo: String = ""
+    /// 全局频道号（跨分组连续编号，对齐 Android channelNum）。
+    var channelNum: Int = 0
+    /// 各线路名称（url$name 拆分，无名时为「源N」）。
+    var sourceNames: [String] = []
+    /// EPG 匹配标识（m3u tvg-id）。
+    var tvgId: String = ""
+    /// 当前线路名称。
+    var currentSourceName: String {
+        guard sourceIndex >= 0, sourceIndex < sourceNames.count else { return "" }
+        return sourceNames[sourceIndex]
+    }
     
     init(channelName: String = "", channelIndex: Int = 0) {
         self.channelName = channelName
