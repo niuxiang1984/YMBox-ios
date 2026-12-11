@@ -309,6 +309,8 @@ struct DetailView: View {
                             .padding(.top, 24)
                     }
 
+                    castSection
+                    categorySection
                 }
                 .padding(.bottom, bottomPadding)
                 .background(
@@ -758,6 +760,106 @@ struct DetailView: View {
         .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
     }
 
+    // MARK: - 演职员 / 分类（站源字段降级，字段为空整段隐藏）
+
+    private struct CastMember: Identifiable {
+        let name: String
+        let role: String
+        var id: String { "\(role)-\(name)" }
+    }
+
+    private var castMembers: [CastMember] {
+        var seen = Set<String>()
+        var members: [CastMember] = []
+        let directors = Self.splitTokens(info?.director ?? effectiveVideo.director)
+        let actors = Self.splitTokens(info?.actor ?? effectiveVideo.actor)
+        for name in directors where seen.insert(name).inserted {
+            members.append(CastMember(name: name, role: "导演"))
+        }
+        for name in actors where seen.insert(name).inserted {
+            members.append(CastMember(name: name, role: "演员"))
+        }
+        return members
+    }
+
+    @ViewBuilder
+    private var castSection: some View {
+        if !castMembers.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.2")
+                        .font(.system(size: 22, weight: .semibold))
+                    Text("演职员")
+                        .font(.system(size: 18, weight: .semibold))
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 12) {
+                        ForEach(castMembers) { member in
+                            VStack(spacing: 6) {
+                                Circle()
+                                    .fill(VodCardView.placeholderColor(for: member.name))
+                                    .frame(width: 80, height: 80)
+                                    .overlay(
+                                        Text(VodCardView.placeholderInitial(for: member.name))
+                                            .font(.system(size: 32, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    )
+                                Text(member.name)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(2)
+                                Text(member.role)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(width: 92)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            .padding(.top, 20)
+        }
+    }
+
+    private var categoryTokens: [String] {
+        let type = (info?.typeName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.splitTokens(type.isEmpty ? effectiveVideo.type : type)
+    }
+
+    @ViewBuilder
+    private var categorySection: some View {
+        if !categoryTokens.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "tag")
+                        .font(.system(size: 22, weight: .semibold))
+                    Text("分类")
+                        .font(.system(size: 18, weight: .semibold))
+                    Spacer()
+                }
+                DetailFlowLayout(spacing: 8) {
+                    ForEach(categoryTokens, id: \.self) { token in
+                        Text(token)
+                            .font(.system(size: 14, weight: .medium))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 20)
+                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                            )
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 20)
+        }
+    }
+
     // MARK: - 状态（Loading / Empty）
 
     private func loadingState(topInset: CGFloat) -> some View {
@@ -766,6 +868,9 @@ struct DetailView: View {
                 ProgressView()
                     .controlSize(.large)
                     .scaleEffect(1.3)
+                Text("正在加载…")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             topBar
@@ -778,7 +883,7 @@ struct DetailView: View {
 
     private func emptyState(topInset: CGFloat) -> some View {
         ZStack(alignment: .top) {
-            Text(viewModel.errorMessage ?? "暂无片源,可尝试换源或搜索")
+            Text("暂无片源,可尝试换源或搜索")
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -1271,6 +1376,58 @@ private struct DetailBlurredBackground: View, Equatable {
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+// MARK: - 流式布局（分类 chip 换行）
+
+private struct DetailFlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > maxWidth {
+                totalWidth = max(totalWidth, x - spacing)
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        totalWidth = max(totalWidth, x - spacing)
+        return CGSize(
+            width: maxWidth == .infinity ? totalWidth : maxWidth,
+            height: y + rowHeight
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
+                       subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX, x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(size)
+            )
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }
 
