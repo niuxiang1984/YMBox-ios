@@ -62,6 +62,8 @@ struct DetailView: View {
     @State private var toastGeneration = 0
     /// 收藏/追剧加入时的票根动画（文案区分两种加入）。
     @State private var ticketCaption: String?
+    /// TMDB 匹配（背景/Logo/评分/演职员头像增强，失败回退站点数据）。
+    @State private var tmdbMatch: TmdbMatch?
 
     /// 当前影片（换源后为新源影片，收藏/追剧/历史均以它为键）。
     private var effectiveVideo: Movie.Video { switchedVideo ?? video }
@@ -76,8 +78,15 @@ struct DetailView: View {
         return name.isEmpty ? effectiveVideo.name : name
     }
     private var displayPic: String {
+        // TMDB 背景图优先（Hero/模糊底），无则站点海报。
+        if let backdrop = tmdbMatch?.backdropURL?.absoluteString { return backdrop }
         let pic = info?.pic.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return pic.isEmpty ? effectiveVideo.pic : pic
+    }
+
+    private var displayYear: String {
+        let year = (info?.year ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return year.isEmpty ? effectiveVideo.year : year
     }
     private var isFollowing: Bool { followStore.isFollowing(effectiveVideo) }
 
@@ -164,6 +173,10 @@ struct DetailView: View {
         }
         .task(id: displayPic) {
             await extractPosterColor()
+        }
+        .task(id: displayName + "|" + displayYear) {
+            guard TmdbSettings.isActive else { tmdbMatch = nil; return }
+            tmdbMatch = await TmdbService.shared.match(name: displayName, year: displayYear)
         }
         .onChange(of: viewModel.errorMessage) { _, message in
             // 有详情时的播放类错误走 Toast；无详情时由空状态文案承载。
@@ -379,13 +392,23 @@ struct DetailView: View {
             heroPoster(width: size.width, height: heroHeight)
 
             VStack(spacing: 0) {
-                // 标题居中 24/32 字重 800 最多 2 行（无 TMDB Logo 用文字）。
-                Text(displayName)
-                    .font(.system(size: 24, weight: .heavy))
-                    .lineSpacing(3)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
+                // TMDB Logo 优先，无 Logo 用文字标题（居中 24/32 字重 800 最多 2 行）。
+                if let logoURL = tmdbMatch?.logoURL {
+                    CachedAsyncImage(url: logoURL) { image in
+                        image.resizable().aspectRatio(contentMode: .fit)
+                    } placeholder: {
+                        Color.clear
+                    }
+                    .frame(maxWidth: 280, maxHeight: 72)
                     .frame(maxWidth: .infinity, alignment: .center)
+                } else {
+                    Text(displayName)
+                        .font(.system(size: 24, weight: .heavy))
+                        .lineSpacing(3)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
 
                 if !synopsis.isEmpty {
                     Text(synopsis)
@@ -487,7 +510,9 @@ struct DetailView: View {
     private var synopsis: String {
         let des = (info?.des ?? "").stripHTML.trimmingCharacters(in: .whitespacesAndNewlines)
         if !des.isEmpty { return des }
-        return effectiveVideo.des.stripHTML.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = effectiveVideo.des.stripHTML.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fallback.isEmpty { return fallback }
+        return tmdbMatch?.overview.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     private var noteText: String {
@@ -497,8 +522,9 @@ struct DetailView: View {
             : note
     }
 
-    /// 评分从备注解析（复用首页卡片口径）；解析不到不显示星标段。
+    /// 评分优先 TMDB，无则从备注解析（复用首页卡片口径）。
     private var ratingText: String? {
+        if let tmdbRating = tmdbMatch?.ratingText { return tmdbRating }
         guard let number = VodCardView.ratingNumber(in: noteText),
               let value = Double(number) else { return nil }
         return String(format: "%.1f", value)
@@ -772,10 +798,21 @@ struct DetailView: View {
     private struct CastMember: Identifiable {
         let name: String
         let role: String
+        var profileURL: URL? = nil
         var id: String { "\(role)-\(name)" }
     }
 
     private var castMembers: [CastMember] {
+        // TMDB 演职员（含头像）优先，无则站源导演/演员字段降级。
+        if let cast = tmdbMatch?.cast, !cast.isEmpty {
+            return cast.map {
+                CastMember(
+                    name: $0.name,
+                    role: $0.character.isEmpty ? "演员" : $0.character,
+                    profileURL: TmdbSettings.imageURL(path: $0.profilePath, size: "w185")
+                )
+            }
+        }
         var seen = Set<String>()
         var members: [CastMember] = []
         let directors = Self.splitTokens(info?.director ?? effectiveVideo.director)
@@ -806,14 +843,19 @@ struct DetailView: View {
                     LazyHStack(alignment: .top, spacing: 12) {
                         ForEach(castMembers) { member in
                             VStack(spacing: 6) {
-                                Circle()
-                                    .fill(VodCardView.placeholderColor(for: member.name))
-                                    .frame(width: 80, height: 80)
-                                    .overlay(
-                                        Text(VodCardView.placeholderInitial(for: member.name))
-                                            .font(.system(size: 32, weight: .bold))
-                                            .foregroundStyle(.white)
-                                    )
+                                CachedAsyncImage(url: member.profileURL) { image in
+                                    image.resizable().aspectRatio(contentMode: .fill)
+                                } placeholder: {
+                                    Circle()
+                                        .fill(VodCardView.placeholderColor(for: member.name))
+                                        .overlay(
+                                            Text(VodCardView.placeholderInitial(for: member.name))
+                                                .font(.system(size: 32, weight: .bold))
+                                                .foregroundStyle(.white)
+                                        )
+                                }
+                                .frame(width: 80, height: 80)
+                                .clipShape(Circle())
                                 Text(member.name)
                                     .font(.system(size: 13, weight: .medium))
                                     .multilineTextAlignment(.center)

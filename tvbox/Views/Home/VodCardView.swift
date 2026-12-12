@@ -25,6 +25,9 @@ struct VodCardView: View {
     @Environment(\.homeHeroTextColor) private var heroTextColor
     /// 卡片对应的视频数据。
     let video: Movie.Video
+    /// TMDB 海报组（启用且匹配成功时替换站点海报，失败保持原图）。
+    @State private var tmdbPosterPaths: [String] = []
+    @State private var rollIndex = 0
 
     var body: some View {
         VStack(spacing: 6) {
@@ -42,6 +45,44 @@ struct VodCardView: View {
         .frame(minWidth: 44, minHeight: 44)
         .contentShape(Rectangle())
         #endif
+        .task(id: video.resourceID) {
+            tmdbPosterPaths = []
+            rollIndex = 0
+            guard TmdbSettings.isActive,
+                  let match = await TmdbService.shared.match(name: video.name, year: video.year) else {
+                return
+            }
+            tmdbPosterPaths = match.posterPaths
+        }
+        // 轮播样式：海报组每 4 秒轮换一张。
+        .task(id: tmdbPosterPaths) {
+            guard TmdbSettings.posterStyle == 2, tmdbPosterPaths.count > 1 else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled else { return }
+                rollIndex = (rollIndex + 1) % tmdbPosterPaths.count
+            }
+        }
+    }
+
+    /// 当前展示海报：TMDB 组按样式选（固定首张/随机稳定取/轮播），无则站点图。
+    private var displayPosterURL: URL? {
+        guard !tmdbPosterPaths.isEmpty else { return URL.posterURL(from: video.pic) }
+        let index: Int
+        switch TmdbSettings.posterStyle {
+        case 1:
+            var hash: UInt64 = 5381
+            for scalar in video.name.unicodeScalars {
+                hash = hash &* 33 &+ UInt64(scalar.value)
+            }
+            index = Int(hash % UInt64(tmdbPosterPaths.count))
+        case 2:
+            index = rollIndex % tmdbPosterPaths.count
+        default:
+            index = 0
+        }
+        return TmdbSettings.imageURL(path: tmdbPosterPaths[index], size: "w342")
+            ?? URL.posterURL(from: video.pic)
     }
 
     // MARK: 海报
@@ -50,7 +91,7 @@ struct VodCardView: View {
         GeometryReader { geometry in
             // CachedAsyncImage 无失败回调：加载中与失败都走 placeholder，
             // 因此占位即首字图，失败时自然停留在首字占位。
-            CachedAsyncImage(url: URL.posterURL(from: video.pic)) { image in
+            CachedAsyncImage(url: displayPosterURL) { image in
                 image
                     .resizable()
                     .aspectRatio(contentMode: .fill)

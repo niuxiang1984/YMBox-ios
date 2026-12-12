@@ -21,6 +21,8 @@ struct HeroCarouselView: View {
     /// 当前页在克隆数组中的位置（首尾各克隆一页实现无限循环）。
     @State private var position: Int?
     @State private var colorCache: [String: Color] = [:]
+    /// TMDB 匹配缓存（resourceID → 结果），背景/Logo/评分增强，失败回退站点数据。
+    @State private var tmdbCache: [String: TmdbMatch] = [:]
 
     /// 海报盒高（不含底部信息块）。
     private var heroHeight: CGFloat { min(560, max(360, containerHeight * 0.58)) }
@@ -97,11 +99,14 @@ struct HeroCarouselView: View {
                 DispatchQueue.main.async { position = 1 }
             }
             reportColor()
+            loadTmdb()
         }
         .onChange(of: videos.map(\.resourceID)) { _, _ in
             position = videos.count > 1 ? 1 : 0
             reportColor()
+            loadTmdb()
         }
+        .task { loadTmdb() }
         // 10s 自动轮播；手动滑动改变 position 会重启计时。Reduce Motion 不自动播。
         .task(id: position) {
             guard videos.count > 1, !reduceMotion else { return }
@@ -115,7 +120,7 @@ struct HeroCarouselView: View {
 
     private func page(_ video: Movie.Video, width: CGFloat) -> some View {
         ZStack {
-            CachedAsyncImage(url: URL.posterURL(from: video.pic)) { image in
+            CachedAsyncImage(url: tmdbCache[video.resourceID]?.backdropURL ?? URL.posterURL(from: video.pic)) { image in
                 image.resizable().aspectRatio(contentMode: .fill)
             } placeholder: {
                 Rectangle().fill(AppTheme.primary.opacity(0.35))
@@ -143,13 +148,15 @@ struct HeroCarouselView: View {
         .contentShape(Rectangle())
     }
 
-    /// 羽化曲线（Android HeroLongFadeProfile 八档）：alpha 为底色覆盖度，
-    /// 蒙版取 1-alpha；起点 = 盒高减 200 羽化带，钳制 0.35–0.62。
+    /// 羽化曲线（Android HeroLongFadeProfile）：alpha 为底色覆盖度，蒙版取
+    /// 1-alpha。羽化带延长到 320 且 alpha 在 88% 处先到 1、尾部整段完全
+    /// 透明——底部露出与下方分区完全相同的取色底+红雾，不留硬切分割线
+    /// （真机反馈：原 200 带在圆点下硬切到米色底）。
     private var featherMask: LinearGradient {
-        let start = min(max(1 - 200 / max(height, 1), 0.35), 0.62)
+        let start = min(max(1 - 320 / max(height, 1), 0.28), 0.55)
         let profile: [(CGFloat, CGFloat)] = [
-            (0, 0.02), (0.14, 0.07), (0.30, 0.18), (0.46, 0.32),
-            (0.62, 0.49), (0.78, 0.68), (0.92, 0.86), (1, 1),
+            (0, 0.02), (0.14, 0.07), (0.30, 0.18), (0.46, 0.34),
+            (0.62, 0.55), (0.76, 0.78), (0.88, 1), (1, 1),
         ]
         var stops: [Gradient.Stop] = [Gradient.Stop(color: .white, location: 0)]
         for (position, alpha) in profile {
@@ -164,15 +171,28 @@ struct HeroCarouselView: View {
     private var caption: some View {
         if let video = currentVideo {
             VStack(spacing: 0) {
-                Text(video.name)
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(captionColor)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
+                // TMDB Logo 优先，无 Logo 回退文字标题（84 高占位不变）。
+                if let logoURL = tmdbCache[video.resourceID]?.logoURL {
+                    CachedAsyncImage(url: logoURL) { image in
+                        image.resizable().aspectRatio(contentMode: .fit)
+                    } placeholder: {
+                        Color.clear
+                    }
+                    .frame(maxWidth: 260, maxHeight: 64)
                     .frame(maxWidth: .infinity)
                     .frame(height: 84)
+                    .padding(.horizontal, 24)
+                } else {
+                    Text(video.name)
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(captionColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 84)
+                }
                 ratingRow(video)
                     .padding(.top, 2)
                 if videos.count > 1 {
@@ -211,12 +231,19 @@ struct HeroCarouselView: View {
                         .foregroundStyle(captionColor)
                 }
             }
-            Text("TMDB")
-                .font(.system(size: 7, weight: .heavy))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 3)
-                .frame(height: 11)
-                .background(RoundedRectangle(cornerRadius: 2.5).fill(Color(.sRGB, red: 0.05, green: 0.72, blue: 0.65, opacity: 1)))
+            HStack(spacing: 3) {
+                Text("TMDB")
+                    .font(.system(size: 7, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 3)
+                    .frame(height: 11)
+                    .background(RoundedRectangle(cornerRadius: 2.5).fill(Color(.sRGB, red: 0.05, green: 0.72, blue: 0.65, opacity: 1)))
+                if let tmdbRating = tmdbCache[video.resourceID]?.ratingText {
+                    Text(tmdbRating)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(captionColor)
+                }
+            }
         }
         .frame(height: 13)
     }
@@ -231,6 +258,25 @@ struct HeroCarouselView: View {
         return value
     }
 
+    // MARK: - TMDB 增强（当前页 + 下一页预取，失败静默回退）
+
+    private func loadTmdb() {
+        guard TmdbSettings.isActive, !videos.isEmpty else { return }
+        let indices = [currentIndex, (currentIndex + 1) % videos.count]
+        for index in Set(indices) {
+            let video = videos[index]
+            guard tmdbCache[video.resourceID] == nil else { continue }
+            Task { @MainActor in
+                if let match = await TmdbService.shared.match(name: video.name, year: video.year) {
+                    tmdbCache[video.resourceID] = match
+                    if currentVideo?.resourceID == video.resourceID {
+                        reportColor()
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - 海报取色（平均色近似，失败回退种子红）
 
     private func reportColor() {
@@ -240,7 +286,8 @@ struct HeroCarouselView: View {
             return
         }
         onColorChange(Self.backdropTint(of: AppTheme.primary))
-        guard let url = URL.posterURL(from: video.pic) else { return }
+        guard let url = tmdbCache[video.resourceID]?.backdropURL
+            ?? URL.posterURL(from: video.pic) else { return }
         Task { @MainActor in
             let image: PlatformImage?
             if let cached = ImageCache.shared.get(for: url) {

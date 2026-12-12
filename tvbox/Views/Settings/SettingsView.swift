@@ -71,6 +71,8 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
     /// 弹幕 API 地址（仅存储，暂无弹幕源渲染）。
     @AppStorage(HawkConfig.DANMAKU_API) private var danmakuAPI = ""
+    /// TMDB 启用状态（配置管理入口行显示，子页同键）。
+    @AppStorage(TmdbSettings.enableKey) private var tmdbEnabled = true
     @State private var skipIntroDraft: Double = 0
     @State private var skipOutroDraft: Double = 0
     @State private var longPressSpeedDraft: Double = 3
@@ -357,6 +359,20 @@ struct SettingsView: View {
                         .buttonStyle(.plain)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    Divider().background(Color.primary.opacity(0.1))
+                    NavigationLink {
+                        TmdbSettingsView()
+                    } label: {
+                        SettingsRow(
+                            icon: "sparkles.tv",
+                            title: "TMDB",
+                            subtitle: "海报、评分、Logo 与演职员增强",
+                            value: tmdbEnabled ? "已启用" : "已关闭",
+                            action: nil
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 #if os(macOS)
                     Divider().background(Color.primary.opacity(0.1))
                     NavigationLink {

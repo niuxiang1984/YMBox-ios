@@ -1,0 +1,399 @@
+import Foundation
+
+/// TMDB 元数据服务（对齐 Android TmdbApi/TmdbPoster/TmdbImages）。
+///
+/// 设置键与 Android KV 同名：tmdb_enable / tmdb_poster_style / tmdb_api_key /
+/// tmdb_api_base / tmdb_image_base。Key 留空时用内置公共 Key（界面只显占位
+/// 文案，不展示真实值）；默认线路 api.tmdb.org + images.tmdb.org/t/p，
+/// 代理地址可改。匹配口径同 Android：清洗片名后 search/multi，
+/// 标题/原名归一化完全相等候选内按年份距离决胜；结果内存+落盘缓存，
+/// 并发限 4 路，失败静默回退站点数据。
+enum TmdbSettings {
+static let enableKey = "tmdb_enable"
+static let posterStyleKey = "tmdb_poster_style"
+static let apiKeyKey = "tmdb_api_key"
+static let apiBaseKey = "tmdb_api_base"
+static let imageBaseKey = "tmdb_image_base"
+
+static let defaultApiBase = "https://api.tmdb.org"
+static let defaultImageBase = "https://images.tmdb.org/t/p"
+
+/// 内置公共 Key（与 Android 壳子同值）：设置留空时使用，界面不展示。
+static let builtinApiKey = "d7040155454e7fdf547c4d889ebbcca7"
+
+static var isEnabled: Bool {
+UserDefaults.standard.object(forKey: enableKey) as? Bool?? true
+}
+
+/// 海报展示样式：0 固定 / 1 随机 / 2 轮播（对齐 Android TmdbPosterStyle）。
+static var posterStyle: Int {
+min(max(UserDefaults.standard.integer(forKey: posterStyleKey), 0), 2)
+}
+
+static var customApiKey: String {
+(UserDefaults.standard.string(forKey: apiKeyKey)?? "")
+.trimmingCharacters(in:.whitespacesAndNewlines)
+}
+
+static var effectiveApiKey: String {
+customApiKey.isEmpty? builtinApiKey: customApiKey
+}
+
+static var isActive: Bool { isEnabled &&!effectiveApiKey.isEmpty}
+
+static func normalizeBase(_ raw: String) -> String {
+var value = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+while value.hasSuffix("/") { value.removeLast()}
+return value
+}
+
+static func isValidBase(_ value: String) -> Bool {
+let normalized = normalizeBase(value)
+guard normalized.hasPrefix("http://") || normalized.hasPrefix("https://") else { return false}
+return URL(string: normalized)?.host!= nil
+}
+
+static var apiBase: String {
+let configured = normalizeBase(UserDefaults.standard.string(forKey: apiBaseKey)?? "")
+return configured.isEmpty? defaultApiBase: configured
+}
+
+/// 图片地址必须带 /t/p，用户只填域名时自动补（同 Android）。
+static var imageBase: String {
+var base = normalizeBase(UserDefaults.standard.string(forKey: imageBaseKey)?? "")
+if base.isEmpty { return defaultImageBase}
+if!base.hasSuffix("/t/p") { base += "/t/p"}
+return base
+}
+
+static func imageURL(path: String?, size: String) -> URL? {
+guard let path,!path.isEmpty else { return nil}
+return URL(string: imageBase + "/" + size + path)
+}
+}
+
+/// TMDB 匹配结果（落盘缓存同构）。
+struct TmdbMatch: Codable, Equatable {
+var id: Int
+var mediaType: String // movie / tv
+var title: String
+var rating: Double
+var posterPaths: [String]
+var backdropPath: String?
+var logoPath: String?
+var cast: [TmdbCastMember]
+var overview: String
+
+struct TmdbCastMember: Codable, Equatable, Identifiable {
+var name: String
+var character: String
+var profilePath: String?
+var id: String { name + "|" + character}
+}
+
+var posterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: "w342")}
+var backdropURL: URL? { TmdbSettings.imageURL(path: backdropPath, size: "w1280")}
+var logoURL: URL? { TmdbSettings.imageURL(path: logoPath, size: "original")}
+var ratingText: String? { rating > 0? String(format: "%.1f", rating): nil}
+}
+
+actor TmdbService {
+static let shared = TmdbService()
+
+private var memoryCache: [String: TmdbMatch?] = [:]
+private var inFlight: [String: Task<TmdbMatch?, Never>] = [:]
+/// 并发限流：同时最多 4 路 TMDB 请求，避免塞满网络。
+private var running = 0
+private var waiters: [CheckedContinuation<Void, Never>] = []
+private let session: URLSession = {
+let config = URLSessionConfiguration.default
+config.timeoutIntervalForRequest = 12
+config.timeoutIntervalForResource = 20
+return URLSession(configuration: config)
+}()
+
+private init() {}
+
+// MARK: 对外
+
+/// 按片名+年份匹配；未启用/无结果/失败返回 nil（调用方回退站点数据）。
+func match(name: String, year: String) async -> TmdbMatch? {
+guard TmdbSettings.isActive else { return nil}
+let query = Self.cleanTitle(name)
+guard!query.isEmpty else { return nil}
+let yearInt = Int(year.prefix(4))?? 0
+let cacheKey = Self.normalize(query) + "|" + String(yearInt)
+if let cached = memoryCache[cacheKey] { return cached}
+if let disk = Self.diskCache()[cacheKey] {
+memoryCache[cacheKey] = disk
+return disk
+}
+if let task = inFlight[cacheKey] { return await task.value}
+let task = Task<TmdbMatch?, Never> { [weak self] in
+guard let self else { return nil}
+return await self.fetchMatch(query: query, year: yearInt, cacheKey: cacheKey)
+}
+inFlight[cacheKey] = task
+let result = await task.value
+inFlight[cacheKey] = nil
+return result
+}
+
+/// 测试接口（对齐 Android 测试按钮）：configuration 请求 2xx 为通过。
+func testApi() async -> Bool {
+guard let url = URL(string: TmdbSettings.apiBase + "/3/configuration") else { return false}
+return await request(url)!= nil
+}
+
+/// 测试图片：固定测试海报 w92 且 content-type 为图片。
+func testImage() async -> Bool {
+guard let url = TmdbSettings.imageURL(path: "/1E5baAaEse26fej7uHcjOgEE2t2.jpg", size: "w92") else {
+return false
+}
+var req = URLRequest(url: url)
+req.timeoutInterval = 12
+guard let (_, response) = try? await session.data(for: req),
+let http = response as? HTTPURLResponse,
+(200...299).contains(http.statusCode) else { return false}
+return (http.value(forHTTPHeaderField: "Content-Type")?? "").hasPrefix("image/")
+}
+
+// MARK: 请求
+
+private func fetchMatch(query: String, year: Int, cacheKey: String) async -> TmdbMatch? {
+await acquire()
+defer { release()}
+var components = URLComponents(string: TmdbSettings.apiBase + "/3/search/multi")
+components?.queryItems = [
+URLQueryItem(name: "query", value: query),
+URLQueryItem(name: "language", value: "zh-CN"),
+URLQueryItem(name: "include_adult", value: "false"),
+]
+guard let searchURL = components?.url,
+let searchData = await request(searchURL),
+let hit = Self.pickBest(searchData, name: query, year: year) else {
+memoryCache[cacheKey] =.some(nil)
+return nil
+}
+// 详情一次带 images+credits：海报组/背景/Logo/演职员头像。
+var detailComponents = URLComponents(
+string: TmdbSettings.apiBase + "/3/\(hit.mediaType)/\(hit.id)"
+)
+detailComponents?.queryItems = [
+URLQueryItem(name: "language", value: "zh-CN"),
+URLQueryItem(name: "append_to_response", value: "images,credits"),
+URLQueryItem(name: "include_image_language", value: "zh,en,null"),
+]
+var match = hit
+if let detailURL = detailComponents?.url, let detailData = await request(detailURL) {
+match = Self.mergeDetail(hit, detailData)
+}
+memoryCache[cacheKey] = match
+Self.storeDisk(cacheKey, match)
+return match
+}
+
+private func request(_ url: URL) async -> Data? {
+var req = URLRequest(url: url)
+req.timeoutInterval = 12
+let key = TmdbSettings.effectiveApiKey
+if key.hasPrefix("eyJ") {
+req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+} else if var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+var items = components.queryItems?? []
+items.append(URLQueryItem(name: "api_key", value: key))
+components.queryItems = items
+if let withKey = components.url { req.url = withKey}
+}
+guard let (data, response) = try? await session.data(for: req),
+let http = response as? HTTPURLResponse,
+(200...299).contains(http.statusCode) else { return nil}
+return data
+}
+
+private func acquire() async {
+if running < 4 {
+running += 1
+return
+}
+await withCheckedContinuation { waiters.append($0)}
+running += 1
+}
+
+private func release() {
+running -= 1
+if!waiters.isEmpty {
+waiters.removeFirst().resume()
+}
+}
+
+// MARK: 解析与匹配（口径同 Android TmdbApi.pickBest）
+
+private static func pickBest(_ data: Data, name: String, year: Int) -> TmdbMatch? {
+guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+let results = json["results"] as? [[String: Any]] else { return nil}
+let target = normalize(name)
+struct Hit {
+var match: TmdbMatch
+var year: Int
+var language: String
+}
+var hits: [Hit] = []
+for item in results {
+let mediaType = item["media_type"] as? String?? ""
+guard mediaType == "movie" || mediaType == "tv",
+let id = item["id"] as? Int else { continue}
+let title = (item["title"] as? String)?? (item["name"] as? String)?? ""
+let original = (item["original_title"] as? String)?? (item["original_name"] as? String)?? ""
+guard normalize(title) == target || normalize(original) == target else { continue}
+let poster = item["poster_path"] as? String
+guard let poster,!poster.isEmpty else { continue}
+let date = (item["release_date"] as? String)?? (item["first_air_date"] as? String)?? ""
+hits.append(Hit(
+match: TmdbMatch(
+id: id,
+mediaType: mediaType,
+title: title,
+rating: (item["vote_average"] as? NSNumber)?.doubleValue?? 0,
+posterPaths: [poster],
+backdropPath: item["backdrop_path"] as? String,
+logoPath: nil,
+cast: [],
+overview: item["overview"] as? String?? ""
+),
+year: Int(date.prefix(4))?? 0,
+language: item["original_language"] as? String?? ""
+))
+}
+guard!hits.isEmpty else { return nil}
+let sorted = hits.sorted { a, b in
+let da = year > 0? abs(a.year - year): 0
+let db = year > 0? abs(b.year - year): 0
+if da!= db { return da < db}
+if year == 0 {
+let ya = a.year > 0? a.year: Int.max
+let yb = b.year > 0? b.year: Int.max
+if ya!= yb { return ya < yb}
+}
+let za = a.language == "zh"? 0: 1
+let zb = b.language == "zh"? 0: 1
+if za!= zb { return za < zb}
+return a.match.id < b.match.id
+}
+return sorted.first?.match
+}
+
+private static func mergeDetail(_ base: TmdbMatch, _ data: Data) -> TmdbMatch {
+guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+return base
+}
+var match = base
+if let rating = (json["vote_average"] as? NSNumber)?.doubleValue, rating > 0 {
+match.rating = rating
+}
+if let overview = json["overview"] as? String,!overview.isEmpty {
+match.overview = overview
+}
+if let backdrop = json["backdrop_path"] as? String,!backdrop.isEmpty {
+match.backdropPath = backdrop
+}
+if let images = json["images"] as? [String: Any] {
+if let posters = images["posters"] as? [[String: Any]] {
+let paths = posters
+.sorted {
+(($0["vote_average"] as? NSNumber)?.doubleValue?? 0)
+> (($1["vote_average"] as? NSNumber)?.doubleValue?? 0)
+}
+.compactMap { $0["file_path"] as? String}
+if!paths.isEmpty { match.posterPaths = Array(paths.prefix(10))}
+}
+if let logos = images["logos"] as? [[String: Any]] {
+// Logo 语言优先 zh → en → 无语言，跳过 svg（同 Android/YMYS 口径）。
+let candidates = logos.filter {
+!(($0["file_path"] as? String)?? "").hasSuffix(".svg")
+}
+func rank(_ item: [String: Any]) -> Int {
+switch item["iso_639_1"] as? String {
+case "zh": return 0
+case "en": return 1
+case nil: return 2
+default: return 3
+}
+}
+match.logoPath = candidates.sorted { rank($0) < rank($1)}
+.first?["file_path"] as? String
+}
+}
+if let credits = json["credits"] as? [String: Any],
+let cast = credits["cast"] as? [[String: Any]] {
+match.cast = cast.prefix(12).compactMap { item in
+guard let name = item["name"] as? String,!name.isEmpty else { return nil}
+return TmdbMatch.TmdbCastMember(
+name: name,
+character: item["character"] as? String?? "",
+profilePath: item["profile_path"] as? String
+)
+}
+}
+return match
+}
+
+// MARK: 片名清洗/归一化（简化版 Android cleanTitle/normalizeForMatch）
+
+static func cleanTitle(_ raw: String) -> String {
+var text = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+if let slash = text.firstIndex(of: "/") {
+text = String(text[..<slash]).trimmingCharacters(in:.whitespaces)
+}
+// 去括号组与季号、尾部画质/版本标签。
+text = text.replacingOccurrences(
+of: #"\[[^\]]*\]|]*】"#,
+with: "", options:.regularExpression
+)
+text = text.replacingOccurrences(
+of: #"第[一二三四五六七八九十百零两0-9]+[季部]"#,
+with: "", options:.regularExpression
+)
+let trailing = #"\s*(更新至\d+集|连载至\d+集|杜比视界|杜比全景声|全景声|中英双字|国语版|粤语版|台版|港版|日版|美版|英版|韩版|未删减|无删减|删减版|加长版|导演剪辑版|完结|国语|粤语|英语|中字|双语|原声|高清|超清|蓝光|HDR|2160P|1080P|720P|4K|8K|HD|HEVC|X265|X264|60帧|120帧|杜比)$"#
+var previous = ""
+while previous!= text {
+previous = text
+text = text.replacingOccurrences(
+of: trailing, with: "",
+options: [.regularExpression,.caseInsensitive]
+).trimmingCharacters(in:.whitespaces)
+}
+return text.isEmpty? raw.trimmingCharacters(in:.whitespacesAndNewlines): text
+}
+
+static func normalize(_ raw: String) -> String {
+let cleaned = cleanTitle(raw).replacingOccurrences(of: "剧场版", with: "剧场")
+let punctuation = CharacterSet(charactersIn: " \t！？!?，,。、；;：:·～~…—－“”‘’\"'（）()[]《》〈〉")
+return cleaned.lowercased()
+.components(separatedBy: punctuation)
+.joined()
+}
+
+// MARK: 落盘缓存（UserDefaults JSON，上限 300 条）
+
+private static let diskKey = "tmdb_match_cache_v1"
+
+private static func diskCache() -> [String: TmdbMatch] {
+guard let data = UserDefaults.standard.data(forKey: diskKey),
+let decoded = try? JSONDecoder().decode([String: TmdbMatch].self, from: data) else {
+return [:]
+}
+return decoded
+}
+
+private static func storeDisk(_ key: String, _ match: TmdbMatch) {
+var cache = diskCache()
+cache[key] = match
+if cache.count > 300 {
+for stale in cache.keys.prefix(cache.count - 300) { cache[stale] = nil}
+}
+if let data = try? JSONEncoder().encode(cache) {
+UserDefaults.standard.set(data, forKey: diskKey)
+}
+}
+}
