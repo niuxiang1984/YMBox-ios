@@ -65,7 +65,7 @@ static napi_value initializeBridge(napi_env env, napi_value exports) {
 
 @implementation TVBoxNodeRuntime
 
-+ (void)startWithScript:(NSString *)script assetsDirectory:(NSString *)assetsDirectory runtimeDirectory:(NSString *)directory configuration:(NSString *)configuration {
++ (void)startWithScript:(NSString *)script assetsDirectory:(NSString *)assetsDirectory runtimeDirectory:(NSString *)directory configDirectory:(NSString *)configDirectory configuration:(NSString *)configuration {
     @synchronized (self) {
         configurationJSON = [configuration copy];
         if (engineThread) return;
@@ -78,7 +78,14 @@ static napi_value initializeBridge(napi_env env, napi_value exports) {
             [@"--allow-fs-read=" stringByAppendingString:script.stringByDeletingLastPathComponent],
             [@"--allow-fs-read=" stringByAppendingString:assetsDirectory],
             [@"--allow-fs-read=" stringByAppendingString:directory],
-            [@"--allow-fs-write=" stringByAppendingString:directory], script
+            [@"--allow-fs-write=" stringByAppendingString:directory],
+            // Persistent engine config (/website credentials) lives in
+            // Application Support, outside the cache runtime directory.
+            // Without this grant the manager's mkdir of the persistent
+            // runtime dir fails ERR_ACCESS_DENIED and the session
+            // degrades to listener-disabled, killing 9988/website.
+            [@"--allow-fs-read=" stringByAppendingString:configDirectory],
+            [@"--allow-fs-write=" stringByAppendingString:configDirectory], script
         ];
         engineThread = [[NSThread alloc] initWithBlock:^{
             @autoreleasepool {

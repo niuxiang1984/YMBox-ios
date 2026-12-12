@@ -56,6 +56,9 @@ class CatVodSession {
     this.pending = new Map();
     this.lastUsedAt = Date.now();
     this.closed = false;
+    this.degraded = false;
+    this.degradedReason = "";
+    this.listenStatus = null;
     this.lines = attachBoundedLineReader(processValue.stdio[3], {
       maximumBytes: options.maxLineBytes,
       onLine: (line) => this.#receive(line),
@@ -165,7 +168,47 @@ export class CatVodManager {
   }
 
   async catalog(artifact) {
-    return (await this.#session(artifact)).request({ type: "catalog" });
+    const session = await this.#session(artifact);
+    const result = await session.request({ type: "catalog" });
+    if (result?.listen) session.listenStatus = result.listen;
+    return result;
+  }
+
+  // Config-center entry point: make sure the engine /website listener
+  // is really bound, recovering a degraded (listener-disabled) session
+  // by restarting it with listening enabled. A failed recovery falls
+  // back to a degraded session again so catalog/site calls stay alive,
+  // and the concrete error is returned for display.
+  async ensureListen(artifact) {
+    let session = await this.#session(artifact);
+    if (!session.degraded) {
+      const result = await session.request({ type: "listenStatus", ensure: true });
+      session.listenStatus = result?.listen || session.listenStatus;
+      return { ...(session.listenStatus || { listening: false, error: "unknown" }),
+        degraded: false };
+    }
+    const reason = session.degradedReason;
+    session.close();
+    this.sessions.delete(artifact.digest);
+    try {
+      session = await this.#createAttempt(artifact, {
+        persistent: this.persistentRuntime, disableListen: false
+      });
+      this.sessions.set(artifact.digest, session);
+      return { ...(session.listenStatus || { listening: false, error: "unknown" }),
+        degraded: false, recoveredFrom: reason };
+    } catch (error) {
+      console.error("CatVod listen recovery failed, restoring degraded session:",
+        error?.message || error);
+      session = await this.#createAttempt(artifact, {
+        persistent: false, disableListen: true, ephemeralRoot: true
+      });
+      session.degraded = true;
+      session.degradedReason = error?.message || String(error);
+      this.sessions.set(artifact.digest, session);
+      return { listening: false, host: "", port: 9988,
+        error: session.degradedReason, degraded: true };
+    }
   }
 
   async invoke(artifact, site, action, argumentsValue) {
@@ -214,9 +257,12 @@ export class CatVodManager {
       // ephemeral runtime and no HTTP listener (injection only).
       console.error("CatVod session start failed, retrying degraded:",
         error?.message || error);
-      return this.#createAttempt(artifact, {
+      const session = await this.#createAttempt(artifact, {
         persistent: false, disableListen: true, ephemeralRoot: true
       });
+      session.degraded = true;
+      session.degradedReason = error?.message || String(error);
+      return session;
     }
   }
 
@@ -275,7 +321,8 @@ export class CatVodManager {
     const session = new CatVodSession(child, { timeoutMs: this.timeoutMs, maxLineBytes: this.maxLineBytes });
     this.startingSessions.add(session);
     try {
-      await session.request({ type: "catalog" });
+      const catalog = await session.request({ type: "catalog" });
+      if (catalog?.listen) session.listenStatus = catalog.listen;
       if (this.closed) {
         throw new GatewayError("CATVOD_STOPPED", "CatVod manager is stopped", 503);
       }

@@ -48,7 +48,8 @@ final class MobileSpiderGateway {
             throw MobileSpiderError.invalidConfiguration
         }
         TVBoxNodeRuntime.start(script: entryPoint.path, assetsDirectory: resourcesDirectory.path,
-                              runtimeDirectory: cacheDirectory.path, configuration: json)
+                              runtimeDirectory: cacheDirectory.path,
+                              configDirectory: configDirectory.path, configuration: json)
         let deadline = ContinuousClock.now.advanced(by: .seconds(15))
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()

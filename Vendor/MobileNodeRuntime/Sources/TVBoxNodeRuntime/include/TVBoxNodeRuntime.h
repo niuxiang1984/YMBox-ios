@@ -7,8 +7,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)startWithScript:(NSString *)script
        assetsDirectory:(NSString *)assetsDirectory
       runtimeDirectory:(NSString *)directory
+       configDirectory:(NSString *)configDirectory
          configuration:(NSString *)configuration
-    NS_SWIFT_NAME(start(script:assetsDirectory:runtimeDirectory:configuration:));
+    NS_SWIFT_NAME(start(script:assetsDirectory:runtimeDirectory:configDirectory:configuration:));
 + (nullable NSString *)listeningURL;
 + (nullable NSString *)startupError;
 @end

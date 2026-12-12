@@ -66,3 +66,23 @@ test('a provider exception, exit or infinite loop cannot stop later mobile reque
   const value = await manager.invoke(artifact, site, 'search', { keyword: 'recovered' });
   assert.equal(value.list[0].vod_id, 'recovered');
 });
+
+test('ensureListen restarts a degraded session with listening enabled', async t => {
+  const { manager } = await setup(t);
+  manager.persistentRuntime = true;
+  let closed = false;
+  manager.sessions.set(artifact.digest, {
+    closed: false, degraded: true,
+    degradedReason: 'ERR_ACCESS_DENIED: mkdir runtime',
+    lastUsedAt: Date.now(), pending: new Map(),
+    close() { closed = true; this.closed = true; }
+  });
+  const status = await manager.ensureListen(artifact);
+  assert.equal(closed, true);
+  assert.equal(status.degraded, false);
+  assert.equal(status.listening, true);
+  assert.equal(status.port, 9988);
+  assert.match(status.recoveredFrom, /ERR_ACCESS_DENIED/);
+  // Catalog still works on the recovered session.
+  assert.equal((await manager.catalog(artifact)).sites[0].key, site.key);
+});

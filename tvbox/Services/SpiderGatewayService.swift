@@ -119,6 +119,42 @@ final class SpiderGatewayService {
         return config
     }
 
+    struct ConfigCenterStatus: Decodable {
+        let listening: Bool
+        let host: String?
+        let port: Int?
+        let error: String?
+        let degraded: Bool?
+    }
+
+    /// 进配置页前确保引擎 /website 真正监听：降级会话（监听被关）
+    /// 会带监听重启，监听失败带具体错误返回供页面显示。
+    func ensureConfigCenterListening(bundleURL: String) async throws -> ConfigCenterStatus {
+        try await prepareGatewayIfNeeded(bundleURL: bundleURL)
+        guard SpiderGatewaySettings.isConfigured else { throw SpiderGatewayError.notConfigured }
+        let connection = SpiderGatewaySettings.connection
+        let headers = connection.token.isEmpty
+            ? nil
+            : ["Authorization": "Bearer \(connection.token)"]
+        let response: String
+        do {
+            response = try await network.postJSON(
+                to: connection.baseURL + "/v1/catvod/config-center",
+                body: CatVodCatalogRequest(bundle: bundleURL),
+                headers: headers,
+                maxRetries: 0,
+                longTimeout: true
+            )
+        } catch NetworkError.serverError(_, let message) {
+            throw SpiderGatewayError.remote(message)
+        }
+        guard let data = response.data(using: .utf8),
+              let status = try? JSONDecoder().decode(ConfigCenterStatus.self, from: data) else {
+            throw SpiderGatewayError.invalidResponse
+        }
+        return status
+    }
+
     func home(source: SourceBean) async throws -> (sorts: [MovieSort.SortData], homeVideos: [Movie.Video]) {
         let object = try await invoke(source: source, action: "home", arguments: [
             "filter": .bool(true)

@@ -12,7 +12,7 @@ import { JarCache } from "../src/jar-cache.mjs";
 import { isPrivateAddress, parseJarReference } from "../src/jar-reference.mjs";
 import { NodeBundleCache } from "../src/node-bundle-cache.mjs";
 import { createGateway } from "../src/server.mjs";
-import { actionRequest, createSiteRequestQueue, normalizePlayerResult, patchBundle, resolvePlayerResult } from "../src/catvod-runner.mjs";
+import { actionRequest, createSiteRequestQueue, listenCatVodServer, normalizePlayerResult, patchBundle, resolvePlayerResult } from "../src/catvod-runner.mjs";
 import {
   CatVodManager,
   catVodFilePermissionArguments,
@@ -150,8 +150,7 @@ test("private address detection blocks common local ranges", () => {
 test("patchBundle keeps the CatVod listener for the /website config center", () => {
   const source = 'var A=null,B=1;async function C(t){A={},A.register(D),A.listen({port:process.env.DEV_HTTP_PORT||0,host:"127.0.0.1"})}async function E(){A&&(A.close()),A=null}0&&(module.exports={start,stop});';
   const patched = patchBundle(source);
-  assert.match(patched, /await A\.listen\(\{port:p,host:"127\.0\.0\.1"\}\)/);
-  assert.match(patched, /CatVod listen failed/);
+  assert.match(patched, /await globalThis\.__catvodListen\(A,Number\(process\.env\.DEV_HTTP_PORT\|\|9988\),\["0\.0\.0\.0","127\.0\.0\.1"\]\)/);
   assert.match(patched, /globalThis\.__catvodServer=A/);
   assert.match(patched, /globalThis\.__catvodExports=\{start:C,stop:E\}/);
 });
@@ -160,8 +159,9 @@ test("patchBundle supports current CatVod lifecycle without replacing its defaul
   const source = 'var S=null;async function A(e=D){S&&await Z();S=await F({config:e}),S.address=function(){let x=this.server.address();return x},await L(Number(process.env.DEV_HTTP_PORT||process.env.PORT||9988))}async function Z(){S&&(await S.close(),S=null)}async function L(e){await S.listen({port:e})}0&&(module.exports={start,stop});';
   const patched = patchBundle(source);
 
-  assert.match(patched, /await L\(Number\(process\.env\.DEV_HTTP_PORT\|\|process\.env\.PORT\|\|9988\)\)/);
-  assert.match(patched, /retrying loopback/);
+  // The bundle helper may swallow bind errors; listen directly instead.
+  assert.match(patched, /await globalThis\.__catvodListen\(S,Number\(process\.env\.DEV_HTTP_PORT\|\|process\.env\.PORT\|\|9988\),\["0\.0\.0\.0","127\.0\.0\.1"\]\)/);
+  assert.doesNotMatch(patched, /await L\(/);
   assert.match(patched, /globalThis\.__catvodServer=S/);
   const noListen = patchBundle(source, { listen: false });
   assert.match(noListen, /await S\.ready\(\),globalThis\.__catvodServer=S/);
@@ -171,6 +171,54 @@ test("patchBundle supports current CatVod lifecycle without replacing its defaul
     patched,
     /this\.server\.address\(\)\|\|\{address:"127\.0\.0\.1",port:9988\}/
   );
+});
+
+test("listenCatVodServer falls back to loopback and reports status", async () => {
+  const attempts = [];
+  const server = {
+    server: { listening: false, address: () => ({ address: "127.0.0.1", port: 9988 }) },
+    async listen({ port, host }) {
+      attempts.push(`${host}:${port}`);
+      if (host === "0.0.0.0") {
+        const error = new Error("operation not permitted");
+        error.code = "EPERM";
+        throw error;
+      }
+      this.server.listening = true;
+    }
+  };
+  const status = await listenCatVodServer(server, 9988, ["0.0.0.0", "127.0.0.1"]);
+  assert.deepEqual(attempts, ["0.0.0.0:9988", "127.0.0.1:9988"]);
+  assert.deepEqual(status, { listening: true, host: "127.0.0.1", port: 9988, error: "" });
+});
+
+test("listenCatVodServer increments past occupied ports and never throws", async () => {
+  const occupied = {
+    server: { listening: false, address: () => ({ address: "0.0.0.0", port: 9990 }) },
+    async listen({ port }) {
+      if (port < 9990) {
+        const error = new Error("address in use");
+        error.code = "EADDRINUSE";
+        throw error;
+      }
+      this.server.listening = true;
+    }
+  };
+  const status = await listenCatVodServer(occupied, 9988, ["0.0.0.0"]);
+  assert.equal(status.listening, true);
+  assert.equal(status.port, 9990);
+
+  const denied = {
+    server: { listening: false },
+    async listen() {
+      const error = new Error("operation not permitted");
+      error.code = "EPERM";
+      throw error;
+    }
+  };
+  const failed = await listenCatVodServer(denied, 9988, ["0.0.0.0", "127.0.0.1"]);
+  assert.equal(failed.listening, false);
+  assert.match(failed.error, /EPERM/);
 });
 
 test("patchBundle does not export account-provider helpers", () => {

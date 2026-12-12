@@ -45,7 +45,7 @@ export function patchBundle(source, options = {}) {
     patched = source.replace(
       listenPattern,
       listen
-        ? `$1,await (async()=>{for(let p=Number(process.env.DEV_HTTP_PORT||9988);p<Number(process.env.DEV_HTTP_PORT||9988)+10;p++){try{await ${serverName}.listen({port:p,host:"127.0.0.1"});break}catch(e){if(e?.code!=="EADDRINUSE"){console.error("CatVod listen failed",e?.code||e?.message||e);break}}}})(),globalThis.__catvodServer=${serverName}`
+        ? `$1,await globalThis.__catvodListen(${serverName},Number(process.env.DEV_HTTP_PORT||9988),["0.0.0.0","127.0.0.1"]),globalThis.__catvodServer=${serverName}`
         : `$1,await ${serverName}.ready(),globalThis.__catvodServer=${serverName}`
     );
     startExport = startName;
@@ -60,16 +60,20 @@ export function patchBundle(source, options = {}) {
     );
     const listenerMatch = source.match(listenerPattern);
     if (!listenerMatch) throw new Error("Unsupported CatVod bundle listener");
-    // Keep the engine's own HTTP listener: it binds HOST||0.0.0.0:9988
-    // (EADDRINUSE increments) and serves /website config center; the
-    // QR card image and LAN config URL come from the engine itself.
-    // Listening is best-effort: if binding 0.0.0.0 fails on iOS, retry
-    // loopback-only; if that also fails, injection/catalog still work.
-    const [, listenHelper, portExpression] = listenerMatch;
+    // Keep the engine's own HTTP listener (/website config center; the
+    // QR card image and config URL come from the engine itself), but do
+    // not call the bundle's listen helper: it may swallow bind errors
+    // (only incrementing on EADDRINUSE), which left 9988 silently dead
+    // on iOS. Listen directly instead: wildcard first for LAN/QR, then
+    // loopback (exempt from iOS local-network policy), EADDRINUSE
+    // increments. Listening is best-effort and never throws, so a bind
+    // failure cannot take down injection/catalog; the outcome is kept
+    // in __catvodListenStatus for the config page to display/retry.
+    const [, , portExpression] = listenerMatch;
     patched = source.replace(
       listenerPattern,
       listen
-        ? `,await (async()=>{try{await ${listenHelper}(${portExpression})}catch(e){console.error("CatVod listen failed, retrying loopback",e?.code||e?.message||e);try{process.env.HOST="127.0.0.1";await ${listenHelper}(${portExpression})}catch(e2){console.error("CatVod loopback listen failed",e2?.code||e2?.message||e2)}}})(),globalThis.__catvodServer=${serverName}}async function ${stopName}`
+        ? `,await globalThis.__catvodListen(${serverName},${portExpression},["0.0.0.0","127.0.0.1"]),globalThis.__catvodServer=${serverName}}async function ${stopName}`
         : `,await ${serverName}.ready(),globalThis.__catvodServer=${serverName}}async function ${stopName}`
     );
     // Newer bundles take a large internal default config. Passing the legacy
@@ -94,6 +98,58 @@ export function patchBundle(source, options = {}) {
     `globalThis.__catvodExports={start:${startExport},stop:${stopName}};`
   );
   return patched;
+}
+
+// Best-effort config-center listener. Never throws: returns (and stores
+// on globalThis) { listening, host, port, error } so the host app can
+// show the concrete bind failure and retry when entering the config
+// page instead of a bare "not ready".
+export async function listenCatVodServer(server, basePort = 9988, hosts = ["0.0.0.0", "127.0.0.1"]) {
+  globalThis.__catvodListenHosts = hosts;
+  const base = Number.isFinite(basePort) && basePort > 0 ? Math.trunc(basePort) : 9988;
+  const current = server?.server?.listening ? server.server.address() : null;
+  if (current && typeof current === "object") {
+    return (globalThis.__catvodListenStatus = {
+      listening: true, host: current.address, port: current.port, error: ""
+    });
+  }
+  let lastError = null;
+  for (let port = base; port < base + 10; port += 1) {
+    for (const host of hosts) {
+      // A just-evicted session's worker releases 9988 asynchronously;
+      // give the base port a few short retries before incrementing.
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          await server.listen({ port, host });
+          const address = server.server?.address?.();
+          return (globalThis.__catvodListenStatus = {
+            listening: true,
+            host: typeof address === "object" && address ? address.address : host,
+            port: typeof address === "object" && address ? address.port : port,
+            error: ""
+          });
+        } catch (error) {
+          lastError = error;
+          if (error?.code === "EADDRINUSE" && port === base && attempt < 3) {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+            continue;
+          }
+          break;
+        }
+      }
+      // EADDRINUSE: next port. Other errors (e.g. iOS local-network
+      // EPERM on the wildcard): try the next host on the same port.
+      if (lastError?.code === "EADDRINUSE") break;
+    }
+    if (lastError?.code !== "EADDRINUSE") break;
+  }
+  const detail = lastError
+    ? `${lastError.code ? `${lastError.code}: ` : ""}${lastError.message || lastError}`
+    : "unknown listen error";
+  console.error("CatVod listen failed", detail);
+  return (globalThis.__catvodListenStatus = {
+    listening: false, host: "", port: base, error: detail.slice(0, 300)
+  });
 }
 
 export function actionRequest(site, action, args) {
@@ -187,6 +243,10 @@ export async function runCatVod(bundlePath, options = {}) {
   console.info = log;
   console.warn = log;
   console.error = log;
+  globalThis.__catvodListen = listenCatVodServer;
+  globalThis.__catvodListenStatus = options.disableListen
+    ? { listening: false, host: "", port: 9988, error: "listener disabled (degraded session)" }
+    : { listening: false, host: "", port: 9988, error: "listener not started yet" };
   globalThis.catServerFactory = undefined;
   globalThis.catDartServerPort = () => 0;
 
@@ -225,7 +285,18 @@ export async function runCatVod(bundlePath, options = {}) {
     if (message.type === "catalog") {
       const config = await inject("get", "/config");
       const sites = Array.isArray(config?.video?.sites) ? config.video.sites : [];
-      return { sites };
+      return { sites, listen: globalThis.__catvodListenStatus };
+    }
+    if (message.type === "listenStatus") {
+      // Entering the config page: retry the bind in place (local-network
+      // permission may have been granted, or the port freed) instead of
+      // leaving a once-failed listener dead for the whole session.
+      if (message.ensure === true && !options.disableListen
+          && !globalThis.__catvodListenStatus?.listening) {
+        const hosts = globalThis.__catvodListenHosts || ["0.0.0.0", "127.0.0.1"];
+        await listenCatVodServer(server, 9988, hosts);
+      }
+      return { listen: globalThis.__catvodListenStatus };
     }
     if (message.type !== "invoke") throw new Error("Unsupported runner request");
     const site = message.site;
