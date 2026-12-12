@@ -153,8 +153,7 @@ struct FavoritesView: View {
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(.primary)
                 .frame(width: 40, height: 40)
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                .glassCircle()
                 .opacity(enabled ? 1 : 0.4)
         }
         .buttonStyle(.plain)

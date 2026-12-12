@@ -13,8 +13,6 @@ struct ContentView: View {
     
     /// 全局状态（配置加载、分栏状态等）。
     @EnvironmentObject var appState: AppState
-    /// Rex dock washFill 深/浅取值。
-    @Environment(\.colorScheme) private var colorScheme
     /// 网络连接状态。
     @EnvironmentObject var networkMonitor: NetworkMonitor
     /// 设置页 ViewModel。根视图复用它处理首次配置与多仓库选择。
@@ -252,7 +250,7 @@ struct ContentView: View {
                     // 在玻璃容器内随 matchedGeometry 液态滑动形变。
                     Capsule()
                         .fill(Color.clear)
-                        .glassCapsule(interactive: true, tint: RexSurface.washFill(colorScheme))
+                        .glassCapsule(interactive: true, tint: RexSurface.washFill(.dark))
                         .matchedGeometryEffect(id: "tabIndicator", in: tabIndicatorNamespace)
                 }
             }

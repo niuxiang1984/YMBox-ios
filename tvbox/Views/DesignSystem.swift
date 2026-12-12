@@ -267,6 +267,13 @@ extension View {
     /// 真玻璃表面：iOS/macOS 26 用系统 Liquid Glass（折射+高光+交互形变），
     /// 低版本回退超薄材质 + 顶部高光描边 + 内阴影 + 柔和投影，模拟玻璃厚度。
     /// 部署目标 iOS 17，故必须运行时分流，不能直接写死 glassEffect。
+    ///
+    /// 外观统一深色（用户 2026-12-12）：所有玻璃胶囊/按钮深/浅主题下
+    /// 都用深色主题的样子，不随系统主题翻转。入口处强制
+    /// `colorScheme = .dark` 环境——玻璃材质/tint 按深色解析，内部
+    /// `.primary`/`.secondary` 文字图标同步固定为深色口径（白/白灰）。
+    /// 调用点若显式按主题算色（如首页顶栏 chrome、dock wash tint），
+    /// 须自行固定为深色值，环境覆盖不了显式颜色。
     @ViewBuilder
     func trueGlass<S: InsettableShape>(in shape: S, interactive: Bool = false, tint: Color? = nil) -> some View {
         if #available(iOS 26.0, macOS 26.0, *) {
@@ -274,8 +281,10 @@ extension View {
             // GlassEffectContainer / Glass.tint / UIGlassContainerEffect）。
             if interactive {
                 glassEffect(.regular.tint(tint).interactive(), in: shape)
+                    .environment(\.colorScheme, .dark)
             } else {
                 glassEffect(.regular.tint(tint), in: shape)
+                    .environment(\.colorScheme, .dark)
             }
         } else {
             background {
@@ -312,6 +321,7 @@ extension View {
                     .shadow(color: .black.opacity(0.16), radius: 14, y: 5)
                     .allowsHitTesting(false)
             }
+            .environment(\.colorScheme, .dark)
         }
     }
 
@@ -322,12 +332,14 @@ extension View {
 
     /// 玻璃容器（Rex 同款 GlassEffectContainer）：容器内多块玻璃
     /// 共享折射采样、靠近时液态融合；低版本无此概念，原样返回。
+    /// 与 trueGlass 同口径强制深色环境，容器采样不随主题翻转。
     @ViewBuilder
     func glassContainer(spacing: CGFloat? = nil) -> some View {
         if #available(iOS 26.0, macOS 26.0, *) {
             GlassEffectContainer(spacing: spacing) { self }
+                .environment(\.colorScheme, .dark)
         } else {
-            self
+            self.environment(\.colorScheme, .dark)
         }
     }
 

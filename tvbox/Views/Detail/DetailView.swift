@@ -569,7 +569,7 @@ struct DetailView: View {
         .allowsHitTesting(false)
     }
 
-    /// Hero 内顶栏：左返回右收藏，40×40 圆形玻璃，图标 22，收藏实心 primary。
+    /// Hero 内顶栏：左返回右收藏，40×40 圆形玻璃（统一深色外观），图标 22，收藏实心 primary。
     private var topBar: some View {
         HStack {
             Button { dismiss() } label: {
@@ -577,8 +577,7 @@ struct DetailView: View {
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(Color.primary)
                     .frame(width: 40, height: 40)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5))
+                    .glassCircle()
             }
             .buttonStyle(.plain)
             .accessibilityLabel("返回")
@@ -590,8 +589,7 @@ struct DetailView: View {
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(isCollected ? primary : Color.primary)
                     .frame(width: 40, height: 40)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5))
+                    .glassCircle()
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isCollected ? "已收藏" : "收藏")
@@ -872,11 +870,11 @@ struct DetailView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .trueGlass(in: RoundedRectangle(cornerRadius: 16))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16)
                         .strokeBorder(
-                            isCurrent ? primary : Color.primary.opacity(0.14),
+                            isCurrent ? primary : Color.white.opacity(0.14),
                             lineWidth: isCurrent ? 1.5 : 0.5
                         )
                 )
@@ -991,10 +989,10 @@ struct DetailView: View {
                             .font(.system(size: 14, weight: .medium))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                            .trueGlass(in: RoundedRectangle(cornerRadius: 20))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 20)
-                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
                             )
                     }
                 }

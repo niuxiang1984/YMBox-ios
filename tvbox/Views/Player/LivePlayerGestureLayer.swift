@@ -106,6 +106,7 @@ struct LivePlayerGestureLayer: View {
             .padding(.vertical, 12)
             .background(.ultraThinMaterial)
             .clipShape(RoundedRectangle(cornerRadius: 10))
+            .environment(\.colorScheme, .dark)
             .opacity(showIndicator ? 1 : 0)
             .animation(.easeInOut(duration: 0.2), value: showIndicator)
         }

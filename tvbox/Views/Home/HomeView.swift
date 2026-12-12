@@ -199,7 +199,9 @@ struct HomeView: View {
     // MARK: - 顶栏（Rex：44 高玻璃胶囊/圆钮，距边 16、间距 8）
 
     private func topBar(containerHeight: CGFloat) -> some View {
-        let chrome = chromePrimaryColor(containerHeight: containerHeight)
+        // 玻璃胶囊统一深色外观（深/浅主题一样），顶栏文字图标固定白色，
+        // 不再随上滑/主题变黑；分区/卡片文字仍走 heroTextColor 变色。
+        let chrome = Color.white
         return HStack(spacing: 8) {
             Button { activeSheet = .sitePicker } label: {
                 HStack(spacing: 6) {

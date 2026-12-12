@@ -62,7 +62,7 @@ struct RecordsView: View {
         }
     }
 
-    /// 胶囊分段：轨道玻璃底，选中项种子色胶囊 + 白字，未选主文字色。
+    /// 胶囊分段：轨道玻璃底（统一深色外观），选中项种子色胶囊 + 白字，未选白字。
     private var capsuleSegment: some View {
         HStack(spacing: 4) {
             ForEach(Segment.allCases) { item in
@@ -96,7 +96,6 @@ struct RecordsView: View {
             }
         }
         .padding(4)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+        .glassCapsule()
     }
 }

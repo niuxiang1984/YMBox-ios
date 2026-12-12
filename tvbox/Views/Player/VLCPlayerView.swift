@@ -1333,6 +1333,7 @@ struct VLCLivePlayerView: View {
                     .padding(30)
                     .background(.ultraThinMaterial)
                     .clipShape(Circle())
+                    .environment(\.colorScheme, .dark)
                     .opacity(osdOpacity)
                     .allowsHitTesting(false)
             }

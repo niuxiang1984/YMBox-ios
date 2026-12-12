@@ -372,7 +372,7 @@ struct FollowRemovedToast: View {
                     Spacer()
                     Text(text)
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.primary)
+                        .foregroundStyle(Color.white)
                         .lineLimit(1)
                         .frame(maxWidth: min(geometry.size.width - 32, 720))
                         .frame(height: 40)
@@ -415,6 +415,7 @@ struct FollowRemovedToast: View {
             .overlay {
                 Capsule().stroke(green.opacity(0.42), lineWidth: 1)
             }
+            .environment(\.colorScheme, .dark)
     }
 
     private func progress(at date: Date) -> CGFloat {
