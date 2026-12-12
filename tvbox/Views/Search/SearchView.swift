@@ -2,10 +2,10 @@ import SwiftUI
 import SwiftData
 
 /// 搜索页 - 对齐 Android SearchScreen：
-/// 玻璃返回钮 + 胶囊搜索框（尾部 ⋮ 切卡片/列表视图）；空闲态为搜索历史卡 +
-/// 热搜榜/搜索建议卡；结果按站源组织（卡片视图=站源筛选胶囊+每站横滑货架，
-/// 列表视图=左侧站源栏+右侧横版行）。iOS 独有的同剧聚合与
-/// 在线/网盘分类保留在结果区上方；网盘聚合源始终参与搜索。
+/// 玻璃返回钮 + 胶囊搜索框；空闲态为搜索历史卡 + 热搜榜/搜索建议卡；
+/// 结果为左侧站源栏 + 右侧全部内容列表（每条资源独立成行，不做同剧聚合
+/// 集中到一张卡片，同 YMBox RailResults）。在线/网盘分类保留在结果区上方；
+/// 网盘聚合源始终参与搜索。
 struct SearchView: View {
     @StateObject private var viewModel: SearchViewModel
     @StateObject private var resourceChecks = ResourceListViewModel()
@@ -13,8 +13,6 @@ struct SearchView: View {
     @AppStorage("search_precise") private var preciseSearch = false
     /// 选定站源 key（逗号分隔，首页弹层写入）；非空时只搜这些站源（网盘聚合源除外，始终保留）。
     @AppStorage("search_selected_source_keys") private var selectedSourceKeysRaw = ""
-    /// 结果布局（对齐 Android：horizontal=卡片视图，vertical=列表视图，默认列表）。
-    @AppStorage("search_result_layout") private var resultLayout = "vertical"
     @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
     @State private var submittedKeyword = ""
     @State private var hasSubmitted = false
@@ -40,7 +38,6 @@ struct SearchView: View {
     private var favoriteKeys: Set<String> {
         Set(favorites.map { HomeFavoriteKey.of(sourceKey: $0.sourceKey, vodId: $0.vodId) })
     }
-    private var isCardLayout: Bool { resultLayout == "horizontal" }
 
     var body: some View {
         Group {
@@ -89,7 +86,6 @@ struct SearchView: View {
         .onChange(of: viewModel.results.map(\.resourceID)) { _, _ in
             resourceChecks.retainResults(viewModel.results)
         }
-        .onChange(of: resultLayout) { _, _ in selectedSource = nil }
     }
 
     // MARK: - 搜索提交（精准 / 选定站源与首页设置一致）
@@ -131,14 +127,12 @@ struct SearchView: View {
         viewModel.submitSearch(sources: sources)
     }
 
-    /// 精准搜索（对齐 Android exactMatch）：归一化后片名与关键词完全一致才保留；
-    /// 分组内任一资源完全一致即保留该组。
-    private func matchesPreciseSetting(_ group: SearchResultGroup) -> Bool {
+    /// 精准搜索（对齐 Android exactMatch）：归一化后片名与关键词完全一致才保留。
+    private func matchesPreciseSetting(_ video: Movie.Video) -> Bool {
         guard preciseSearch else { return true }
         let needle = Self.normalizedForPrecise(submittedKeyword)
         guard !needle.isEmpty else { return true }
-        if Self.normalizedForPrecise(group.title) == needle { return true }
-        return group.resources.contains { Self.normalizedForPrecise($0.name) == needle }
+        return Self.normalizedForPrecise(video.name) == needle
     }
 
     private static func normalizedForPrecise(_ text: String) -> String {
@@ -177,18 +171,9 @@ struct SearchView: View {
         .enableSwipeBack()
     }
 
-    /// 搜索卡片点击直达详情，不再经资源检查列表中间页：
-    /// 优先取当前站源分区/筛选下的资源，其次已检查出剧集的资源，
-    /// 否则取首个；详情页内换源可切其它资源。点击同时后台启动
-    /// 该组资源检查（不阻塞跳转），已就绪的详情直接作 initialInfo。
-    private func detailDestination(_ group: SearchResultGroup,
-                                   preferredSourceKey: String?) -> some View {
-        let current = viewModel.groupedResults.first {
-            $0.resources.contains { $0.resourceID == group.resources.first?.resourceID }
-        } ?? group
-        let video = current.resources.first { $0.sourceKey == preferredSourceKey }
-            ?? current.resources.first { resourceChecks.states[$0.resourceID]?.detail != nil }
-            ?? current.resources[0]
+    /// 搜索结果行点击直达详情，不再经资源检查列表中间页；
+    /// 点击同时后台启动该资源检查（不阻塞跳转），已就绪的详情直接作 initialInfo。
+    private func detailDestination(_ video: Movie.Video) -> some View {
         let state = resourceChecks.states[video.resourceID]
         return DetailView(video: video, initialInfo: state?.detail,
                           initialInfoCheckedAt: state?.checkedAt)
@@ -297,25 +282,6 @@ struct SearchView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("清空")
             }
-            Menu {
-                Button {
-                    resultLayout = "horizontal"
-                } label: {
-                    Label("卡片视图", systemImage: isCardLayout ? "checkmark" : "rectangle.grid.2x2")
-                }
-                Button {
-                    resultLayout = "vertical"
-                } label: {
-                    Label("列表视图", systemImage: isCardLayout ? "list.bullet" : "checkmark")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 30, height: 30)
-                    .contentShape(Circle())
-            }
-            .accessibilityLabel("搜索结果展示方式")
         }
         .padding(.horizontal, 12)
         .frame(height: 40)
@@ -469,40 +435,46 @@ struct SearchView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - 结果组织（按站源，聚合分组保留）
+    // MARK: - 结果组织（左侧站源栏 + 右侧全部内容，每条资源独立成行）
 
     /// 结果中出现的站源（按首现顺序，即到达顺序），网盘聚合源带标记。
     private struct SourceSection: Identifiable {
         let key: String
         let name: String
         let isCloud: Bool
-        var groups: [SearchResultGroup]
+        var videos: [Movie.Video]
         var id: String { key }
     }
 
-    private func sourceSections(groups: [SearchResultGroup]) -> [SourceSection] {
+    /// 全部结果逐条展开（不聚合）：精准 + 在线/网盘分类逐条过滤。
+    private var visibleVideos: [Movie.Video] {
+        let cloudKeys = Set(ApiConfig.shared.sourceBeanList.filter(\.isSearchOnly).map(\.key))
+        var seen = Set<String>()
+        return viewModel.results.filter {
+            matchesPreciseSetting($0)
+                && viewModel.resourceKind.includes($0, cloudSourceKeys: cloudKeys)
+                && seen.insert($0.resourceID).inserted
+        }
+    }
+
+    private func sourceSections(videos: [Movie.Video]) -> [SourceSection] {
         // 配置里可能有重复 key，uniquingKeysWith 取首个，避免 uniqueKeysWithValues 直接崩溃。
         let beans = Dictionary(
             ApiConfig.shared.sourceBeanList.map { ($0.key, $0) },
             uniquingKeysWith: { first, _ in first }
         )
         var order: [String] = []
-        var byKey: [String: [SearchResultGroup]] = [:]
-        for video in viewModel.results {
+        var byKey: [String: [Movie.Video]] = [:]
+        for video in videos {
             if byKey[video.sourceKey] == nil { order.append(video.sourceKey); byKey[video.sourceKey] = [] }
-        }
-        for group in groups {
-            for key in Set(group.resources.map(\.sourceKey)) {
-                if byKey[key] == nil { order.append(key); byKey[key] = [] }
-                byKey[key]?.append(group)
-            }
+            byKey[video.sourceKey]?.append(video)
         }
         return order.compactMap { key in
-            guard let sectionGroups = byKey[key], !sectionGroups.isEmpty else { return nil }
+            guard let sectionVideos = byKey[key], !sectionVideos.isEmpty else { return nil }
             let bean = beans[key]
             return SourceSection(key: key, name: bean?.name ?? key,
                                  isCloud: bean?.isSearchOnly ?? (key == SourceBean.cloudPanKey),
-                                 groups: sectionGroups)
+                                 videos: sectionVideos)
         }
     }
 
@@ -511,8 +483,8 @@ struct SearchView: View {
     }
 
     private var resultsContent: some View {
-        let groups = viewModel.filteredGroups.filter { matchesPreciseSetting($0) }
-        let sections = sourceSections(groups: groups)
+        let videos = visibleVideos
+        let sections = sourceSections(videos: videos)
         return VStack(spacing: 0) {
             if viewModel.isSearching {
                 HStack(spacing: 8) {
@@ -533,24 +505,22 @@ struct SearchView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 6)
             }
-            resultControls(groups: groups)
-            if groups.isEmpty {
+            resultControls(videos: videos)
+            if videos.isEmpty {
                 emptyText(preciseSearch
                     ? "未找到与「\(submittedKeyword)」完全一致的结果"
                     : "当前没有这类资源")
-            } else if isCardLayout {
-                cardResults(sections: sections)
             } else {
-                listResults(sections: sections, groups: groups)
+                listResults(sections: sections, videos: videos)
             }
         }
     }
 
     /// 控件行：资源计数、在线/网盘分类。
-    private func resultControls(groups: [SearchResultGroup]) -> some View {
+    private func resultControls(videos: [Movie.Video]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text("\(groups.count) 部影视 · \(groups.reduce(0) { $0 + $1.resources.count }) 个资源")
+                Text("\(videos.count) 个资源")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
             }
@@ -570,155 +540,17 @@ struct SearchView: View {
         .padding(.bottom, 4)
     }
 
-    // MARK: 卡片视图（站源筛选胶囊 + 每站横滑货架）
+    // MARK: 列表视图（左侧站源栏 + 右侧全部内容行）
 
-    private func cardResults(sections: [SourceSection]) -> some View {
-        let shown = selectedSource == nil ? sections : sections.filter { $0.key == selectedSource }
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 24) {
-                if sections.count > 1 {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            sourceChip(name: "全部", key: nil)
-                            ForEach(sections) { section in
-                                sourceChip(name: section.name, key: section.key)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                    .padding(.top, 12)
-                }
-                ForEach(shown) { section in
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .center, spacing: 8) {
-                            Text(section.name)
-                                .font(.system(size: 20, weight: .semibold))
-                                .lineLimit(1)
-                            if section.isCloud { cloudBadge }
-                            Spacer()
-                            NavigationLink {
-                                sourceAllView(section: section)
-                            } label: {
-                                HStack(spacing: 2) {
-                                    Text("全部").font(.system(size: 14))
-                                    Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
-                                }
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.primary.opacity(0.06), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 16)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(alignment: .top, spacing: 12) {
-                                ForEach(section.groups) { group in
-                                    groupCard(group, preferredSourceKey: section.key)
-                                        .frame(width: 110)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 2)
-                        }
-                    }
-                }
-            }
-            .padding(.bottom, 16)
-        }
-        .scrollDismissesKeyboard(.immediately)
-    }
-
-    private func sourceChip(name: String, key: String?) -> some View {
-        let isSelected = selectedSource == key
-        return Button {
-            selectedSource = (key != nil && isSelected) ? nil : key
-        } label: {
-            Text(name)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(isSelected ? Color.white : Color.primary)
-                .lineLimit(1)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(isSelected ? AppTheme.primary : Color.primary.opacity(0.06), in: Capsule())
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var cloudBadge: some View {
-        Text("网盘")
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(AppTheme.primary, in: Capsule())
-    }
-
-    private func groupCard(_ group: SearchResultGroup,
-                           preferredSourceKey: String? = nil) -> some View {
-        // contextMenu 挂卡内层，不挂 NavigationLink 本体，避免手势仲裁吞点按。
-        // 点击直达详情；同时后台启动该组资源检查，不阻塞跳转。
-        NavigationLink {
-            detailDestination(group, preferredSourceKey: preferredSourceKey)
-        } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                VodCardView(video: group.poster)
-                Text("\(group.resources.count) 个资源")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
-            .contextMenu { groupMenu(group) }
-        }
-        .simultaneousGesture(TapGesture().onEnded {
-            resourceChecks.startChecking(group.resources)
-        })
-        #if os(iOS)
-        .buttonStyle(VodCardPressStyle())
-        #else
-        .buttonStyle(.plain)
-        #endif
-    }
-
-    @ViewBuilder
-    private func groupMenu(_ group: SearchResultGroup) -> some View {
-        let video = group.poster
-        Button { toggleFavorite(video) } label: {
-            Label(favoriteKeys.contains(HomeFavoriteKey.of(video)) ? "取消收藏" : "加入收藏",
-                  systemImage: favoriteKeys.contains(HomeFavoriteKey.of(video)) ? "heart.slash" : "heart")
-        }
-        Button { searchWord(group.title) } label: {
-            Label("搜索相似内容", systemImage: "magnifyingglass")
-        }
-    }
-
-    private func sourceAllView(section: SourceSection) -> some View {
-        ScrollView {
-            LazyVGrid(columns: HomeGrid.columns, spacing: HomeGrid.rowSpacing) {
-                ForEach(section.groups) { group in
-                    groupCard(group, preferredSourceKey: section.key)
-                }
-            }
-            .padding(.horizontal, HomeGrid.horizontalPadding)
-            .padding(.vertical, 12)
-        }
-        .background { FlowingLightBackground() }
-        .navigationTitle(section.name)
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-    }
-
-    // MARK: 列表视图（左侧站源栏 + 右侧横版行）
-
-    private func listResults(sections: [SourceSection], groups: [SearchResultGroup]) -> some View {
+    private func listResults(sections: [SourceSection], videos: [Movie.Video]) -> some View {
         let visibleSites = siteQuery.trimmingCharacters(in: .whitespaces).isEmpty
             ? sections
             : sections.filter { $0.name.localizedCaseInsensitiveContains(siteQuery) }
-        let rows = selectedSource == nil
-            ? groups
-            : (sections.first { $0.key == selectedSource }?.groups ?? [])
+        // 右侧显示全部内容：全部=所有站源逐条展开，选站=该站全部条目。
+        let rows: [(siteName: String, video: Movie.Video)] = selectedSource == nil
+            ? sections.flatMap { section in section.videos.map { (section.name, $0) } }
+            : (sections.first { $0.key == selectedSource }
+                .map { section in section.videos.map { (section.name, $0) } } ?? [])
         return HStack(alignment: .top, spacing: 0) {
             ScrollView {
                 LazyVStack(spacing: 4) {
@@ -749,8 +581,8 @@ struct SearchView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 32)
                     }
-                    ForEach(rows) { group in
-                        groupRow(group, sections: sections)
+                    ForEach(rows, id: \.video.resourceID) { row in
+                        videoRow(row.video, siteName: selectedSource == nil ? row.siteName : nil)
                     }
                 }
                 .padding(.leading, 10)
@@ -814,17 +646,25 @@ struct SearchView: View {
         .buttonStyle(.plain)
     }
 
-    private func groupRow(_ group: SearchResultGroup, sections: [SourceSection]) -> some View {
-        let video = group.poster
-        let meta = [group.year, video.area, video.type]
+    @ViewBuilder
+    private func videoMenu(_ video: Movie.Video) -> some View {
+        Button { toggleFavorite(video) } label: {
+            Label(favoriteKeys.contains(HomeFavoriteKey.of(video)) ? "取消收藏" : "加入收藏",
+                  systemImage: favoriteKeys.contains(HomeFavoriteKey.of(video)) ? "heart.slash" : "heart")
+        }
+        Button { searchWord(video.name) } label: {
+            Label("搜索相似内容", systemImage: "magnifyingglass")
+        }
+    }
+
+    /// 右侧内容行（同 YMBox SearchResultRow：68×96 海报 + 片名/备注/meta，
+    /// 全部视图时右下角带来源名签）。点击直达详情，资源检查后台启动不阻塞。
+    private func videoRow(_ video: Movie.Video, siteName: String?) -> some View {
+        let meta = [video.year, video.area, video.type]
             .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
             .joined(separator: " · ")
-        let siteNames = sections.filter { section in
-            group.resources.contains { $0.sourceKey == section.key }
-        }.map(\.name)
-        // 点击直达详情（优先当前筛选站源的资源）；资源检查后台启动不阻塞。
         return NavigationLink {
-            detailDestination(group, preferredSourceKey: selectedSource)
+            detailDestination(video)
         } label: {
             HStack(spacing: 0) {
                 CachedAsyncImage(url: URL.posterURL(from: video.pic)) { image in
@@ -832,7 +672,7 @@ struct SearchView: View {
                 } placeholder: {
                     ZStack {
                         Color(hex: VodCardView.placeholderPalette[0])
-                        Text(String(group.title.prefix(1)))
+                        Text(String(video.name.prefix(1)))
                             .font(.system(size: 26, weight: .bold))
                             .foregroundStyle(.white)
                     }
@@ -840,7 +680,7 @@ struct SearchView: View {
                 .frame(width: 68, height: 96)
                 .clipped()
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(group.title)
+                    Text(video.name)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
@@ -858,18 +698,15 @@ struct SearchView: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 0)
-                        Text("\(group.resources.count) 个资源")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    if selectedSource == nil, !siteNames.isEmpty {
-                        Text(siteNames.joined(separator: " / "))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                        if let siteName {
+                            Text(siteName)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -880,10 +717,10 @@ struct SearchView: View {
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
             .clipShape(RoundedRectangle(cornerRadius: 16))
             .contentShape(RoundedRectangle(cornerRadius: 16))
-            .contextMenu { groupMenu(group) }
+            .contextMenu { videoMenu(video) }
         }
         .simultaneousGesture(TapGesture().onEnded {
-            resourceChecks.startChecking(group.resources)
+            resourceChecks.startChecking([video])
         })
         .buttonStyle(.plain)
     }
