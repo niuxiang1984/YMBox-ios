@@ -22,6 +22,9 @@ struct HawkConfig {
     static let IJK_CODEC = "ijk_codec"
     static let RENDER_TYPE = "render_type"
     static let PLAY_SCALE = "play_scale"
+    /// 画面比例（0 原始/1 16:9/2 4:3/3 21:9，与画面适配方式
+    /// PLAY_SCALE 两组并存可组合；直播 LIVE_SCALE 独立不动）。
+    static let PLAY_ASPECT_RATIO = "play_aspect_ratio"
     static let PLAY_SPEED = "play_speed"
     static let PLAY_VOLUME = "play_volume"
     static let PLAY_DECODE_MODE = "play_decode_mode"

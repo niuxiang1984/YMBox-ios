@@ -53,7 +53,7 @@ struct AVPlayerLayerView: UIViewRepresentable {
         switch playScale {
         case .fit: return .resizeAspect
         case .fill: return .resizeAspectFill
-        // 拉伸与强制比例盒子内都铺满（比例由外层盒子决定）。
+        // 拉伸变形铺满；画面比例框由外层修饰器决定。
         case .stretch: return .resize
         }
     }
@@ -435,10 +435,15 @@ struct AVPlayerContentView: View {
     private var subtitles: SystemSubtitleController { sharedController?.subtitles ?? ownedSubtitles }
     @State private var sleepPreventionOwner = UUID()
     @State private var videoZoomScale: CGFloat = 1.0
-    /// 画面比例（播放设置 PLAY_SCALE）：适应屏幕/填满屏幕/拉伸填满（Rex 三档）；
+    /// 画面适配方式（播放设置 PLAY_SCALE）：适应屏幕/填满屏幕/拉伸填满（Rex 三档）；
     /// 播放器内切换与设置页共用同一键，跨集保留。
     @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
     private var playScale: PlayScaleMode { PlayScaleMode.from(raw: playScaleRaw) }
+    /// 画面比例（PLAY_ASPECT_RATIO）：原始/16:9/4:3/21:9，与适配方式组合。
+    @AppStorage(HawkConfig.PLAY_ASPECT_RATIO) private var playAspectRatioRaw = 0
+    private var playAspectRatio: PlayAspectRatioMode {
+        PlayAspectRatioMode.from(raw: playAspectRatioRaw)
+    }
     // 音轨（audible 组）
     @State private var audioGroup: AVMediaSelectionGroup?
     @State private var audioOptions: [AVMediaSelectionOption] = []
@@ -452,9 +457,11 @@ struct AVPlayerContentView: View {
             if let player = player {
                 #if os(iOS)
                 AVPlayerLayerView(player: player, playScale: playScale)
+                .playAspectRatioFrame(playAspectRatio)
                 .scaleEffect(videoZoomScale)
                 #else
                 PlatformVideoPlayer(player: player)
+                .playAspectRatioFrame(playAspectRatio)
                 #endif
             }
         }
@@ -601,6 +608,7 @@ struct AVPlayerContentView: View {
         }
         model.selectedAudioTrackID = selectedAudioTrackID
         model.playScale = playScale
+        model.playAspectRatio = playAspectRatio
         #if os(iOS)
         model.screenshotAvailable = isFullScreen
         #endif
@@ -630,7 +638,11 @@ struct AVPlayerContentView: View {
         actions.onSelectAudioTrack = { selectAudioTrack(id: $0) }
         actions.onSelectPlayScale = { mode in
             playScaleRaw = mode.rawValue
-            chrome.showOSD(text: "画面：\(mode.title)")
+            chrome.showOSD(text: "画面适配：\(mode.title)")
+        }
+        actions.onSelectPlayAspectRatio = { mode in
+            playAspectRatioRaw = mode.rawValue
+            chrome.showOSD(text: "画面比例：\(mode.title)")
         }
         #if os(iOS)
         actions.onScreenshot = { takeScreenshot() }

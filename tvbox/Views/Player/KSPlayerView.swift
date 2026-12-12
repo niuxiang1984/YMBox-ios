@@ -346,7 +346,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
 #if os(iOS)
 extension PlayScaleMode {
     /// KSPlayer 两引擎（AVPlayer/FFmpeg）共用 contentMode：
-    /// 适应/填充保比例，拉伸与强制比例盒子内铺满。
+    /// 适应/填充保比例，拉伸变形铺满；画面比例框由外层修饰器决定。
     var uiContentMode: UIView.ContentMode {
         switch self {
         case .fit: return .scaleAspectFit
@@ -466,6 +466,9 @@ struct KSPlayerContentView: View {
     @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
     @StateObject private var danmakuLoader = DanmakuLoader()
     @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
+    /// 画面比例（PLAY_ASPECT_RATIO）：原始/16:9/4:3/21:9，与适配方式组合；
+    /// 直播预览（interactive=false）不套框，走直播独立 LIVE_SCALE。
+    @AppStorage(HawkConfig.PLAY_ASPECT_RATIO) private var playAspectRatioRaw = 0
     @State private var scrubPreviewSeconds: Double?
     @State private var sleepPreventionOwner = UUID()
     @State private var videoZoomScale: CGFloat = 1.0
@@ -477,12 +480,16 @@ struct KSPlayerContentView: View {
 
     private var isFullScreen: Bool { chromeContext?.isFullScreen == true }
     private var playScale: PlayScaleMode { PlayScaleMode.from(raw: playScaleRaw) }
+    private var playAspectRatio: PlayAspectRatioMode {
+        PlayAspectRatioMode.from(raw: playAspectRatioRaw)
+    }
 
     var body: some View {
         ZStack {
             Color.black
             #if canImport(KSPlayer) && os(iOS)
             KSPlayerSurfaceView(controller: controller, playScale: playScale)
+                .playAspectRatioFrame(interactive ? playAspectRatio : .original)
                 .scaleEffect(videoZoomScale)
             #else
             Text(controller.playbackError ?? "KSPlayer 内核不可用")
@@ -600,6 +607,7 @@ struct KSPlayerContentView: View {
         model.audioTracks = controller.audioTracks
         model.selectedAudioTrackID = controller.selectedAudioTrackID
         model.playScale = playScale
+        model.playAspectRatio = playAspectRatio
         #if os(iOS)
         model.screenshotAvailable = false
         #endif
@@ -635,7 +643,11 @@ struct KSPlayerContentView: View {
         actions.onSelectPlayScale = { mode in
             playScaleRaw = mode.rawValue
             applyPlayScale()
-            chrome.showOSD(text: "画面：\(mode.title)")
+            chrome.showOSD(text: "画面适配：\(mode.title)")
+        }
+        actions.onSelectPlayAspectRatio = { mode in
+            playAspectRatioRaw = mode.rawValue
+            chrome.showOSD(text: "画面比例：\(mode.title)")
         }
         #if os(iOS)
         actions.onRotate = { PlayerOrientation.rotate() }

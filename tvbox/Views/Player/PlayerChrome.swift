@@ -67,6 +67,68 @@ enum PlayScaleMode: Int, CaseIterable {
     }
 }
 
+/// 画面比例（与画面适配方式并存的独立一组，Rex 同形态：
+/// PLAY_ASPECT_RATIO 持久化，播放器菜单与设置页共用同一键，
+/// 跨集/重启记忆）。原始=不加框；其余把视频面收进居中的
+/// 该比例框，适配方式三档在框内生效。
+enum PlayAspectRatioMode: Int, CaseIterable {
+    case original = 0
+    case ratio16x9 = 1
+    case ratio4x3 = 2
+    case ratio21x9 = 3
+
+    var title: String {
+        switch self {
+        case .original: return "原始"
+        case .ratio16x9: return "16:9"
+        case .ratio4x3: return "4:3"
+        case .ratio21x9: return "21:9"
+        }
+    }
+
+    /// 比例框宽高比；原始 nil 不加框。
+    var ratio: CGFloat? {
+        switch self {
+        case .original: return nil
+        case .ratio16x9: return 16.0 / 9.0
+        case .ratio4x3: return 4.0 / 3.0
+        case .ratio21x9: return 21.0 / 9.0
+        }
+    }
+
+    static func from(raw: Int) -> PlayAspectRatioMode {
+        PlayAspectRatioMode(rawValue: raw) ?? .original
+    }
+}
+
+/// 画面比例框：选 16:9/4:3/21:9 时把渲染面收进屏幕内最大
+/// 该比例矩形居中（框外黑底由宿主 ZStack 提供），适配方式
+/// 三档在框内生效（适应完整显示/填满裁剪铺满/拉伸变形铺满）；
+/// 原始全幅。只套视频面，弹幕/OSD/控制层仍全屏。
+struct PlayAspectRatioFrameModifier: ViewModifier {
+    let mode: PlayAspectRatioMode
+
+    func body(content: Content) -> some View {
+        if let ratio = mode.ratio {
+            GeometryReader { proxy in
+                let width = min(proxy.size.width, proxy.size.height * ratio)
+                content
+                    .frame(width: width, height: width / ratio)
+                    .clipped()
+                    .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func playAspectRatioFrame(_ mode: PlayAspectRatioMode) -> some View {
+        modifier(PlayAspectRatioFrameModifier(mode: mode))
+    }
+}
+
 /// 双内核共用的控制栏状态：显隐/锁定/OSD 与各自计时，避免两份复制。
 @MainActor
 final class PlayerChromeState: ObservableObject {
@@ -205,8 +267,10 @@ struct PlayerChromeModel {
     var selectedAudioTrackID: Int? = nil
     var videoTracks: [PlayerTrackChoice] = []
     var selectedVideoTrackID: Int? = nil
-    /// 当前画面比例档位；nil 表示该内核不支持切换。
+    /// 当前画面适配方式档位；nil 表示该内核不支持切换。
     var playScale: PlayScaleMode? = nil
+    /// 当前画面比例档位；nil 表示该内核不支持切换。
+    var playAspectRatio: PlayAspectRatioMode? = nil
     var screenshotAvailable = false
 }
 
@@ -223,6 +287,7 @@ struct PlayerChromeActions {
     var onSelectAudioTrack: ((Int) -> Void)? = nil
     var onSelectVideoTrack: ((Int) -> Void)? = nil
     var onSelectPlayScale: ((PlayScaleMode) -> Void)? = nil
+    var onSelectPlayAspectRatio: ((PlayAspectRatioMode) -> Void)? = nil
     var onScreenshot: (() -> Void)? = nil
     var onRotate: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
@@ -426,24 +491,44 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     @ViewBuilder
     private var videoTrackMenu: some View {
         if actions.onSelectVideoTrack != nil || actions.onSelectPlayScale != nil
+            || actions.onSelectPlayAspectRatio != nil
             || (context?.qualityOptions.count ?? 0) > 1 {
             Menu {
                 if let playScale = model.playScale, let onSelectPlayScale = actions.onSelectPlayScale {
-                    ForEach(PlayScaleMode.allCases, id: \.rawValue) { mode in
-                        Button {
-                            actions.onInteract()
-                            onSelectPlayScale(mode)
-                        } label: {
-                            if mode == playScale {
-                                Label("画面：\(mode.title)", systemImage: "checkmark")
-                            } else {
-                                Text("画面：\(mode.title)")
+                    Section("画面适配方式") {
+                        ForEach(PlayScaleMode.allCases, id: \.rawValue) { mode in
+                            Button {
+                                actions.onInteract()
+                                onSelectPlayScale(mode)
+                            } label: {
+                                if mode == playScale {
+                                    Label(mode.title, systemImage: "checkmark")
+                                } else {
+                                    Text(mode.title)
+                                }
                             }
                         }
                     }
-                    Divider()
+                }
+                if let playAspectRatio = model.playAspectRatio,
+                   let onSelectPlayAspectRatio = actions.onSelectPlayAspectRatio {
+                    Section("画面比例") {
+                        ForEach(PlayAspectRatioMode.allCases, id: \.rawValue) { mode in
+                            Button {
+                                actions.onInteract()
+                                onSelectPlayAspectRatio(mode)
+                            } label: {
+                                if mode == playAspectRatio {
+                                    Label(mode.title, systemImage: "checkmark")
+                                } else {
+                                    Text(mode.title)
+                                }
+                            }
+                        }
+                    }
                 }
                 if let onSelect = actions.onSelectVideoTrack {
+                    Divider()
                     if model.videoTracks.isEmpty {
                         Text("暂无可选视频轨")
                     } else {

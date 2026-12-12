@@ -52,6 +52,8 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.PLAY_SPEED) private var defaultPlaySpeed = 1.0
     /// 画面适配方式（Rex 三档，播放器内切换写同一键）。
     @AppStorage(HawkConfig.PLAY_SCALE) private var playScale = 0
+    /// 画面比例（原始/16:9/4:3/21:9，播放器内切换写同一键）。
+    @AppStorage(HawkConfig.PLAY_ASPECT_RATIO) private var playAspectRatio = 0
     /// 自动连播（默认开）。
     @AppStorage(HawkConfig.PLAY_AUTO_NEXT) private var autoPlayNext = true
     @AppStorage(HawkConfig.PLAY_SKIP_INTRO) private var skipIntroSeconds = 0
@@ -95,6 +97,7 @@ struct SettingsView: View {
         case historyLimit
         case defaultSpeed
         case playScale
+        case playAspectRatio
         case favoritesColumns
     }
 
@@ -471,6 +474,14 @@ struct SettingsView: View {
                         value: PlayScaleMode.from(raw: playScale).title
                     ) {
                         showingPicker = .playScale
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsRow(
+                        icon: "aspectratio",
+                        title: "画面比例",
+                        value: PlayAspectRatioMode.from(raw: playAspectRatio).title
+                    ) {
+                        showingPicker = .playAspectRatio
                     }
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsRow(icon: "forward", title: "快进步长", value: "\(viewModel.playTimeStep)秒") {
@@ -855,6 +866,19 @@ struct SettingsView: View {
                 itemTitle: { PlayScaleMode.from(raw: $0).title },
                 onSelect: { scale in
                     playScale = scale
+                    showingPicker = .none
+                },
+                onCancel: { showingPicker = .none }
+            )
+        case .playAspectRatio:
+            SelectionModal(
+                title: "画面比例",
+                icon: "aspectratio",
+                items: PlayAspectRatioMode.allCases.map(\.rawValue),
+                selectedItem: PlayAspectRatioMode.from(raw: playAspectRatio).rawValue,
+                itemTitle: { PlayAspectRatioMode.from(raw: $0).title },
+                onSelect: { ratio in
+                    playAspectRatio = ratio
                     showingPicker = .none
                 },
                 onCancel: { showingPicker = .none }
