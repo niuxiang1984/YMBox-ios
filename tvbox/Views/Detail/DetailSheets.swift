@@ -2,10 +2,20 @@ import SwiftUI
 
 // MARK: - 选集弹窗
 
-/// 选集弹窗（对齐 Android）：底部 60% 屏高，标题「{片名} 选集」，
-/// 图文/列表切换 + 正倒序开关（偏好持久化），线路 chip（>1 条时），
-/// 分组行（集数超分组大小时），打开定位当前组/当前集，点集关弹窗立即播放。
-/// 清晰度选项移入此弹窗，显示在当前集行下（无可选清晰度时不显示）。
+/// 选集弹窗（对齐 YMBox Android DetailEpisodes.kt EpisodeSheet）：
+/// 横屏右侧滑入抽屉（宽 min(420, 屏宽 42%)，左圆角 36），
+/// 竖屏底部 sheet（60% 屏高，上圆角 36）；点遮罩/右滑/下滑关闭。
+/// 播放器之上玻璃底白字（glassTintAlpha 0.08 口径），详情页
+/// 流光背景主题字色。标题「{片名} 选集」+ 图文/列表切换
+/// （偏好持久化默认图文）+ 正倒序（与详情选集区共用偏好）；
+/// 线路 chip（>1，播放中切换立刻重播当前集）、清晰度 chip
+/// 独立一行（>1）、分组 chip「1 - 20」点按滚动，打开定位
+/// 当前组/当前集，点集关弹窗立即播放。
+/// 图文行对齐 EpisodeRichRow：序号 + TMDB 剧照 + 集标题
+/// （TMDB 集名优先，兜底源集名）+ 两行简介，当前集种子色
+/// 0.16 底 + 0.85 描边 +「播放中」；元数据按集号对齐
+/// （源集名提取集号，提取不到按序位，倒序/切线路不错位），
+/// 无 TMDB 匹配占位块 + 源集名兜底，不造假。
 struct DetailEpisodeSheet: View {
     let title: String
     let flags: [String]
@@ -16,17 +26,29 @@ struct DetailEpisodeSheet: View {
     let qualityOptions: [PlaybackQualityOption]
     let selectedQualityId: String
     let primary: Color
+    /// TMDB 集元数据：按详情映射序位（季集已解析）与按集号两份，
+    /// 切线路集数变化时按集号兜底对齐。
+    var episodeMetaByIndex: [Int: TmdbEpisodeInfo] = [:]
+    var episodeMetaByNumber: [Int: TmdbEpisodeInfo] = [:]
+    /// true = 播放器之上（玻璃白字）；false = 详情页（流光主题字）。
+    var overPlayer: Bool = false
     let onSelectFlag: (String) -> Void
     let onSelectQuality: (PlaybackQualityOption) -> Void
     let onSelectEpisode: (Int) -> Void
+    let onClose: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// 图文（graphic）/ 列表（list）偏好持久化。
+    /// 图文（graphic）/ 列表（list）偏好持久化，默认图文
+    /// （Android KV EPISODE_SHEET_RICH 默认开）。
     @AppStorage("detail_episode_sheet_mode") private var mode = "graphic"
     /// 正倒序与详情页选集区共用同一偏好。
     @AppStorage("detail_episode_descending") private var descending = false
     @State private var currentGroup = 0
+    @State private var appeared = false
+    @State private var closing = false
+    @State private var dragOffset: CGFloat = 0
+    /// 各集提取的集号（与 episodes 同序，nil = 提取不到按序位）。
+    @State private var episodeNumbers: [Int?] = []
 
     private var isGraphic: Bool { mode != "list" }
 
@@ -47,45 +69,101 @@ struct DetailEpisodeSheet: View {
         return descending ? indices.reversed() : indices
     }
 
-    /// 列表模式列数：按最长集名 ≤4 字 4 列、≤12 字 2 列、更长 1 列。
-    private var listColumnCount: Int {
+    /// 列表模式列数（Android 口径）：最长集名 ≤4 字时右侧抽屉
+    /// 2 列、底部 4 列；≤12 字 2 列；更长 1 列。
+    private func listColumnCount(slideFromEnd: Bool) -> Int {
         let longest = episodes.map { $0.name.count }.max() ?? 0
-        if longest <= 4 { return 4 }
+        if longest <= 4 { return slideFromEnd ? 2 : 4 }
         if longest <= 12 { return 2 }
         return 1
     }
 
+    // MARK: 颜色口径（播放器之上白字 / 详情主题字，选中种子色）
+
+    private var textPrimary: Color { overPlayer ? .white : Color.primary }
+    private var textSecondary: Color {
+        overPlayer ? Color.white.opacity(0.72) : Color.secondary
+    }
+    /// chip 未选中字色（Android SheetTextChip：播放器之上 #C9CDD4，
+    /// 详情 onSurface 72%）。
+    private var chipTextUnselected: Color {
+        overPlayer
+            ? Color(red: 0.79, green: 0.80, blue: 0.83)
+            : Color.primary.opacity(0.72)
+    }
+    /// chip 选中描边（Android：播放器之上白 0.9，详情种子色 0.85）。
+    private var chipBorderSelected: Color {
+        overPlayer ? Color.white.opacity(0.9) : primary.opacity(0.85)
+    }
+
     var body: some View {
-        VStack(spacing: 12) {
-            header
-            if flags.count > 1 {
-                flagRow
+        GeometryReader { geometry in
+            // 调用方以 ignoresSafeArea 呈现：geometry.size 为全屏，
+            // safeAreaInsets 仍为设备安全区（同 PlayerChrome 口径），
+            // 仅用于面板内容避让刘海/Home 条。
+            let insets = geometry.safeAreaInsets
+            let full = geometry.size
+            let slideFromEnd = full.width > full.height
+            let panelWidth = slideFromEnd ? min(420, full.width * 0.42) : full.width
+            let panelHeight = slideFromEnd ? full.height : full.height * 0.60
+            let hiddenOffset = (closing || !appeared)
+                ? (slideFromEnd ? panelWidth : panelHeight) : 0
+
+            ZStack(alignment: slideFromEnd ? .trailing : .bottom) {
+                Color.black
+                    .opacity(appeared && !closing ? 0.35 : 0)
+                    .contentShape(Rectangle())
+                    .onTapGesture { requestClose() }
+                    .accessibilityLabel("关闭选集")
+
+                panel(slideFromEnd: slideFromEnd, insets: insets,
+                      panelWidth: panelWidth, panelHeight: panelHeight)
+                    .frame(width: panelWidth, height: panelHeight)
+                    .offset(
+                        x: slideFromEnd ? hiddenOffset + dragOffset : 0,
+                        y: slideFromEnd ? 0 : hiddenOffset + dragOffset
+                    )
             }
-            // 分组行与剧集列表共用一个 ScrollViewProxy，分组点按才能滚列表。
-            ScrollViewReader { proxy in
-                VStack(spacing: 12) {
-                    if episodes.count > groupSize {
-                        groupRow(proxy: proxy)
-                    }
-                    episodeList(proxy: proxy)
+            .frame(width: full.width, height: full.height)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.28),
+                       value: appeared)
+            .animation(reduceMotion ? nil : .easeIn(duration: 0.26),
+                       value: closing)
+            .onAppear {
+                currentGroup = group(of: selectedIndex)
+                episodeNumbers = episodes.map {
+                    Self.extractEpisodeNumber(from: $0.name)
+                }
+                if reduceMotion {
+                    appeared = true
+                } else {
+                    DispatchQueue.main.async { appeared = true }
                 }
             }
+            .onChange(of: selectedFlag) { _, _ in
+                currentGroup = group(of: selectedIndex)
+                episodeNumbers = episodes.map {
+                    Self.extractEpisodeNumber(from: $0.name)
+                }
+            }
+            .onChange(of: descending) { _, _ in
+                currentGroup = group(of: selectedIndex)
+            }
         }
-        .padding(.top, 16)
-        #if os(iOS)
-        .presentationDetents([.fraction(0.60)])
-        .presentationDragIndicator(.visible)
-        #else
-        .frame(minWidth: 520, idealWidth: 620, minHeight: 440, idealHeight: 560)
-        #endif
-        .onAppear {
-            currentGroup = group(of: selectedIndex)
-        }
-        .onChange(of: selectedFlag) { _, _ in
-            currentGroup = group(of: selectedIndex)
-        }
-        .onChange(of: descending) { _, _ in
-            currentGroup = group(of: selectedIndex)
+    }
+
+    /// 关闭：先滑出动画再通知父级移除；点集时回调立即执行
+    /// （Android dismissAnimated + onEpisodeClick 同步口径）。
+    private func requestClose(action: (() -> Void)? = nil) {
+        guard !closing else { return }
+        closing = true
+        action?()
+        if reduceMotion {
+            onClose()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                onClose()
+            }
         }
     }
 
@@ -95,274 +173,449 @@ struct DetailEpisodeSheet: View {
         return min(position / groupSize, groupCount - 1)
     }
 
-    private var header: some View {
-        HStack(spacing: 10) {
-            Text("\(title) 选集")
-                .font(.system(size: 16, weight: .semibold))
-                .lineLimit(1)
-            Spacer()
-            // 图文/列表切换：图标表示当前模式。
-            Button {
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                    mode = isGraphic ? "list" : "graphic"
-                }
-            } label: {
-                Image(systemName: isGraphic ? "rectangle.grid.1x2" : "square.grid.2x2")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(Color.primary)
-                    .frame(width: 38, height: 38)
-                    .trueGlass(in: RoundedRectangle(cornerRadius: 12), clear: true)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-                    )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isGraphic ? "切换到列表模式" : "切换到图文模式")
+    // MARK: 面板
 
-            // 正倒序开关：倒序时 primary 描边/字色。
-            Button {
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                    descending.toggle()
-                }
-            } label: {
-                Image(systemName: "arrow.up.arrow.down")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(descending ? primary : Color.primary)
-                    .frame(width: 38, height: 38)
-                    .trueGlass(in: RoundedRectangle(cornerRadius: 12), clear: true)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .strokeBorder(descending ? primary : Color.white.opacity(0.14),
-                                          lineWidth: descending ? 1 : 0.5)
-                    )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(descending ? "切换为正序" : "切换为倒序")
-        }
-        .padding(.horizontal, 16)
+    private func panelShape(slideFromEnd: Bool) -> UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 36,
+            bottomLeadingRadius: slideFromEnd ? 36 : 0,
+            bottomTrailingRadius: 0,
+            topTrailingRadius: slideFromEnd ? 0 : 36,
+            style: .continuous
+        )
     }
 
-    /// 线路行：chip 高 36 全圆角无填充，选中 1 描边，字 14。
-    private var flagRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(flags, id: \.self) { flag in
-                    let selected = flag == selectedFlag
-                    Button { onSelectFlag(flag) } label: {
-                        Text(flag)
-                            .font(.system(size: 14, weight: selected ? .semibold : .medium))
-                            .foregroundStyle(selected ? primary : Color.primary.opacity(0.8))
-                            .padding(.horizontal, 14)
-                            .frame(height: 36)
-                            .overlay(
-                                Capsule().strokeBorder(
-                                    selected ? primary : Color.primary.opacity(0.28),
-                                    lineWidth: 1
-                                )
-                            )
-                            .contentShape(Capsule())
+    private func panel(slideFromEnd: Bool, insets: EdgeInsets,
+                       panelWidth: CGFloat, panelHeight: CGFloat) -> some View {
+        let shape = panelShape(slideFromEnd: slideFromEnd)
+        let trailingPad: CGFloat = slideFromEnd ? insets.trailing : 0
+        return VStack(spacing: 0) {
+            header(slideFromEnd: slideFromEnd, insets: insets,
+                   panelWidth: panelWidth, panelHeight: panelHeight)
+            if flags.count > 1 {
+                chipRow(items: flags.map { flag in
+                    (text: flag, selected: flag == selectedFlag,
+                     action: { onSelectFlag(flag) })
+                }, trailingPad: trailingPad)
+                Spacer().frame(height: 8)
+            }
+            // 清晰度独立 chip 行（Android 位置：线路行后、分组行前）。
+            if qualityOptions.count > 1 {
+                chipRow(items: qualityOptions.map { option in
+                    (text: option.name, selected: option.id == selectedQualityId,
+                     action: { onSelectQuality(option) })
+                }, trailingPad: trailingPad)
+                Spacer().frame(height: 12)
+            }
+            // 分组行与剧集列表共用一个 ScrollViewProxy，分组点按才能滚列表。
+            ScrollViewReader { proxy in
+                VStack(spacing: 0) {
+                    if episodes.count > groupSize {
+                        groupRow(proxy: proxy, trailingPad: trailingPad)
+                        Spacer().frame(height: 8)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? [.isSelected] : [])
+                    episodeList(proxy: proxy, slideFromEnd: slideFromEnd,
+                                insets: insets, trailingPad: trailingPad)
                 }
             }
-            .padding(.horizontal, 16)
         }
+        .background {
+            if overPlayer {
+                // 玻璃底（Android glass + glassTintAlpha 0.08）：
+                // 超薄材质模糊 + 白 0.08 微染 + 黑 0.15 压亮画面保白字可读。
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(Color.white.opacity(0.08))
+                    shape.fill(Color.black.opacity(0.15))
+                }
+                .environment(\.colorScheme, .dark)
+            } else {
+                FlowingLightBackground()
+            }
+        }
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(
+                overPlayer ? Color.white.opacity(0.14) : Color.primary.opacity(0.10),
+                lineWidth: 0.5
+            )
+        }
+        .shadow(color: Color.black.opacity(0.25), radius: 24,
+                x: slideFromEnd ? -8 : 0, y: slideFromEnd ? 0 : -8)
+    }
+
+    private func header(slideFromEnd: Bool, insets: EdgeInsets,
+                        panelWidth: CGFloat, panelHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            if !slideFromEnd {
+                Capsule()
+                    .fill(textPrimary.opacity(0.35))
+                    .frame(width: 36, height: 5)
+                    .padding(.top, 8)
+            }
+            HStack(spacing: 2) {
+                Text("\(title) 选集")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 12)
+                // 图文/列表切换：图文时种子色（Android richMode primary）。
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        mode = isGraphic ? "list" : "graphic"
+                    }
+                } label: {
+                    Image(systemName: isGraphic ? "sparkles" : "list.bullet")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(isGraphic ? primary : textPrimary)
+                        .frame(width: 38, height: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isGraphic ? "切换到列表模式" : "切换到图文模式")
+
+                // 正倒序：倒序时种子色。
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        descending.toggle()
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(descending ? primary : textPrimary)
+                        .frame(width: 38, height: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(descending ? "切换为正序" : "切换为倒序")
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 16 + (slideFromEnd ? insets.trailing : 0))
+            .padding(.top, slideFromEnd ? insets.top + 14 : 8)
+            .padding(.bottom, 4)
+        }
+        .contentShape(Rectangle())
+        // 拖拽关闭只挂标题区（Android sheetDragState 同口径，
+        // 不与列表滚动抢手势）：右滑/下滑超 1/4 或快速甩动关闭。
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { value in
+                    let translation = slideFromEnd
+                        ? value.translation.width : value.translation.height
+                    dragOffset = max(0, translation)
+                }
+                .onEnded { value in
+                    let dimension = slideFromEnd ? panelWidth : panelHeight
+                    let velocity = slideFromEnd
+                        ? value.velocity.width : value.velocity.height
+                    if dragOffset > dimension * 0.25 || velocity > 900 {
+                        requestClose()
+                    } else {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                            dragOffset = 0
+                        }
+                    }
+                }
+        )
+    }
+
+    /// 纯文字 chip 行（Android SheetTextChip：高 36，无填充，
+    /// 选中中空描边胶囊 + 半粗，未选中灰字）。
+    private func chipRow(
+        items: [(text: String, selected: Bool, action: () -> Void)],
+        trailingPad: CGFloat
+    ) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    textChip(text: item.text, selected: item.selected,
+                             fontSize: 14, action: item.action)
+                }
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 16 + trailingPad)
+        }
+    }
+
+    private func textChip(text: String, selected: Bool, fontSize: CGFloat,
+                          action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text)
+                .font(.system(size: fontSize,
+                              weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? textPrimary : chipTextUnselected)
+                .lineLimit(1)
+                .padding(.horizontal, selected ? 10 : 2)
+                .frame(height: 36)
+                .overlay {
+                    if selected {
+                        Capsule().strokeBorder(chipBorderSelected, lineWidth: 1)
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
     /// 分组行：标签「1 - 20」（显示顺序位置），点按滚到该组首集。
-    private func groupRow(proxy: ScrollViewProxy) -> some View {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(0..<groupCount, id: \.self) { group in
-                        let start = group * groupSize + 1
-                        let end = min((group + 1) * groupSize, episodes.count)
-                        let selected = group == currentGroup
-                        Button {
-                            currentGroup = group
-                            let targetPosition = group * groupSize
-                            if orderedIndices.indices.contains(targetPosition) {
-                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
-                                    proxy.scrollTo("episode-\(orderedIndices[targetPosition])", anchor: .top)
-                                }
+    private func groupRow(proxy: ScrollViewProxy, trailingPad: CGFloat) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(0..<groupCount, id: \.self) { group in
+                    let start = group * groupSize + 1
+                    let end = min((group + 1) * groupSize, episodes.count)
+                    textChip(text: "\(start) - \(end)",
+                             selected: group == currentGroup, fontSize: 14) {
+                        currentGroup = group
+                        let targetPosition = group * groupSize
+                        if orderedIndices.indices.contains(targetPosition) {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                                proxy.scrollTo("episode-\(orderedIndices[targetPosition])",
+                                               anchor: .top)
                             }
-                        } label: {
-                            Text("\(start) - \(end)")
-                                .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? primary : Color.primary.opacity(0.8))
-                                .padding(.horizontal, 12)
-                                .frame(height: 32)
-                                .overlay(
-                                    Capsule().strokeBorder(
-                                        selected ? primary : Color.primary.opacity(0.28),
-                                        lineWidth: 1
-                                    )
-                                )
-                                .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(selected ? [.isSelected] : [])
                     }
                 }
-                .padding(.horizontal, 16)
             }
+            .padding(.leading, 16)
+            .padding(.trailing, 16 + trailingPad)
+        }
     }
 
-    private func episodeList(proxy: ScrollViewProxy) -> some View {
-            ScrollView(showsIndicators: false) {
-                if isGraphic {
-                    LazyVStack(spacing: 8) {
-                        ForEach(orderedIndices, id: \.self) { index in
-                            graphicRow(index: index)
-                                .id("episode-\(index)")
-                        }
+    private func episodeList(proxy: ScrollViewProxy, slideFromEnd: Bool,
+                             insets: EdgeInsets, trailingPad: CGFloat) -> some View {
+        ScrollView(showsIndicators: false) {
+            if isGraphic {
+                LazyVStack(spacing: 8) {
+                    ForEach(orderedIndices, id: \.self) { index in
+                        graphicRow(index: index)
+                            .id("episode-\(index)")
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
-                } else {
-                    LazyVGrid(
-                        columns: Array(
-                            repeating: GridItem(.flexible(), spacing: 8),
-                            count: listColumnCount
-                        ),
-                        spacing: 8
-                    ) {
-                        ForEach(orderedIndices, id: \.self) { index in
-                            listCell(index: index)
-                                .id("episode-\(index)")
-                        }
+                }
+                .padding(.top, 4)
+                .padding(.leading, 16)
+                .padding(.trailing, 16 + trailingPad)
+                .padding(.bottom, insets.bottom + 16)
+            } else {
+                LazyVGrid(
+                    columns: Array(
+                        repeating: GridItem(.flexible(), spacing: 8),
+                        count: listColumnCount(slideFromEnd: slideFromEnd)
+                    ),
+                    spacing: 8
+                ) {
+                    ForEach(orderedIndices, id: \.self) { index in
+                        listCell(index: index)
+                            .id("episode-\(index)")
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
                 }
+                .padding(.leading, 16)
+                .padding(.trailing, 16 + trailingPad)
+                .padding(.bottom, insets.bottom + 16)
             }
-            .onAppear {
-                // 打开定位当前集（分组行高亮已由 currentGroup 定位当前组）。
-                guard episodes.indices.contains(selectedIndex) else { return }
-                DispatchQueue.main.async {
-                    proxy.scrollTo("episode-\(selectedIndex)", anchor: .center)
-                }
+        }
+        .onAppear {
+            // 打开定位当前集（分组行高亮已由 currentGroup 定位当前组）。
+            guard episodes.indices.contains(selectedIndex) else { return }
+            DispatchQueue.main.async {
+                proxy.scrollTo("episode-\(selectedIndex)", anchor: .center)
             }
+        }
+        .onChange(of: mode) { _, _ in
+            guard episodes.indices.contains(selectedIndex) else { return }
+            DispatchQueue.main.async {
+                proxy.scrollTo("episode-\(selectedIndex)", anchor: .center)
+            }
+        }
     }
 
-    /// 图文行：圆角 12 padding 8，选中底 primary .16 + 描边；
-    /// 左剧照 96×54 圆角 8（无 TMDB 空块 + 集号徽标），右集名 + 播放中胶囊。
+    // MARK: 图文行（EpisodeRichRow）
+
+    /// 集号：源集名提取，提取不到按序位（Android numberAt）。
+    private func numberAt(_ index: Int) -> Int {
+        if episodeNumbers.indices.contains(index),
+           let number = episodeNumbers[index], number > 0 {
+            return number
+        }
+        return index + 1
+    }
+
+    /// 元数据对齐：序位映射（季集已解析）集号吻合优先；
+    /// 切线路集号不吻合时按集号取；提取集号明显不合理
+    /// （如综艺日期名）时信任序位映射；都对不上返回 nil
+    /// 走占位兜底，不拿错集剧照凑数。
+    private func metaAt(_ index: Int) -> TmdbEpisodeInfo? {
+        let extracted = episodeNumbers.indices.contains(index)
+            ? episodeNumbers[index] : nil
+        if let byIndex = episodeMetaByIndex[index] {
+            if extracted == nil || extracted == byIndex.episodeNumber
+                || (extracted ?? 0) > episodes.count + 50 {
+                return byIndex
+            }
+        }
+        if let number = extracted, let byNumber = episodeMetaByNumber[number] {
+            return byNumber
+        }
+        if extracted == nil {
+            return episodeMetaByNumber[index + 1]
+        }
+        return nil
+    }
+
     private func graphicRow(index: Int) -> some View {
         let episode = episodes[index]
         let isCurrent = index == selectedIndex
-        return VStack(alignment: .leading, spacing: 8) {
-            Button { onSelectEpisode(index) } label: {
-                HStack(alignment: .top, spacing: 12) {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(primary.opacity(0.14))
-                        .frame(width: 96, height: 54)
-                        .overlay(alignment: .bottomLeading) {
-                            Text("\(index + 1)")
+        let meta = metaAt(index)
+        let rowTitle = (meta?.name.isEmpty == false) ? meta!.name : episode.name
+        let overview = meta?.overview ?? ""
+        return Button {
+            requestClose { onSelectEpisode(index) }
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                ZStack(alignment: .topLeading) {
+                    CachedAsyncImage(url: meta?.stillURL, maxPixelSize: 480) { image in
+                        image.resizable().aspectRatio(contentMode: .fill)
+                    } placeholder: {
+                        Rectangle()
+                            .fill(primary.opacity(0.14))
+                            .overlay(
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(primary.opacity(0.7))
+                            )
+                    }
+                    .frame(width: 96, height: 54)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                    Text("\(numberAt(index))")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.black.opacity(0.58),
+                                    in: RoundedRectangle(cornerRadius: 6))
+                        .padding(4)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(rowTitle)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(isCurrent ? primary : textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if isCurrent && isPlaying {
+                            Text("播放中")
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.black.opacity(0.55), in: Capsule())
-                                .padding(4)
+                                .foregroundStyle(primary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(primary.opacity(0.18), in: Capsule())
+                                .fixedSize()
                         }
-                        .overlay(
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 16))
-                                .foregroundStyle(primary.opacity(0.7))
-                        )
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Text(episode.name)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(isCurrent ? primary : Color.primary)
-                                .multilineTextAlignment(.leading)
-                            if isCurrent && isPlaying {
-                                Text("播放中")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 2)
-                                    .background(primary, in: Capsule())
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        // 无 TMDB 单集简介，不显示简介行。
+                        Spacer(minLength: 0)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(8)
-                .background(
-                    isCurrent ? primary.opacity(0.16) : Color.primary.opacity(0.04),
-                    in: RoundedRectangle(cornerRadius: 12)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(isCurrent ? primary : Color.clear, lineWidth: 1)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 12))
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
-
-            // 清晰度移入选集弹窗：当前集行下可选（逻辑沿用详情页原清晰度选择）。
-            if isCurrent, qualityOptions.count > 1 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        Text("清晰度")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        ForEach(qualityOptions) { option in
-                            let selected = option.id == selectedQualityId
-                            Button { onSelectQuality(option) } label: {
-                                Text(option.name)
-                                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                                    .foregroundStyle(selected ? primary : Color.primary.opacity(0.8))
-                                    .padding(.horizontal, 12)
-                                    .frame(height: 32)
-                                    .overlay(
-                                        Capsule().strokeBorder(
-                                            selected ? primary : Color.primary.opacity(0.28),
-                                            lineWidth: 1
-                                        )
-                                    )
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(selected ? [.isSelected] : [])
-                        }
+                    if !overview.isEmpty {
+                        Text(overview)
+                            .font(.system(size: 12))
+                            .lineSpacing(3)
+                            .foregroundStyle(
+                                isCurrent && overPlayer ? Color.white : textSecondary
+                            )
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    } else if let meta, !metaCaption(meta).isEmpty {
+                        // 无简介时显播出日期/时长（刮削数据，不造假）。
+                        Text(metaCaption(meta))
+                            .font(.system(size: 12))
+                            .foregroundStyle(textSecondary)
+                            .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 8)
+                .padding(.top, 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .padding(8)
+            .background(
+                isCurrent
+                    ? primary.opacity(0.16)
+                    : (overPlayer ? Color.white.opacity(0.06)
+                                  : Color.primary.opacity(0.04)),
+                in: RoundedRectangle(cornerRadius: 12)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(isCurrent ? primary.opacity(0.85) : Color.clear,
+                                  lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12))
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(rowTitle)
+        .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
     }
 
-    /// 列表格：高 40 chip 字 13，选中 primary 描边/字 + 浅底。
+    private func metaCaption(_ meta: TmdbEpisodeInfo) -> String {
+        var parts: [String] = []
+        if !meta.airDate.isEmpty { parts.append(meta.airDate) }
+        if let runtime = meta.runtimeMinutes, runtime > 0 {
+            parts.append("\(runtime)分钟")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// 列表格：高 40 胶囊 chip 字 13，选中中空描边（SheetTextChip）。
     private func listCell(index: Int) -> some View {
         let episode = episodes[index]
         let isCurrent = index == selectedIndex
-        return Button { onSelectEpisode(index) } label: {
+        return Button {
+            requestClose { onSelectEpisode(index) }
+        } label: {
             Text(episode.name)
                 .font(.system(size: 13, weight: isCurrent ? .semibold : .medium))
-                .foregroundStyle(isCurrent ? primary : Color.primary)
+                .foregroundStyle(isCurrent ? textPrimary : chipTextUnselected)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .truncationMode(.tail)
                 .frame(maxWidth: .infinity)
                 .frame(height: 40)
-                .background(
-                    isCurrent ? primary.opacity(0.16) : Color.primary.opacity(0.04),
-                    in: RoundedRectangle(cornerRadius: 10)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(isCurrent ? primary : Color.primary.opacity(0.12), lineWidth: 1)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 10))
+                .overlay {
+                    if isCurrent {
+                        Capsule().strokeBorder(chipBorderSelected, lineWidth: 1)
+                    }
+                }
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
+    }
+
+    /// 集号提取（移植 Android EpisodeMatcher.extractEpisodeNumber）：
+    /// 去括号注/年份/清晰度编码后匹配 ep/第/e/分隔符 + 数字，
+    /// 兜底全串数字拼接；提取不到返回 nil。
+    static func extractEpisodeNumber(from name: String) -> Int? {
+        var text = name
+        text = text.replacingOccurrences(
+            of: "\\[.*?\\]|\\(.*?\\)", with: "", options: .regularExpression)
+        text = text.replacingOccurrences(
+            of: "\\b(19|20)\\d{2}\\b", with: "", options: .regularExpression)
+        text = text.lowercased().replacingOccurrences(
+            of: "2160p|1080p|720p|480p|4k|h26[45]|x26[45]|mp4",
+            with: "", options: .regularExpression)
+        if let regex = try? NSRegularExpression(
+            pattern: "(?:ep|第|e|[-.\\s])\\s?(\\d{1,4})",
+            options: [.caseInsensitive]
+        ), let match = regex.firstMatch(
+            in: text, range: NSRange(text.startIndex..., in: text)
+        ), match.numberOfRanges > 1,
+           let range = Range(match.range(at: 1), in: text),
+           let number = Int(text[range]) {
+            return number
+        }
+        let digits = text.filter { $0.isNumber }
+        return digits.isEmpty ? nil : Int(digits)
     }
 }
 

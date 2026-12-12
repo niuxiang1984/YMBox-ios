@@ -27,10 +27,9 @@ struct PlayerChromeContext {
     var subtitle: String = ""
     var isFullScreen: Bool = false
     var onClose: (() -> Void)? = nil
-    /// 打开选集弹窗（内含线路 chip 与清晰度）。
+    /// 打开选集弹窗（内含线路 chip 与清晰度；「线路」按钮已删，
+    /// 用户 2026-12-12：与选集同弹窗，功能行只留选集）。
     var onShowEpisodes: (() -> Void)? = nil
-    /// 打开线路选择（与选集同一弹窗时可与 onShowEpisodes 相同）。
-    var onShowLines: (() -> Void)? = nil
     var qualityOptions: [PlayerQualityChoice] = []
     var selectedQualityID: String = ""
     var onSelectQuality: ((String) -> Void)? = nil
@@ -855,7 +854,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         .accessibilityLabel(label)
     }
 
-    /// 功能行文字按钮：倍速 / 选集 / 线路 / 清晰度 / 截图 / 全屏。
+    /// 功能行文字按钮：倍速 / 选集 / 清晰度 / 音频 / 截图 / 全屏。
     @ViewBuilder
     private var functionButtons: some View {
         if !isFullScreen {
@@ -866,9 +865,6 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         if let context, isFullScreen {
             if let onShowEpisodes = context.onShowEpisodes {
                 functionButton("选集") { onShowEpisodes() }
-            }
-            if let onShowLines = context.onShowLines {
-                functionButton("线路") { onShowLines() }
             }
             if context.qualityOptions.count > 1, let onSelectQuality = context.onSelectQuality {
                 Menu {
@@ -1075,8 +1071,9 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 if let onSwitchEngine = actions.onSwitchEngine {
                     errorButton("切换内核") { onSwitchEngine() }
                 }
-                if let onShowLines = context?.onShowLines {
-                    errorButton("换线路") { onShowLines() }
+                // 换线路走选集弹窗（内含线路 chip）。
+                if let onShowEpisodes = context?.onShowEpisodes {
+                    errorButton("换线路") { onShowEpisodes() }
                 }
             }
             .padding(.top, 4)

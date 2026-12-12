@@ -275,30 +275,39 @@ struct DetailView: View {
                                       primary: primary)
             }
         }
-        .sheet(isPresented: $showEpisodeSheet) {
-            DetailEpisodeSheet(
-                title: displayName,
-                flags: viewModel.flags,
-                selectedFlag: viewModel.selectedFlag,
-                episodes: viewModel.currentEpisodes,
-                selectedIndex: viewModel.selectedEpisodeIndex,
-                isPlaying: viewModel.isPlaying,
-                qualityOptions: viewModel.qualityOptions,
-                selectedQualityId: viewModel.selectedQualityId,
-                primary: primary,
-                onSelectFlag: { flag in
-                    viewModel.selectFlag(flag)
-                    if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
-                },
-                onSelectQuality: { option in
-                    viewModel.selectQuality(option)
-                    if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
-                },
-                onSelectEpisode: { index in
-                    showEpisodeSheet = false
-                    playEpisode(index: index, afterSheetDismiss: true)
-                }
-            )
+        // 选集弹窗 overlay 抽屉（对齐 YMBox：横屏右侧滑入、
+        // 竖屏底部 sheet；详情页流光背景主题字色）。
+        .overlay {
+            if showEpisodeSheet {
+                DetailEpisodeSheet(
+                    title: displayName,
+                    flags: viewModel.flags,
+                    selectedFlag: viewModel.selectedFlag,
+                    episodes: viewModel.currentEpisodes,
+                    selectedIndex: viewModel.selectedEpisodeIndex,
+                    isPlaying: viewModel.isPlaying,
+                    qualityOptions: viewModel.qualityOptions,
+                    selectedQualityId: viewModel.selectedQualityId,
+                    primary: primary,
+                    episodeMetaByIndex: tmdbEpisodeByIndex,
+                    episodeMetaByNumber: episodeMetaByNumber,
+                    overPlayer: false,
+                    onSelectFlag: { flag in
+                        viewModel.selectFlag(flag)
+                        if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
+                    },
+                    onSelectQuality: { option in
+                        viewModel.selectQuality(option)
+                        if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
+                    },
+                    onSelectEpisode: { index in
+                        playEpisode(index: index, afterSheetDismiss: true)
+                    },
+                    onClose: { showEpisodeSheet = false }
+                )
+                .ignoresSafeArea()
+                .zIndex(6)
+            }
         }
         .sheet(isPresented: $showSourceSwitch) {
             DetailSourceSwitchSheet(
@@ -1908,6 +1917,20 @@ struct DetailView: View {
         }
     }
 
+    /// TMDB 集元数据按集号索引（选集弹窗切线路对齐用；
+    /// 多季同集号取靠前季，序位映射仍优先）。
+    private var episodeMetaByNumber: [Int: TmdbEpisodeInfo] {
+        var byNumber: [Int: TmdbEpisodeInfo] = [:]
+        let sorted = tmdbEpisodeByIndex.values.sorted {
+            ($0.seasonNumber, $0.episodeNumber)
+                < ($1.seasonNumber, $1.episodeNumber)
+        }
+        for meta in sorted where byNumber[meta.episodeNumber] == nil {
+            byNumber[meta.episodeNumber] = meta
+        }
+        return byNumber
+    }
+
     /// 全屏播放页宿主上下文：标题/集名/线路 + 选集弹窗数据（播放中切集切线切清晰度）。
     private var fullScreenHostContext: FullScreenHostContext {
         let episodeName = viewModel.vodInfo?.currentEpisode?.name
@@ -1940,6 +1963,8 @@ struct DetailView: View {
                 ?? URL.posterURL(from: displayPic),
             playerTitle: playerTitle,
             logoURL: tmdbMatch?.logoURL,
+            episodeMetaByIndex: tmdbEpisodeByIndex,
+            episodeMetaByNumber: episodeMetaByNumber,
             // 徽章候选（对齐 Android playerBadgeSources 的 vod 字段
             // + rawSource 集名/原始地址；iOS 无 en/lang/state 字段）。
             badgeSources: [
@@ -2302,6 +2327,9 @@ struct FullScreenHostContext {
     var logoURL: URL? = nil
     /// 徽章匹配片源元数据候选（见 PlayerChromeContext.badgeSources）。
     var badgeSources: [String] = []
+    /// 选集图文模式 TMDB 集元数据（按序位/按集号，见选集弹窗）。
+    var episodeMetaByIndex: [Int: TmdbEpisodeInfo] = [:]
+    var episodeMetaByNumber: [Int: TmdbEpisodeInfo] = [:]
     var canPlayPrevious: Bool
     var onPlayPrevious: () -> Void
     var onSelectFlag: (String) -> Void
@@ -2310,7 +2338,7 @@ struct FullScreenHostContext {
 }
 
 /// 全屏播放器：顶栏/底栏由共享 PlayerChrome 渲染（随控制栏显隐），
-/// 选集/线路/清晰度弹窗在此呈现，播放中可打开切集切线。
+/// 选集抽屉在此呈现（内含线路/清晰度），播放中可打开切集切线。
 struct FullScreenPlayerView: View {
     let urlString: String
     var headers: [String: String] = [:]
@@ -2358,7 +2386,6 @@ struct FullScreenPlayerView: View {
                 .joined(separator: " · ")
             if !hostContext.episodes.isEmpty {
                 context.onShowEpisodes = { showEpisodeSheet = true }
-                context.onShowLines = { showEpisodeSheet = true }
             }
             context.qualityOptions = hostContext.qualityOptions.map {
                 PlayerQualityChoice(id: $0.id, name: $0.name)
@@ -2426,9 +2453,10 @@ struct FullScreenPlayerView: View {
                 }
             )
                 .ignoresSafeArea()
-        }
-        .sheet(isPresented: $showEpisodeSheet) {
-            if let hostContext {
+
+            // 选集抽屉（对齐 YMBox：横屏右侧滑入、竖屏底部
+            // sheet；播放器之上玻璃底白字）。
+            if showEpisodeSheet, let hostContext {
                 DetailEpisodeSheet(
                     title: hostContext.title,
                     flags: hostContext.flags,
@@ -2439,13 +2467,18 @@ struct FullScreenPlayerView: View {
                     qualityOptions: hostContext.qualityOptions,
                     selectedQualityId: hostContext.selectedQualityId,
                     primary: hostContext.primary,
+                    episodeMetaByIndex: hostContext.episodeMetaByIndex,
+                    episodeMetaByNumber: hostContext.episodeMetaByNumber,
+                    overPlayer: true,
                     onSelectFlag: hostContext.onSelectFlag,
                     onSelectQuality: hostContext.onSelectQuality,
                     onSelectEpisode: { index in
-                        showEpisodeSheet = false
                         hostContext.onSelectEpisode(index)
-                    }
+                    },
+                    onClose: { showEpisodeSheet = false }
                 )
+                .ignoresSafeArea()
+                .zIndex(6)
             }
         }
     }
