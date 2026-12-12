@@ -269,14 +269,11 @@ struct SettingsView: View {
     /// 顶部信息卡：图标 + 壹米影视 + 让观影成为一种享受 + 版本胶囊。
     private var profileCard: some View {
         HStack(spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(AppTheme.accentGradient)
-                    .frame(width: 60, height: 60)
-                Image(systemName: "play.tv.fill")
-                    .font(.system(size: 30))
-                    .foregroundStyle(.white)
-            }
+            // 透明底壹米图标，不加底色方块。
+            Image("YMBoxIcon")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 60, height: 60)
             VStack(alignment: .leading, spacing: 4) {
                 Text("壹米影视")
                     .font(.title3.bold())

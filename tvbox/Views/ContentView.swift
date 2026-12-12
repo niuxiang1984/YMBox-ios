@@ -654,8 +654,12 @@ struct ConfigRestoreView: View {
 
     var body: some View {
         VStack(spacing: 18) {
-            Image(systemName: error == nil ? "play.tv.fill" : "wifi.exclamationmark")
-                .font(.system(size: 42)).foregroundStyle(AppTheme.primary)
+            if error == nil {
+                Image("YMBoxIcon").resizable().scaledToFit().frame(width: 64, height: 64)
+            } else {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.system(size: 42)).foregroundStyle(AppTheme.primary)
+            }
             if let error, !isLoading {
                 Text("暂时无法加载已保存的接口").font(.headline)
                 Text(error).font(.callout).foregroundStyle(.secondary)

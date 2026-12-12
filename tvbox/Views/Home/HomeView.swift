@@ -147,10 +147,11 @@ struct HomeView: View {
         HStack(spacing: 10) {
             Button { activeSheet = .sitePicker } label: {
                 HStack(spacing: 6) {
-                    Image("AppIcon")
+                    // App 内用透明底壹米图标（桌面图标为白底版）。
+                    Image("YMBoxIcon")
                         .resizable()
+                        .scaledToFit()
                         .frame(width: 26, height: 26)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
                     // 站点名决定胶囊长短：短名收紧、长名撑开，过长尾部省略。
                     Text(apiConfig.homeSourceBean?.name ?? "选择站点")
                         .font(.system(size: 14, weight: .medium))
