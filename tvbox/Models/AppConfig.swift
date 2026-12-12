@@ -180,10 +180,11 @@ struct AppConfigData: Codable {
         var playUrl: String?
         var categories: [String]?
         var click: String?
-        
+        var hide: FlexibleInt?
+
         enum CodingKeys: String, CodingKey {
             case key, name, api, searchable, filterable, quickSearch
-            case playerType, type, ext, jar, style, playUrl, categories, click
+            case playerType, type, ext, jar, style, playUrl, categories, click, hide
             // type_flag 也可能出现
         }
     }

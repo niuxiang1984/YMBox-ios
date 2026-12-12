@@ -25,11 +25,14 @@ struct SourceBean: Codable, Identifiable, Hashable {
     let ext: String?
     /// type=3 Spider 使用的 JAR 地址（已应用顶层 spider 默认值）。
     let jar: String?
-    
+    /// 配置声明的隐藏标记：1 隐藏。对齐 Android SourceBean.hide，
+    /// 站点可见性只认这个字段，不按站点种类（豆瓣/gengxin）推断。
+    let hide: Int
+
     init(key: String = "", name: String = "", api: String = "",
          searchable: Int = 1, filterable: Int = 1, quickSearch: Int = 0,
          playerType: Int = 0, type: Int = 1, ext: String? = nil,
-         jar: String? = nil) {
+         jar: String? = nil, hide: Int = 0) {
         self.key = key
         self.name = name
         self.api = api
@@ -40,6 +43,7 @@ struct SourceBean: Codable, Identifiable, Hashable {
         self.type = type
         self.ext = ext
         self.jar = jar
+        self.hide = hide
     }
     
     /// The CatVod Douban provider exposes recommendations, not media details.
@@ -71,10 +75,18 @@ struct SourceBean: Codable, Identifiable, Hashable {
             "/spider/pan123ziyuan/3", "/spider/yidong4k/3"
         ].contains(api)
     }
-    /// 首页可选源：推荐目录（豆瓣）只有推荐列表、无详情，日期通知（gengxin）
-    /// 不是影片服务，两者都不能当首页源，否则点卡进详情必然失败。
+    /// 配置 hide=1 才隐藏（Android isHidden 口径）。
+    var isHidden: Bool { hide == 1 }
+    /// 首页默认挑选/回退资格：对齐 Android firstVisibleSite——站点本身
+    /// 不因种类隐藏，豆瓣推荐、gengxin 只要配置没标 hide 就能当首页源，
+    /// 只隐藏热门推荐（my0）分区。仅排除不支持协议、纯搜索源与 hide 站点。
     var isHomeEligible: Bool {
-        isSupportedInSwift && !isSearchOnly && !isRecommendationCatalog && !isUpdateNoticeCatalog
+        isSupportedInSwift && !isSearchOnly && !isHidden
+    }
+    /// 用户显式选站资格：当前首页源即使 hide 也保留可选（Android
+    /// switchSourceBeanList 保留 homeKey），故不看 hide。
+    var isSelectableAsHome: Bool {
+        isSupportedInSwift && !isSearchOnly
     }
 
     static let cloudPanKey = "builtin_cloudpan"
@@ -154,7 +166,8 @@ struct SourceBean: Codable, Identifiable, Hashable {
             playerType: playerType,
             type: type,
             ext: ext ?? "https://www.xb6v.com/",
-            jar: "https://raw.githubusercontent.com/qist/tvbox/master/cat/dist/index.js"
+            jar: "https://raw.githubusercontent.com/qist/tvbox/master/cat/dist/index.js",
+            hide: hide
         )
     }
 
@@ -211,7 +224,8 @@ struct SourceBean: Codable, Identifiable, Hashable {
             playerType: playerType,
             type: type,
             ext: resolvedExt,
-            jar: Self.cloudPanBundleURL
+            jar: Self.cloudPanBundleURL,
+            hide: hide
         )
     }
     

@@ -34,10 +34,20 @@ class HomeViewModel: ObservableObject {
     var categorySorts: [MovieSort.SortData] {
         sorts.filter { !$0.isRecommendation && $0.id != Self.recommendationSortID }
     }
-    /// 「推荐」分类（my0/首页精选）数据，只作 Hero 轮播（取 20 张）。
+    /// 热门推荐分类只作 Hero 轮播数据源（20 张），不作下方分区；
+    /// homeContent 列表为空时取「热门推荐/推荐」分类的已载数据兜底。
     var heroVideos: [Movie.Video] {
         if !homeVideos.isEmpty { return homeVideos }
+        if let hot = recommendationSections.first(where: {
+            Self.isHotRecommendationName($0.sort.name) && !$0.videos.isEmpty
+        }) {
+            return hot.videos
+        }
         return recommendationSections.first(where: { !$0.videos.isEmpty })?.videos ?? []
+    }
+
+    static func isHotRecommendationName(_ name: String) -> Bool {
+        name == "热门推荐" || name == "推荐"
     }
     static let recommendationSortID = "my0"
 
@@ -65,12 +75,13 @@ class HomeViewModel: ObservableObject {
         selectedSort?.isRecommendation == true ? [:] : selectedFilters
     }
     var filteredHomeVideos: [Movie.Video] { homeVideos }
-    /// 下方分区不展示「推荐」分类：它只作 Hero 轮播数据，避免同内容重复出现。
-    /// 但过滤后一个分区都不剩时（源只有推荐/my0 分类）回退展示全部，
-    /// 不能把接口首页过滤成空白。
+    /// 下方分区不展示热门推荐分类：它以 Hero 轮播大海报形式展示，
+    /// 其余分类（站点本身）正常显示。但过滤后一个分区都不剩时
+    /// （源只有热门推荐/my0 分类）回退展示全部，不能过滤成空白。
     var visibleRecommendationSections: [HomeRecommendationSection] {
         let filtered = recommendationSections.filter {
-            !$0.sort.isRecommendation && $0.sort.id != Self.recommendationSortID && $0.sort.name != "推荐"
+            !$0.sort.isRecommendation && $0.sort.id != Self.recommendationSortID
+                && !Self.isHotRecommendationName($0.sort.name)
         }
         return filtered.isEmpty ? recommendationSections : filtered
     }

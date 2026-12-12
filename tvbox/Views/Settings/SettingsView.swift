@@ -1360,7 +1360,11 @@ struct SettingsView: View {
 
     
     private var filteredSources: [SourceBean] {
-        let sources = apiConfig.sourceBeanList.filter { !$0.isSearchOnly }
+        // 与站点弹层同口径：只排除 hide 站点（当前首页源保留），不按种类隐藏。
+        let homeKey = apiConfig.homeSourceBean?.key
+        let sources = apiConfig.sourceBeanList.filter {
+            !$0.isSearchOnly && (!$0.isHidden || $0.key == homeKey)
+        }
         if sourceSearchText.isEmpty {
             return sources
         } else {
@@ -1462,7 +1466,7 @@ struct SettingsView: View {
                                             )
                                         }
                         .buttonStyle(.plain)
-                        .disabled(!source.isHomeEligible)
+                        .disabled(!source.isSelectableAsHome)
                     }
                 }
                 .padding(.horizontal, 20)

@@ -16,7 +16,10 @@ struct SitePickerSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     private var sites: [SourceBean] {
-        let all = apiConfig.sourceBeanList.filter { $0.isHomeEligible }
+        // 对齐 Android switchSourceBeanList：站点不因种类隐藏，只排除
+        // 配置 hide=1 的站点，当前首页源即使 hide 也保留在列表。
+        let homeKey = apiConfig.homeSourceBean?.key
+        let all = apiConfig.sourceBeanList.filter { !$0.isHidden || $0.key == homeKey }
         let keyword = searchText.trimmingCharacters(in: .whitespaces)
         guard !keyword.isEmpty else { return all }
         return all.filter { $0.name.localizedCaseInsensitiveContains(keyword) }
@@ -220,6 +223,8 @@ struct SitePickerSheet: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(!site.isSelectableAsHome)
+                .opacity(site.isSelectableAsHome ? 1 : 0.45)
                 .id(site.key)
             }
         }

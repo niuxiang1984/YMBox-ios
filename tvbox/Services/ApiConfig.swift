@@ -604,7 +604,8 @@ class ApiConfig: ObservableObject {
                         playerType: site.playerType?.value ?? 0,
                         type: site.type?.value ?? 1,
                         ext: site.ext?.stringValue,
-                        jar: Self.resolvedSpiderJar(siteJar: site.jar, defaultJar: config.spider)
+                        jar: Self.resolvedSpiderJar(siteJar: site.jar, defaultJar: config.spider),
+                        hide: site.hide?.value ?? 0
                     ).applyingNodeCompatibility(baseConfigURL: apiUrl)
                     sources.append(bean)
                 }
@@ -628,15 +629,13 @@ class ApiConfig: ObservableObject {
                 validKeys: Set(sources.filter(\.isSearchable).map(\.key))
             )
 
-            // 设置默认主页源：用户已保存的源只要还在当前配置里就保留，
-            // 不因首页资格口径变化（豆瓣推荐/gengxin 被排除）被静默换掉——
-            // 换到无首页内容的源会表现为接口首页整体不显示。资格只约束
-            // 默认挑选与站点弹层；保存源真失效时首页恢复逻辑会切走。
+            // 设置默认主页源：对齐 Android——已保存源只要还在配置里就保留
+            // （含 hide 站点）；无保存时取第一个可见站点（firstVisibleSite，
+            // 只看配置 hide，不按豆瓣/gengxin 种类排除，接口首站正常显示）。
             if let saved = UserDefaults.standard.string(forKey: HawkConfig.HOME_API),
                let found = sources.first(where: { $0.key == saved && $0.isSupportedInSwift }) {
                 self.homeSourceBean = found
             } else {
-                // type=3 仅在配置了 Spider Gateway 时可作为主页源。
                 self.homeSourceBean = sources.first(where: { $0.isHomeEligible }) ?? sources.first
             }
             
@@ -1055,7 +1054,7 @@ class ApiConfig: ObservableObject {
 
     /// 设置主页源
     func setHomeSource(_ source: SourceBean) {
-        guard source.isHomeEligible else { return }
+        guard source.isSelectableAsHome else { return }
         self.homeSourceBean = source
         UserDefaults.standard.set(source.key, forKey: HawkConfig.HOME_API)
     }
