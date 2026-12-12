@@ -376,14 +376,14 @@ struct HeroCarouselView: View {
         .contentShape(Rectangle())
     }
 
-    /// 羽化曲线：羽化带拉长到 400（原 320，真机 2026-12-12
-    /// 反馈仍能看出一条直线），且不再用 8 档折线档位——折线
+    /// 羽化曲线：羽化带长 320（用户 2026-12-12 要求恢复
+    /// 上一版本数值；曾拉长到 400），且不用 8 档折线档位——折线
     /// 每档拐点斜率突变，亮海报上就是一条横线。改共用长羽化
     /// 曲线（见 longFeatherMask）：24 段采样缓动、起止斜率
     /// 归零，尾部整段完全透明，底部露出与下方分区完全相同
     /// 的取色底，不留硬切分割线。
     private var featherMask: LinearGradient {
-        let start = min(max(1 - 400 / max(height, 1), 0.28), 0.55)
+        let start = min(max(1 - 320 / max(height, 1), 0.28), 0.55)
         return Self.longFeatherMask(start: start)
     }
 
