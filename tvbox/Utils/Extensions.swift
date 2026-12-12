@@ -1040,7 +1040,7 @@ final class ImageCache: @unchecked Sendable {
     
     private init() {
         cache.countLimit = 200
-        cache.totalCostLimit = 80 * 1024 * 1024
+        cache.totalCostLimit = 48 * 1024 * 1024
     }
     
     func get(forKey key: String) -> PlatformImage? {

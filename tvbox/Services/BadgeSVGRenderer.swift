@@ -25,6 +25,7 @@ final class BadgeSVGRenderer {
     /// 串行链：渲染逐个进行，不阻塞播放、不并发抢 WebView。
     private var chain: Task<PlatformImage?, Never>?
     private var webView: WKWebView?
+    private var idleReleaseTask: Task<Void, Never>?
     private let navDelegate = BadgeSVGNavDelegate()
 
     private init() {}
@@ -59,7 +60,30 @@ final class BadgeSVGRenderer {
             return nil
         }
         chain = task
-        return await task.value
+        let result = await task.value
+        scheduleIdleRelease()
+        return result
+    }
+
+    /// 空闲释放渲染 WebView：常驻 WKWebView 进程占内存，
+    /// 后台易被系统杀进程（切回像冷启动）。30 秒无渲染即释放，
+    /// 下次渲染重建；内存缓存上限 64 枚，磁盘缓存不受影响。
+    private func scheduleIdleRelease() {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.releaseResidentResources()
+        }
+    }
+
+    func releaseResidentResources() {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = nil
+        discardWebView()
+        if memoryCache.count > 64 {
+            memoryCache = Dictionary(uniqueKeysWithValues: Array(memoryCache.prefix(64)))
+        }
     }
 
     // MARK: - 单次渲染

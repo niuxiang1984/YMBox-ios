@@ -86,7 +86,6 @@ struct DetailView: View {
     /// 光碟进出场转场：进场覆盖层 / 出场覆盖层 / 出场后详情页放大长开。
     @State private var discEntering = false
     @State private var discExiting = false
-    @State private var discRevealScale: CGFloat = 1
     /// TMDB 匹配（背景/Logo/评分/演职员头像增强，失败回退站点数据）。
     @State private var tmdbMatch: TmdbMatch?
     /// 详情头图轮播下标（海报样式=轮播时 4 秒轮换 TMDB 海报组，
@@ -250,7 +249,7 @@ struct DetailView: View {
                     .ignoresSafeArea()
 
                 content(size: containerSize, topInset: geometry.safeAreaInsets.top)
-                    .scaleEffect(discEntering ? 1.25 : discRevealScale)
+                    .scaleEffect(discEntering ? 1.25 : 1)
                     .animation(discEntering ? .timingCurve(0, 0, 0.2, 1, duration: 0.48) : nil,
                                value: discEntering)
 
@@ -609,13 +608,9 @@ struct DetailView: View {
         .fullScreenCover(isPresented: $showFullScreen, onDismiss: {
             isFullScreenDismissing = false
             discExiting = false
-            // 光碟交棒后详情页 200ms 放大长开（Android exitReveal 同口径）。
-            discRevealScale = 0.56
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                withAnimation(.timingCurve(0.18, 0.92, 0.22, 1, duration: 0.2)) {
-                    discRevealScale = 1
-                }
-            }
+            // 返回详情不再整页 0.56→1 放大长开：真机表现为
+            // 详情二次进入式缩放跳动（用户 2026-12-13），
+            // 光碟退出动画在 cover 内完成，详情几何保持稳定。
         }) {
             fullScreenCoverContent
         }

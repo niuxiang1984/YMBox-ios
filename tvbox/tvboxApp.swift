@@ -34,6 +34,21 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor in self?.applySeedTint() }
         }
+        // 后台切回像冷启动（用户 2026-12-13）：代码无前台重拉/
+        // 整树重建，系内存压力被系统杀进程。进后台与内存警告时
+        // 主动释放图片内存缓存与徽章渲染 WebView，降低常驻占用；
+        // 磁盘缓存保留，切回不重拉配置/首页。
+        for name in [UIApplication.didEnterBackgroundNotification,
+                     UIApplication.didReceiveMemoryWarningNotification] {
+            NotificationCenter.default.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { _ in
+                ImageCache.shared.clear()
+                Task { @MainActor in
+                    BadgeSVGRenderer.shared.releaseResidentResources()
+                }
+            }
+        }
         return true
     }
 
