@@ -22,6 +22,11 @@ struct HomeView: View {
     @State private var navigationPath = NavigationPath()
     @State private var heroColor: Color?
     @State private var scrollOffset: CGFloat = 0
+    /// GeometryReader 实测容器高/屏高：原生 toolbar 内容在
+    /// GeometryReader 外，顶栏文字/图标切换量（「继续观看」过
+    /// 屏幕中线）靠它们算。
+    @State private var homeContainerHeight: CGFloat = 0
+    @State private var homeScreenHeight: CGFloat = 0
     /// 首页全部弹层合并为单个枚举 sheet(item:)：多个 sheet 并列挂同一锚点
     /// 会互相盖呈现锚点，出现点搜索/站点无反应。
     @State private var activeSheet: HomeSheet?
@@ -57,6 +62,11 @@ struct HomeView: View {
                 // 安全区不算进容器高折减（见 legacyContainerSize），
                 // 否则 Hero 按 0.58 算矮约 60、羽化终点上移。
                 let containerSize = geometry.legacyContainerSize
+                // 屏高：GeometryReader 全局底边 + 底部安全区（原生
+                // tab bar/Home 指示条），「继续观看」过屏幕中线
+                // 切换量用。
+                let screenHeight = geometry.frame(in: .global).maxY
+                    + geometry.safeAreaInsets.bottom
                 ZStack(alignment: .top) {
                     AnimatedMistBackground(
                         heroColor: isImmersive ? heroColor : nil,
@@ -99,6 +109,15 @@ struct HomeView: View {
                             .edgeSwipeToDismiss()
                     }
                     #endif
+                }
+                .onChange(of: [containerSize.height, screenHeight],
+                          initial: true) { _, heights in
+                    if homeContainerHeight != heights[0] {
+                        homeContainerHeight = heights[0]
+                    }
+                    if homeScreenHeight != heights[1] {
+                        homeScreenHeight = heights[1]
+                    }
                 }
             }
             .environment(\.homePushAction, HomePushAction(
@@ -207,8 +226,10 @@ struct HomeView: View {
         )
     }
 
-    /// 上滑过渡进度（Rex 双主题）：底色、文字色、海报淡出、dock
-    /// tint 共用同一进度（HeroCarouselView 统一定义），连续无跳变。
+    /// 上滑过渡进度（Rex 双主题）：底色、海报淡出、dock tint
+    /// 共用同一进度连续渐变（HeroCarouselView 统一定义）；文字/
+    /// 图标色不随进度插值，只在「继续观看」过屏幕中线时直接
+    /// 切换（见 textSwitchOffset）。
     private func heroBackdropProgress(containerHeight: CGFloat) -> Double {
         HeroCarouselView.scrollTransitionProgress(scrollOffset: scrollOffset,
                                                   containerHeight: containerHeight)
@@ -310,17 +331,36 @@ struct HomeView: View {
         return HomeHeroTint(red: r, green: g, blue: b)
     }
 
-    /// 分区主文字色（Rex 双主题）：浅色上滑白→黑（与底色渐变到
-    /// 近白同步），深色一直白色不变。
-    private func chromePrimaryColor(containerHeight: CGFloat) -> Color {
-        guard isImmersive, !viewModel.heroVideos.isEmpty else { return .primary }
-        guard colorScheme != .dark else { return .white }
-        return AnimatedMistBackground.blend(
-            .white, .black,
-            fraction: heroBackdropProgress(containerHeight: containerHeight))
+    /// 文字/图标色切换滚动量：「继续观看」标题中心过屏幕中线
+    /// 的滚动量（无继续观看时首个分区标题同位置，等效兜底）。
+    private func textSwitchOffset(containerHeight: CGFloat) -> CGFloat {
+        HeroCarouselView.homeTextSwitchOffset(
+            containerHeight: containerHeight,
+            screenHeight: homeScreenHeight)
     }
 
-    /// 分区文字色与顶栏同源同进度，整页同步渐变（内容规格仍 YMBox）。
+    /// 分区主文字色（Rex 双主题）：浅色「继续观看」过屏幕中线
+    /// 时白→黑直接切换、滚回切回，不随滚动插值（用户
+    /// 2026-12-13）；深色一直白色不变。底色渐变本身不动。
+    private func chromePrimaryColor(containerHeight: CGFloat) -> Color {
+        guard isImmersive, !viewModel.heroVideos.isEmpty else { return .primary }
+        return HeroCarouselView.scrollTextColor(
+            scrollOffset: scrollOffset,
+            switchOffset: textSwitchOffset(containerHeight: containerHeight),
+            dark: colorScheme == .dark)
+    }
+
+    /// 顶栏文字/图标色：与分区内容同切换点同口径（沉浸且有
+    /// Hero 时「继续观看」过中线白→黑直接切换）；无 Hero/普通
+    /// 布局底色为主题底，浅色纯黑、深色纯白。
+    private func topBarChromeColor(containerHeight: CGFloat) -> Color {
+        guard isImmersive, !viewModel.heroVideos.isEmpty else {
+            return colorScheme == .dark ? .white : .black
+        }
+        return chromePrimaryColor(containerHeight: containerHeight)
+    }
+
+    /// 分区文字色与顶栏同源同切换点，整页同位置切换（内容规格仍 YMBox）。
     private func heroTextColor(containerHeight: CGFloat) -> Color {
         chromePrimaryColor(containerHeight: containerHeight)
     }
@@ -340,12 +380,12 @@ struct HomeView: View {
     // MARK: - 顶栏（Rex：44 高玻璃胶囊/圆钮，距边 16、间距 8）
 
     private func topBar(containerHeight: CGFloat) -> some View {
-        // 玻璃本体统一深色外观（深/浅主题一样），但胶囊内文字图标按
-        // 真实主题解析（用户 2026-12-12，同 dock 未选中口径）：浅色
-        // 纯黑、深色纯白。colorScheme 在 HomeView 根层读取，不受玻璃
-        // 强制深色环境覆盖；壹米图标为图片不染色，保持不变。
-        // 分区/卡片文字仍走 heroTextColor 上滑变色。
-        let chrome = colorScheme == .dark ? Color.white : Color.black
+        // 玻璃本体统一深色外观（深/浅主题一样），胶囊内文字图标
+        // 与分区内容同口径（用户 2026-12-13）：浅色「继续观看」
+        // 过屏幕中线时白→黑直接切换、深色恒白。colorScheme 在
+        // HomeView 根层读取，不受玻璃强制深色环境覆盖；壹米
+        // 图标为图片不染色，保持不变。
+        let chrome = topBarChromeColor(containerHeight: containerHeight)
         return HStack(spacing: 8) {
             Button { activeSheet = .sitePicker } label: {
                 HStack(spacing: 6) {
@@ -423,13 +463,14 @@ struct HomeView: View {
     /// 随站名自适应、过长截断）、右搜索设置+搜索双钮同组共享系统
     /// 玻璃背景（ToolbarItemGroup 默认 shared background）。玻璃与
     /// 透明度全由系统液态玻璃决定，跟随清透/着色/降低透明度设置；
-    /// 文字图标沿用自绘口径浅色纯黑/深色纯白（显式 foregroundStyle
-    /// 盖过根视图种子色 tint）。尺寸/边距由系统决定，不再是自绘
-    /// 44 高/距边 16。
+    /// 文字图标沿用自绘口径：浅色「继续观看」过屏幕中线时白→黑
+    /// 直接切换、深色恒白（显式 foregroundStyle 盖过根视图种子
+    /// 色 tint；容器高/屏高取实测状态值）。尺寸/边距由
+    /// 系统决定，不再是自绘 44 高/距边 16。
     #if os(iOS)
     @ToolbarContentBuilder
     private var nativeTopBarContent: some ToolbarContent {
-        let chrome = colorScheme == .dark ? Color.white : Color.black
+        let chrome = topBarChromeColor(containerHeight: homeContainerHeight)
         ToolbarItem(placement: .topBarLeading) {
             Button { activeSheet = .sitePicker } label: {
                 HStack(spacing: 6) {
@@ -551,6 +592,8 @@ struct HomeView: View {
                         scrollOffset: scrollOffset,
                         pullDistance: heroPullDistance,
                         contentHoldOffset: contentHoldOffset,
+                        textSwitchOffset: textSwitchOffset(
+                            containerHeight: containerSize.height),
                         onColorChange: { color in
                             // 取色底与 Hero 淡入淡出同步过渡（450ms 减速，TV 口径）。
                             withAnimation(.easeOut(duration: 0.45)) {

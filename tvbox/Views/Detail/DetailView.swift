@@ -72,6 +72,10 @@ struct DetailView: View {
     /// 收藏长按触发时刻：松手时 Button 动作随之触发，靠它吞掉误触收藏。
     @State private var favoriteLongPressAt: Date?
     @State private var scrollOffset: CGFloat = 0
+    /// GeometryReader 实测容器高/屏高：页文字/图标切换量（播放/
+    /// 四键行过屏幕中线）靠它们算，原生 toolbar 亦共用。
+    @State private var detailContainerHeight: CGFloat = 0
+    @State private var detailScreenHeight: CGFloat = 0
     /// 下拉位移（停顶 0，下拉为正），驱动海报放大盖顶。
     private var detailPullDistance: CGFloat { max(0, -scrollOffset) }
     /// 历史续播状态（恢复线路/集/进度与「继续播放」填充百分比用）。
@@ -239,10 +243,16 @@ struct DetailView: View {
             // 海报头按比例算矮、羽化与 Logo 起整页内容上移，
             // 选集卡片离屏底太远（用户 2026-12-12 纠正）。
             let containerSize = geometry.legacyContainerSize
+            // 屏高：GeometryReader 全局底边 + 底部安全区，播放/
+            // 四键行过屏幕中线切换量用（同首页口径）。
+            let screenHeight = geometry.frame(in: .global).maxY
+                + geometry.safeAreaInsets.bottom
             ZStack(alignment: .top) {
-                // 整页海报取色底 + 上滑双主题渐变（同首页 Rex 机制，
-                // 第 13 条）：浅色渐近白、深色渐深蓝黑（Yimi Music
-                // 原色），文字同步变色。
+                // 整页海报取色底 + 上滑双主题底色渐变（同首页 Rex
+                // 机制，第 13 条）：浅色渐近白、深色渐深蓝黑
+                // （Yimi Music 原色）；文字/图标在播放/四键行过
+                // 屏幕中线时直接切换，不随底色插值（见
+                // pageTextColor）。
                 AnimatedMistBackground(heroColor: backdropTintColor,
                                        heroProgress: scrollProgress(size: containerSize),
                                        // 上滑后终点背景上加 YMMusic 两团雾随进度淡入（同首页，用户 2026-12-12）。
@@ -302,6 +312,15 @@ struct DetailView: View {
                         presentFullScreenPlayer()
                     }
                     .zIndex(5)
+                }
+            }
+            .onChange(of: [containerSize.height, screenHeight],
+                      initial: true) { _, heights in
+                if detailContainerHeight != heights[0] {
+                    detailContainerHeight = heights[0]
+                }
+                if detailScreenHeight != heights[1] {
+                    detailScreenHeight = heights[1]
                 }
             }
         }
@@ -814,7 +833,8 @@ struct DetailView: View {
         min(700, max(460, size.height * 0.71))
     }
 
-    /// 上滑过渡进度（同首页 Rex 双主题）：底色/文字/海报淡出共用。
+    /// 上滑过渡进度（同首页 Rex 双主题）：底色/海报淡出共用
+    /// 连续渐变；文字/图标不随进度插值，见 pageTextColor。
     private func scrollProgress(size: CGSize) -> Double {
         // 终点对齐 YMBox vc126：头图底部（0.95×头图高）上移到
         // 屏高 1/12 处底色完全变白/变深灰，与首页同一 mix 口径。
@@ -829,13 +849,34 @@ struct DetailView: View {
         HeroCarouselView.backdropTint(of: posterColor ?? AppTheme.primary)
     }
 
-    /// 页文字色：浅色上滑白→黑，深色一直白（同首页）。
+    /// 页文字/图标色切换滚动量（用户 2026-12-13，Rex 口径，
+    /// 同首页「继续观看」过中线）：对应内容取播放/四键行，其
+    /// 中心过屏幕中线时切换。行中心在内容坐标中的位置 = 海报
+    /// 头高 + 双评分行（无元信息时顶距 8，行高约 16）+ 简介
+    /// 两行（顶距 8 + 约 37，无简介为 0）+ 播放行顶距 10 +
+    /// 行高半 24，减屏幕中线即切换滚动量。屏高未实测到时以
+    /// 容器高 + 约 93 近似（首帧滚动量为 0，不影响停顶白字）。
+    private var pageTextSwitchOffset: CGFloat {
+        let posterHeight = detailPosterHeight(
+            size: CGSize(width: 0, height: detailContainerHeight))
+        let playRowCenterY = posterHeight
+            + (metaParts.isEmpty ? 8 : 0) + 16
+            + (synopsis.isEmpty ? 0 : 45)
+            + 10 + 24
+        let midline = (detailScreenHeight > 0
+            ? detailScreenHeight : detailContainerHeight + 93) / 2
+        return max(playRowCenterY - midline, 0)
+    }
+
+    /// 页文字/图标色（顶栏、四键、选集、简介等共用）：浅色
+    /// 播放/四键行过屏幕中线时白→黑直接切换、滚回切回，不随
+    /// 滚动插值出灰色；深色一直白。背景底色渐变
+    /// （scrollProgress）不动。
     private var pageTextColor: Color {
-        // progress 需屏高，取 scrollOffset 近似区间（与 scrollProgress 同曲线）。
-        guard colorScheme != .dark else { return .white }
-        let t = min(max(Double(scrollOffset / 380), 0), 1)
-        let smooth = t * t * (3 - 2 * t)
-        return AnimatedMistBackground.blend(.white, .black, fraction: smooth)
+        HeroCarouselView.scrollTextColor(
+            scrollOffset: scrollOffset,
+            switchOffset: pageTextSwitchOffset,
+            dark: colorScheme == .dark)
     }
 
     private var pageSecondaryColor: Color { pageTextColor.opacity(0.72) }
@@ -1018,12 +1059,14 @@ struct DetailView: View {
     /// chevron 钮而非系统返回钮：详情有 sheet/cover 等非 push
     /// 入口，dismiss() 两路都通，系统返回钮在无导航栈时不出现；
     /// 滑动返回由 enableSwipeBack 探针保障，不受影响。收藏态
-    /// 种子色、未收藏浅纯黑/深纯白（显式染色盖过根种子 tint）；
+    /// 种子色、未收藏与页文字同切换点（浅色播放/四键行过屏幕
+    /// 中线时白→黑直接切换、深色恒白，显式染色盖过根种子
+    /// tint）；
     /// 长按开简介弹窗，松手误触收藏靠时间戳吞掉。
     #if os(iOS)
     @ToolbarContentBuilder
     private var nativeTopBarContent: some ToolbarContent {
-        let chrome = colorScheme == .dark ? Color.white : Color.black
+        let chrome = pageTextColor
         ToolbarItem(placement: .topBarLeading) {
             Button { dismiss() } label: {
                 Image(systemName: "chevron.left")
@@ -1076,11 +1119,12 @@ struct DetailView: View {
         .detailSheetStyle(detents: [.fraction(0.60), .large])
     }
 
-    /// 固定顶栏：返回/收藏，首页同款真玻璃圆钮 44，文字图标按
-    /// 真实主题解析（浅色纯黑、深色纯白，同首页顶栏口径），
-    /// 固定在屏幕顶部不随上滑滑出（Rex 口径）。
+    /// 固定顶栏：返回/收藏，首页同款真玻璃圆钮 44，文字图标与
+    /// 页文字同切换点（浅色播放/四键行过屏幕中线时白→黑直接
+    /// 切换、深色恒白，同首页顶栏口径），固定在屏幕顶部不随
+    /// 上滑滑出（Rex 口径）。
     private var topBar: some View {
-        let chrome = colorScheme == .dark ? Color.white : Color.black
+        let chrome = pageTextColor
         return HStack {
             // 命中区对齐首页顶栏按钮口径：contentShape(Circle) 把
             // 整圆纳入命中。旧版无 contentShape，命中只剩图标笔画，

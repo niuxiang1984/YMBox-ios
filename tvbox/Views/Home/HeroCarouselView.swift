@@ -29,6 +29,9 @@ struct HeroCarouselView: View {
     var pullDistance: CGFloat = 0
     /// 松手后内容保持下移的补偿偏移（刷新完成才回弹，首页驱动）。
     var contentHoldOffset: CGFloat = 0
+    /// 文字/图标色切换滚动量（「继续观看」过屏幕中线，首页按
+    /// 实测屏高算后传入，见 homeTextSwitchOffset）。
+    var textSwitchOffset: CGFloat = .infinity
     var onColorChange: (Color?) -> Void = { _ in }
     /// 点击当前大海报：由首页打开全屏搜索页并按片名自动搜索。
     var onTap: (Movie.Video) -> Void = { _ in }
@@ -60,14 +63,17 @@ struct HeroCarouselView: View {
     /// 总高 = 海报盒 + 底部块，羽化带贯穿到盒底与下方分区同色衔接。
     private var height: CGFloat { heroHeight + Self.bottomBlockHeight }
     /// 上滑过渡进度（Rex 双主题，用户 2026-12-12 选定第 6/12 条）：
-    /// 整页底色、文字色、海报淡出、dock tint 共用同一进度，连续无跳变。
-    /// 停顶为 0（海报取色深色底 + 白字），圆点上移到屏高 1/12
-    /// 处为 1（浅色底渐变到近白、文字变黑；深色底渐变到深蓝黑、
-    /// 文字一直白色；终点色为 Yimi Music 原色）。终点位置口径
-    /// 对齐 YMBox Android backdropEndFraction（vc126：
+    /// 整页底色、海报淡出、dock tint 共用同一进度连续渐变；文字/
+    /// 图标色不随进度插值（用户 2026-12-13：Rex 到一定位置直接
+    /// 变色），只在「继续观看」标题过屏幕中线时白↔黑直接切换，
+    /// 见 homeTextSwitchOffset。停顶为 0（海报取色深色底 +
+    /// 白字），圆点上移到屏高 1/12 处为 1（浅色底渐变到近白；
+    /// 深色底渐变到
+    /// 深蓝黑、文字一直白色；终点色为 Yimi Music 原色）。终点
+    /// 位置口径对齐 YMBox Android backdropEndFraction（vc126：
     /// 0.95×heroPx − 屏高/12，YMBox 当时按 Rex 改的机制）：
-    /// 底色/海报淡出/文字共用同一 mix，羽化尾部与终点底无
-    /// 硬边。smoothstep 缓入缓出。
+    /// 底色/海报淡出共用同一 mix，羽化尾部与终点底无硬边。
+    /// smoothstep 缓入缓出。
     static func scrollTransitionProgress(scrollOffset: CGFloat,
                                          containerHeight: CGFloat) -> Double {
         let heroPx = min(560, max(360, containerHeight * 0.58)) + bottomBlockHeight
@@ -82,14 +88,40 @@ struct HeroCarouselView: View {
                                       containerHeight: containerHeight)
     }
 
-    /// 上滑变色（Rex 双主题）：浅色白→黑，深色一直白色不变。
-    /// 与首页分区文字同进度（HomeView heroBackdropProgress 同源）。
-    private var captionColor: Color {
-        guard colorScheme != .dark else { return .white }
-        return AnimatedMistBackground.blend(.white, .black,
-                                            fraction: transitionProgress)
+    /// 首页文字/图标色切换滚动量（用户 2026-12-13，Rex 口径）：
+    /// 「继续观看」四个字过屏幕中线时浅色白→黑直接切换，滚回
+    /// 反向切回，不随滚动插值出灰色；深色恒白。标题中心在内容
+    /// 坐标中的位置 = Hero 总高 + 继续观看顶距 4 + 标题行半高
+    /// 约 11（18pt 字行高约 22），减屏幕中线即切换滚动量。无
+    /// 继续观看时首个分区标题落在同一位置，公式即等效兜底，
+    /// 无需另判。screenHeight 未实测到时以容器高 + 状态栏/Home
+    /// 指示条约 93 近似（首帧滚动量为 0，不影响停顶白字）。
+    static func homeTextSwitchOffset(containerHeight: CGFloat,
+                                     screenHeight: CGFloat) -> CGFloat {
+        let heroPx = min(560, max(360, containerHeight * 0.58)) + bottomBlockHeight
+        let titleCenterY = heroPx + 4 + 11
+        let midline = (screenHeight > 0 ? screenHeight : containerHeight + 93) / 2
+        return max(titleCenterY - midline, 0)
     }
-    /// 海报图淡出：与底色/文字同一过渡进度，上滑视差中连续淡出。
+
+    /// 阈值直接切换色：浅色滚动量过切换点纯黑、未过纯白；
+    /// 深色恒白。首页顶栏/分区/Hero caption、详情页共用。
+    static func scrollTextColor(scrollOffset: CGFloat,
+                                switchOffset: CGFloat,
+                                dark: Bool) -> Color {
+        guard !dark else { return .white }
+        return scrollOffset >= switchOffset ? .black : .white
+    }
+
+    /// 上滑变色（Rex 双主题）：浅色「继续观看」过屏幕中线时
+    /// 白→黑直接切换（切换量由首页按实测屏高传入），深色一直
+    /// 白色不变。与首页分区/顶栏文字同切换点。
+    private var captionColor: Color {
+        Self.scrollTextColor(scrollOffset: scrollOffset,
+                             switchOffset: textSwitchOffset,
+                             dark: colorScheme == .dark)
+    }
+    /// 海报图淡出：与底色同一过渡进度，上滑视差中连续淡出。
     private var imageAlpha: Double {
         1 - transitionProgress * 0.9
     }
