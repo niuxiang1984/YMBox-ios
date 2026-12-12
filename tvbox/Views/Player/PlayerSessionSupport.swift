@@ -11,8 +11,9 @@ import UIKit
 // - 后台播放：AVAudioSession .playback + Info.plist UIBackgroundModes=audio，
 //   各内核共用同一会话；NowPlaying + 远程命令供锁屏控制。
 // - 防息屏：UIApplication.isIdleTimerDisabled，owner 引用计数（内联/全屏短暂并存）。
-// - 方向：AppDelegate.supportedInterfaceOrientations 返回 PlayerOrientation.mask，
-//   旋转按钮改 mask 并 requestGeometryUpdate；退出全屏恢复 allButUpsideDown。
+// - 方向：AppDelegate.supportedInterfaceOrientations 返回 PlayerOrientation.mask。
+//   iPhone 除播放页外锁定竖屏（默认 mask=.portrait），全屏播放页放开
+//   横屏、旋转按钮切换，退出恢复竖屏；iPad 全方向。
 // - 系统音量：MPVolumeView 隐藏滑杆（Apple 无公开 setter，这是通行做法）；
 //   读数走 AVAudioSession.outputVolume。注：改的是系统音量，不是 player.volume。
 
@@ -49,8 +50,15 @@ final class PlayerIdleTimer {
 
 #if os(iOS)
 enum PlayerOrientation {
-    /// AppDelegate 读取的方向掩码；默认与 project.yml iPhone 声明一致。
-    @MainActor static var mask: UIInterfaceOrientationMask = .allButUpsideDown
+    /// AppDelegate 读取的方向掩码：iPhone 默认锁竖屏，iPad 全方向。
+    @MainActor static var mask: UIInterfaceOrientationMask =
+        UIDevice.current.userInterfaceIdiom == .phone ? .portrait : .allButUpsideDown
+
+    /// 进入全屏播放页：放开横屏（iPhone 唯一可横屏页面）。
+    @MainActor
+    static func allowLandscape() {
+        mask = .allButUpsideDown
+    }
 
     @MainActor
     static func rotate() {
@@ -64,7 +72,8 @@ enum PlayerOrientation {
 
     @MainActor
     static func restore() {
-        mask = .allButUpsideDown
+        mask = UIDevice.current.userInterfaceIdiom == .phone
+            ? .portrait : .allButUpsideDown
         if UIDevice.current.userInterfaceIdiom == .phone {
             let scene = UIApplication.shared.connectedScenes
                 .compactMap { $0 as? UIWindowScene }.first

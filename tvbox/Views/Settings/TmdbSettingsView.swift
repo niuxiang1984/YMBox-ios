@@ -8,6 +8,12 @@ struct TmdbSettingsView: View {
     @AppStorage(TmdbSettings.apiKeyKey) private var apiKey = ""
     @AppStorage(TmdbSettings.apiBaseKey) private var apiBase = ""
     @AppStorage(TmdbSettings.imageBaseKey) private var imageBase = ""
+    @AppStorage(TmdbSettings.homeCoverStyleKey) private var homeCoverStyle = 0
+    @AppStorage(TmdbSettings.detailCoverStyleKey) private var detailCoverStyle = 0
+    @AppStorage(TmdbSettings.preferTextlessPosterKey) private var preferTextlessPoster = true
+    @AppStorage(TmdbSettings.logoLanguageKey) private var logoLanguage = 0
+    @AppStorage(TmdbSettings.posterLanguageKey) private var posterLanguage = ""
+    @State private var cacheCleared = false
 
     @State private var endpointsOpen = false
     @State private var testingApi = false
@@ -46,6 +52,59 @@ struct TmdbSettingsView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
+                }
+
+                // 封面取图（Rex 对齐）：首页/详情封面样式、无字海报、
+                // Logo/海报语言、图片缓存清理，全部真接通选图逻辑。
+                SectionCard(title: "") {
+                    pickerRow(icon: "photo", title: "首页封面样式",
+                              titles: ["海报", "横向背景图"], selection: $homeCoverStyle)
+                    Divider().background(Color.primary.opacity(0.1))
+                    pickerRow(icon: "rectangle.on.rectangle", title: "详情封面样式",
+                              titles: ["海报", "横向背景图"], selection: $detailCoverStyle)
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsToggleRow(
+                        icon: "textformat",
+                        title: "优先使用 TMDB 高清无字海报",
+                        subtitle: "海报本身无字，片名以 Logo 叠加",
+                        isOn: $preferTextlessPoster
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    pickerRow(icon: "character.bubble", title: "Logo 语言",
+                              titles: ["跟随元数据语言", "影片原语言"], selection: $logoLanguage)
+                    Divider().background(Color.primary.opacity(0.1))
+                    HStack(spacing: 16) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 16))
+                            .foregroundColor(.orange)
+                            .frame(width: 24)
+                        Text("海报语言")
+                            .font(.body)
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Picker("海报语言", selection: $posterLanguage) {
+                            Text("跟随默认").tag("")
+                            Text("中文").tag("zh")
+                            Text("英文").tag("en")
+                            Text("日文").tag("ja")
+                            Text("韩文").tag("ko")
+                            Text("无字").tag("null")
+                        }
+                        .pickerStyle(.menu)
+                        .tint(AppTheme.primary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsRow(
+                        icon: "trash",
+                        title: "清理图片缓存",
+                        subtitle: "含海报/Logo 选图缓存，清理后重新选图",
+                        value: cacheCleared ? "已清理" : ""
+                    ) {
+                        TmdbService.clearImageCache()
+                        cacheCleared = true
+                    }
                 }
 
                 SectionCard(title: "") {
@@ -155,6 +214,29 @@ struct TmdbSettingsView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+    }
+
+    private func pickerRow(icon: String, title: String, titles: [String],
+                           selection: Binding<Int>) -> some View {
+        HStack(spacing: 16) {
+            Image(systemName: icon)
+                .font(.system(size: 16))
+                .foregroundColor(.orange)
+                .frame(width: 24)
+            Text(title)
+                .font(.body)
+                .foregroundColor(.primary)
+            Spacer()
+            Picker(title, selection: selection) {
+                ForEach(titles.indices, id: \.self) { index in
+                    Text(titles[index]).tag(index)
+                }
+            }
+            .pickerStyle(.menu)
+            .tint(AppTheme.primary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     private func testButton(title: String, loading: Bool, action: @escaping () -> Void) -> some View {

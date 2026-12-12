@@ -504,6 +504,9 @@ struct AVPlayerContentView: View {
             }
         }
         .onAppear {
+            #if os(iOS)
+            if isFullScreen { PlayerOrientation.allowLandscape() }
+            #endif
             PlayerAudioSession.activate()
             syncRateFromSettings()
             setupPlayer()

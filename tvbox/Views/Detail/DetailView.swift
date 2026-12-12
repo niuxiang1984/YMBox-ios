@@ -124,24 +124,25 @@ struct DetailView: View {
     /// 头图当前海报 URL：按海报展示样式取 TMDB 海报组——固定取首张、
     /// 随机按片名稳定取一张、轮播按 4 秒轮换下标取（仅详情页）；
     /// 无 TMDB 海报组回退背景图/站点海报。
-    private var detailHeroPosterURL: URL? {
+    private func detailHeroPosterURL(width: CGFloat) -> URL? {
         guard let match = tmdbMatch, !match.posterPaths.isEmpty else {
             return tmdbMatch?.backdropURL ?? URL.posterURL(from: displayPic)
         }
-        let index: Int
-        switch TmdbSettings.posterStyle {
-        case 1:
-            var hash: UInt64 = 5381
-            for scalar in displayName.unicodeScalars {
-                hash = hash &* 33 &+ UInt64(scalar.value)
-            }
-            index = Int(hash % UInt64(match.posterPaths.count))
-        case 2:
-            index = detailPosterRollIndex % match.posterPaths.count
-        default:
-            index = 0
+        // Rex 详情封面样式：横向背景图档或 iPad 横宽用 backdrop；
+        // 海报档与首页同图（selectedPosterPath 口径），轮播档从同图起轮换。
+        if width >= 700 || TmdbSettings.detailCoverStyle == 1 {
+            return match.backdropURL
+                ?? match.selectedPosterURL(name: displayName, size: "original")
+                ?? URL.posterURL(from: displayPic)
         }
-        return TmdbSettings.imageURL(path: match.posterPaths[index], size: "original")
+        if TmdbSettings.posterStyle == 2 {
+            let base = match.posterPaths.firstIndex(
+                of: match.selectedPosterPath(name: displayName) ?? "") ?? 0
+            let index = (base + detailPosterRollIndex) % match.posterPaths.count
+            return TmdbSettings.imageURL(path: match.posterPaths[index], size: "original")
+                ?? match.backdropURL ?? URL.posterURL(from: displayPic)
+        }
+        return match.selectedPosterURL(name: displayName, size: "original")
             ?? match.backdropURL ?? URL.posterURL(from: displayPic)
     }
 
@@ -149,14 +150,14 @@ struct DetailView: View {
     /// 底部羽化渐隐融入整页取色底，无硬边。轮播档切图交叉淡入淡出。
     private func heroPoster(width: CGFloat, height: CGFloat) -> some View {
         CachedAsyncImage(
-            url: detailHeroPosterURL,
+            url: detailHeroPosterURL(width: width),
             maxPixelSize: 1600
         ) { image in
             image.resizable().aspectRatio(contentMode: .fill)
         } placeholder: {
             Rectangle().fill(backdropTintColor)
         }
-        .id(detailHeroPosterURL?.absoluteString ?? "")
+        .id(detailHeroPosterURL(width: width)?.absoluteString ?? "")
         .transition(.opacity)
         .frame(width: width, height: height)
         .clipped()
@@ -330,21 +331,21 @@ struct DetailView: View {
         .task(id: effectiveVideo.resourceID) {
             await loadCurrentVideo()
         }
-        .task(id: displayPic) {
+        .task(id: detailHeroPosterURL(width: 0)?.absoluteString ?? displayPic) {
             await extractPosterColor()
         }
         .task(id: displayName + "|" + displayYear) {
             guard TmdbSettings.isActive else { tmdbMatch = nil; return }
             tmdbMatch = await TmdbService.shared.match(name: displayName, year: displayYear)
         }
-        // 海报样式=轮播：仅详情头图 4 秒轮换 TMDB 海报组（交叉淡入淡出）；
+        // 海报样式=轮播：仅详情头图 10 秒交叉淡入轮换 TMDB 海报组（交叉淡入淡出）；
         // 固定/随机档不启动。Reduce Motion 不自动轮换。
         .task(id: "posterRoll|\(tmdbMatch?.id ?? 0)|\(TmdbSettings.posterStyle)") {
             detailPosterRollIndex = 0
             guard TmdbSettings.posterStyle == 2, !reduceMotion,
                   let count = tmdbMatch?.posterPaths.count, count > 1 else { return }
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
                 guard !Task.isCancelled else { return }
                 withAnimation(.easeInOut(duration: 0.6)) {
                     detailPosterRollIndex = (detailPosterRollIndex + 1) % count
@@ -2017,7 +2018,9 @@ struct DetailView: View {
     // MARK: 海报取色
 
     private func extractPosterColor() async {
-        guard let url = URL.posterURL(from: displayPic) else {
+        // 取色源 = 当前展示的头图本身（Rex 口径），不再取 backdrop 色。
+        guard let url = detailHeroPosterURL(width: 0)
+            ?? URL.posterURL(from: displayPic) else {
             posterColor = nil
             return
         }

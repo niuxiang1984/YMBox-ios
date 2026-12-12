@@ -201,13 +201,16 @@ struct HeroCarouselView: View {
         loadTmdb()
     }
 
-    /// Hero 图源：横宽盒用 backdrop，竖屏用海报 original（Android heroPosterSize）。
+    /// Hero 图源（Rex 封面样式）：iPhone 按首页封面样式（海报/横向
+    /// 背景图），iPad 横宽（宽 ≥700）用横向背景图适配宽屏；海报取
+    /// 与详情同图口径的选图（selectedPosterPath），无 TMDB 回退站点图。
     private func heroImageURL(_ video: Movie.Video, width: CGFloat) -> URL? {
         let match = tmdbCache[video.resourceID]
-        if width > height {
-            return match?.backdropURL ?? match?.fullPosterURL ?? URL.posterURL(from: video.pic)
+        let poster = match?.selectedPosterURL(name: video.name, size: "original")
+        if width >= 700 || TmdbSettings.homeCoverStyle == 1 {
+            return match?.backdropURL ?? poster ?? URL.posterURL(from: video.pic)
         }
-        return match?.fullPosterURL ?? match?.backdropURL ?? URL.posterURL(from: video.pic)
+        return poster ?? match?.backdropURL ?? URL.posterURL(from: video.pic)
     }
 
     private func page(_ video: Movie.Video, width: CGFloat) -> some View {
@@ -408,13 +411,14 @@ struct HeroCarouselView: View {
 
     private func reportColor() {
         guard let video = currentVideo else { onColorChange(nil); return }
-        if let cached = colorCache[video.resourceID] {
+        let colorKey = video.resourceID + "|" + (heroImageURL(video, width: containerWidth)?.absoluteString ?? "")
+        if let cached = colorCache[colorKey] {
             onColorChange(cached)
             return
         }
         onColorChange(Self.backdropTint(of: AppTheme.primary))
-        guard let url = tmdbCache[video.resourceID]?.backdropURL
-            ?? URL.posterURL(from: video.pic) else { return }
+        // 取色源 = 当前展示的封面图本身（Rex 口径），不再取 backdrop 色。
+        guard let url = heroImageURL(video, width: containerWidth) else { return }
         Task { @MainActor in
             let image: PlatformImage?
             if let cached = ImageCache.shared.get(forKey: url.absoluteString + "|420") {
@@ -423,7 +427,7 @@ struct HeroCarouselView: View {
                 image = try? await ImageLoader.shared.load(url: url)
             }
             guard let image, let color = Self.averageColor(of: image) else { return }
-            colorCache[video.resourceID] = color
+            colorCache[colorKey] = color
             if currentVideo?.resourceID == video.resourceID {
                 onColorChange(color)
             }

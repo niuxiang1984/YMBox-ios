@@ -418,6 +418,9 @@ struct KSPlayerContentView: View {
             }
         }
         .onAppear {
+            #if os(iOS)
+            if isFullScreen { PlayerOrientation.allowLandscape() }
+            #endif
             startPlayback()
             chrome.wake()
             chrome.setPlaying(controller.isPlaying)

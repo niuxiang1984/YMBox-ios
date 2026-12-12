@@ -14,6 +14,11 @@ static let posterStyleKey = "tmdb_poster_style"
 static let apiKeyKey = "tmdb_api_key"
 static let apiBaseKey = "tmdb_api_base"
 static let imageBaseKey = "tmdb_image_base"
+static let homeCoverStyleKey = "tmdb_home_cover_style"
+static let detailCoverStyleKey = "tmdb_detail_cover_style"
+static let preferTextlessPosterKey = "tmdb_prefer_textless_poster"
+static let logoLanguageKey = "tmdb_logo_language"
+static let posterLanguageKey = "tmdb_poster_language"
 
 static let defaultApiBase = "https://api.tmdb.org"
 static let defaultImageBase = "https://images.tmdb.org/t/p"
@@ -28,6 +33,31 @@ UserDefaults.standard.object(forKey: enableKey) as? Bool ?? true
 /// 海报展示样式：0 固定 / 1 随机 / 2 轮播（对齐 Android TmdbPosterStyle）。
 static var posterStyle: Int {
 min(max(UserDefaults.standard.integer(forKey: posterStyleKey), 0), 2)
+}
+
+/// 封面样式：0 海报 / 1 横向背景图（Rex 首页/详情封面样式各一份）。
+static var homeCoverStyle: Int {
+min(max(UserDefaults.standard.integer(forKey: homeCoverStyleKey), 0), 1)
+}
+static var detailCoverStyle: Int {
+min(max(UserDefaults.standard.integer(forKey: detailCoverStyleKey), 0), 1)
+}
+/// 优先高清无字海报（Rex 同名开关），默认开：海报本身无字，片名靠 Logo 叠加。
+static var preferTextlessPoster: Bool {
+UserDefaults.standard.object(forKey: preferTextlessPosterKey) as? Bool ?? true
+}
+/// Logo 语言：0 跟随元数据语言（中文优先）/ 1 影片原语言。
+static var logoLanguage: Int {
+min(max(UserDefaults.standard.integer(forKey: logoLanguageKey), 0), 1)
+}
+/// 海报语言：空=跟随默认；zh/en/ja/ko 指定语言；null=无字海报。
+static var posterLanguage: String {
+UserDefaults.standard.string(forKey: posterLanguageKey) ?? ""
+}
+/// 选图设置签名：进匹配缓存键，改设置即重选并落盘缓存重选结果
+/// （Rex：海报语言非默认时额外请求重新选图并本地缓存）。
+static var selectionSignature: String {
+"sel|\(preferTextlessPoster ? 1 : 0)|\(logoLanguage)|\(posterLanguage)"
 }
 
 static var customApiKey: String {
@@ -93,6 +123,7 @@ var genres: [String]?
 var runtimeMinutes: Int?
 var trailerKey: String?
 var backdropPaths: [String]?
+var originalLanguage: String?
 
 struct TmdbSeasonInfo: Codable, Equatable, Identifiable {
 var seasonNumber: Int
@@ -116,6 +147,22 @@ var personId: Int?
 var id: String { name + "|" + character}
 }
 
+/// 首页/详情同图保证：固定/轮播取选图首张，随机按片名 hash 稳定取，
+/// 首页 Hero 与详情头图共用此口径（详情轮播档从此张起轮换）。
+func selectedPosterPath(name: String) -> String? {
+guard !posterPaths.isEmpty else { return nil }
+if TmdbSettings.posterStyle == 1 {
+var hash: UInt64 = 5381
+for scalar in name.unicodeScalars {
+hash = hash &* 33 &+ UInt64(scalar.value)
+}
+return posterPaths[Int(hash % UInt64(posterPaths.count))]
+}
+return posterPaths.first
+}
+func selectedPosterURL(name: String, size: String) -> URL? {
+TmdbSettings.imageURL(path: selectedPosterPath(name: name), size: size)
+}
 var posterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: "w500")}
 /// LARGE 档（Android PosterSize.LARGE）：详情海报。
 var largePosterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: "w780")}
@@ -156,7 +203,7 @@ guard TmdbSettings.isActive else { return nil}
 let query = Self.cleanTitle(name)
 guard !query.isEmpty else { return nil}
 let yearInt = Int(year.prefix(4)) ?? 0
-let cacheKey = Self.normalize(query) + "|" + String(yearInt)
+let cacheKey = Self.normalize(query) + "|" + String(yearInt) + "|" + TmdbSettings.selectionSignature
 if let cached = memoryCache[cacheKey] {
 guard let cached else { return nil}
 return await revalidate(cached, cacheKey: cacheKey)
@@ -174,6 +221,24 @@ inFlight[cacheKey] = task
 let result = await task.value
 inFlight[cacheKey] = nil
 return result
+}
+
+/// 图片缓存独立清理（Rex 同名项）：清内存图、磁盘 URLCache 与
+/// TMDB 匹配/选图落盘缓存，下次按当前选图设置重新选图。
+@MainActor
+static func clearImageCache() {
+ImageCache.shared.clear()
+ImageLoader.shared.clearCache()
+UserDefaults.standard.removeObject(forKey: diskKey)
+Task { await shared.clearMemoryCaches() }
+}
+
+private func clearMemoryCaches() {
+memoryCache.removeAll()
+logoRevalidated.removeAll()
+episodesCache.removeAll()
+personCache.removeAll()
+similarCache.removeAll()
 }
 
 /// 测试接口（对齐 Android 测试按钮）：configuration 请求 2xx 为通过。
@@ -371,15 +436,13 @@ if let detailURL = detailComponents?.url, let detailData = await request(detailU
 match = Self.mergeDetail(hit, detailData)
 complete = true
 }
-if match.logoPath == nil {
-// 详情 append 的 images 受 include_image_language=zh,en,null 限制，只有
-// 日/韩等语言 Logo 的片子（动漫/韩剧常见）会漏；Android 单独请求
-// /images 不带语言过滤、全语言兜底，这里同口径补拉。
-if let fetched = await fetchLogoPath(mediaType: hit.mediaType, id: hit.id) {
-match.logoPath = fetched
-} else {
+// 详情 append 的 images 受 include_image_language 限制，海报/Logo
+// 语言重选（无字/原语言/指定海报语言）需要全语言候选：单独请求
+// /images 不带语言过滤，按当前选图设置重选海报组与 Logo。
+if let images = await fetchImages(mediaType: hit.mediaType, id: hit.id) {
+match = Self.applyImageSelection(match, images)
+} else if match.logoPath == nil {
 complete = false
-}
 }
 if complete {
 memoryCache[cacheKey] = match
@@ -394,7 +457,7 @@ return match
 /// 增项批之前落盘的缓存）重拉详情合并回写，装新包不用清缓存。
 private func revalidate(_ match: TmdbMatch, cacheKey: String) async -> TmdbMatch {
 var current = match
-if current.releaseDate == nil, current.seasons == nil, current.networks == nil {
+if current.releaseDate == nil, current.seasons == nil, current.networks == nil, current.originalLanguage == nil {
 await acquire()
 var components = URLComponents(
 string: TmdbSettings.apiBase + "/3/\(current.mediaType)/\(current.id)")
@@ -441,11 +504,70 @@ return match
 /// 单独请求 /images 取 Logo，不带语言过滤（同 Android TmdbApi.logos）。
 /// 外层 nil = 请求失败；内层 nil = 请求成功但无可用 Logo。
 private func fetchLogoPath(mediaType: String, id: Int) async -> String?? {
+guard let images = await fetchImages(mediaType: mediaType, id: id),
+let logos = images["logos"] as? [[String: Any]] else { return nil}
+return .some(Self.pickLogoPath(logos, originalLanguage: nil))
+}
+
+/// 单独请求 /images 全语言候选（海报/背景/Logo 重选数据源）。
+private func fetchImages(mediaType: String, id: Int) async -> [String: Any]? {
 guard let url = URL(string: TmdbSettings.apiBase + "/3/\(mediaType)/\(id)/images"),
 let data = await request(url),
-let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-let logos = json["logos"] as? [[String: Any]] else { return nil}
-return .some(Self.pickLogoPath(logos))
+let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+else { return nil }
+return json
+}
+
+/// 按选图设置重选：海报组排序（指定海报语言/无字优先）+ Logo 语言。
+static func applyImageSelection(_ base: TmdbMatch, _ images: [String: Any]) -> TmdbMatch {
+var match = base
+if let posters = images["posters"] as? [[String: Any]], !posters.isEmpty {
+let paths = sortPosters(posters).compactMap { $0["file_path"] as? String }
+if !paths.isEmpty { match.posterPaths = Array(paths.prefix(10)) }
+}
+if let logos = images["logos"] as? [[String: Any]] {
+match.logoPath = pickLogoPath(logos, originalLanguage: match.originalLanguage)
+}
+if let backdrops = images["backdrops"] as? [[String: Any]], !backdrops.isEmpty {
+let paths = backdrops
+.sorted {
+(($0["vote_average"] as? NSNumber)?.doubleValue ?? 0)
+> (($1["vote_average"] as? NSNumber)?.doubleValue ?? 0)
+}
+.compactMap { $0["file_path"] as? String }
+if !paths.isEmpty {
+match.backdropPaths = Array(paths.prefix(12))
+match.backdropPath = paths.first
+}
+}
+return match
+}
+
+/// 海报组排序：海报语言指定档优先；优先无字开关开时无字（iso 为空）
+/// 海报排前（指定语言时该语言内无字不存在，退化为语言优先）；
+/// 同档 vote 降序、宽度降序（高清优先）。
+static func sortPosters(_ posters: [[String: Any]]) -> [[String: Any]] {
+let language = TmdbSettings.posterLanguage
+let preferTextless = TmdbSettings.preferTextlessPoster || language == "null"
+func rank(_ item: [String: Any]) -> Int {
+let iso = (item["iso_639_1"] as? String)?.lowercased()
+if !language.isEmpty, language != "null" {
+if iso == language { return 0 }
+if iso == nil { return preferTextless ? 1 : 2 }
+return 3
+}
+if preferTextless { return iso == nil ? 0 : 1 }
+return 0
+}
+return posters.sorted { a, b in
+let ra = rank(a), rb = rank(b)
+if ra != rb { return ra < rb }
+let va = (a["vote_average"] as? NSNumber)?.doubleValue ?? 0
+let vb = (b["vote_average"] as? NSNumber)?.doubleValue ?? 0
+if va != vb { return va > vb }
+return ((a["width"] as? NSNumber)?.intValue ?? 0)
+> ((b["width"] as? NSNumber)?.intValue ?? 0)
+}
 }
 
 private func request(_ url: URL) async -> Data? {
@@ -554,16 +676,11 @@ match.backdropPath = backdrop
 }
 if let images = json["images"] as? [String: Any] {
 if let posters = images["posters"] as? [[String: Any]] {
-let paths = posters
-.sorted {
-(($0["vote_average"] as? NSNumber)?.doubleValue ?? 0)
-> (($1["vote_average"] as? NSNumber)?.doubleValue ?? 0)
-}
-.compactMap { $0["file_path"] as? String}
+let paths = sortPosters(posters).compactMap { $0["file_path"] as? String}
 if !paths.isEmpty { match.posterPaths = Array(paths.prefix(10))}
 }
 if let logos = images["logos"] as? [[String: Any]] {
-match.logoPath = pickLogoPath(logos)
+match.logoPath = pickLogoPath(logos, originalLanguage: json["original_language"] as? String)
 }
 }
 if let credits = json["credits"] as? [String: Any],
@@ -579,6 +696,7 @@ personId: item["id"] as? Int
 }
 }
 // 元数据增项：日期/地区/集数/季/平台/分类/时长/预告/剧照。
+match.originalLanguage = json["original_language"] as? String
 match.releaseDate = (json["release_date"] as? String)
 ?? (json["first_air_date"] as? String)
 match.region = Self.regionText(json)
@@ -661,13 +779,17 @@ return youtube.sorted { rank($0) < rank($1) }.first?["key"] as? String
 
 /// Logo 选图（同 Android TmdbApi.parseLogoPaths）：zh 优先，无语言与 en
 /// 次之，其它语言兜底，同档 vote_average 降序。iOS 解码不支持 svg，跳过。
-private static func pickLogoPath(_ logos: [[String: Any]]) -> String? {
+private static func pickLogoPath(_ logos: [[String: Any]], originalLanguage: String?) -> String? {
+// Logo 语言=影片原语言时原语言优先，无图按元数据语言（中文优先）兜底（Rex 口径）。
+let original = TmdbSettings.logoLanguage == 1
+? originalLanguage?.lowercased() : nil
 func rank(_ iso: String?) -> Int {
-guard let iso else { return 1}
-let lower = iso.lowercased()
-if lower.hasPrefix("zh") { return 0}
-if lower.hasPrefix("en") { return 1}
-return 2
+let lower = iso?.lowercased()
+if let original, !original.isEmpty, lower == original { return 0 }
+guard let lower else { return 2 }
+if lower.hasPrefix("zh") { return 1 }
+if lower.hasPrefix("en") { return 2 }
+return 3
 }
 return logos
 .filter { !(($0["file_path"] as? String) ?? "").hasSuffix(".svg")}
