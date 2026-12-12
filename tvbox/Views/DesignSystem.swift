@@ -502,9 +502,9 @@ extension View {
         }
     }
 
-    /// 真玻璃圆形按钮。
-    func glassCircle(interactive: Bool = true) -> some View {
-        trueGlass(in: Circle(), interactive: interactive)
+    /// 真玻璃圆形按钮。`clear` 与 dock 同款透明玻璃。
+    func glassCircle(interactive: Bool = true, clear: Bool = false) -> some View {
+        trueGlass(in: Circle(), interactive: interactive, clear: clear)
     }
 }
 

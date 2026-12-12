@@ -867,7 +867,7 @@ struct DetailView: View {
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(chrome)
                     .frame(width: 44, height: 44)
-                    .glassCircle()
+                    .glassCircle(clear: true)
                     .frame(width: 52, height: 52)
                     .contentShape(Circle())
             }
@@ -881,7 +881,7 @@ struct DetailView: View {
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(isCollected ? primary : chrome)
                     .frame(width: 44, height: 44)
-                    .glassCircle()
+                    .glassCircle(clear: true)
                     .frame(width: 52, height: 52)
                     .contentShape(Circle())
             }
@@ -986,7 +986,7 @@ struct DetailView: View {
                 .frame(width: playWidth, height: 56)
                 .accessibilityLabel(hasProgress ? "继续播放" : "播放")
 
-                // 四键 Rex 同款玻璃胶囊（种子色 tint）：音乐/换源/下载/追剧。
+                // 四键 Rex 同款玻璃胶囊（dock 同款 clear 透明玻璃）：音乐/换源/下载/追剧。
                 HStack(spacing: 0) {
                     fourKeyButton(icon: "music.note", label: "音乐", tint: .white) {
                         showToast("暂不支持")
@@ -1010,7 +1010,7 @@ struct DetailView: View {
                     }
                 }
                 .frame(width: playWidth, height: 56)
-                .glassCapsule(interactive: true, tint: seedColor.opacity(0.45))
+                .glassCapsule(interactive: true, clear: true)
             }
         }
         .frame(height: 56)
@@ -1164,7 +1164,7 @@ struct DetailView: View {
             .padding(.horizontal, 16)
             .frame(height: 46)
             .trueGlass(in: RoundedRectangle(cornerRadius: 16),
-                       interactive: true, tint: seedColor.opacity(0.35))
+                       interactive: true, clear: true)
             .contentShape(RoundedRectangle(cornerRadius: 16))
         }
         .buttonStyle(.plain)
@@ -1214,7 +1214,7 @@ struct DetailView: View {
                 .foregroundStyle(pageTextColor)
                 .padding(.horizontal, 14)
                 .frame(height: 32)
-                .glassCapsule(interactive: true, tint: seedColor.opacity(0.35))
+                .glassCapsule(interactive: true, clear: true)
                 .contentShape(Capsule())
         }
     }
@@ -1558,7 +1558,7 @@ struct DetailView: View {
                             .foregroundStyle(pageTextColor)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6)
-                            .trueGlass(in: RoundedRectangle(cornerRadius: 20))
+                            .trueGlass(in: RoundedRectangle(cornerRadius: 20), clear: true)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 20)
                                     .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
@@ -1632,7 +1632,7 @@ struct DetailView: View {
                 .lineLimit(3)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-                .glassCapsule()
+                .glassCapsule(clear: true)
                 .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
                 .padding(.horizontal, 32)
                 .padding(.bottom, bottomPadding)

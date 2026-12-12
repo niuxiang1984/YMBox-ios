@@ -111,7 +111,7 @@ struct DetailEpisodeSheet: View {
                     .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(Color.primary)
                     .frame(width: 38, height: 38)
-                    .trueGlass(in: RoundedRectangle(cornerRadius: 12))
+                    .trueGlass(in: RoundedRectangle(cornerRadius: 12), clear: true)
                     .overlay(
                         RoundedRectangle(cornerRadius: 12)
                             .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
@@ -130,7 +130,7 @@ struct DetailEpisodeSheet: View {
                     .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(descending ? primary : Color.primary)
                     .frame(width: 38, height: 38)
-                    .trueGlass(in: RoundedRectangle(cornerRadius: 12))
+                    .trueGlass(in: RoundedRectangle(cornerRadius: 12), clear: true)
                     .overlay(
                         RoundedRectangle(cornerRadius: 12)
                             .strokeBorder(descending ? primary : Color.white.opacity(0.14),
@@ -414,7 +414,7 @@ struct DetailSourceSwitchSheet: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Color.primary)
                         .frame(width: 34, height: 34)
-                        .glassCircle()
+                        .glassCircle(clear: true)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭")
