@@ -368,13 +368,17 @@ struct HomeView: View {
                         videos: Array(viewModel.heroVideos.prefix(20)),
                         containerHeight: containerSize.height,
                         containerWidth: containerSize.width,
-                        scrollOffset: scrollOffset
-                    ) { color in
-                        // 取色底与 Hero 淡入淡出同步过渡（450ms 减速，TV 口径）。
-                        withAnimation(.easeOut(duration: 0.45)) {
-                            heroColor = color
-                        }
-                    }
+                        scrollOffset: scrollOffset,
+                        onColorChange: { color in
+                            // 取色底与 Hero 淡入淡出同步过渡（450ms 减速，TV 口径）。
+                            withAnimation(.easeOut(duration: 0.45)) {
+                                heroColor = color
+                            }
+                        },
+                        // 点大海报直接进搜索页按片名搜索（用户
+                        // 2026-12-12 纠正，不进详情/跨源兜底）。
+                        onTap: searchSimilar
+                    )
                 } else if viewModel.isLoadingHome || viewModel.isLoading {
                     heroSkeleton(containerHeight: containerSize.height)
                 } else if let error = viewModel.errorMessage {

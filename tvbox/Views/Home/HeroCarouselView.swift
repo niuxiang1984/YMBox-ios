@@ -9,7 +9,9 @@ import UIKit
 /// 全宽、高 = 屏高×0.58 钳制 360–560 + 178 底部信息块，16s 自动无限循环；
 /// 切换为交叉淡入淡出——旧图静止垫底，新图 450ms 减速 alpha 0→1、
 /// scale 1.03→1 叠上（TV 版 FADE_MS/DecelerateInterpolator 口径），
-/// Logo/标题/评分/圆点/取色底同步过渡；左右滑手势切张，点击进详情。
+/// Logo/标题/评分/圆点/取色底同步过渡；左右滑手势切张，点击进
+/// 搜索页按片名搜索（用户 2026-12-12 纠正：热门推荐条目无详情
+/// id，不进详情/跨源兜底，直接取片名聚合搜索）。
 /// 海报长羽化淡入取色底，标题/评分/圆点居中落在羽化带上；
 /// 上滑模糊+视差+图淡出，海报取色回传首页作单层底色。
 struct HeroCarouselView: View {
@@ -21,6 +23,8 @@ struct HeroCarouselView: View {
     /// 首页滚动偏移（>0 为上滑），驱动模糊与视差。
     var scrollOffset: CGFloat = 0
     var onColorChange: (Color?) -> Void = { _ in }
+    /// 点击当前大海报：由首页打开全屏搜索页并按片名自动搜索。
+    var onTap: (Movie.Video) -> Void = { _ in }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -99,7 +103,9 @@ struct HeroCarouselView: View {
                     page(underlayVideo, width: geometry.size.width)
                 }
                 if let currentVideo {
-                    NavigationLink(value: currentVideo) {
+                    Button {
+                        onTap(currentVideo)
+                    } label: {
                         page(currentVideo, width: geometry.size.width)
                     }
                     .buttonStyle(.plain)
@@ -122,7 +128,7 @@ struct HeroCarouselView: View {
         // 左右滑切张：SwiftUI DragGesture 在纵向 ScrollView +
         // NavigationLink 内会被滚动手势取消（simultaneous 版真机
         // 仍滑不动，2026-12-12 第二次报告），改 UIKit pan 直接挂
-        // 祖先 UIScrollView 并行识别，触摸不拦截、点击照常进详情。
+        // 祖先 UIScrollView 并行识别，触摸不拦截、点击照常进搜索。
         #if os(iOS)
         .overlay {
             HeroSwipeProbe { step in advance(by: step) }
@@ -487,7 +493,7 @@ struct HeroCarouselView: View {
 /// UIScrollView，把 pan 手势挂到滚动视图上与滚动并行识别。
 /// SwiftUI DragGesture 在 ScrollView 内会被滚动手势取消导致
 /// onEnded 收不到（真机两次报告滑不动），UIKit pan 不受此限；
-/// cancelsTouchesInView=false 保证点击 NavigationLink 不受影响，
+/// cancelsTouchesInView=false 保证点击按钮不受影响，
 /// 起手位置须落在 Hero 区域内才切张，下方货架横滑不误触。
 private struct HeroSwipeProbe: UIViewRepresentable {
     var onSwipe: (Int) -> Void
