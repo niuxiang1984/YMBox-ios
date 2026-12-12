@@ -53,11 +53,25 @@ enum M3u8Purifier {
 
     /// 是否应净化：开关开 + http(s) m3u8 + 非本地代理 +
     /// 非解析转发地址（url= 参数，对齐安卓）。
-    static func shouldPurify(_ urlString: String) -> Bool {
+    /// 官方线路免净化关键词（对齐 Android DefaultConfig.noAd）：
+    /// 腾讯/优酷/爱奇艺等官方线路本身无广告分片，不净化。
+    private static let noAdFlagKeywords = [
+        "tx", "youku", "qq", "qiyi", "letv", "leshi", "sohu",
+        "mgtv", "bilibili", "imgo", "优酷", "芒果", "腾讯", "奇艺",
+    ]
+
+    static func shouldPurify(_ urlString: String, flag: String = "") -> Bool {
         guard AppSettings.m3u8Purify else { return false }
+        if noAdFlagKeywords.contains(where: { flag.contains($0) }) {
+            return false
+        }
         let lower = urlString.lowercased()
         guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return false }
-        guard lower.contains(".m3u8") else { return false }
+        let isHLS = lower.contains(".m3u8") || lower.contains(".m3u")
+            || lower.contains("/m3u8/") || lower.contains("getm3u8")
+            || lower.contains("type=hls") || lower.contains("format=hls")
+            || lower.contains("type=m3u8") || lower.contains("format=m3u8")
+        guard isHLS else { return false }
         guard !lower.contains("127.0.0.1"), !urlString.contains("url=") else { return false }
         return true
     }

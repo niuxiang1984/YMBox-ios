@@ -81,6 +81,11 @@ final class M3u8PurifierTests: XCTestCase {
         // 默认开（用户口径）。
         XCTAssertTrue(AppSettings.m3u8Purify)
         XCTAssertTrue(M3u8Purifier.shouldPurify("https://cdn.example.com/a.m3u8"))
+        // 官方线路免净化（对齐 Android noAd）。
+        XCTAssertFalse(M3u8Purifier.shouldPurify(
+            "https://cdn.example.com/a.m3u8", flag: "腾讯视频"))
+        XCTAssertTrue(M3u8Purifier.shouldPurify(
+            "https://cdn.example.com/a.m3u8", flag: "采集线路"))
         XCTAssertFalse(M3u8Purifier.shouldPurify("https://cdn.example.com/a.mp4"))
         XCTAssertFalse(M3u8Purifier.shouldPurify("http://127.0.0.1:8080/a.m3u8"))
         XCTAssertFalse(M3u8Purifier.shouldPurify("https://cdn.example.com/a.m3u8?url=x"))

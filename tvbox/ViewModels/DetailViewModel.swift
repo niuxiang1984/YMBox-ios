@@ -246,7 +246,7 @@ class DetailViewModel: ObservableObject {
         purifyTask?.cancel()
         let token = UUID()
         purifyToken = token
-        guard M3u8Purifier.shouldPurify(url) else {
+        guard M3u8Purifier.shouldPurify(url, flag: selectedFlag) else {
             playUrl = url
             return
         }
