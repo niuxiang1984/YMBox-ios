@@ -623,11 +623,10 @@ struct DetailView: View {
     }
 
     private var topScrimAlpha: Double {
-        // 下拉时淡出：遮罩固定在屏顶、海报放大盖顶，若保持
-        // 满 alpha 会在海报上留一层静止灰带（同首页下拉灰带
-        // 问题）；下拉 80pt 内淡完，松手回弹恢复。
-        let pullFade = 1 - min(detailPullDistance, 80) / 80
-        return 0.32 * (1 - min(max(scrollOffset, 0), 300) / 300) * pullFade
+        // 详情顶遮罩只有状态栏+24 高、羽化峰值 .32 贴屏顶，
+        // 无硬边（用户真机确认详情页没有灰色遮罩），下拉不
+        // 做淡出，保持原口径只随上滑淡出。
+        0.32 * (1 - min(max(scrollOffset, 0), 300) / 300)
     }
 
     #if os(iOS)
