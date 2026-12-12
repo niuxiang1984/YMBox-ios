@@ -181,8 +181,9 @@ struct ContentView: View {
     /// 玻璃默认，与当前自绘 clear 玻璃观感接近，不设
     /// UITabBarAppearance 背景以免杀掉玻璃。选中色经 tint 走
     /// 种子色（根视图 AppStorage 监听种子色变化重绘，实时生效）；
-    /// 未选中为系统默认（浅色深灰、深色浅灰），原生无法指定
-    /// 纯黑/纯白，属与旧自绘的已知差异。
+    /// 未选中图标/文字由启动时 UITabBar.appearance()
+    /// .unselectedItemTintColor = .label 显式设为浅色纯黑、
+    /// 深色纯白（见 tvboxApp，只染色不动玻璃背景）。
     /// 详情/分类/直播页各自 .toolbar(.hidden, for: .tabBar)
     /// 隐藏原生栏，返回自动恢复；播放器/音频/搜索为
     /// fullScreenCover 全屏覆盖，不受影响。直播点击即切换

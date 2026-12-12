@@ -18,6 +18,17 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         applySeedTint()
+        // iOS 26 原生 dock 未选中图标/文字显式纯黑/纯白（用户
+        // 2026-12-12）：只设 unselectedItemTintColor 染色，动态色
+        // UIColor.label 浅色纯黑、深色纯白随外观自动切换；严禁
+        // 设 backgroundColor/backgroundEffect/UITabBarAppearance
+        // 背景，否则杀掉系统液态玻璃。须在首个 tab bar 创建前
+        // （启动时）经 appearance 代理设置才对实例生效。选中色
+        // 仍由 SwiftUI tint 走种子色，不受影响。低版本自绘 dock
+        // 已是纯黑纯白，此设置对其隐藏的系统栏无可见影响。
+        if #available(iOS 26.0, *) {
+            UITabBar.appearance().unselectedItemTintColor = .label
+        }
         NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
