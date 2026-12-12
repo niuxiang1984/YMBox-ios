@@ -46,9 +46,13 @@ struct SourceBean: Codable, Identifiable, Hashable {
     var isRecommendationCatalog: Bool {
         type == 3 && ["/spider/douban/3", "/spider/nodejs_douban/3"].contains(api)
     }
-    /// CatVod 的日期通知入口不是影片检索服务，即使配置误标 searchable。
+    /// CatVod 的日期通知入口（gengxin）不是影片服务，即使配置误标
+    /// searchable，搜索与首页都排除。
+    var isUpdateNoticeCatalog: Bool {
+        type == 3 && api == "/spider/gengxin/3"
+    }
     var isSearchable: Bool {
-        searchable == 1 && !isRecommendationCatalog && !(type == 3 && api == "/spider/gengxin/3")
+        searchable == 1 && !isRecommendationCatalog && !isUpdateNoticeCatalog
     }
     var isFilterable: Bool { filterable == 1 }
     var isQuickSearchEnabled: Bool { quickSearch == 1 && !isRecommendationCatalog }
@@ -67,7 +71,11 @@ struct SourceBean: Codable, Identifiable, Hashable {
             "/spider/pan123ziyuan/3", "/spider/yidong4k/3"
         ].contains(api)
     }
-    var isHomeEligible: Bool { isSupportedInSwift && !isSearchOnly }
+    /// 首页可选源：推荐目录（豆瓣）只有推荐列表、无详情，日期通知（gengxin）
+    /// 不是影片服务，两者都不能当首页源，否则点卡进详情必然失败。
+    var isHomeEligible: Bool {
+        isSupportedInSwift && !isSearchOnly && !isRecommendationCatalog && !isUpdateNoticeCatalog
+    }
 
     static let cloudPanKey = "builtin_cloudpan"
     static let kkPanSearchKey = "builtin_kkpans"

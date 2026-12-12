@@ -39,20 +39,20 @@ struct HistoryView: View {
                         ForEach(records) { item in
                             NavigationLink(destination: DetailView(video: movieVideo(from: item))) {
                                 recordCard(item)
+                                    .contextMenu {
+                                        Button(role: .destructive) {
+                                            modelContext.delete(item)
+                                            do {
+                                                try modelContext.save()
+                                            } catch {
+                                                print("删除历史记录失败: \(error)")
+                                            }
+                                        } label: {
+                                            Label("删除记录", systemImage: "trash")
+                                        }
+                                    }
                             }
                             .buttonStyle(.plain)
-                            .contextMenu {
-                                Button(role: .destructive) {
-                                    modelContext.delete(item)
-                                    do {
-                                        try modelContext.save()
-                                    } catch {
-                                        print("删除历史记录失败: \(error)")
-                                    }
-                                } label: {
-                                    Label("删除记录", systemImage: "trash")
-                                }
-                            }
                         }
                     }
                     .padding(.horizontal, 20)

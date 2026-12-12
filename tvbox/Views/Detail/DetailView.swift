@@ -111,6 +111,7 @@ struct DetailView: View {
         }
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
         #endif
         .sheet(isPresented: $showDownloadSelection) {
             if let info {
@@ -889,12 +890,30 @@ struct DetailView: View {
 
     private func emptyState(topInset: CGFloat) -> some View {
         ZStack(alignment: .top) {
-            Text("暂无片源,可尝试换源或搜索")
-                .font(.system(size: 14))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 14) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 34))
+                    .foregroundStyle(primary)
+                // 错误不能吞：有具体失败原因就原样显示，否则才用通用文案。
+                Text(viewModel.errorMessage ?? "暂无片源,可尝试换源或搜索")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+                Button {
+                    Task { await loadCurrentVideo() }
+                } label: {
+                    Text("重试")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 28)
+                        .frame(height: 44)
+                        .background(primary, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isLoading)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             topBar
                 .padding(.horizontal, 16)
                 .padding(.vertical, 6)

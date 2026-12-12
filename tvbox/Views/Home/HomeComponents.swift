@@ -27,27 +27,29 @@ struct HomeVideoCardLink: View {
     var onSearchSimilar: ((Movie.Video) -> Void)? = nil
 
     var body: some View {
+        // contextMenu 挂卡内层而非 NavigationLink 本体：挂链接上会与
+        // 链接的长按/点击手势仲裁冲突，出现点按无反应。
         NavigationLink(value: video) {
             VodCardView(video: video)
+                .contextMenu {
+                    Button {
+                        onToggleFavorite?(video)
+                    } label: {
+                        Label(isFavorite ? "取消收藏" : "加入收藏",
+                              systemImage: isFavorite ? "heart.slash" : "heart")
+                    }
+                    Button {
+                        onSearchSimilar?(video)
+                    } label: {
+                        Label("搜索相似内容", systemImage: "magnifyingglass")
+                    }
+                }
         }
         #if os(iOS)
         .buttonStyle(VodCardPressStyle())
         #else
         .buttonStyle(.plain)
         #endif
-        .contextMenu {
-            Button {
-                onToggleFavorite?(video)
-            } label: {
-                Label(isFavorite ? "取消收藏" : "加入收藏",
-                      systemImage: isFavorite ? "heart.slash" : "heart")
-            }
-            Button {
-                onSearchSimilar?(video)
-            } label: {
-                Label("搜索相似内容", systemImage: "magnifyingglass")
-            }
-        }
     }
 }
 

@@ -43,6 +43,9 @@ class NetworkManager {
     
     /// 内部会话对象，统一超时与连接上限配置。
     private let session: URLSession
+    /// 长超时会话：Spider 网关单次调用超时 20 秒，默认会话 15 秒会先掐断，
+    /// 网关类请求走此会话（35 秒，含排队余量）。
+    private let longTimeoutSession: URLSession
     
     /// 默认使用共享会话；测试可以注入隔离配置验证完整请求链路。
     init(configuration: URLSessionConfiguration = .default) {
@@ -52,6 +55,12 @@ class NetworkManager {
         config.httpMaximumConnectionsPerHost = 5
         config.waitsForConnectivity = true
         self.session = URLSession(configuration: config)
+        let longConfig = configuration.copy() as! URLSessionConfiguration
+        longConfig.timeoutIntervalForRequest = 35
+        longConfig.timeoutIntervalForResource = 60
+        longConfig.httpMaximumConnectionsPerHost = 5
+        longConfig.waitsForConnectivity = true
+        self.longTimeoutSession = URLSession(configuration: longConfig)
     }
     
     /// GET 请求获取字符串，支持自动重试。
@@ -112,7 +121,8 @@ class NetworkManager {
         to urlString: String,
         body: T,
         headers: [String: String]? = nil,
-        maxRetries: Int = NetworkManager.defaultMaxRetries
+        maxRetries: Int = NetworkManager.defaultMaxRetries,
+        longTimeout: Bool = false
     ) async throws -> String {
         let prepared = try Self.prepareURL(from: urlString)
         var request = URLRequest(url: prepared.url)
@@ -125,7 +135,10 @@ class NetworkManager {
         }
         headers?.forEach { request.setValue($1, forHTTPHeaderField: $0) }
 
-        let (data, response) = try await performRequest(request, maxRetries: maxRetries)
+        let (data, response) = try await performRequest(
+            request, maxRetries: maxRetries,
+            session: longTimeout ? longTimeoutSession : session
+        )
         guard let value = Self.decodeString(data: data, response: response) else {
             throw NetworkError.decodingError("文本解码失败")
         }
@@ -137,8 +150,10 @@ class NetworkManager {
     /// 执行 HTTP 请求，遇到可重试错误时自动指数退避重试。
     private func performRequest(
         _ request: URLRequest,
-        maxRetries: Int
+        maxRetries: Int,
+        session: URLSession? = nil
     ) async throws -> (Data, HTTPURLResponse) {
+        let session = session ?? self.session
         var lastError: Error = NetworkError.invalidResponse
         let totalAttempts = max(1, maxRetries + 1)
         

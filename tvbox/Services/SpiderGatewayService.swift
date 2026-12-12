@@ -131,6 +131,8 @@ final class SpiderGatewayService {
     static let shared = SpiderGatewayService()
 
     private let network = NetworkManager.shared
+    /// 详情/播放/首页等高优先调用与搜索的准入门控（见 SpiderInvokePriorityGate）。
+    private let priorityGate = SpiderInvokePriorityGate()
 
     private init() {}
 
@@ -159,7 +161,8 @@ final class SpiderGatewayService {
                 to: endpoint,
                 body: CatVodCatalogRequest(bundle: bundleURL),
                 headers: headers,
-                maxRetries: 0
+                maxRetries: 0,
+                longTimeout: true
             )
         } catch NetworkError.serverError(_, let message) {
             throw SpiderGatewayError.remote(message)
@@ -280,6 +283,11 @@ final class SpiderGatewayService {
         action: String,
         arguments: [String: AnyCodableValue]
     ) async throws -> [String: Any] {
+        // 搜索为低优先：有详情/播放/首页调用在途时，新搜索先在 Swift 侧排队，
+        // 不再往单会话引擎里塞请求饿死详情；已发出的搜索无法抢占，只能等其超时/完成。
+        let isHighPriority = action != "search"
+        try await priorityGate.acquire(isHighPriority: isHighPriority)
+        defer { priorityGate.release(isHighPriority: isHighPriority) }
         guard source.api.hasPrefix("csp_") || source.api.hasPrefix("/spider/") else {
             throw SpiderGatewayError.unsupportedAPI(source.api)
         }
@@ -323,7 +331,8 @@ final class SpiderGatewayService {
                 to: endpoint,
                 body: request,
                 headers: headers,
-                maxRetries: 0
+                maxRetries: 0,
+                longTimeout: true
             )
         } catch NetworkError.serverError(_, let message) {
             throw SpiderGatewayError.remote(message)
@@ -388,7 +397,8 @@ final class SpiderGatewayService {
 
     private func sanitizedHeaders(_ value: Any?) -> [String: String] {
         guard let headers = value as? [String: String] else { return [:] }
-        return Dictionary(uniqueKeysWithValues: headers.prefix(32).compactMap { name, value in
+        // trim 后可能重名，uniquingKeysWith 取首个避免崩溃。
+        return Dictionary(headers.prefix(32).compactMap { name, value in
             let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedName.isEmpty,
                   trimmedName.count <= 64,
@@ -398,7 +408,7 @@ final class SpiderGatewayService {
                 return nil
             }
             return (trimmedName, value)
-        })
+        }, uniquingKeysWith: { first, _ in first })
     }
 }
 
@@ -419,6 +429,66 @@ private struct SpiderInvokeRequest: Encodable {
 
 private struct CatVodCatalogRequest: Encodable {
     let bundle: String
+}
+
+/// Spider 调用优先级门控：高优先（详情/播放/首页/分类）不设上限直接放行，
+/// 低优先（搜索）在有高优先在途时排队等待，任务取消时立即退出队列。
+/// 只解决「新搜索继续塞队」；已发出到引擎单会话队列的搜索无法抢占。
+final class SpiderInvokePriorityGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var highPriorityActive = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    private var cancelledIDs: Set<UUID> = []
+
+    func acquire(isHighPriority: Bool) async throws {
+        if isHighPriority {
+            lock.lock()
+            highPriorityActive += 1
+            lock.unlock()
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                lock.lock()
+                if cancelledIDs.remove(id) != nil {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                } else if highPriorityActive == 0 {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    waiters.append((id: id, continuation: continuation))
+                    lock.unlock()
+                }
+            }
+        } onCancel: { [self] in
+            lock.lock()
+            if let index = waiters.firstIndex(where: { $0.id == id }) {
+                let waiter = waiters.remove(at: index)
+                lock.unlock()
+                waiter.continuation.resume(throwing: CancellationError())
+            } else {
+                cancelledIDs.insert(id)
+                lock.unlock()
+            }
+        }
+        try Task.checkCancellation()
+    }
+
+    func release(isHighPriority: Bool) {
+        guard isHighPriority else { return }
+        lock.lock()
+        highPriorityActive = max(0, highPriorityActive - 1)
+        guard highPriorityActive == 0, !waiters.isEmpty else {
+            lock.unlock()
+            return
+        }
+        let pending = waiters
+        waiters = []
+        lock.unlock()
+        pending.forEach { $0.continuation.resume() }
+    }
 }
 
 enum SpiderGatewayError: LocalizedError {

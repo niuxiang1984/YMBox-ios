@@ -622,7 +622,12 @@ class ApiConfig: ObservableObject {
             }
 #endif
             self.sourceBeanList = sources
-            
+            // 换配置后校验搜索勾选：失效 key 自动清掉，避免选定站源全部失效
+            // 时搜索静默无结果；清完为空 = 全部站点（与设置弹层语义一致）。
+            Self.pruneSearchSelectedSourceKeys(
+                validKeys: Set(sources.filter(\.isSearchable).map(\.key))
+            )
+
             // 设置默认主页源：优先选择 Swift 支持的源
             if let saved = UserDefaults.standard.string(forKey: HawkConfig.HOME_API),
                let found = sources.first(where: { $0.key == saved && $0.isHomeEligible }) {
@@ -1030,6 +1035,21 @@ class ApiConfig: ObservableObject {
         sourceBeanList.filter { $0.isSearchable }
     }
     
+    /// 清理 search_selected_source_keys 中已不在当前配置（或已不可搜索）的 key。
+    /// 保留仍有效的勾选顺序；全部失效则清空（= 全部站点）。
+    static func pruneSearchSelectedSourceKeys(validKeys: Set<String>) {
+        let defaults = UserDefaults.standard
+        let raw = defaults.string(forKey: "search_selected_source_keys") ?? ""
+        guard !raw.isEmpty else { return }
+        let kept = raw.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { validKeys.contains($0) }
+        let pruned = kept.joined(separator: ",")
+        if pruned != raw {
+            defaults.set(pruned, forKey: "search_selected_source_keys")
+        }
+    }
+
     /// 设置主页源
     func setHomeSource(_ source: SourceBean) {
         guard source.isHomeEligible else { return }

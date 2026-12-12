@@ -525,6 +525,28 @@ class SourceService {
         return filterSearchResults(videos, keyword: keyword)
     }
     
+    /// 多源搜索结果汇总：结果之外保留首个错误与超时计数，
+    /// 供搜索页空态区分无站源/超时/失败/真无结果，错误不再被吞。
+    struct SearchOutcome {
+        var videos: [Movie.Video] = []
+        /// 实际参与搜索的站源数（0 = 无可用站源）。
+        var searchedSourceCount = 0
+        var firstError: String?
+        var timedOutCount = 0
+        var failedCount = 0
+    }
+
+    private enum SourceSearchResult {
+        case success([Movie.Video])
+        case failure(String)
+        case timedOut
+    }
+
+    /// 同时在途的搜索路数上限。旧版 12 路齐发会把单会话网关队列塞满，
+    /// 后排源在队列里耗尽超时、详情也被饿死；降为 4 路滑动窗口，
+    /// 总站源数不变（优先截断仍 12 个），超时从真正开跑时起算。
+    static let searchMaxConcurrency = 4
+
     /// 多源并发搜索。`sources` 非 nil 时只搜指定站源（详情页换源勾选），
     /// 不做优先截断；nil 时搜全部可搜索站源并按优先策略截断到 12 个。
     func searchAll(
@@ -532,6 +554,16 @@ class SourceService {
         sources explicitSources: [SourceBean]? = nil,
         onPartialResults: @escaping @MainActor ([Movie.Video]) -> Void = { _ in }
     ) async -> [Movie.Video] {
+        await searchAllOutcome(
+            keyword: keyword, sources: explicitSources, onPartialResults: onPartialResults
+        ).videos
+    }
+
+    func searchAllOutcome(
+        keyword: String,
+        sources explicitSources: [SourceBean]? = nil,
+        onPartialResults: @escaping @MainActor ([Movie.Video]) -> Void = { _ in }
+    ) async -> SearchOutcome {
         let sources: [SourceBean]
         if let explicitSources {
             sources = explicitSources.filter { $0.isSearchable && $0.isSupportedInSwift }
@@ -541,30 +573,43 @@ class SourceService {
             sources = Self.prioritizedSearchSources(searchableSources, homeSource: homeSource)
         }
 
-        return await withTaskGroup(of: [Movie.Video].self) { group in
-            for (index, source) in sources.enumerated() {
+        var outcome = SearchOutcome(searchedSourceCount: sources.count)
+        guard !sources.isEmpty else { return outcome }
+
+        await withTaskGroup(of: SourceSearchResult.self) { group in
+            var nextIndex = 0
+            func enqueueNext() {
+                guard nextIndex < sources.count else { return }
+                let source = sources[nextIndex]
+                nextIndex += 1
                 group.addTask { [self] in
-                    // 仅对 Spider 源抢跑：同一 CatVod bundle 经网关串行，避免请求乱序排队。
-                    // 普通 HTTP 源相互独立，无需人为延迟，直接并发以加快搜索。
-                    if index > 0, source.type == 3 {
-                        try? await Task.sleep(nanoseconds: 120_000_000)
-                    }
-                    return await self.searchWithTimeout(source: source, keyword: keyword)
+                    await self.searchWithTimeout(source: source, keyword: keyword)
                 }
             }
-            
-            var allResults: [Movie.Video] = []
-            for await results in group {
-                guard !Task.isCancelled else {
+            for _ in 0..<min(Self.searchMaxConcurrency, sources.count) {
+                enqueueNext()
+            }
+            for await result in group {
+                if Task.isCancelled {
                     group.cancelAll()
                     break
                 }
-                guard !results.isEmpty else { continue }
-                allResults.append(contentsOf: results)
-                await onPartialResults(allResults)
+                switch result {
+                case .success(let videos):
+                    if !videos.isEmpty {
+                        outcome.videos.append(contentsOf: videos)
+                        await onPartialResults(outcome.videos)
+                    }
+                case .failure(let message):
+                    outcome.failedCount += 1
+                    if outcome.firstError == nil { outcome.firstError = message }
+                case .timedOut:
+                    outcome.timedOutCount += 1
+                }
+                enqueueNext()
             }
-            return allResults
         }
+        return outcome
     }
 
     /// 主页源优先，并在网盘源与在线影视源之间保留搜索名额，避免任一类型挤满并发队列。
@@ -635,28 +680,37 @@ class SourceService {
         return 2
     }
 
-    /// 普通慢源最多占用 8 秒；网盘聚合服务需要等待异步插件汇总，单独放宽到 20 秒。
-    private func searchWithTimeout(source: SourceBean, keyword: String) async -> [Movie.Video] {
-        await withTaskGroup(of: [Movie.Video].self) { group in
+    /// 单源搜索超时竞速：超时/失败都如实回传，不再一律吞成空结果。
+    /// 超时从该源真正开跑（进 4 路窗口）起算，排队等待不计入。
+    private func searchWithTimeout(source: SourceBean, keyword: String) async -> SourceSearchResult {
+        await withTaskGroup(of: SourceSearchResult.self) { group in
             group.addTask { [self] in
                 do {
-                    return try await search(sourceBean: source, keyword: keyword)
+                    return .success(try await search(sourceBean: source, keyword: keyword))
+                } catch is CancellationError {
+                    return .failure("搜索已取消")
                 } catch {
-                    return []
+                    return .failure(error.localizedDescription)
                 }
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: Self.searchTimeoutNanoseconds(for: source))
-                return []
+                do {
+                    try await Task.sleep(nanoseconds: Self.searchTimeoutNanoseconds(for: source))
+                } catch {
+                    return .failure("搜索已取消")
+                }
+                return .timedOut
             }
-            let result = await group.next() ?? []
+            let result = await group.next() ?? .failure("搜索无响应")
             group.cancelAll()
             return result
         }
     }
 
+    /// Spider 源走网关，网关单次调用超时 20 秒，Swift 侧给 25 秒
+    /// （含排队/回传余量），不再 8/12 秒先掐断；普通 HTTP 源 12 秒。
     static func searchTimeoutNanoseconds(for source: SourceBean) -> UInt64 {
-        source.isSearchOnly ? 20_000_000_000 : 8_000_000_000
+        (source.type == 3 || source.isSearchOnly) ? 25_000_000_000 : 12_000_000_000
     }
 
     /// type=3 剧集在播放前调用 Spider playerContent；其他类型保持原地址。

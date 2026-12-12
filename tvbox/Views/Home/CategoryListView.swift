@@ -42,6 +42,7 @@ struct CategoryListView: View {
         .navigationTitle(sort.name)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
         #endif
         .toolbar {
             if sort.filters.contains(where: { !$0.values.isEmpty }) {

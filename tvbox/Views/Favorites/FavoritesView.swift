@@ -173,6 +173,7 @@ struct FavoritesView: View {
                     toggleSelected(item)
                 } label: {
                     card(item, selected: selected)
+                        .contextMenu { favoriteMenu(item, selected: selected) }
                 }
                 #if os(iOS)
                 .buttonStyle(VodCardPressStyle())
@@ -182,6 +183,7 @@ struct FavoritesView: View {
             } else {
                 NavigationLink(destination: DetailView(video: movieVideo(from: item))) {
                     card(item, selected: false)
+                        .contextMenu { favoriteMenu(item, selected: false) }
                 }
                 #if os(iOS)
                 .buttonStyle(VodCardPressStyle())
@@ -190,21 +192,24 @@ struct FavoritesView: View {
                 #endif
             }
         }
-        .contextMenu {
-            if editMode {
-                Button {
-                    toggleSelected(item)
-                } label: {
-                    Label(selected ? "取消选择" : "选择",
-                          systemImage: selected ? "circle" : "checkmark.circle")
-                }
-            } else {
-                // 长按单条：先确认再取消收藏（Android 长按弹确认框）。
-                Button(role: .destructive) {
-                    pendingDialog = .deleteItem(item)
-                } label: {
-                    Label("取消收藏", systemImage: "heart.slash")
-                }
+    }
+
+    /// 长按菜单挂卡内层，不挂 NavigationLink 本体，避免手势仲裁吞点按。
+    @ViewBuilder
+    private func favoriteMenu(_ item: VodCollect, selected: Bool) -> some View {
+        if editMode {
+            Button {
+                toggleSelected(item)
+            } label: {
+                Label(selected ? "取消选择" : "选择",
+                      systemImage: selected ? "circle" : "checkmark.circle")
+            }
+        } else {
+            // 长按单条：先确认再取消收藏（Android 长按弹确认框）。
+            Button(role: .destructive) {
+                pendingDialog = .deleteItem(item)
+            } label: {
+                Label("取消收藏", systemImage: "heart.slash")
             }
         }
     }

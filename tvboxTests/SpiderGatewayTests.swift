@@ -552,16 +552,66 @@ final class SpiderGatewayTests: XCTestCase {
     }
 
     func testBuiltInCloudSearchAllowsAsyncAggregationToFinish() {
+        // Spider 源与网关 20 秒超时对齐并留余量，Swift 侧不再先掐断。
         XCTAssertEqual(
             SourceService.searchTimeoutNanoseconds(for: .cloudPan),
-            20_000_000_000
+            25_000_000_000
+        )
+        XCTAssertEqual(
+            SourceService.searchTimeoutNanoseconds(
+                for: SourceBean(key: "spider", api: "/spider/demo/3", type: 3,
+                                jar: SourceBean.cloudPanBundleURL)
+            ),
+            25_000_000_000
         )
         XCTAssertEqual(
             SourceService.searchTimeoutNanoseconds(
                 for: SourceBean(key: "regular", api: "https://example.com/api", type: 1)
             ),
-            8_000_000_000
+            12_000_000_000
         )
+        XCTAssertEqual(SourceService.searchMaxConcurrency, 4)
+    }
+
+    func testRecommendationAndUpdateCatalogsAreNotHomeEligible() {
+        let douban = SourceBean(key: "douban", api: "/spider/douban/3", type: 3,
+                                jar: SourceBean.cloudPanBundleURL)
+        let gengxin = SourceBean(key: "gengxin", api: "/spider/gengxin/3", type: 3,
+                                 jar: SourceBean.cloudPanBundleURL)
+        XCTAssertFalse(douban.isHomeEligible)
+        XCTAssertFalse(gengxin.isHomeEligible)
+        XCTAssertFalse(douban.isSearchable)
+        XCTAssertFalse(gengxin.isSearchable)
+    }
+
+    func testFlexibleIntAcceptsBoolAndStringBool() throws {
+        func decode(_ json: String) throws -> Int {
+            try JSONDecoder().decode(FlexibleInt.self, from: Data(json.utf8)).value
+        }
+        XCTAssertEqual(try decode("true"), 1)
+        XCTAssertEqual(try decode("false"), 0)
+        XCTAssertEqual(try decode("\"true\""), 1)
+        XCTAssertEqual(try decode("1"), 1)
+        XCTAssertEqual(try decode("\"0\""), 0)
+    }
+
+    func testPruneSearchSelectedSourceKeysDropsStaleKeys() {
+        let defaults = UserDefaults.standard
+        let previous = defaults.string(forKey: "search_selected_source_keys")
+        defer {
+            if let previous {
+                defaults.set(previous, forKey: "search_selected_source_keys")
+            } else {
+                defaults.removeObject(forKey: "search_selected_source_keys")
+            }
+        }
+        defaults.set("keep,stale,also-keep", forKey: "search_selected_source_keys")
+        ApiConfig.pruneSearchSelectedSourceKeys(validKeys: ["keep", "also-keep"])
+        XCTAssertEqual(
+            defaults.string(forKey: "search_selected_source_keys"), "keep,also-keep"
+        )
+        ApiConfig.pruneSearchSelectedSourceKeys(validKeys: [])
+        XCTAssertEqual(defaults.string(forKey: "search_selected_source_keys"), "")
     }
 
     func testRecommendationSortDoesNotCollideWithProviderHomeCategory() {

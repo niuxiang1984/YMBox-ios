@@ -61,6 +61,9 @@ struct ResourceListView: View {
         }
         .background(AppTheme.primaryGradient)
         .navigationTitle(group.title)
+        #if os(iOS)
+        .toolbar(.hidden, for: .tabBar)
+        #endif
         .toolbar {
             if viewModel.isChecking {
                 Button("停止检查") { viewModel.cancelChecking() }

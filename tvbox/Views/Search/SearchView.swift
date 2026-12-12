@@ -21,7 +21,6 @@ struct SearchView: View {
     @State private var hasSubmitted = false
     @State private var selectedSource: String?
     @State private var siteQuery = ""
-    @State private var scopedSearchTask: Task<Void, Never>?
     @State private var didSubmitInitialSearch = false
     private let searchOnAppear: Bool
     private let embeddedInNavigationStack: Bool
@@ -70,8 +69,16 @@ struct SearchView: View {
             }
             viewModel.fetchSuggest(text)
         }
+        .onAppear {
+            // 配置已加载时再校验勾选失效 key（未加载时列表为空，不能误清）。
+            let beans = ApiConfig.shared.sourceBeanList
+            if !beans.isEmpty {
+                ApiConfig.pruneSearchSelectedSourceKeys(
+                    validKeys: Set(beans.filter(\.isSearchable).map(\.key))
+                )
+            }
+        }
         .onDisappear {
-            scopedSearchTask?.cancel()
             viewModel.cancelSearch()
             resourceChecks.cancelChecking()
         }
@@ -109,76 +116,19 @@ struct SearchView: View {
         hasSubmitted = true
         selectedSource = nil
         viewModel.clearSuggest()
-        scopedSearchTask?.cancel()
         let selected = selectedSourceKeys
         guard !selected.isEmpty else {
             viewModel.submitSearch()
             return
         }
+        // 勾选站源 + 网盘聚合源（始终保留），与全量搜索共用 ViewModel 的
+        // 4 路限并发/超时对齐/错误回传路径，不再自起扇出吞错误。
+        // 勾选 key 若已全部失效（换配置未及时清理），只剩网盘源仍搜它；
+        // 连网盘都没有时 outcome 为 0 站源，空态明确提示无可用站点。
         let sources = ApiConfig.shared.sourceBeanList.filter {
             $0.isSearchable && (selected.contains($0.key) || $0.isSearchOnly)
         }
-        guard sources.contains(where: { selected.contains($0.key) }) else {
-            // 选定 key 全部失效时只剩网盘聚合源仍搜它；连网盘都没有则走空态文案。
-            if sources.isEmpty {
-                viewModel.cancelSearch()
-                viewModel.results = []
-                recordSearchHistory(keyword)
-                return
-            }
-            viewModel.submitSearch()
-            return
-        }
-        viewModel.cancelSearch()
-        viewModel.isSearching = true
-        viewModel.errorMessage = nil
-        viewModel.results = []
-        viewModel.resourceKind = .all
-        recordSearchHistory(keyword)
-        scopedSearchTask = Task { @MainActor in
-            var collected: [Movie.Video] = []
-            await withTaskGroup(of: [Movie.Video].self) { group in
-                for source in sources {
-                    group.addTask {
-                        await Self.searchWithTimeout(source: source, keyword: keyword)
-                    }
-                }
-                for await videos in group {
-                    if Task.isCancelled { group.cancelAll(); break }
-                    guard !videos.isEmpty else { continue }
-                    collected.append(contentsOf: videos)
-                    viewModel.results = collected
-                }
-            }
-            guard !Task.isCancelled else { return }
-            viewModel.results = collected
-            viewModel.isSearching = false
-        }
-    }
-
-    private static func searchWithTimeout(source: SourceBean, keyword: String) async -> [Movie.Video] {
-        await withTaskGroup(of: [Movie.Video].self) { group in
-            group.addTask {
-                (try? await SourceService.shared.search(sourceBean: source, keyword: keyword)) ?? []
-            }
-            group.addTask {
-                let seconds: UInt64 = source.isSearchOnly ? 25 : 12
-                try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
-                return []
-            }
-            let result = await group.next() ?? []
-            group.cancelAll()
-            return result
-        }
-    }
-
-    private func recordSearchHistory(_ keyword: String) {
-        var history = viewModel.searchHistory
-        history.removeAll { $0 == keyword }
-        history.insert(keyword, at: 0)
-        if history.count > 20 { history = Array(history.prefix(20)) }
-        viewModel.searchHistory = history
-        UserDefaults.standard.set(history, forKey: HawkConfig.SEARCH_HISTORY)
+        viewModel.submitSearch(sources: sources)
     }
 
     /// 精准搜索（对齐 Android exactMatch）：归一化后片名与关键词完全一致才保留；
@@ -242,6 +192,9 @@ struct SearchView: View {
             searchingState
         } else if sitesEmpty && hasSubmitted {
             emptyText("未选择搜索站点，请到首页「搜索设置」里勾选")
+        } else if hasSubmitted, let error = viewModel.errorMessage {
+            // 超时/失败/无站源：显示首个错误，与真无结果区分。
+            emptyText(error)
         } else if hasSubmitted {
             emptyText(preciseSearch
                 ? "未找到与「\(submittedKeyword)」完全一致的结果"
@@ -319,7 +272,6 @@ struct SearchView: View {
                 #endif
             if !viewModel.keyword.isEmpty {
                 Button {
-                    scopedSearchTask?.cancel()
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                         viewModel.clearSearch()
                         hasSubmitted = false
@@ -519,7 +471,11 @@ struct SearchView: View {
     }
 
     private func sourceSections(groups: [SearchResultGroup]) -> [SourceSection] {
-        let beans = Dictionary(uniqueKeysWithValues: ApiConfig.shared.sourceBeanList.map { ($0.key, $0) })
+        // 配置里可能有重复 key，uniquingKeysWith 取首个，避免 uniqueKeysWithValues 直接崩溃。
+        let beans = Dictionary(
+            ApiConfig.shared.sourceBeanList.map { ($0.key, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var order: [String] = []
         var byKey: [String: [SearchResultGroup]] = [:]
         for video in viewModel.results {
@@ -565,6 +521,14 @@ struct SearchView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
+            }
+            if !viewModel.isSearching, let error = viewModel.errorMessage {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
             }
             resultControls(groups: groups)
             if groups.isEmpty {
@@ -707,6 +671,7 @@ struct SearchView: View {
     }
 
     private func groupCard(_ group: SearchResultGroup, at date: Date) -> some View {
+        // contextMenu 挂卡内层，不挂 NavigationLink 本体，避免手势仲裁吞点按。
         NavigationLink(value: group) {
             VStack(alignment: .leading, spacing: 4) {
                 VodCardView(video: group.poster)
@@ -716,13 +681,13 @@ struct SearchView: View {
                     .foregroundStyle(count > 0 ? Color.green : Color.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
             }
+            .contextMenu { groupMenu(group) }
         }
         #if os(iOS)
         .buttonStyle(VodCardPressStyle())
         #else
         .buttonStyle(.plain)
         #endif
-        .contextMenu { groupMenu(group) }
     }
 
     @ViewBuilder
@@ -922,9 +887,9 @@ struct SearchView: View {
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
             .clipShape(RoundedRectangle(cornerRadius: 16))
             .contentShape(RoundedRectangle(cornerRadius: 16))
+            .contextMenu { groupMenu(group) }
         }
         .buttonStyle(.plain)
-        .contextMenu { groupMenu(group) }
     }
 
     private func playableCount(in group: SearchResultGroup, at date: Date) -> Int {

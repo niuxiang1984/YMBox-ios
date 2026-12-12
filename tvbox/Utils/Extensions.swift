@@ -395,6 +395,7 @@ struct GlassBackground: ViewModifier {
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius)
                     .stroke(Color.primary.opacity(0.15), lineWidth: 0.5)
+                    .allowsHitTesting(false)
             )
             .shadow(color: Color.black.opacity(0.3), radius: 10, x: 0, y: 5)
     }

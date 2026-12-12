@@ -44,43 +44,70 @@ class SearchViewModel: ObservableObject {
         fetchHotSearch()
     }
 
-    /// 提交搜索并取消尚未完成的旧请求。
-    func submitSearch() {
+    /// 提交搜索并取消尚未完成的旧请求。`sources` 非 nil 时只搜指定站源
+    /// （首页搜索设置勾选），与全量搜索共用同一条 4 路限并发/超时/错误回传路径。
+    func submitSearch(sources: [SourceBean]? = nil) {
         latestSearchRequestId = UUID()
         searchTask?.cancel()
         searchTask = Task { [weak self] in
-            await self?.search()
+            await self?.search(sources: sources)
         }
     }
-    
+
     /// 执行搜索
-    func search() async {
+    func search(sources: [SourceBean]? = nil) async {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let requestId = UUID()
         latestSearchRequestId = requestId
-        
+
         isSearching = true
         errorMessage = nil
         results = []
         resourceKind = .all
-        
+
         // 搜索一旦触发就先落历史，保持行为与移动端常见搜索体验一致。
         addToHistory(trimmed)
-        
-        // 走多源并发搜索，返回聚合后的影片列表。
-        let videos = await sourceService.searchAll(keyword: trimmed) { [weak self] partialResults in
+
+        let outcome = await sourceService.searchAllOutcome(
+            keyword: trimmed, sources: sources
+        ) { [weak self] partialResults in
             guard let self, requestId == self.latestSearchRequestId else { return }
             self.results = partialResults
         }
-        guard requestId == latestSearchRequestId else { return }
-        self.results = videos
-        
-        if videos.isEmpty {
-            errorMessage = "未找到相关内容"
-        }
-        
+        guard requestId == latestSearchRequestId, !Task.isCancelled else { return }
+        self.results = outcome.videos
+        // 错误不吞：无站源/超时/失败与真无结果分开，首个错误保留给空态显示；
+        // 真无结果时 errorMessage 留 nil，由页面按关键词/精准设置组织文案。
+        errorMessage = Self.errorMessage(for: outcome)
+
         isSearching = false
+    }
+
+    static func errorMessage(for outcome: SourceService.SearchOutcome) -> String? {
+        if outcome.searchedSourceCount == 0 {
+            return "没有可用的搜索站点，请到首页「搜索设置」里勾选"
+        }
+        if outcome.videos.isEmpty {
+            if outcome.timedOutCount > 0, outcome.failedCount == 0 {
+                return "搜索超时（\(outcome.timedOutCount) 个站点未响应），请重试"
+            }
+            if let firstError = outcome.firstError {
+                return outcome.timedOutCount > 0
+                    ? "\(firstError)（另有 \(outcome.timedOutCount) 个站点超时）"
+                    : firstError
+            }
+            return nil
+        }
+        // 有结果但部分站源失败/超时：保留提示，不假装全部成功。
+        if outcome.timedOutCount > 0 || outcome.failedCount > 0 {
+            let parts = [
+                outcome.timedOutCount > 0 ? "\(outcome.timedOutCount) 个站点超时" : nil,
+                outcome.failedCount > 0 ? "\(outcome.failedCount) 个站点失败" : nil
+            ].compactMap { $0 }
+            return "部分来源未返回：" + parts.joined(separator: "，")
+        }
+        return nil
     }
 
     /// 清空当前搜索，并立即取消慢源任务。

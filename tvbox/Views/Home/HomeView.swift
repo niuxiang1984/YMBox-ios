@@ -18,12 +18,10 @@ struct HomeView: View {
 
     @State private var heroColor: Color?
     @State private var scrollOffset: CGFloat = 0
-    @State private var showSitePicker = false
-    @State private var showSearchSettings = false
-    @State private var showSettings = false
+    /// 首页全部弹层合并为单个枚举 sheet(item:)：多个 sheet 并列挂同一锚点
+    /// 会互相盖呈现锚点，出现点搜索/站点无反应。
+    @State private var activeSheet: HomeSheet?
     @State private var pendingSettingsAfterSitePicker = false
-    @State private var showFilterSheet = false
-    @State private var searchRequest: HomeSearchRequest?
 
     private var isImmersive: Bool { layoutMode != "normal" }
     private var favoriteKeys: Set<String> {
@@ -52,9 +50,13 @@ struct HomeView: View {
             }
             .navigationDestination(for: HomeCategoryRoute.self) { route in
                 CategoryListView(sort: route.sort, initialFilters: route.filters) { video in
-                    searchRequest = HomeSearchRequest(keyword: video.name, searchOnAppear: true)
+                    activeSheet = .search(HomeSearchRequest(keyword: video.name, searchOnAppear: true))
                 }
             }
+            #if os(iOS)
+            // 首页自绘顶栏，隐藏空系统导航栏，避免它占命中区/呈现锚点。
+            .toolbar(.hidden, for: .navigationBar)
+            #endif
         }
         .task {
             await viewModel.refreshIfNeeded()
@@ -62,41 +64,40 @@ struct HomeView: View {
         }
         .onChange(of: layoutMode) { _, _ in syncSelectionWithLayout() }
         .onChange(of: viewModel.categorySorts.map(\.id)) { _, _ in syncSelectionWithLayout() }
-        .sheet(isPresented: $showSitePicker, onDismiss: {
+        .sheet(item: $activeSheet, onDismiss: {
             if pendingSettingsAfterSitePicker {
                 pendingSettingsAfterSitePicker = false
-                showSettings = true
+                activeSheet = .settings
             }
-        }) {
-            SitePickerSheet(
-                onSelectSite: { site in
-                    ApiConfig.shared.setHomeSource(site)
-                    appState.currentSourceKey = site.key
-                    Task { await viewModel.refresh() }
-                },
-                onSwitchSubscription: {
-                    appState.currentSourceKey = ApiConfig.shared.homeSourceBean?.key ?? ""
-                    Task { await viewModel.refresh() }
-                },
-                onOpenConfigManagement: {
-                    pendingSettingsAfterSitePicker = true
-                    showSitePicker = false
+        }) { sheet in
+            switch sheet {
+            case .sitePicker:
+                SitePickerSheet(
+                    onSelectSite: { site in
+                        ApiConfig.shared.setHomeSource(site)
+                        appState.currentSourceKey = site.key
+                        Task { await viewModel.refresh() }
+                    },
+                    onSwitchSubscription: {
+                        appState.currentSourceKey = ApiConfig.shared.homeSourceBean?.key ?? ""
+                        Task { await viewModel.refresh() }
+                    },
+                    onOpenConfigManagement: {
+                        pendingSettingsAfterSitePicker = true
+                        activeSheet = nil
+                    }
+                )
+            case .searchSettings:
+                HomeSearchSettingsSheet()
+            case .settings:
+                SettingsView()
+                    .environmentObject(appState)
+            case .search(let request):
+                SearchView(initialKeyword: request.keyword, searchOnAppear: request.searchOnAppear)
+            case .filter:
+                HomeFilterSheet(filters: viewModel.browseFilters, selections: viewModel.activeFilters) { selections in
+                    viewModel.applyFilters(selections)
                 }
-            )
-        }
-        .sheet(isPresented: $showSearchSettings) {
-            HomeSearchSettingsSheet()
-        }
-        .sheet(isPresented: $showSettings) {
-            SettingsView()
-                .environmentObject(appState)
-        }
-        .sheet(item: $searchRequest) { request in
-            SearchView(initialKeyword: request.keyword, searchOnAppear: request.searchOnAppear)
-        }
-        .sheet(isPresented: $showFilterSheet) {
-            HomeFilterSheet(filters: viewModel.browseFilters, selections: viewModel.activeFilters) { selections in
-                viewModel.applyFilters(selections)
             }
         }
     }
@@ -117,7 +118,7 @@ struct HomeView: View {
 
     private var topBar: some View {
         HStack(spacing: 10) {
-            Button { showSitePicker = true } label: {
+            Button { activeSheet = .sitePicker } label: {
                 HStack(spacing: 7) {
                     Image("AppIcon")
                         .resizable()
@@ -144,10 +145,10 @@ struct HomeView: View {
             Spacer(minLength: 0)
 
             topBarIconButton(systemName: "ellipsis", rotated: true, label: "搜索设置") {
-                showSearchSettings = true
+                activeSheet = .searchSettings
             }
             topBarIconButton(systemName: "magnifyingglass", rotated: false, label: "搜索") {
-                searchRequest = HomeSearchRequest(keyword: "", searchOnAppear: false)
+                activeSheet = .search(HomeSearchRequest(keyword: "", searchOnAppear: false))
             }
         }
         .padding(.horizontal, 16)
@@ -231,7 +232,7 @@ struct HomeView: View {
             Text("添加订阅后即可浏览站点与影片")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
             Button {
-                showSettings = true
+                activeSheet = .settings
             } label: {
                 Text("添加订阅")
                     .font(.system(size: 15, weight: .semibold))
@@ -310,6 +311,12 @@ struct HomeView: View {
         .coordinateSpace(name: "homeScroll")
         .onPreferenceChange(HomeScrollOffsetKey.self) { scrollOffset = $0 }
         .ignoresSafeArea(.container, edges: .top)
+        #if os(iOS)
+        // 悬浮底栏避让：最后一行货架可完整滚出底栏上方。
+        .safeAreaInset(edge: .bottom) {
+            Color.clear.frame(height: 84)
+        }
+        #endif
         .refreshable { await viewModel.refresh() }
     }
 
@@ -342,6 +349,11 @@ struct HomeView: View {
             Divider()
             normalGrid
         }
+        #if os(iOS)
+        .safeAreaInset(edge: .bottom) {
+            Color.clear.frame(height: 84)
+        }
+        #endif
     }
 
     private var categoryTabBar: some View {
@@ -368,7 +380,7 @@ struct HomeView: View {
                 }
             }
             if !viewModel.browseFilters.isEmpty {
-                Button { showFilterSheet = true } label: {
+                Button { activeSheet = .filter } label: {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "line.3.horizontal.decrease")
                             .font(.system(size: 16, weight: .semibold))
@@ -515,7 +527,7 @@ struct HomeView: View {
                 Button("重试") { Task { await viewModel.refresh() } }
                     .buttonStyle(.borderedProminent)
                     .tint(AppTheme.primary)
-                Button("切换站点") { showSitePicker = true }
+                Button("切换站点") { activeSheet = .sitePicker }
                     .buttonStyle(.bordered)
             }
         }
@@ -545,11 +557,30 @@ struct HomeView: View {
     }
 
     private func searchSimilar(_ video: Movie.Video) {
-        searchRequest = HomeSearchRequest(keyword: video.name, searchOnAppear: true)
+        activeSheet = .search(HomeSearchRequest(keyword: video.name, searchOnAppear: true))
     }
 }
 
 // MARK: - 路由与请求
+
+/// 首页弹层（单锚点枚举，见 activeSheet）。
+enum HomeSheet: Identifiable {
+    case sitePicker
+    case searchSettings
+    case settings
+    case filter
+    case search(HomeSearchRequest)
+
+    var id: String {
+        switch self {
+        case .sitePicker: return "sitePicker"
+        case .searchSettings: return "searchSettings"
+        case .settings: return "settings"
+        case .filter: return "filter"
+        case .search(let request): return "search-\(request.id.uuidString)"
+        }
+    }
+}
 
 struct HomeCategoryRoute: Hashable {
     let sort: MovieSort.SortData

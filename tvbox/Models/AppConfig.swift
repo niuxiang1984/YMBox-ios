@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - 灵活类型解码器
 
-/// 兼容 JSON 中数值字段可能是字符串 "0" 或整数 0 的情况
+/// 兼容 JSON 中数值字段可能是字符串 "0"、整数 0、浮点或布尔 true/false 的情况
 /// Android Gson 自动处理此差异，Swift 需要手动兼容
 struct FlexibleInt: Codable, Hashable {
     let value: Int
@@ -13,11 +13,26 @@ struct FlexibleInt: Codable, Hashable {
     
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
-        if let intVal = try? container.decode(Int.self) {
+        // 顺序要紧：先 Bool 后 Int，避免 true/false 被数值解码吞掉或反之。
+        // 部分配置 searchable/filterable 写 true/false，旧版落到 0 会把源误判为不可搜。
+        if let boolVal = try? container.decode(Bool.self) {
+            self.value = boolVal ? 1 : 0
+        } else if let intVal = try? container.decode(Int.self) {
             self.value = intVal
-        } else if let stringVal = try? container.decode(String.self),
-                  let intVal = Int(stringVal) {
-            self.value = intVal
+        } else if let doubleVal = try? container.decode(Double.self) {
+            self.value = Int(doubleVal)
+        } else if let stringVal = try? container.decode(String.self) {
+            let trimmed = stringVal.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let intVal = Int(trimmed) {
+                self.value = intVal
+            } else if let doubleVal = Double(trimmed) {
+                self.value = Int(doubleVal)
+            } else {
+                switch trimmed.lowercased() {
+                case "true", "yes": self.value = 1
+                default: self.value = 0
+                }
+            }
         } else {
             self.value = 0
         }

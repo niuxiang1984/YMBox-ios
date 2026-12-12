@@ -117,6 +117,7 @@ extension View {
         background(.ultraThinMaterial, in: Capsule())
             .overlay(
                 Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                    .allowsHitTesting(false)
             )
     }
 }
