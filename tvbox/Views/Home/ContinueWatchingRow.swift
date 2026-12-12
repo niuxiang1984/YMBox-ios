@@ -6,6 +6,7 @@ import SwiftData
 /// 字段来源 VodRecord：dataJson(VodPlaybackState: episodeIndex/progressSeconds)、
 /// playNote、updateTime；缺续播状态时降级用 playNote，皆缺只显示相对时间。
 struct ContinueWatchingRow: View {
+    @Environment(\.homeHeroTextColor) private var heroTextColor
     /// 容器宽（首页传入），卡宽约半屏。
     var containerWidth: CGFloat = 390
     @Query(sort: \VodRecord.updateTime, order: .reverse)
@@ -14,7 +15,7 @@ struct ContinueWatchingRow: View {
     var body: some View {
         let items = Array(records.prefix(12))
         if !items.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
                 HomeSectionHeader(title: "继续观看")
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
@@ -62,11 +63,11 @@ struct ContinueWatchingRow: View {
             }
             Text(item.vodName)
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.primary)
+                .foregroundStyle(heroTextColor ?? Color.primary)
                 .lineLimit(1)
             Text(subtitle(item, state: state))
                 .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .foregroundStyle((heroTextColor ?? Color.secondary).opacity(heroTextColor == nil ? 1 : 0.75))
                 .lineLimit(1)
         }
         .frame(width: width, alignment: .leading)

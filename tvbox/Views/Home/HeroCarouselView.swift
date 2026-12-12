@@ -5,8 +5,10 @@ import AppKit
 import UIKit
 #endif
 
-/// Hero 轮播：全宽、高 = 屏高×0.58 钳制 360–560，10s 自动无限循环，
-/// 上滑模糊+视差，海报取色回传给首页背景，点击进详情。
+/// Hero 轮播（对齐 Android HeroSpotlight）：全宽、高 = 屏高×0.58 钳制 360–560
+/// + 116 底部信息块，10s 自动无限循环；海报以约 200 长羽化淡入取色底
+/// （REX 式曲线），标题/评分/圆点居中落在羽化带上；上滑模糊+视差+图淡出，
+/// 海报取色回传首页作单层底色，点击进详情。
 struct HeroCarouselView: View {
     let videos: [Movie.Video]
     /// 容器（屏）高度，用于算 Hero 高。
@@ -20,7 +22,30 @@ struct HeroCarouselView: View {
     @State private var position: Int?
     @State private var colorCache: [String: Color] = [:]
 
-    private var height: CGFloat { min(560, max(360, containerHeight * 0.58)) }
+    /// 海报盒高（不含底部信息块）。
+    private var heroHeight: CGFloat { min(560, max(360, containerHeight * 0.58)) }
+    /// Android HeroSpotlightBottomBlockHeight：标题/评分/圆点所在的底部块。
+    static let bottomBlockHeight: CGFloat = 116
+    /// 总高 = 海报盒 + 底部块，羽化带贯穿到盒底与下方分区同色衔接。
+    private var height: CGFloat { heroHeight + Self.bottomBlockHeight }
+    /// 上滑进度（0 停顶，1 海报盒整体滑出）。
+    private var scrollFraction: CGFloat { min(max(scrollOffset / max(height, 1), 0), 1) }
+    /// 文字白→主色切换点：圆点越过屏幕中线（Android homeTextSwitchFraction）。
+    private var textSwitchFraction: CGFloat {
+        let heroPx = height
+        guard heroPx > 0, containerHeight > 0 else { return 0.30 }
+        return min(max((heroPx * 0.95 - containerHeight * 0.5) / heroPx, 0.02), 0.90)
+    }
+    private var captionColor: Color {
+        scrollFraction >= textSwitchFraction ? Color.primary : Color.white
+    }
+    /// 海报图淡出：与底色插值同一终点（圆点到屏高 1/12），起淡 0.08 铺满窗口。
+    private var imageAlpha: Double {
+        let end = min(max((height * 0.95 - containerHeight / 12) / max(height, 1), 0.02), 0.90)
+        let mix = min(max(scrollFraction / end, 0), 1)
+        let fade = min(max((mix - 0.08) / 0.92, 0), 1)
+        return 1 - Double(fade)
+    }
     private var pages: [Movie.Video] {
         guard videos.count > 1, let first = videos.first, let last = videos.last else { return videos }
         return [last] + videos + [first]
@@ -56,20 +81,8 @@ struct HeroCarouselView: View {
         }
         .frame(height: height)
         .clipped()
-        .overlay(alignment: .bottomLeading) {
-            if videos.count > 1 {
-                HStack(spacing: 5) {
-                    ForEach(videos.indices, id: \.self) { index in
-                        Capsule()
-                            .fill(index == currentIndex ? Color.white : Color.white.opacity(0.4))
-                            .frame(width: index == currentIndex ? 18 : 6, height: 6)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 18)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: currentIndex)
-                .allowsHitTesting(false)
-            }
+        .overlay(alignment: .bottom) {
+            caption
         }
         .onAppear {
             if position == nil { position = videos.count > 1 ? 1 : 0 }
@@ -101,7 +114,7 @@ struct HeroCarouselView: View {
     }
 
     private func page(_ video: Movie.Video, width: CGFloat) -> some View {
-        ZStack(alignment: .bottomLeading) {
+        ZStack {
             CachedAsyncImage(url: URL.posterURL(from: video.pic)) { image in
                 image.resizable().aspectRatio(contentMode: .fill)
             } placeholder: {
@@ -113,55 +126,99 @@ struct HeroCarouselView: View {
             .clipped()
             .offset(y: parallax - 40)
             .blur(radius: blurRadius)
+            .opacity(imageAlpha)
+            // 长羽化蒙版：海报细节自盒高约 55–60% 起缓入缓出淡进取色底，
+            // 盒底完全透明，下方分区与羽化尾部同色，不露硬边（Android vc117）。
+            .mask(featherMask)
 
+            // 顶栏可读性：仅顶部一层极淡暗渐变，不压海报主体。
             LinearGradient(
-                colors: [.clear, .black.opacity(0.35), .black.opacity(0.82)],
-                startPoint: .center, endPoint: .bottom
-            )
-            LinearGradient(
-                colors: [.black.opacity(0.35), .clear],
+                colors: [.black.opacity(0.22), .clear],
                 startPoint: .top, endPoint: .center
             )
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text(video.name)
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                    .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
-                ratingRow(video)
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, videos.count > 1 ? 36 : 18)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .allowsHitTesting(false)
         }
         .frame(width: width, height: height)
         .clipped()
         .contentShape(Rectangle())
     }
 
+    /// 羽化曲线（Android HeroLongFadeProfile 八档）：alpha 为底色覆盖度，
+    /// 蒙版取 1-alpha；起点 = 盒高减 200 羽化带，钳制 0.35–0.62。
+    private var featherMask: LinearGradient {
+        let start = min(max(1 - 200 / max(height, 1), 0.35), 0.62)
+        let profile: [(CGFloat, CGFloat)] = [
+            (0, 0.02), (0.14, 0.07), (0.30, 0.18), (0.46, 0.32),
+            (0.62, 0.49), (0.78, 0.68), (0.92, 0.86), (1, 1),
+        ]
+        var stops: [Gradient.Stop] = [Gradient.Stop(color: .white, location: 0)]
+        for (position, alpha) in profile {
+            let location = start + (1 - start) * position
+            stops.append(Gradient.Stop(color: .white.opacity(1 - alpha), location: location))
+        }
+        return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
+    }
+
+    /// 底部信息块：标题（84 高占位居中）→ 评分行 → 圆点，底距 10。
+    @ViewBuilder
+    private var caption: some View {
+        if let video = currentVideo {
+            VStack(spacing: 0) {
+                Text(video.name)
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(captionColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 84)
+                ratingRow(video)
+                    .padding(.top, 2)
+                if videos.count > 1 {
+                    HStack(spacing: 6) {
+                        ForEach(videos.indices, id: \.self) { index in
+                            Capsule()
+                                .fill(captionColor.opacity(index == currentIndex ? 1 : 0.24))
+                                .frame(width: index == currentIndex ? 18 : 6, height: 6)
+                        }
+                    }
+                    .padding(.top, 8)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: currentIndex)
+                }
+            }
+            .padding(.bottom, 10)
+            .allowsHitTesting(false)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(video.name)
+        }
+    }
+
+    /// 评分行（Android ScoreBadges）：豆瓣 + TMDB 双徽标，图标高 11、字 12 medium；
+    /// iOS 无 TMDB 数据，TMDB 只显徽标（同 Android 无分时形态），豆瓣分取备注解析。
     @ViewBuilder
     private func ratingRow(_ video: Movie.Video) -> some View {
-        let rating = Self.rating(from: video.note)
-        let parts = [video.year, video.type, video.area]
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        if rating != nil || !parts.isEmpty || !video.note.isEmpty {
-            HStack(spacing: 8) {
-                if let rating {
-                    HStack(spacing: 3) {
-                        Image(systemName: "star.fill").font(.system(size: 12))
-                        Text(String(format: "%.1f", rating))
-                            .font(.system(size: 14, weight: .semibold))
-                    }
-                    .foregroundStyle(.yellow)
+        HStack(spacing: 8) {
+            HStack(spacing: 3) {
+                Text("豆")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 11, height: 11)
+                    .background(RoundedRectangle(cornerRadius: 2.5).fill(Color(.sRGB, red: 0, green: 0.71, blue: 0.11, opacity: 1)))
+                if let rating = Self.rating(from: video.note) {
+                    Text(String(format: "%.1f", rating))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(captionColor)
                 }
-                Text(parts.isEmpty ? video.note : parts.joined(separator: " · "))
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .lineLimit(1)
             }
+            Text("TMDB")
+                .font(.system(size: 7, weight: .heavy))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 3)
+                .frame(height: 11)
+                .background(RoundedRectangle(cornerRadius: 2.5).fill(Color(.sRGB, red: 0.05, green: 0.72, blue: 0.65, opacity: 1)))
         }
+        .frame(height: 13)
     }
 
     /// 从 note 解析评分数字（如 "8.5分"、"豆瓣 8.5"）；无合理数字返回 nil。
@@ -182,7 +239,7 @@ struct HeroCarouselView: View {
             onColorChange(cached)
             return
         }
-        onColorChange(AppTheme.primary)
+        onColorChange(Self.backdropTint(of: AppTheme.primary))
         guard let url = URL.posterURL(from: video.pic) else { return }
         Task { @MainActor in
             let image: PlatformImage?
@@ -197,6 +254,40 @@ struct HeroCarouselView: View {
                 onColorChange(color)
             }
         }
+    }
+
+    /// 海报主色 → 底色（Android heroBackdropTintOf）：抬明度、收饱和、保色相，
+    /// 明度钳制 0.30–0.80、饱和上限 0.26，暗海报保留暗、亮海报成淡雾色。
+    static func backdropTint(of color: Color) -> Color {
+        let (r, g, b) = AnimatedMistBackground.components(of: color)
+        return backdropTint(red: r, green: g, blue: b)
+    }
+
+    static func backdropTint(red r: Double, green g: Double, blue b: Double) -> Color {
+        let maxC = max(r, g, b), minC = min(r, g, b), delta = maxC - minC
+        var hue = 0.0
+        if delta > 0 {
+            if maxC == r { hue = 60 * ((g - b) / delta).truncatingRemainder(dividingBy: 6) }
+            else if maxC == g { hue = 60 * ((b - r) / delta + 2) }
+            else { hue = 60 * ((r - g) / delta + 4) }
+            if hue < 0 { hue += 360 }
+        }
+        let saturation = maxC == 0 ? 0 : delta / maxC
+        let value = min(max(maxC * 1.75, 0.30), 0.80)
+        let sat = min(saturation, 0.26)
+        let c = value * sat
+        let x = c * (1 - abs((hue / 60).truncatingRemainder(dividingBy: 2) - 1))
+        let m = value - c
+        let (rr, gg, bb): (Double, Double, Double)
+        switch hue {
+        case ..<60: (rr, gg, bb) = (c, x, 0)
+        case ..<120: (rr, gg, bb) = (x, c, 0)
+        case ..<180: (rr, gg, bb) = (0, c, x)
+        case ..<240: (rr, gg, bb) = (0, x, c)
+        case ..<300: (rr, gg, bb) = (x, 0, c)
+        default: (rr, gg, bb) = (c, 0, x)
+        }
+        return Color(.sRGB, red: rr + m, green: gg + m, blue: bb + m, opacity: 1)
     }
 
     private static func averageColor(of image: PlatformImage) -> Color? {
@@ -214,12 +305,8 @@ struct HeroCarouselView: View {
         ) else { return nil }
         context.interpolationQuality = .medium
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-        // 压暗作背景底色，避免过亮抢内容。
-        let darken = 0.62
-        return Color(.sRGB,
-                     red: Double(pixel[0]) / 255 * darken,
-                     green: Double(pixel[1]) / 255 * darken,
-                     blue: Double(pixel[2]) / 255 * darken,
-                     opacity: 1)
+        return backdropTint(red: Double(pixel[0]) / 255,
+                            green: Double(pixel[1]) / 255,
+                            blue: Double(pixel[2]) / 255)
     }
 }

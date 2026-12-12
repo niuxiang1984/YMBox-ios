@@ -22,6 +22,7 @@ struct VodCardPressStyle: ButtonStyle {
 /// - 标题居中、14pt、单行，与海报间距 6。
 /// 卡片宽度由外部布局决定（货架 110 / 网格列宽，见 `AppTheme` 布局常量）。
 struct VodCardView: View {
+    @Environment(\.homeHeroTextColor) private var heroTextColor
     /// 卡片对应的视频数据。
     let video: Movie.Video
 
@@ -31,7 +32,7 @@ struct VodCardView: View {
             // 标题：居中 14pt 单行，上距由 VStack spacing 6 提供。
             Text(video.name)
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.primary)
+                .foregroundStyle(heroTextColor ?? Color.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .multilineTextAlignment(.center)

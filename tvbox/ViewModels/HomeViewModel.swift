@@ -34,7 +34,7 @@ class HomeViewModel: ObservableObject {
     var categorySorts: [MovieSort.SortData] {
         sorts.filter { !$0.isRecommendation && $0.id != Self.recommendationSortID }
     }
-    /// my0/首页精选数据，作 Hero 轮播与精选货架。
+    /// 「推荐」分类（my0/首页精选）数据，只作 Hero 轮播（取 20 张）。
     var heroVideos: [Movie.Video] {
         if !homeVideos.isEmpty { return homeVideos }
         return recommendationSections.first(where: { !$0.videos.isEmpty })?.videos ?? []
@@ -65,7 +65,12 @@ class HomeViewModel: ObservableObject {
         selectedSort?.isRecommendation == true ? [:] : selectedFilters
     }
     var filteredHomeVideos: [Movie.Video] { homeVideos }
-    var visibleRecommendationSections: [HomeRecommendationSection] { recommendationSections }
+    /// 下方分区不展示「推荐」分类：它只作 Hero 轮播数据，避免同内容重复出现。
+    var visibleRecommendationSections: [HomeRecommendationSection] {
+        recommendationSections.filter {
+            !$0.sort.isRecommendation && $0.sort.id != Self.recommendationSortID && $0.sort.name != "推荐"
+        }
+    }
     var displayedVideos: [Movie.Video] {
         selectedSort?.isRecommendation == true
             ? Self.uniqueVideos(homeVideos + recommendationSections.flatMap(\.videos))
