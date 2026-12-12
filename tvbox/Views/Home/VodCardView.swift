@@ -27,7 +27,6 @@ struct VodCardView: View {
     let video: Movie.Video
     /// TMDB 海报组（启用且匹配成功时替换站点海报，失败保持原图）。
     @State private var tmdbPosterPaths: [String] = []
-    @State private var rollIndex = 0
 
     var body: some View {
         VStack(spacing: 6) {
@@ -47,25 +46,17 @@ struct VodCardView: View {
         #endif
         .task(id: video.resourceID) {
             tmdbPosterPaths = []
-            rollIndex = 0
             guard TmdbSettings.isActive,
                   let match = await TmdbService.shared.match(name: video.name, year: video.year) else {
                 return
             }
             tmdbPosterPaths = match.posterPaths
         }
-        // 轮播样式：海报组每 4 秒轮换一张。
-        .task(id: tmdbPosterPaths) {
-            guard TmdbSettings.posterStyle == 2, tmdbPosterPaths.count > 1 else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                guard !Task.isCancelled else { return }
-                rollIndex = (rollIndex + 1) % tmdbPosterPaths.count
-            }
-        }
     }
 
-    /// 当前展示海报：TMDB 组按样式选（固定首张/随机稳定取/轮播），无则站点图。
+    /// 当前展示海报：小卡片固定单张不轮播（用户 2026-12-12 口径）——
+    /// 固定样式取首张、随机样式按片名稳定取一张，轮播样式在卡片层
+    /// 同样固定首张；无 TMDB 海报组则站点图。Hero 大海报轮播不受影响。
     private var displayPosterURL: URL? {
         guard !tmdbPosterPaths.isEmpty else { return URL.posterURL(from: video.pic) }
         let index: Int
@@ -76,8 +67,6 @@ struct VodCardView: View {
                 hash = hash &* 33 &+ UInt64(scalar.value)
             }
             index = Int(hash % UInt64(tmdbPosterPaths.count))
-        case 2:
-            index = rollIndex % tmdbPosterPaths.count
         default:
             index = 0
         }
