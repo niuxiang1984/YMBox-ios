@@ -381,7 +381,19 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             // 全屏宿主 ignoresSafeArea，顶/底栏必须自己避开安全区：
             // 竖屏顶栏原顶距仅 12，与状态栏重合点不到（用户
             // 2026-12-12 报告）；横屏避刘海侧边、底栏避 Home 指示条。
-            let insets = proxy.safeAreaInsets
+            // 全屏宿主 ignoresSafeArea 时 GeometryReader 的
+            // safeAreaInsets 为 0，顶栏会压状态栏（截图实证）；
+            // 取 key window 安全区兜底，竖屏至少避开状态栏。
+            var insets = proxy.safeAreaInsets
+            #if os(iOS)
+            if insets.top == 0 {
+                let windowTop = UIApplication.shared.connectedScenes
+                    .compactMap { $0 as? UIWindowScene }
+                    .flatMap { $0.windows }
+                    .first { $0.isKeyWindow }?.safeAreaInsets.top ?? 0
+                insets.top = windowTop > 0 ? windowTop : (width < 560 ? 59 : 0)
+            }
+            #endif
             let portraitActions = isFullScreen && width < 560
             ZStack {
                 // 顶栏（内联无顶栏；竖屏动作行下移到底栏，对齐 Android portraitActions）

@@ -78,6 +78,11 @@ class DetailViewModel: ObservableObject {
     /// M3U8 净化任务/令牌（切集换线取消旧净化防串地址）。
     private var purifyTask: Task<Void, Never>?
     private var purifyToken = UUID()
+    /// 未净化/未代理改写的原始播放地址（fail-open 回退用）：
+    /// 引擎打开改写地址失败时先以原地址直连重试一次，
+    /// 再自动换线，绝不让净化/代理拖垮全部播放。
+    private var rawPlayURL: String?
+    private var rawRetryTried = false
     /// 预载预备结果（详情预加载/预载下一集）：地址已解析+
     /// 净化+缓存代理改写，片头分片已落盘，起播直接消费。
     private struct PreparedPlayback {
@@ -261,6 +266,8 @@ class DetailViewModel: ObservableObject {
     /// 失败回退原地址），其余直连零开销。净化期间 playUrl
     /// 保持 nil 全屏占位，最长约 3 秒不阻塞更久。
     private func publishPlayUrl(_ url: String) {
+        if rawPlayURL != url { rawRetryTried = false }
+        rawPlayURL = url
         purifyTask?.cancel()
         let token = UUID()
         purifyToken = token
@@ -329,6 +336,17 @@ class DetailViewModel: ObservableObject {
     func autoSwitchLine() -> Bool {
         guard isPlaying || playUrl != nil || playbackResolveFailedCount > 0,
               let info = vodInfo else { return false }
+        // fail-open 第一级：当前地址是净化/代理改写产物且
+        // 原地址未试过，先跳过净化与代理以原地址直连重试。
+        if !rawRetryTried, let raw = rawPlayURL, !raw.isEmpty,
+           playUrl != raw {
+            rawRetryTried = true
+            purifyTask?.cancel()
+            purifyToken = UUID()
+            isPlaying = true
+            playUrl = raw
+            return true
+        }
         autoSwitchTriedFlags.insert(selectedFlag)
         let orderedFlags = info.playFlags
         guard let currentPosition = orderedFlags.firstIndex(of: selectedFlag)
@@ -609,6 +627,8 @@ class DetailViewModel: ObservableObject {
             }
             purifyTask?.cancel()
             purifyToken = UUID()
+            if rawPlayURL != prepared.qualityBaseURL { rawRetryTried = false }
+            rawPlayURL = prepared.qualityBaseURL
             playUrl = prepared.playURL
             return
         }

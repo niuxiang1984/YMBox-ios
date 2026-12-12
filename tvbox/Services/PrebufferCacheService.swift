@@ -200,7 +200,7 @@ final class PrebufferCacheService {
             segmentURLs.append(url)
         }
         if segmentURLs.count == 1,
-           segmentURLs[0].absoluteString.contains("/playlist?") {
+           segmentURLs[0].absoluteString.contains("/playlist.m3u8?") {
             await prefetchSegments(playlistURL: segmentURLs[0],
                                    byteLimit: byteLimit)
             return
@@ -250,7 +250,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 localPlaylists.removeValue(forKey: old)
             }
         }
-        return "http://127.0.0.1:\(port)/localplaylist?t=\(token)"
+        return "http://127.0.0.1:\(port)/localplaylist.m3u8?t=\(token)"
     }
 
     func playlistURL(upstream: String, headers: [String: String]) async -> String? {
@@ -264,7 +264,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
             }
         }
         let encoded = Self.base64URL(Data(upstream.utf8))
-        return "http://127.0.0.1:\(port)/playlist?u=\(encoded)&t=\(token)"
+        return "http://127.0.0.1:\(port)/playlist.m3u8?u=\(encoded)&t=\(token)"
     }
 
     private func ensureStarted() async -> UInt16? {
@@ -369,7 +369,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
     }
 
     private func respond(to request: Request) async -> Data {
-        if request.path == "/localplaylist" {
+        if request.path == "/localplaylist.m3u8" {
             let token = request.query["t"] ?? ""
             let content = queue.sync { localPlaylists[token] }
             guard let content,
@@ -392,7 +392,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                                      contentType: "text/plain")
         }
         let headers = queue.sync { sessions[request.query["t"] ?? ""] ?? [:] }
-        if request.path == "/playlist" {
+        if request.path == "/playlist.m3u8" {
             guard let (data, _) = await Self.fetch(url: upstreamURL,
                                                    headers: headers),
                   let text = String(data: data, encoding: .utf8)
@@ -452,7 +452,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
             let absolute = URL(string: uri, relativeTo: base)?
                 .absoluteURL.absoluteString ?? uri
             let route = PrebufferCacheService.isHLS(absolute)
-                ? "playlist" : "seg"
+                ? "playlist.m3u8" : "seg"
             let encoded = base64URL(Data(absolute.utf8))
             return "http://127.0.0.1:\(port)/\(route)?u=\(encoded)&t=\(token)"
         }

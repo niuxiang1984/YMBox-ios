@@ -339,24 +339,6 @@ struct PlayerView: View {
                 )
             }
         }
-        .overlay {
-            if allEnginesFailed {
-                VStack(spacing: 14) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 34))
-                        .foregroundStyle(AppTheme.primary)
-                    Text("起播失败，请重试或换源/换线路")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.92))
-                        .multilineTextAlignment(.center)
-                    Button("重试") { retryCurrentEngine() }
-                        .buttonStyle(.borderedProminent)
-                }
-                .padding(24)
-                .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 18))
-                .padding(.horizontal, 32)
-            }
-        }
         .overlay(alignment: .topTrailing) {
             #if os(macOS) && canImport(Libmpv)
             if selectedEngine != .mpv, !sourceSubtitles.isEmpty {
