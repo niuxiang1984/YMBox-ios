@@ -351,7 +351,7 @@ extension PlayScaleMode {
         switch self {
         case .fit: return .scaleAspectFit
         case .fill: return .scaleAspectFill
-        case .stretch, .ratio16x9, .ratio4x3: return .scaleToFill
+        case .stretch: return .scaleToFill
         }
     }
 }
@@ -483,7 +483,6 @@ struct KSPlayerContentView: View {
             Color.black
             #if canImport(KSPlayer) && os(iOS)
             KSPlayerSurfaceView(controller: controller, playScale: playScale)
-                .playScaleFrame(playScale)
                 .scaleEffect(videoZoomScale)
             #else
             Text(controller.playbackError ?? "KSPlayer 内核不可用")

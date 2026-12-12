@@ -54,7 +54,7 @@ struct AVPlayerLayerView: UIViewRepresentable {
         case .fit: return .resizeAspect
         case .fill: return .resizeAspectFill
         // 拉伸与强制比例盒子内都铺满（比例由外层盒子决定）。
-        case .stretch, .ratio16x9, .ratio4x3: return .resize
+        case .stretch: return .resize
         }
     }
 
@@ -435,7 +435,7 @@ struct AVPlayerContentView: View {
     private var subtitles: SystemSubtitleController { sharedController?.subtitles ?? ownedSubtitles }
     @State private var sleepPreventionOwner = UUID()
     @State private var videoZoomScale: CGFloat = 1.0
-    /// 画面比例（播放设置 PLAY_SCALE）：适应/填充/拉伸/16:9/4:3；
+    /// 画面比例（播放设置 PLAY_SCALE）：适应屏幕/填满屏幕/拉伸填满（Rex 三档）；
     /// 播放器内切换与设置页共用同一键，跨集保留。
     @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
     private var playScale: PlayScaleMode { PlayScaleMode.from(raw: playScaleRaw) }
@@ -452,7 +452,6 @@ struct AVPlayerContentView: View {
             if let player = player {
                 #if os(iOS)
                 AVPlayerLayerView(player: player, playScale: playScale)
-                .playScaleFrame(playScale)
                 .scaleEffect(videoZoomScale)
                 #else
                 PlatformVideoPlayer(player: player)

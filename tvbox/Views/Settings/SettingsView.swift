@@ -50,7 +50,7 @@ struct SettingsView: View {
     @State private var showClearCacheConfirm = false
     /// 默认倍速（绑 play_speed，播放器内选倍速写同一键）。
     @AppStorage(HawkConfig.PLAY_SPEED) private var defaultPlaySpeed = 1.0
-    /// 画面缩放：0 适应 / 1 填充（系统内核，播放器内切换写同一键）。
+    /// 画面适配方式（Rex 三档，播放器内切换写同一键）。
     @AppStorage(HawkConfig.PLAY_SCALE) private var playScale = 0
     /// 自动连播（默认开）。
     @AppStorage(HawkConfig.PLAY_AUTO_NEXT) private var autoPlayNext = true
@@ -467,7 +467,7 @@ struct SettingsView: View {
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsRow(
                         icon: "rectangle.arrowtriangle.2.inward",
-                        title: "画面缩放",
+                        title: "画面适配方式",
                         value: PlayScaleMode.from(raw: playScale).title
                     ) {
                         showingPicker = .playScale
@@ -848,7 +848,7 @@ struct SettingsView: View {
             )
         case .playScale:
             SelectionModal(
-                title: "画面缩放",
+                title: "画面适配方式",
                 icon: "rectangle.arrowtriangle.2.inward",
                 items: PlayScaleMode.allCases.map(\.rawValue),
                 selectedItem: PlayScaleMode.from(raw: playScale).rawValue,
