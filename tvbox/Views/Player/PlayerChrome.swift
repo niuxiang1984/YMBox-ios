@@ -333,6 +333,8 @@ struct PlayerChromeModel {
     /// 当前画面比例档位；nil 表示该内核不支持切换。
     var playAspectRatio: PlayAspectRatioMode? = nil
     var screenshotAvailable = false
+    /// 拖动预览画面（对齐 Rex）；nil 只显时间气泡。
+    var seekPreviewImage: PlatformImage? = nil
 }
 
 /// 双内核统一的动作回调；nil 的动作不渲染对应按钮（降级不做假 UI）。
@@ -746,6 +748,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     currentTime: model.currentTime,
                     duration: model.duration,
                     bufferedSeconds: model.bufferedSeconds,
+                    previewImage: model.seekPreviewImage,
                     onScrubbing: { seconds in
                         actions.onInteract()
                         actions.onScrubbing?(seconds)
@@ -1126,6 +1129,8 @@ struct PlayerSeekBar: View {
     var currentTime: Double
     var duration: Double
     var bufferedSeconds: Double?
+    /// 拖动预览画面；nil 只显时间气泡。
+    var previewImage: PlatformImage? = nil
     var onScrubbing: (Double?) -> Void
     var onCommit: (Double) -> Void
 
@@ -1166,14 +1171,23 @@ struct PlayerSeekBar: View {
                     .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 2))
                     .offset(x: width * progress - thumbRadius)
                 if dragging {
-                    Text(dragSeconds.durationString)
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.75), in: Capsule())
-                        .offset(x: bubbleOffset(width: width), y: -34)
-                        .fixedSize()
+                    if let previewImage {
+                        SeekPreviewThumbnailView(
+                            image: previewImage, seconds: dragSeconds)
+                            .offset(x: bubbleOffset(width: width, bubbleWidth: 160),
+                                    y: -112)
+                            .fixedSize()
+                    } else {
+                        Text(dragSeconds.durationString)
+                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.75), in: Capsule())
+                            .offset(x: bubbleOffset(width: width, bubbleWidth: 68),
+                                    y: -34)
+                            .fixedSize()
+                    }
                 }
             }
             .frame(height: 44)
@@ -1200,9 +1214,10 @@ struct PlayerSeekBar: View {
         .accessibilityValue("\(displaySeconds.durationString) / \(duration.durationString)")
     }
 
-    private func bubbleOffset(width: CGFloat) -> CGFloat {
+    private func bubbleOffset(width: CGFloat, bubbleWidth: CGFloat) -> CGFloat {
         let center = width * progress
-        return min(max(center - 34, 0), max(width - 68, 0))
+        return min(max(center - bubbleWidth / 2, 0),
+                   max(width - bubbleWidth, 0))
     }
 }
 

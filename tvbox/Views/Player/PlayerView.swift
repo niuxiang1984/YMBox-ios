@@ -442,8 +442,11 @@ struct AVPlayerContentView: View {
     var onRetry: (() -> Void)? = nil
     @AppStorage(HawkConfig.PLAY_SPEED) private var savedPlaybackRate = 1.0
     @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
+    @AppStorage(HawkConfig.SEEK_PREVIEW_THUMBNAIL)
+    private var seekPreviewThumbnail = true
     @StateObject private var danmakuLoader = DanmakuLoader()
     @StateObject private var chrome = PlayerChromeState()
+    @StateObject private var seekPreview = SeekPreviewThumbnailProvider()
     @State private var player: AVPlayer?
     @State private var playbackEndObserver: NSObjectProtocol?
     @State private var playbackFailedObserver: NSObjectProtocol?
@@ -532,7 +535,12 @@ struct AVPlayerContentView: View {
         .overlay {
             if audioMode?.wrappedValue != true {
             PlayerGestureLayer(
-                onSeekPreview: { scrubPreviewSeconds = $0 },
+                onSeekPreview: { seconds in
+                    scrubPreviewSeconds = seconds
+                    seekPreview.request(
+                        seconds: seconds,
+                        enabled: seekPreviewThumbnail && duration > 0)
+                },
                 onSeekCommit: { seek(to: $0) },
                 onDoubleTap: handleDoubleTap,
                 onToggleControls: { chrome.toggleControls() },
@@ -544,6 +552,7 @@ struct AVPlayerContentView: View {
                 onLongPressStart: startBoost,
                 onLongPressEnd: endBoost,
                 isLocked: chrome.locked,
+                seekPreviewImage: seekPreview.image,
                 controlsVisible: chrome.showControls,
                 isFullScreen: isFullScreen,
                 currentTime: currentTime,
@@ -600,6 +609,7 @@ struct AVPlayerContentView: View {
             PlayerAudioSession.activate()
             syncRateFromSettings()
             setupPlayer()
+            seekPreview.configure(urlString: urlString, headers: headers)
             loadDanmaku()
             chrome.wake()
             chrome.setPlaying(isPlaying)
@@ -612,6 +622,7 @@ struct AVPlayerContentView: View {
             endBoost()
             syncRateFromSettings()
             setupPlayer()
+            seekPreview.configure(urlString: urlString, headers: headers)
             loadDanmaku()
             chrome.wake()
             beginNowPlaying()
@@ -639,6 +650,7 @@ struct AVPlayerContentView: View {
             #if os(iOS)
             if isFullScreen { PlayerOrientation.restore() }
             #endif
+            seekPreview.cancel()
             cleanupPlayer(keepSharedPlayer: sharedController != nil)
         }
     }
@@ -682,6 +694,7 @@ struct AVPlayerContentView: View {
         #if os(iOS)
         model.screenshotAvailable = isFullScreen
         #endif
+        model.seekPreviewImage = seekPreview.image
         return model
     }
 
@@ -694,7 +707,12 @@ struct AVPlayerContentView: View {
                            text: offset < 0 ? "-10s" : "+10s")
         }
         actions.onSeekTo = { seek(to: $0) }
-        actions.onScrubbing = { scrubPreviewSeconds = $0 }
+        actions.onScrubbing = { seconds in
+            scrubPreviewSeconds = seconds
+            seekPreview.request(
+                seconds: seconds,
+                enabled: seekPreviewThumbnail && duration > 0)
+        }
         actions.onSelectRate = { setPlaybackRate($0) }
         actions.onToggleFullScreen = onToggleFullScreen
         actions.onToggleDanmaku = {

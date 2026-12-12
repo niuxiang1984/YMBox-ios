@@ -94,6 +94,8 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.PRELOAD_NEXT_EPISODE) private var preloadNextEpisode = true
     /// 进入详情后预加载：0 始终开启 / 1 仅 Wi-Fi / 2 始终关闭。
     @AppStorage(HawkConfig.DETAIL_PRELOAD_MODE) private var detailPreloadMode = 0
+    /// 拖动时预览画面（默认开，对齐 Rex 进度预览组）。
+    @AppStorage(HawkConfig.SEEK_PREVIEW_THUMBNAIL) private var seekPreviewThumbnail = true
     /// TMDB 启用状态（配置管理入口行显示，子页同键）。
     @AppStorage(TmdbSettings.enableKey) private var tmdbEnabled = true
     @State private var skipIntroDraft: Double = 0
@@ -1115,6 +1117,15 @@ struct SettingsView: View {
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsHelpRow(
                         text: "本集缓冲完成后，提前加载下一集的部分内容，减少切换时的等待。"
+                    )
+                }
+
+                SectionCard(title: "进度预览") {
+                    SettingsToggleRow(
+                        icon: "rectangle.on.rectangle",
+                        title: "拖动时预览画面",
+                        subtitle: "拖动进度时显示目标时间画面",
+                        isOn: $seekPreviewThumbnail
                     )
                 }
 

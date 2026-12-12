@@ -1,0 +1,197 @@
+import AVFoundation
+import SwiftUI
+
+// MARK: - 拖动进度预览画面（对齐 Rex「拖动时预览画面」）
+//
+// Rex 用 FFmpeg 内核解码取帧、系统内核禁用；KSPlayer 2.3.4 只有
+// thumbnailImageAtCurrentTime（当前帧），无任意时间取帧 API，第二
+// 实例 seek 取帧会干扰 NowPlaying/音频会话，故两引擎统一走
+// AVAssetImageGenerator：系统引擎与 KS 的 HLS/MP4 可取帧，MKV 等
+// 系统不支持的容器取帧失败静默，只显时间气泡不假装。
+// 节流：目标时间变化进入新 5 秒桶或停顿 120ms 才请求，过期结果
+// 按代次丢弃；缓存按集（地址）+5 秒桶，上限 60 张 LRU。
+
+@MainActor
+final class SeekPreviewThumbnailProvider: ObservableObject {
+    /// 当前应显示的预览图；nil 只显时间气泡。
+    @Published private(set) var image: PlatformImage?
+
+    private var sourceKey: String = ""
+    private var asset: AVAsset?
+    private var cache: [Int: PlatformImage] = [:]
+    private var cacheOrder: [Int] = []
+    private var generation = 0
+    private var pendingTask: Task<Void, Never>?
+    private var currentGenerator: AVAssetImageGenerator?
+    private var lastRequestedBucket: Int?
+
+    private static let bucketSeconds = 5.0
+    private static let cacheLimit = 60
+
+    /// 切集/换线时调用：地址变化清缓存与在途请求。
+    func configure(urlString: String, headers: [String: String]) {
+        let key = urlString
+        guard key != sourceKey else { return }
+        sourceKey = key
+        generation += 1
+        pendingTask?.cancel()
+        pendingTask = nil
+        currentGenerator?.cancelAllCGImageGeneration()
+        currentGenerator = nil
+        cache.removeAll()
+        cacheOrder.removeAll()
+        lastRequestedBucket = nil
+        image = nil
+        guard let url = URL(string: urlString), !urlString.isEmpty else {
+            asset = nil
+            return
+        }
+        if url.isFileURL {
+            asset = AVURLAsset(url: url)
+        } else if headers.isEmpty {
+            asset = AVURLAsset(url: url)
+        } else {
+            asset = AVURLAsset(
+                url: url,
+                options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        }
+    }
+
+    /// 拖动预览目标秒数；nil 表示拖动结束（取消在途请求，
+    /// 保留已显示图与缓存，下次拖动同位置秒出）。
+    func request(seconds: Double?, enabled: Bool) {
+        guard enabled, let seconds, seconds.isFinite, seconds >= 0,
+              asset != nil else {
+            pendingTask?.cancel()
+            pendingTask = nil
+            if !enabled { image = nil }
+            return
+        }
+        let bucket = Int(seconds / Self.bucketSeconds)
+        if let cached = cache[bucket] {
+            touch(bucket)
+            image = cached
+            lastRequestedBucket = bucket
+            return
+        }
+        guard bucket != lastRequestedBucket else { return }
+        lastRequestedBucket = bucket
+        generation += 1
+        let requestGeneration = generation
+        pendingTask?.cancel()
+        // 停顿 120ms 再取帧：快速拖动只在落点附近请求，
+        // 避免每个像素都打一次解码/网络。
+        pendingTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled, let self,
+                  self.generation == requestGeneration else { return }
+            await self.fetch(bucket: bucket, generation: requestGeneration)
+        }
+    }
+
+    func cancel() {
+        generation += 1
+        pendingTask?.cancel()
+        pendingTask = nil
+        currentGenerator?.cancelAllCGImageGeneration()
+        currentGenerator = nil
+    }
+
+    private func fetch(bucket: Int, generation requestGeneration: Int) async {
+        guard let asset else { return }
+        currentGenerator?.cancelAllCGImageGeneration()
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 320, height: 180)
+        generator.requestedTimeToleranceBefore =
+            CMTime(seconds: 1, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter =
+            CMTime(seconds: 1, preferredTimescale: 600)
+        currentGenerator = generator
+        let target = Double(bucket) * Self.bucketSeconds
+            + Self.bucketSeconds / 2
+        let time = CMTime(seconds: target, preferredTimescale: 600)
+        let cgImage: CGImage? = await withCheckedContinuation { continuation in
+            generator.generateCGImagesAsynchronously(
+                forTimes: [NSValue(time: time)]
+            ) { _, cgImage, _, result, _ in
+                continuation.resume(
+                    returning: result == .succeeded ? cgImage : nil)
+            }
+        }
+        guard generation == requestGeneration else { return }
+        currentGenerator = nil
+        guard let cgImage else {
+            // 取帧失败（MKV 等容器/网络）：保留上一张或只显时间，
+            // 不闪烁；同桶不再重复请求（lastRequestedBucket 已记）。
+            return
+        }
+        let preview = Self.platformImage(cgImage)
+        store(preview, bucket: bucket)
+        image = preview
+    }
+
+    private func store(_ preview: PlatformImage, bucket: Int) {
+        cache[bucket] = preview
+        touch(bucket)
+        while cacheOrder.count > Self.cacheLimit {
+            let evicted = cacheOrder.removeFirst()
+            cache.removeValue(forKey: evicted)
+        }
+    }
+
+    private func touch(_ bucket: Int) {
+        cacheOrder.removeAll { $0 == bucket }
+        cacheOrder.append(bucket)
+    }
+
+    private static func platformImage(_ cgImage: CGImage) -> PlatformImage {
+        #if os(macOS)
+        return NSImage(
+            cgImage: cgImage,
+            size: NSSize(width: cgImage.width, height: cgImage.height))
+        #else
+        return UIImage(cgImage: cgImage)
+        #endif
+    }
+}
+
+/// 预览图视图：160×90 圆角、描边+阴影，时间胶囊叠图内底部。
+struct SeekPreviewThumbnailView: View {
+    let image: PlatformImage
+    let seconds: Double
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Image(platformImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: 160, height: 90)
+                .clipped()
+            Text(seconds.durationString)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(Color.black.opacity(0.65), in: Capsule())
+                .padding(.bottom, 5)
+        }
+        .frame(width: 160, height: 90)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+        .allowsHitTesting(false)
+    }
+}
+
+private extension Image {
+    init(platformImage: PlatformImage) {
+        #if os(macOS)
+        self.init(nsImage: platformImage)
+        #else
+        self.init(uiImage: platformImage)
+        #endif
+    }
+}

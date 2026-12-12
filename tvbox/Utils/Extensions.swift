@@ -61,6 +61,8 @@ struct HawkConfig {
     static let PRELOAD_NEXT_EPISODE = "preload_next_episode"
     /// 进入详情后预加载：0 始终开启 / 1 仅 Wi-Fi / 2 始终关闭。
     static let DETAIL_PRELOAD_MODE = "detail_preload_mode"
+    /// 拖动时预览画面（默认开，对齐 Rex 进度预览组）。
+    static let SEEK_PREVIEW_THUMBNAIL = "seek_preview_thumbnail"
     /// 长按倍速（2...4，默认 3；倍速档位对齐 Rex 最高 4 倍。
     /// KS 2.3.4 代码层不钳倍速：FFmpeg 引擎 timePitch 上限 32，
     /// AVPlayer 引擎直写 player.rate，>2 倍取决于流的
@@ -202,6 +204,11 @@ enum AppSettings {
     static var prebufferCellularLimitMB: Int {
         let stored = UserDefaults.standard.integer(forKey: HawkConfig.PREBUFFER_CELLULAR_LIMIT_MB)
         return prebufferLimitOptionsMB.contains(stored) ? stored : 1024
+    }
+
+    /// 拖动时预览画面（默认开）。
+    static var seekPreviewThumbnail: Bool {
+        boolDefaultTrue(HawkConfig.SEEK_PREVIEW_THUMBNAIL)
     }
 
     /// 进入详情后预加载：0 始终开启 / 1 仅 Wi-Fi / 2 始终关闭。

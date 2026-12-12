@@ -665,7 +665,10 @@ struct KSPlayerContentView: View {
     @StateObject private var chrome = PlayerChromeState()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
+    @AppStorage(HawkConfig.SEEK_PREVIEW_THUMBNAIL)
+    private var seekPreviewThumbnail = true
     @StateObject private var danmakuLoader = DanmakuLoader()
+    @StateObject private var seekPreview = SeekPreviewThumbnailProvider()
     @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
     /// 画面比例（PLAY_ASPECT_RATIO）：原始/16:9/4:3/21:9，与适配方式组合；
     /// 直播预览（interactive=false）不套框，走直播独立 LIVE_SCALE。
@@ -725,7 +728,13 @@ struct KSPlayerContentView: View {
         .overlay {
             if interactive, audioMode?.wrappedValue != true {
                 PlayerGestureLayer(
-                    onSeekPreview: { scrubPreviewSeconds = $0 },
+                    onSeekPreview: { seconds in
+                        scrubPreviewSeconds = seconds
+                        seekPreview.request(
+                            seconds: seconds,
+                            enabled: seekPreviewThumbnail
+                                && controller.durationSeconds > 0)
+                    },
                     onSeekCommit: { controller.seek(to: $0) },
                     onDoubleTap: handleDoubleTap,
                     onToggleControls: { chrome.toggleControls() },
@@ -737,6 +746,7 @@ struct KSPlayerContentView: View {
                     onLongPressStart: startBoost,
                     onLongPressEnd: endBoost,
                     isLocked: chrome.locked,
+                    seekPreviewImage: seekPreview.image,
                     controlsVisible: chrome.showControls,
                     isFullScreen: isFullScreen,
                     currentTime: controller.currentTimeSeconds,
@@ -771,6 +781,7 @@ struct KSPlayerContentView: View {
             if isFullScreen { PlayerOrientation.allowLandscape() }
             #endif
             startPlayback()
+            seekPreview.configure(urlString: urlString, headers: headers)
             loadDanmaku()
             chrome.wake()
             chrome.setPlaying(controller.isPlaying)
@@ -779,6 +790,7 @@ struct KSPlayerContentView: View {
         .onChange(of: urlString) { _, _ in
             endBoost()
             startPlayback()
+            seekPreview.configure(urlString: urlString, headers: headers)
             loadDanmaku()
             chrome.wake()
             if interactive { beginNowPlaying() }
@@ -808,6 +820,7 @@ struct KSPlayerContentView: View {
             #if os(iOS)
             if isFullScreen { PlayerOrientation.restore() }
             #endif
+            seekPreview.cancel()
             if sharedController == nil {
                 controller.stop()
             }
@@ -845,6 +858,7 @@ struct KSPlayerContentView: View {
         #if os(iOS)
         model.screenshotAvailable = false
         #endif
+        model.seekPreviewImage = seekPreview.image
         return model
     }
 
@@ -857,7 +871,13 @@ struct KSPlayerContentView: View {
                            text: offset < 0 ? "-10s" : "+10s")
         }
         actions.onSeekTo = { controller.seek(to: $0) }
-        actions.onScrubbing = { scrubPreviewSeconds = $0 }
+        actions.onScrubbing = { seconds in
+            scrubPreviewSeconds = seconds
+            seekPreview.request(
+                seconds: seconds,
+                enabled: seekPreviewThumbnail
+                    && controller.durationSeconds > 0)
+        }
         actions.onSelectRate = { controller.setPlaybackRate($0) }
         actions.onToggleFullScreen = onToggleFullScreen
         actions.onToggleDanmaku = {

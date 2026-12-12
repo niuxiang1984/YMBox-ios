@@ -37,6 +37,8 @@ struct PlayerGestureLayer: View {
     var onLongPressStart: () -> Void = {}
     var onLongPressEnd: () -> Void = {}
     var isLocked: Bool = false
+    /// 横滑拖动预览画面；nil 只显时间指示。
+    var seekPreviewImage: PlatformImage? = nil
     /// 控制栏可见时手势层避开顶/底/侧按钮区：simultaneous 手势
     /// 在按钮上方也会抢（点图标同时触发单击显隐/拖动取消按钮），
     /// 表现为图标要点好几次。控制栏隐藏时全屏可点唤出。
@@ -301,6 +303,14 @@ struct PlayerGestureLayer: View {
     private var gestureIndicatorOverlay: some View {
         if gestureMode != .none {
             VStack(spacing: 8) {
+                if case .seeking(let offset) = gestureMode,
+                   let seekPreviewImage {
+                    SeekPreviewThumbnailView(
+                        image: seekPreviewImage,
+                        seconds: Self.computeSeekTarget(
+                            currentTime: dragStartTime, offset: offset,
+                            duration: max(duration, dragStartTime)))
+                }
                 indicatorIcon
                 indicatorText
                 if case .adjustingBrightness = gestureMode {
