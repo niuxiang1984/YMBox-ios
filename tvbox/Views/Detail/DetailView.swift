@@ -2706,7 +2706,8 @@ private struct DetailCalendarSheet: View {
             .frame(maxWidth: .infinity)
             .background(alignment: .top) {
                 if isAiring {
-                    // 笔刷段：深色横扫，段首/段尾圆角外扩，微倾斜。
+                    // 连段：同高同基线无缝直线，圆角只在整段首尾，
+                    // 不倾斜不外扩，避免段间错位感。
                     UnevenRoundedRectangle(
                         cornerRadii: .init(
                             topLeading: prevAiring ? 0 : 9,
@@ -2715,9 +2716,6 @@ private struct DetailCalendarSheet: View {
                             topTrailing: nextAiring ? 0 : 9))
                         .fill(brushColor)
                         .frame(height: 34)
-                        .padding(.leading, prevAiring ? 0 : -3)
-                        .padding(.trailing, nextAiring ? 0 : -3)
-                        .rotationEffect(.degrees(-0.6))
                 }
             }
             .contentShape(Rectangle())
