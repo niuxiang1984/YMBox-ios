@@ -1756,7 +1756,7 @@ struct DetailView: View {
             guard let candidateSource = ApiConfig.shared.getSource(key: candidate.sourceKey),
                   let detail = try? await SourceService.shared.getDetail(
                       sourceBean: candidateSource, vodId: candidate.id),
-                  let detail, !detail.playFlags.isEmpty,
+                  !detail.playFlags.isEmpty,
                   detail.playUrlMap.values.contains(where: { !$0.isEmpty })
             else { continue }
             switchSource(to: candidate)

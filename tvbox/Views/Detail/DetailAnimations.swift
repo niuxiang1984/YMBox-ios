@@ -66,10 +66,6 @@ struct FollowTicketOverlay: View {
         .allowsHitTesting(false)
         .task(id: playToken) {
             startDate = Date()
-            #if os(iOS)
-            tiltBox.value = 0
-            tilt = 0
-            #endif
             startTilt()
             hapticPulse()
             // 出机整段持续麻感：15ms 脉冲、46ms 间隔（Android 同口径的近似）。
@@ -408,10 +404,6 @@ struct FollowRemovedToast: View {
         .allowsHitTesting(false)
         .task(id: playToken) {
             startDate = Date()
-            #if os(iOS)
-            tiltBox.value = 0
-            tilt = 0
-            #endif
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             onFinished()
         }
