@@ -34,6 +34,10 @@ struct AnimatedMistBackground: View {
     var heroColor: Color? = nil
     /// 上滑进度 0→1：底色由海报取色插值到主题底色（Android vc120 单层机制）。
     var heroProgress: Double = 0
+    /// 首页专用（用户 2026-12-12）：上滑后的黑白终点背景上叠
+    /// YMMusic 红绿两团雾，随上滑进度淡入，停顶海报区不出现。
+    /// 详情页不传，保持原样。
+    var scrollMists: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -44,9 +48,10 @@ struct AnimatedMistBackground: View {
     /// Hero 柔光漂移周期（秒，Android HeroBackdropGlow 90 秒）。
     private static let heroGlowPeriod: Double = 90
 
-    init(heroColor: Color? = nil, heroProgress: Double = 0) {
+    init(heroColor: Color? = nil, heroProgress: Double = 0, scrollMists: Bool = false) {
         self.heroColor = heroColor
         self.heroProgress = min(max(heroProgress, 0), 1)
+        self.scrollMists = scrollMists
     }
 
     var body: some View {
@@ -63,6 +68,14 @@ struct AnimatedMistBackground: View {
                 }
 
                 mistLayer(size: geometry.size)
+
+                // 首页上滑后黑白背景上的两团雾：只在 Hero 取色
+                // 机制下随上滑进度淡入（进度已是 smoothstep），
+                // 停顶进度为 0 时不渲染，海报区不出现。
+                if scrollMists, heroColor != nil, heroProgress > 0.01 {
+                    FlowingLightMists()
+                        .opacity(heroProgress)
+                }
             }
         }
         .allowsHitTesting(false)
@@ -235,24 +248,11 @@ struct AnimatedMistBackground: View {
 /// 非首页详情页统一用它；首页/详情海报取色上滑机制不动。
 struct FlowingLightBackground: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
-            let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
-            GeometryReader { geo in
-                ZStack {
-                    baseColor
-                    ForEach(Array(glows.enumerated()), id: \.offset) { _, glow in
-                        Circle()
-                            .fill(glow.color.opacity(glow.opacity))
-                            .frame(width: geo.size.width * glow.diameter,
-                                   height: geo.size.width * glow.diameter)
-                            .blur(radius: 90)
-                            .position(positions(t: t, size: geo.size)[glow.index])
-                    }
-                }
-            }
+        ZStack {
+            baseColor
+            FlowingLightMists()
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
@@ -263,6 +263,33 @@ struct FlowingLightBackground: View {
         colorScheme == .dark
             ? Color(red: 0.04, green: 0.05, blue: 0.09)
             : Color(red: 0.97, green: 0.97, blue: 0.99)
+    }
+}
+
+/// YMMusic 红绿两团雾本体（无底色）：直径 1.4×屏宽、blur 90，
+/// 全屏不规则游走互不重叠，30fps 驱动，Reduce Motion 静止。
+/// 其它页经 FlowingLightBackground 带底色用；首页上滑后黑白
+/// 背景上单独叠它并随进度淡入。
+struct FlowingLightMists: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
+            GeometryReader { geo in
+                ForEach(Array(glows.enumerated()), id: \.offset) { _, glow in
+                    Circle()
+                        .fill(glow.color.opacity(glow.opacity))
+                        .frame(width: geo.size.width * glow.diameter,
+                               height: geo.size.width * glow.diameter)
+                        .blur(radius: 90)
+                        .position(positions(t: t, size: geo.size)[glow.index])
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private struct Glow {

@@ -40,7 +40,9 @@ struct HomeView: View {
                 ZStack(alignment: .top) {
                     AnimatedMistBackground(
                         heroColor: isImmersive ? heroColor : nil,
-                        heroProgress: isImmersive ? heroBackdropProgress(containerHeight: geometry.size.height) : 0
+                        heroProgress: isImmersive ? heroBackdropProgress(containerHeight: geometry.size.height) : 0,
+                        // 上滑后黑白背景上加 YMMusic 两团雾随进度淡入。
+                        scrollMists: isImmersive
                     )
                         .ignoresSafeArea()
                         .id(seedColorHex)
