@@ -6,7 +6,7 @@ import UIKit
 #endif
 
 /// Hero 轮播（对齐 Android HeroSpotlight，切换参考 YMBox-TV HeroImageView）：
-/// 全宽、高 = 屏高×0.58 钳制 360–560 + 116 底部信息块，10s 自动无限循环；
+/// 全宽、高 = 屏高×0.58 钳制 360–560 + 116 底部信息块，16s 自动无限循环；
 /// 切换为交叉淡入淡出——旧图静止垫底，新图 450ms 减速 alpha 0→1、
 /// scale 1.03→1 叠上（TV 版 FADE_MS/DecelerateInterpolator 口径），
 /// Logo/标题/评分/圆点/取色底同步过渡；左右滑手势切张，点击进详情。
@@ -71,6 +71,12 @@ struct HeroCarouselView: View {
     private var currentVideo: Movie.Video? {
         videos.indices.contains(currentIndex) ? videos[currentIndex] : nil
     }
+    /// 圆点最多显示 10 个：20 张轮播时每 2 张映射到同一个圆点。
+    private var indicatorCount: Int { min(10, videos.count) }
+    private var selectedIndicatorIndex: Int {
+        guard indicatorCount > 0, !videos.isEmpty else { return 0 }
+        return min(indicatorCount - 1, currentIndex * indicatorCount / videos.count)
+    }
     private var blurRadius: CGFloat { min(18, max(0, scrollOffset) / 14) }
     private var parallax: CGFloat { min(max(scrollOffset, -80), 240) * 0.35 }
 
@@ -128,10 +134,10 @@ struct HeroCarouselView: View {
             loadTmdb()
         }
         .task { loadTmdb() }
-        // 10s 自动轮播；手动切张改变 currentIndex 会重启计时。Reduce Motion 不自动播。
+        // 16s 自动轮播；手动切张改变 currentIndex 会重启计时。Reduce Motion 不自动播。
         .task(id: currentIndex) {
             guard videos.count > 1, !reduceMotion else { return }
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            try? await Task.sleep(nanoseconds: 16_000_000_000)
             guard !Task.isCancelled else { return }
             advance(by: 1)
         }
@@ -269,14 +275,14 @@ struct HeroCarouselView: View {
                     .padding(.top, 2)
                 if videos.count > 1 {
                     HStack(spacing: 6) {
-                        ForEach(videos.indices, id: \.self) { index in
+                        ForEach(0..<indicatorCount, id: \.self) { index in
                             Capsule()
-                                .fill(captionColor.opacity(index == currentIndex ? 1 : 0.24))
-                                .frame(width: index == currentIndex ? 18 : 6, height: 6)
+                                .fill(captionColor.opacity(index == selectedIndicatorIndex ? 1 : 0.24))
+                                .frame(width: index == selectedIndicatorIndex ? 18 : 6, height: 6)
                         }
                     }
                     .padding(.top, 8)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: currentIndex)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: selectedIndicatorIndex)
                 }
             }
             .padding(.bottom, 10)
