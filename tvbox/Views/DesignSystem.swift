@@ -19,11 +19,13 @@ import UIKit
 /// 旧实现误把 Hero 的三团柔光放大铺到所有页（满饱和种子色、
 /// 三团叠加 alpha 0.34 起、半径按长边），深色整屏发红。
 ///
-/// - `heroColor` 非 nil（首页沉浸 Hero）：改走 Android
-///   `HomeHeroBackdrop` 机制——单层取色底随上滑插值到主题底
-///   （深 #161C25 深灰蓝 / 浅近白），叠三团同色柔光（alpha
-///   0.22/0.16/0.12，深色全量、浅色 0.55 倍，随上滑淡出，
-///   90 秒线性漂移）。
+/// - `heroColor` 非 nil（首页沉浸 Hero）：Rex 双主题机制——整页
+///   单层底色为海报取色深色版，随上滑连续渐变（浅色到白、
+///   深色到深灰 #1E1E20，纯黑深色到纯黑），文字同步变色
+///   （浅色白→黑、深色一直白），进度由
+///   `HeroCarouselView.scrollTransitionProgress` 统一驱动；
+///   叠三团同色柔光（alpha 0.22/0.16/0.12，深色全量、
+///   浅色 0.55 倍，随上滑淡出，90 秒线性漂移）。
 /// - 纯黑深色开启且处于深色模式时底为纯黑，红雾照常点缀。
 /// - 开启「减弱动态效果」时红雾静止。
 struct AnimatedMistBackground: View {
@@ -100,14 +102,19 @@ struct AnimatedMistBackground: View {
         return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
     }
 
-    /// Hero 插值终点：浅色对齐 Rex pageBackground #F2F2F7；
-    /// 深色同步深灰蓝主题底中段 #161C25（用户真机口径，
-    /// 上滑完与下方分区同色无硬边），纯黑深色为纯黑。
-    private var themeBaseColor: Color {
-        if colorScheme == .dark {
-            return pureBlackDark ? .black : Self.rgb(0x161C25)
+    /// Hero 上滑插值终点（Rex 双主题，用户 2026-12-12 口径）：
+    /// 浅色渐变到白，深色渐变到深灰（中性灰，非深灰蓝），
+    /// 纯黑深色为纯黑。HomeView 算 dock tint 时共用此终点。
+    static func heroEndpointColor(dark: Bool, pureBlackDark: Bool) -> Color {
+        if dark {
+            return pureBlackDark ? .black : rgb(0x1E1E20)
         }
-        return RexSurface.pageBackground(colorScheme)
+        return .white
+    }
+
+    private var themeBaseColor: Color {
+        Self.heroEndpointColor(dark: colorScheme == .dark,
+                               pureBlackDark: pureBlackDark)
     }
 
     /// 实际底色：有 Hero 取色时由取色底按上滑进度插值到主题底。
@@ -379,6 +386,26 @@ extension EnvironmentValues {
     var homeHeroTextColor: Color? {
         get { self[HomeHeroTextColorKey.self] }
         set { self[HomeHeroTextColorKey.self] = newValue }
+    }
+}
+
+// MARK: - 首页 Hero 底色上行（dock tint 同步海报色）
+
+/// 首页当前整页底色（海报取色随上滑插值后的实际颜色）经
+/// preference 上行到 ContentView，dock 玻璃 tint 跟着海报色走
+/// （Rex 口径）。用 RGB 分量承载，PreferenceKey 值可 Equatable。
+struct HomeHeroTint: Equatable {
+    var red: Double
+    var green: Double
+    var blue: Double
+
+    var color: Color { Color(.sRGB, red: red, green: green, blue: blue, opacity: 1) }
+}
+
+struct HomeHeroTintPreferenceKey: PreferenceKey {
+    static var defaultValue: HomeHeroTint? { nil }
+    static func reduce(value: inout HomeHeroTint?, nextValue: () -> HomeHeroTint?) {
+        value = nextValue() ?? value
     }
 }
 

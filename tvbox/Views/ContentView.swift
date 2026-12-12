@@ -21,6 +21,9 @@ struct ContentView: View {
     @State private var selectedTab = ContentView.initialTab()
     /// 子页面（详情等全屏页）经 preference 请求隐藏悬浮 dock。
     @State private var dockHiddenByPage = false
+    /// 首页当前整页底色（preference 上行）：dock 玻璃 tint 同步
+    /// 海报色（Rex 口径），仅首页 tab 生效。
+    @State private var homeHeroTint: HomeHeroTint?
     /// 真实主题（App 外观设置解析后）：dock 玻璃强制深色环境会把
     /// 内部 Color.primary 恒解析为白，未选中图标/文字须在根视图
     /// 按此单独算色（浅色纯黑、深色纯白，用户 2026-12-12）。
@@ -195,6 +198,9 @@ struct ContentView: View {
         .onPreferenceChange(DockHiddenPreferenceKey.self) { hidden in
             dockHiddenByPage = hidden
         }
+        .onPreferenceChange(HomeHeroTintPreferenceKey.self) { tint in
+            homeHeroTint = tint
+        }
         .overlay(alignment: .bottom) {
             if selectedTab != 2 && !dockHiddenByPage {
                 floatingTabBar
@@ -225,7 +231,11 @@ struct ContentView: View {
         }
         .padding(.horizontal, 4)
         .frame(height: 62)
-        .glassCapsule(interactive: true)
+        // 首页时 dock 玻璃 tint 跟着海报取色/上滑底色走（Rex
+        // 口径），低透明度只染氛围不压图标文字；其它 tab 无 tint。
+        .glassCapsule(interactive: true,
+                      tint: selectedTab == 0 ? homeHeroTint?.color.opacity(0.30) : nil)
+        .animation(.easeOut(duration: 0.3), value: homeHeroTint)
         // Rex 同款：dock 整体进玻璃容器，选中 pill 与底栏玻璃液态融合。
         .glassContainer(spacing: 4)
     }

@@ -6,7 +6,7 @@ import UIKit
 #endif
 
 /// Hero 轮播（对齐 Android HeroSpotlight，切换参考 YMBox-TV HeroImageView）：
-/// 全宽、高 = 屏高×0.58 钳制 360–560 + 116 底部信息块，16s 自动无限循环；
+/// 全宽、高 = 屏高×0.58 钳制 360–560 + 178 底部信息块，16s 自动无限循环；
 /// 切换为交叉淡入淡出——旧图静止垫底，新图 450ms 减速 alpha 0→1、
 /// scale 1.03→1 叠上（TV 版 FADE_MS/DecelerateInterpolator 口径），
 /// Logo/标题/评分/圆点/取色底同步过渡；左右滑手势切张，点击进详情。
@@ -16,6 +16,8 @@ struct HeroCarouselView: View {
     let videos: [Movie.Video]
     /// 容器（屏）高度，用于算 Hero 高。
     let containerHeight: CGFloat
+    /// 容器（屏）宽度，用于算 Logo 宽上限（Rex：屏宽 70%）。
+    let containerWidth: CGFloat
     /// 首页滚动偏移（>0 为上滑），驱动模糊与视差。
     var scrollOffset: CGFloat = 0
     var onColorChange: (Color?) -> Void = { _ in }
@@ -37,32 +39,41 @@ struct HeroCarouselView: View {
 
     /// 海报盒高（不含底部信息块）。
     private var heroHeight: CGFloat { min(560, max(360, containerHeight * 0.58)) }
-    /// Android HeroSpotlightBottomBlockHeight：标题/评分/圆点所在的底部块。
-    static let bottomBlockHeight: CGFloat = 116
+    /// 底部信息块高：Logo（110）+ 年份行 + 评分行 + 圆点
+    /// （Rex 规格，用户 2026-12-12 选定第 3/4/5 条）。
+    static let bottomBlockHeight: CGFloat = 178
     /// 总高 = 海报盒 + 底部块，羽化带贯穿到盒底与下方分区同色衔接。
     private var height: CGFloat { heroHeight + Self.bottomBlockHeight }
-    /// 上滑进度（0 停顶，1 海报盒整体滑出）。
-    private var scrollFraction: CGFloat { min(max(scrollOffset / max(height, 1), 0), 1) }
-    /// 文字白→主色切换点：圆点越过屏幕中线（Android homeTextSwitchFraction）。
-    private var textSwitchFraction: CGFloat {
-        let heroPx = height
-        guard heroPx > 0, containerHeight > 0 else { return 0.30 }
-        return min(max((heroPx * 0.95 - containerHeight * 0.5) / heroPx, 0.02), 0.90)
+    /// 上滑过渡进度（Rex 双主题，用户 2026-12-12 选定第 6/12 条）：
+    /// 整页底色、文字色、海报淡出、dock tint 共用同一进度，连续无跳变。
+    /// 停顶为 0（海报取色深色底 + 白字），Hero 底部上滑到屏高上
+    /// 三分之一处为 1（浅色底渐变到白、文字变黑；深色底渐变到
+    /// 深灰、文字一直白色）。smoothstep 缓入缓出，对照 Rex 视频：
+    /// 上滑即开始变浅，Hero 尚未完全滑出时已完成过渡。
+    static func scrollTransitionProgress(scrollOffset: CGFloat,
+                                         containerHeight: CGFloat) -> Double {
+        let heroPx = min(560, max(360, containerHeight * 0.58)) + bottomBlockHeight
+        guard heroPx > 0, containerHeight > 0 else { return 0 }
+        let endScroll = max(heroPx - containerHeight / 3, heroPx * 0.4)
+        let t = min(max(Double(scrollOffset / endScroll), 0), 1)
+        return t * t * (3 - 2 * t)
     }
-    /// 上滑变色（Rex 连续口径）：切换点前后各 12% 窗口 smoothstep
-    /// 插值白→主色（浅黑/深白），与首页顶栏/分区文字同进度。
+
+    private var transitionProgress: Double {
+        Self.scrollTransitionProgress(scrollOffset: scrollOffset,
+                                      containerHeight: containerHeight)
+    }
+
+    /// 上滑变色（Rex 双主题）：浅色白→黑，深色一直白色不变。
+    /// 与首页分区文字同进度（HomeView heroBackdropProgress 同源）。
     private var captionColor: Color {
-        let t = min(max((Double(scrollFraction) - (Double(textSwitchFraction) - 0.12)) / 0.24, 0), 1)
-        let smooth = t * t * (3 - 2 * t)
-        let target: Color = colorScheme == .dark ? .white : .black
-        return AnimatedMistBackground.blend(.white, target, fraction: smooth)
+        guard colorScheme != .dark else { return .white }
+        return AnimatedMistBackground.blend(.white, .black,
+                                            fraction: transitionProgress)
     }
-    /// 海报图淡出：与底色插值同一终点（圆点到屏高 1/12），起淡 0.08 铺满窗口。
+    /// 海报图淡出：与底色/文字同一过渡进度，上滑视差中连续淡出。
     private var imageAlpha: Double {
-        let end = min(max((height * 0.95 - containerHeight / 12) / max(height, 1), 0.02), 0.90)
-        let mix = min(max(scrollFraction / end, 0), 1)
-        let fade = min(max((mix - 0.08) / 0.92, 0), 1)
-        return 1 - Double(fade)
+        1 - transitionProgress * 0.9
     }
     private var underlayVideo: Movie.Video? {
         guard let underlayIndex, videos.indices.contains(underlayIndex) else { return nil }
@@ -235,12 +246,13 @@ struct HeroCarouselView: View {
         return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
     }
 
-    /// 底部信息块：标题（84 高占位居中）→ 评分行 → 圆点，底距 10。
+    /// 底部信息块：Logo/标题（110 高占位居中）→ 年份 → 评分行 → 圆点，底距 10。
     @ViewBuilder
     private var caption: some View {
         if let video = currentVideo {
             VStack(spacing: 0) {
-                // TMDB Logo 优先，无 Logo 回退文字标题（84 高占位不变）。
+                // TMDB Logo 优先，无 Logo 回退文字标题（110 高占位不变）。
+                // Rex 规格：Logo 宽上限屏宽 70%、高约 110，是画面主角。
                 if let logoURL = tmdbCache[video.resourceID]?.logoURL {
                     CachedAsyncImage(url: logoURL, maxPixelSize: 800) { image in
                         image.resizable().aspectRatio(contentMode: .fit)
@@ -253,12 +265,12 @@ struct HeroCarouselView: View {
                             .truncationMode(.tail)
                             .multilineTextAlignment(.center)
                     }
-                    .frame(maxWidth: 260, maxHeight: 64)
+                    .frame(maxWidth: containerWidth * 0.70, maxHeight: 110)
                     // 白 Logo 在浅色羽化底上靠暗投影保可读（内容仍 YMBox 规格）。
                     .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.28),
                             radius: 6, y: 1)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 84)
+                    .frame(height: 110)
                     .padding(.horizontal, 24)
                 } else {
                     Text(video.name)
@@ -269,19 +281,30 @@ struct HeroCarouselView: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 24)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 84)
+                        .frame(height: 110)
                 }
-                ratingRow(video)
+                // 年份行（Rex 元信息，用户选定第 4 条只加年份，
+                // 不加引号标题）：无年份时留空占位，轮播时圆点不跳。
+                Text(Self.yearText(from: video.year))
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(captionColor)
+                    .lineLimit(1)
+                    .frame(height: 22)
                     .padding(.top, 2)
+                ratingRow(video)
+                    .padding(.top, 4)
                 if videos.count > 1 {
-                    HStack(spacing: 6) {
+                    // Rex 圆点：10 个等大圆点直径 5、圆心距约 14，
+                    // 选中纯白（随上滑变色同 captionColor）、未选
+                    // 35% 透明，不拉长变形。
+                    HStack(spacing: 9) {
                         ForEach(0..<indicatorCount, id: \.self) { index in
-                            Capsule()
-                                .fill(captionColor.opacity(index == selectedIndicatorIndex ? 1 : 0.24))
-                                .frame(width: index == selectedIndicatorIndex ? 18 : 6, height: 6)
+                            Circle()
+                                .fill(captionColor.opacity(index == selectedIndicatorIndex ? 1 : 0.35))
+                                .frame(width: 5, height: 5)
                         }
                     }
-                    .padding(.top, 8)
+                    .padding(.top, 10)
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: selectedIndicatorIndex)
                 }
             }
@@ -327,6 +350,15 @@ struct HeroCarouselView: View {
             }
         }
         .frame(height: 13)
+    }
+
+    /// 年份文案：取 vod_year 中首个四位年份，无则留空占位。
+    static func yearText(from year: String) -> String {
+        let trimmed = year.trimmingCharacters(in: .whitespaces)
+        if let range = trimmed.range(of: #"[12][0-9]{3}"#, options: .regularExpression) {
+            return String(trimmed[range])
+        }
+        return " "
     }
 
     /// 从 note 解析评分数字（如 "8.5分"、"豆瓣 8.5"）；无合理数字返回 nil。
@@ -384,8 +416,11 @@ struct HeroCarouselView: View {
         }
     }
 
-    /// 海报主色 → 底色（Android heroBackdropTintOf）：抬明度、收饱和、保色相，
-    /// 明度钳制 0.30–0.80、饱和上限 0.26，暗海报保留暗、亮海报成淡雾色。
+    /// 海报主色 → 整页底色（Rex 口径）：海报取色的深色版——保色相、
+    /// 明度钳制 0.30–0.52、饱和上限 0.38。停顶时整页泡在这个深色
+    /// 调里（浅色主题亦然，Rex 视频实证），上滑再渐变到白/深灰；
+    /// 旧 Android 口径明度可达 0.80，亮海报整页成米色淡雾，与 Rex
+    /// 差距大（用户 2026-12-12 选定第 6 条）。
     static func backdropTint(of color: Color) -> Color {
         let (r, g, b) = AnimatedMistBackground.components(of: color)
         return backdropTint(red: r, green: g, blue: b)
@@ -401,8 +436,8 @@ struct HeroCarouselView: View {
             if hue < 0 { hue += 360 }
         }
         let saturation = maxC == 0 ? 0 : delta / maxC
-        let value = min(max(maxC * 1.75, 0.30), 0.80)
-        let sat = min(saturation, 0.26)
+        let value = min(max(maxC * 1.15, 0.30), 0.52)
+        let sat = min(saturation * 1.15, 0.38)
         let c = value * sat
         let x = c * (1 - abs((hue / 60).truncatingRemainder(dividingBy: 2) - 1))
         let m = value - c

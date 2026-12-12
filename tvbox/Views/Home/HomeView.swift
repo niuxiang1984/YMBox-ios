@@ -14,6 +14,8 @@ struct HomeView: View {
     private var favorites: [VodCollect]
 
     @AppStorage("home_layout_mode") private var layoutMode = "immersive"
+    /// 纯黑深色：算 dock tint 的上滑终点色时与背景层同口径。
+    @AppStorage(AppTheme.pureBlackStorageKey) private var pureBlackDark = false
     /// 仅绑定以便种子色变化时重绘（值本身不直接使用）。
     @AppStorage("ym_seed_color_hex") private var seedColorHex = ""
 
@@ -43,6 +45,9 @@ struct HomeView: View {
                         .ignoresSafeArea()
                         .id(seedColorHex)
                     content(containerSize: geometry.size)
+                        // 当前整页底色上行，dock 玻璃 tint 同步海报色。
+                        .preference(key: HomeHeroTintPreferenceKey.self,
+                                    value: heroTint(containerHeight: geometry.size.height))
                         // 无 Hero 时底色是浅色主题底，分区文字不能再用白色，
                         // 否则浅色模式下标题白底白字看不见。
                         .environment(\.homeHeroTextColor,
@@ -145,38 +150,34 @@ struct HomeView: View {
         )
     }
 
-    /// Hero 总高（海报盒 + 116 底部块），与 HeroCarouselView 同口径。
-    private func heroTotalHeight(containerHeight: CGFloat) -> CGFloat {
-        min(560, max(360, containerHeight * 0.58)) + HeroCarouselView.bottomBlockHeight
-    }
-
-    /// 底色插值进度：圆点上移到屏高 1/12 处时取色底完全变主题底（Android vc126）。
+    /// 上滑过渡进度（Rex 双主题）：底色、文字色、海报淡出、dock
+    /// tint 共用同一进度（HeroCarouselView 统一定义），连续无跳变。
     private func heroBackdropProgress(containerHeight: CGFloat) -> Double {
-        let heroPx = heroTotalHeight(containerHeight: containerHeight)
-        guard heroPx > 0, containerHeight > 0 else { return 0 }
-        let end = min(max((heroPx * 0.95 - containerHeight / 12) / heroPx, 0.02), 0.90)
-        let fraction = min(max(scrollOffset / heroPx, 0), 1)
-        return Double(min(max(fraction / end, 0), 1))
+        HeroCarouselView.scrollTransitionProgress(scrollOffset: scrollOffset,
+                                                  containerHeight: containerHeight)
     }
 
-    /// 上滑变色进度（Rex 口径）：scrollOffset 连续输入，圆点越过
-    /// 屏幕中线前后各 12% 窗口内 smoothstep 插值，不再二值硬翻转。
-    /// 深色主题主色即白，进度只影响浅色（白→黑）与顶栏玻璃浓度感。
-    private func chromeProgress(containerHeight: CGFloat) -> Double {
-        let heroPx = heroTotalHeight(containerHeight: containerHeight)
-        guard heroPx > 0, containerHeight > 0 else { return 0 }
-        let center = min(max((heroPx * 0.95 - containerHeight * 0.5) / heroPx, 0.02), 0.90)
-        let fraction = Double(scrollOffset / heroPx)
-        let t = min(max((fraction - (center - 0.12)) / 0.24, 0), 1)
-        return t * t * (3 - 2 * t)
+    /// 当前整页实际底色（取色底按上滑进度插值到白/深灰终点），
+    /// 经 preference 上行给 dock 做玻璃 tint；无 Hero 时 nil。
+    private func heroTint(containerHeight: CGFloat) -> HomeHeroTint? {
+        guard isImmersive, !viewModel.heroVideos.isEmpty, let heroColor else { return nil }
+        let endpoint = AnimatedMistBackground.heroEndpointColor(
+            dark: colorScheme == .dark, pureBlackDark: pureBlackDark)
+        let resolved = AnimatedMistBackground.blend(
+            heroColor, endpoint,
+            fraction: heroBackdropProgress(containerHeight: containerHeight))
+        let (r, g, b) = AnimatedMistBackground.components(of: resolved)
+        return HomeHeroTint(red: r, green: g, blue: b)
     }
 
-    /// 壳层主文字色：Hero 上白字 → 内容区主色（浅黑/深白），连续插值。
+    /// 分区主文字色（Rex 双主题）：浅色上滑白→黑（与底色渐变到
+    /// 白同步），深色一直白色不变。
     private func chromePrimaryColor(containerHeight: CGFloat) -> Color {
         guard isImmersive, !viewModel.heroVideos.isEmpty else { return .primary }
-        let target: Color = colorScheme == .dark ? .white : .black
-        return AnimatedMistBackground.blend(.white, target,
-                                            fraction: chromeProgress(containerHeight: containerHeight))
+        guard colorScheme != .dark else { return .white }
+        return AnimatedMistBackground.blend(
+            .white, .black,
+            fraction: heroBackdropProgress(containerHeight: containerHeight))
     }
 
     /// 分区文字色与顶栏同源同进度，整页同步渐变（内容规格仍 YMBox）。
@@ -362,6 +363,7 @@ struct HomeView: View {
                     HeroCarouselView(
                         videos: Array(viewModel.heroVideos.prefix(20)),
                         containerHeight: containerSize.height,
+                        containerWidth: containerSize.width,
                         scrollOffset: scrollOffset
                     ) { color in
                         // 取色底与 Hero 淡入淡出同步过渡（450ms 减速，TV 口径）。
