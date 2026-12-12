@@ -15,6 +15,7 @@ import UIKit
 /// 直接驱动 heroBackdropProgress / 文字切换，读数必须跟手。
 struct ScrollOffsetProbe: UIViewRepresentable {
     var onOffset: (CGFloat) -> Void
+    var onDragging: ((Bool) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(onOffset: onOffset) }
 
@@ -28,6 +29,7 @@ struct ScrollOffsetProbe: UIViewRepresentable {
 
     func updateUIView(_ uiView: ProbeView, context: Context) {
         context.coordinator.onOffset = onOffset
+        context.coordinator.onDragging = onDragging
         uiView.coordinator = context.coordinator
         uiView.attachIfNeeded()
     }
@@ -50,6 +52,7 @@ struct ScrollOffsetProbe: UIViewRepresentable {
 
     final class Coordinator: NSObject {
         var onOffset: (CGFloat) -> Void
+    var onDragging: ((Bool) -> Void)? = nil
         private weak var scrollView: UIScrollView?
         private var observation: NSKeyValueObservation?
         private var lastReported: CGFloat = .nan
@@ -64,6 +67,12 @@ struct ScrollOffsetProbe: UIViewRepresentable {
             }
             guard let scroll = node as? UIScrollView else { return }
             scrollView = scroll
+            draggingObservation = scroll.observe(\.isDragging, options: [.new]) { [weak self] scrollView, _ in
+                guard let self, self.lastDragging != scrollView.isDragging else { return }
+                self.lastDragging = scrollView.isDragging
+                let dragging = scrollView.isDragging
+                DispatchQueue.main.async { self.onDragging?(dragging) }
+            }
             observation = scroll.observe(\.contentOffset, options: [.initial, .new]) { [weak self] scrollView, _ in
                 guard let self else { return }
                 // 停顶为 0：contentOffset 含安全区内缩，减掉 adjustedContentInset。
@@ -79,6 +88,8 @@ struct ScrollOffsetProbe: UIViewRepresentable {
         func detach() {
             observation?.invalidate()
             observation = nil
+            draggingObservation?.invalidate()
+            draggingObservation = nil
             scrollView = nil
         }
     }
@@ -89,10 +100,11 @@ extension View {
     /// 挂在 ScrollView 内容上（background），跟手上报上滑偏移。
     /// macOS 无 UIKit 滚动视图，保留调用方原 PreferenceKey 读数。
     @ViewBuilder
-    func trackScrollOffset(_ onOffset: @escaping (CGFloat) -> Void) -> some View {
+    func trackScrollOffset(_ onOffset: @escaping (CGFloat) -> Void,
+                           onDragging: ((Bool) -> Void)? = nil) -> some View {
         #if os(iOS)
         background {
-            ScrollOffsetProbe(onOffset: onOffset)
+            ScrollOffsetProbe(onOffset: onOffset, onDragging: onDragging)
                 .frame(width: 0, height: 0)
                 .allowsHitTesting(false)
         }

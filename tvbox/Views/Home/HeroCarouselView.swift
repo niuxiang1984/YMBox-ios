@@ -23,6 +23,12 @@ struct HeroCarouselView: View {
     let containerWidth: CGFloat
     /// 首页滚动偏移（>0 为上滑），驱动模糊与视差。
     var scrollOffset: CGFloat = 0
+    /// 下拉位移（Rex 口径）：只放大海报图层并上移抵消位移盖住
+    /// 屏幕顶，不露取色底；Logo/年份/评分/圆点不放大只下移。
+    /// 松手后首页传 0，海报立即还原不等待刷新。
+    var pullDistance: CGFloat = 0
+    /// 松手后内容保持下移的补偿偏移（刷新完成才回弹，首页驱动）。
+    var contentHoldOffset: CGFloat = 0
     var onColorChange: (Color?) -> Void = { _ in }
     /// 点击当前大海报：由首页打开全屏搜索页并按片名自动搜索。
     var onTap: (Movie.Video) -> Void = { _ in }
@@ -122,6 +128,7 @@ struct HeroCarouselView: View {
                             ZStack(alignment: .bottom) {
                                 page(video, width: geometry.size.width)
                                 caption(video)
+                                    .offset(y: contentHoldOffset)
                                     .allowsHitTesting(false)
                             }
                             .frame(width: geometry.size.width, height: height)
@@ -133,13 +140,13 @@ struct HeroCarouselView: View {
                 }
             }
             .frame(width: geometry.size.width, height: height)
-            .clipped()
+            .clipShape(TopExtendedClip(extra: pullDistance + 2))
             .contentShape(Rectangle())
             .onAppear { pageWidth = geometry.size.width }
             .onChange(of: geometry.size.width) { _, width in pageWidth = width }
         }
         .frame(height: height)
-        .clipped()
+        .clipShape(TopExtendedClip(extra: pullDistance + 2))
         .overlay(alignment: .bottom) {
             if videos.count > 1 {
                 // Rex 圆点：10 个等大圆点直径 5、圆心距约 14，
@@ -153,6 +160,7 @@ struct HeroCarouselView: View {
                     }
                 }
                 .padding(.bottom, 10)
+                .offset(y: contentHoldOffset)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: selectedIndicatorIndex)
                 .allowsHitTesting(false)
             }
@@ -319,6 +327,14 @@ struct HeroCarouselView: View {
             // 长羽化蒙版：海报细节自盒高约 40–46% 起缓入缓出淡进取色底，
             // 盒底完全透明，下方分区与羽化尾部同色，不露硬边（Android vc117）。
             .mask(featherMask)
+            // Rex 下拉：仅海报放大（顶锚），同时上移 pullDistance
+            // 抵消滚动下移，海报顶始终贴屏幕顶不露取色底/雾层；
+            // caption/圆点不在此图层，不放大只随滚动下移。
+            .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 160) / 640,
+                         anchor: .top)
+            .offset(y: -pullDistance)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.25),
+                       value: pullDistance == 0)
 
             // 顶栏可读性：仅顶部一层极淡暗渐变，不压海报主体。
             // 同长羽化缓动曲线（原单段线性尾端有拐点横线）。
@@ -329,7 +345,7 @@ struct HeroCarouselView: View {
                 .allowsHitTesting(false)
         }
         .frame(width: width, height: height)
-        .clipped()
+        .clipShape(TopExtendedClip(extra: pullDistance + 2))
         .contentShape(Rectangle())
     }
 
@@ -770,3 +786,18 @@ private struct HeroSwipeProbe: UIViewRepresentable {
     }
 }
 #endif
+
+
+/// 顶部扩展裁剪：下拉时海报上移盖屏顶，裁剪区向上扩展
+/// extra pt，避免海报被 Hero 盒顶切掉露出取色底；其余三边不变。
+struct TopExtendedClip: Shape {
+    var extra: CGFloat
+    var animatableData: CGFloat {
+        get { extra }
+        set { extra = newValue }
+    }
+    func path(in rect: CGRect) -> Path {
+        Path(CGRect(x: rect.minX, y: rect.minY - extra,
+                    width: rect.width, height: rect.height + extra))
+    }
+}

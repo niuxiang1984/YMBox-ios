@@ -26,8 +26,19 @@ struct HomeView: View {
     /// 会互相盖呈现锚点，出现点搜索/站点无反应。
     @State private var activeSheet: HomeSheet?
     @State private var pendingSettingsAfterSitePicker = false
-    /// 下拉刷新（Rex 动画：大海报下拉放大、松手弹回，顶部花瓣指示）。
+    /// 下拉刷新（Rex 时序，用户 2026-12-12 真机描述）：下拉只
+    /// 放大海报盖屏顶、Logo 以下只下移；拉到阈值轻震一下并
+    /// 立即开始刷新；松手轻震两下、海报还原，Logo 以下保持
+    /// 下移，刷新完成后才回弹。顶部花瓣指示。
     @State private var isPullRefreshing = false
+    /// 本次下拉已过阈值触发（防重复震/重复刷新）。
+    @State private var pullTriggered = false
+    /// 滚动手势按住中（UIKit isDragging，松手判定用）。
+    @State private var isScrollDragging = false
+    /// 松手时下拉位移：刷新期间内容保持在此下移位置。
+    @State private var holdOffset: CGFloat = 0
+    /// 刷新代次：超时/完成只结算一次。
+    @State private var refreshGeneration = 0
 
     private var isImmersive: Bool { layoutMode != "normal" }
     private var favoriteKeys: Set<String> {
@@ -65,7 +76,7 @@ struct HomeView: View {
                             topBar(containerHeight: geometry.size.height)
                         }
                         statusBanner
-                        if isImmersive, pullDistance > 12 || isPullRefreshing {
+                        if isImmersive, pullDistance > 6 || isPullRefreshing {
                             YimiPetalLoadingView(
                                 size: 40,
                                 progress: isPullRefreshing ? nil
@@ -115,14 +126,15 @@ struct HomeView: View {
         }
         .onChange(of: layoutMode) { _, _ in syncSelectionWithLayout() }
         .onChange(of: scrollOffset) { _, _ in
-            // 下拉过阈值触发刷新首页（沉浸布局，Rex 口径）。
-            guard isImmersive, !isPullRefreshing,
+            // 下拉过阈值：轻震一下 + 立即触发刷新（按住期间开始，
+            // Rex 口径）；每次下拉只触发一次。
+            guard isImmersive, !pullTriggered, !isPullRefreshing,
                   pullDistance >= Self.pullRefreshThreshold else { return }
-            isPullRefreshing = true
-            Task {
-                await viewModel.refresh()
-                isPullRefreshing = false
-            }
+            pullTriggered = true
+            #if os(iOS)
+            HapticManager.shared.lightImpact(intensity: 0.6)
+            #endif
+            startPullRefresh()
         }
         .onChange(of: viewModel.categorySorts.map(\.id)) { _, _ in syncSelectionWithLayout() }
         .sheet(item: sheetBinding, onDismiss: {
@@ -199,8 +211,78 @@ struct HomeView: View {
 
     /// 下拉距离（停顶为 0，下拉为正）。
     private var pullDistance: CGFloat { max(0, -scrollOffset) }
-    /// 下拉刷新阈值。
-    private static let pullRefreshThreshold: CGFloat = 90
+    /// 下拉刷新阈值（Rex 几何口径）：圆点中心到继续观看卡片
+    /// 原位置距离的一半。当前布局：圆点底距 10 + 半径 2.5 +
+    /// 继续观看顶距 4 + 分区标题行约 22 + 标题与卡间距 8
+    /// ≈ 46.5，一半 ≈ 23。无继续观看时首个分区标题/卡片
+    /// 几何相同，等效口径不变。真机可微调此值。
+    private static let pullRefreshThreshold: CGFloat = 23
+    /// 海报下拉放大位移：按住时跟手，松手（已触发刷新）立即
+    /// 归零还原，不等待刷新完成。
+    private var heroPullDistance: CGFloat {
+        (pullTriggered && !isScrollDragging && isPullRefreshing) ? 0 : pullDistance
+    }
+    /// 内容保持下移补偿：松手后滚动视图自然弹回（pullDistance
+    /// 归零），以 holdOffset-pullDistance 抵消，Logo/圆点/以下
+    /// 内容停在松手位置；刷新完成 holdOffset spring 归零回弹。
+    private var contentHoldOffset: CGFloat {
+        guard holdOffset > 0 else { return 0 }
+        return max(0, holdOffset - pullDistance)
+    }
+
+    /// 开始下拉刷新：20s 超时兜底回弹，刷新失败/超时不卡死
+    /// （超时后刷新在后台继续，内容先回弹）。
+    private func startPullRefresh() {
+        isPullRefreshing = true
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        Task {
+            await viewModel.refresh()
+            finishPullRefresh(generation: generation)
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            finishPullRefresh(generation: generation)
+        }
+    }
+
+    private func finishPullRefresh(generation: Int) {
+        guard generation == refreshGeneration, isPullRefreshing else { return }
+        isPullRefreshing = false
+        // 刷新完成：Logo 以下内容 spring 回弹到原位。
+        withAnimation(reduceMotion ? .easeOut(duration: 0.2)
+                                   : .spring(response: 0.45, dampingFraction: 0.82)) {
+            holdOffset = 0
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            if pullDistance == 0 { pullTriggered = false }
+        }
+    }
+
+    /// 滚动按住/松手（UIKit isDragging）：松手且已触发刷新时
+    /// 轻震两下（间隔 100ms）并记录保持位置；新一轮按住取消
+    /// 保持、重置触发标记。
+    private func handleScrollDragging(_ dragging: Bool) {
+        isScrollDragging = dragging
+        if dragging {
+            if holdOffset > 0 {
+                withAnimation(.easeOut(duration: 0.2)) { holdOffset = 0 }
+            }
+            if !isPullRefreshing, pullDistance < Self.pullRefreshThreshold {
+                pullTriggered = false
+            }
+        } else if pullTriggered, isPullRefreshing, holdOffset == 0 {
+            holdOffset = pullDistance
+            #if os(iOS)
+            HapticManager.shared.lightImpact(intensity: 0.6)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                HapticManager.shared.lightImpact(intensity: 0.6)
+            }
+            #endif
+        }
+    }
 
     /// 当前整页实际底色（取色底按上滑进度插值到 Yimi Music
     /// 原色终点），经 preference 上行给 dock 做玻璃 tint；
@@ -455,6 +537,8 @@ struct HomeView: View {
                         containerHeight: containerSize.height,
                         containerWidth: containerSize.width,
                         scrollOffset: scrollOffset,
+                        pullDistance: heroPullDistance,
+                        contentHoldOffset: contentHoldOffset,
                         onColorChange: { color in
                             // 取色底与 Hero 淡入淡出同步过渡（450ms 减速，TV 口径）。
                             withAnimation(.easeOut(duration: 0.45)) {
@@ -465,8 +549,8 @@ struct HomeView: View {
                         // 2026-12-12 纠正，不进详情/跨源兜底）。
                         onTap: searchSimilar
                     )
-                    // Rex 下拉动画：大海报随下拉放大，松手弹回。
-                    .scaleEffect(1 + min(pullDistance, 160) / 640, anchor: .top)
+                    // Rex 下拉：放大只作用海报图层（Hero 内部），
+                    // Logo/圆点不放大只下移，松手海报立即还原。
                 } else if viewModel.isLoadingHome || viewModel.isLoading {
                     heroSkeleton(containerHeight: containerSize.height)
                 } else if let error = viewModel.errorMessage {
@@ -475,6 +559,8 @@ struct HomeView: View {
                 }
 
                 // 「推荐」分类只作 Hero 轮播（20 张），下方分区不再重复展示。
+                // 松手后刷新期间保持下移，刷新完成回弹（contentHoldOffset）。
+                Group {
                 ContinueWatchingRow(containerWidth: containerSize.width)
                     .padding(.top, 4)
                     .padding(.bottom, 6)
@@ -506,11 +592,13 @@ struct HomeView: View {
                             .padding(.vertical, 8)
                     }
                 }
+                }
+                .offset(y: contentHoldOffset)
             }
             .padding(.bottom, 24)
             // 上滑偏移 UIKit KVO 直读（PreferenceKey 真机读数停在 0，
             // 变色/纯白底不生效，2026-12-12 报告）；macOS 保留下方偏好读数。
-            .trackScrollOffset { scrollOffset = $0 }
+            .trackScrollOffset({ scrollOffset = $0 }, onDragging: { handleScrollDragging($0) })
         }
         .coordinateSpace(name: "homeScroll")
         .onPreferenceChange(HomeScrollOffsetKey.self) { scrollOffset = $0 }

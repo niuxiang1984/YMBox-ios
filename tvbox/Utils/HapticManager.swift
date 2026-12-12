@@ -20,6 +20,12 @@ final class HapticManager {
         lightGenerator.impactOccurred()
     }
 
+    /// 指定强度轻震（下拉刷新触发/松手，Rex 口径轻微震动）。
+    func lightImpact(intensity: CGFloat) {
+        lightGenerator.prepare()
+        lightGenerator.impactOccurred(intensity: intensity)
+    }
+
     /// 中等级别冲击反馈 - 用于频道选择、播放按钮
     func mediumImpact() {
         mediumGenerator.impactOccurred()

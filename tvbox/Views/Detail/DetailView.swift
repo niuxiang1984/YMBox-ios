@@ -71,6 +71,8 @@ struct DetailView: View {
     /// 收藏长按触发时刻：松手时 Button 动作随之触发，靠它吞掉误触收藏。
     @State private var favoriteLongPressAt: Date?
     @State private var scrollOffset: CGFloat = 0
+    /// 下拉位移（停顶 0，下拉为正），驱动海报放大盖顶。
+    private var detailPullDistance: CGFloat { max(0, -scrollOffset) }
     /// 历史续播状态（恢复线路/集/进度与「继续播放」填充百分比用）。
     @State private var restoredState: VodPlaybackState?
     @State private var toastMessage: String?
@@ -197,6 +199,14 @@ struct DetailView: View {
         .frame(width: width, height: height)
         .clipped()
         .mask(HeroCarouselView.longFeatherMask(start: featherStart))
+        // Rex 下拉（同首页，用户 2026-12-12）：只放大海报并
+        // 上移抵消下拉位移盖住屏幕顶，不露取色底；Logo/信息/
+        // 按钮/以下内容不放大只随滚动下移，松手随回弹还原。
+        // 详情无刷新机制，不加震动触发。
+        .scaleEffect(reduceMotion ? 1 : 1 + min(detailPullDistance, 160) / 640,
+                     anchor: .top)
+        .offset(y: -detailPullDistance)
+        .clipShape(TopExtendedClip(extra: detailPullDistance + 2))
     }
 
     private var displayYear: String {
