@@ -50,15 +50,17 @@ struct HeroCarouselView: View {
     private var height: CGFloat { heroHeight + Self.bottomBlockHeight }
     /// 上滑过渡进度（Rex 双主题，用户 2026-12-12 选定第 6/12 条）：
     /// 整页底色、文字色、海报淡出、dock tint 共用同一进度，连续无跳变。
-    /// 停顶为 0（海报取色深色底 + 白字），Hero 底部上滑到屏高上
-    /// 三分之一处为 1（浅色底渐变到白、文字变黑；深色底渐变到
-    /// 深灰、文字一直白色）。smoothstep 缓入缓出，对照 Rex 视频：
-    /// 上滑即开始变浅，Hero 尚未完全滑出时已完成过渡。
+    /// 停顶为 0（海报取色深色底 + 白字），圆点上移到屏高 1/12
+    /// 处为 1（浅色底渐变到白、文字变黑；深色底渐变到深灰、
+    /// 文字一直白色）。终点口径对齐 YMBox Android
+    /// backdropEndFraction（vc126：0.95×heroPx − 屏高/12，
+    /// YMBox 当时按 Rex 改的机制）：底色/海报淡出/文字共用
+    /// 同一 mix，羽化尾部与纯白底无硬边。smoothstep 缓入缓出。
     static func scrollTransitionProgress(scrollOffset: CGFloat,
                                          containerHeight: CGFloat) -> Double {
         let heroPx = min(560, max(360, containerHeight * 0.58)) + bottomBlockHeight
         guard heroPx > 0, containerHeight > 0 else { return 0 }
-        let endScroll = max(heroPx - containerHeight / 3, heroPx * 0.4)
+        let endScroll = max(heroPx * 0.95 - containerHeight / 12, heroPx * 0.4)
         let t = min(max(Double(scrollOffset / endScroll), 0), 1)
         return t * t * (3 - 2 * t)
     }

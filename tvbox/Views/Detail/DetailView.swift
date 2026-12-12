@@ -196,7 +196,7 @@ struct DetailView: View {
                 // 顶部返回/收藏：首页同款真玻璃，固定不随上滑滑出（Rex 口径）。
                 topBar
                     .padding(.horizontal, 16)
-                    .padding(.top, geometry.safeAreaInsets.top + 6)
+                    .padding(.top, geometry.safeAreaInsets.top + 8)
                     .zIndex(2)
 
                 // 顶部固定黑渐变遮罩：高 = 状态栏 + 24，alpha .32 随滚动 300 内淡出。
@@ -567,6 +567,13 @@ struct DetailView: View {
                     similarSection
                 }
                 .padding(.bottom, bottomPadding)
+                // 上滑偏移 UIKit KVO 直读（同首页，PreferenceKey 真机
+                // 读数停在 0 导致变色不生效）；macOS 保留下方偏好读数。
+                .trackScrollOffset { offset in
+                    if abs(offset - scrollOffset) > 2 || (offset <= 0 && scrollOffset != 0) {
+                        scrollOffset = offset
+                    }
+                }
                 .background(
                     GeometryReader { proxy in
                         Color.clear.preference(
@@ -621,7 +628,10 @@ struct DetailView: View {
 
     /// 上滑过渡进度（同首页 Rex 双主题）：底色/文字/海报淡出共用。
     private func scrollProgress(size: CGSize) -> Double {
-        let endScroll = max(size.height * 0.45, 240)
+        // 终点对齐 YMBox vc126：头图底部（0.95×头图高）上移到
+        // 屏高 1/12 处底色完全变白/变深灰，与首页同一 mix 口径。
+        let posterHeight = min(700, max(460, size.height * 0.62))
+        let endScroll = max(posterHeight * 0.95 - size.height / 12, 240)
         let t = min(max(Double(scrollOffset / endScroll), 0), 1)
         return t * t * (3 - 2 * t)
     }
@@ -804,7 +814,7 @@ struct DetailView: View {
         return HStack {
             Button { dismiss() } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(chrome)
                     .frame(width: 44, height: 44)
                     .glassCircle()
@@ -816,7 +826,7 @@ struct DetailView: View {
 
             Button { toggleCollect() } label: {
                 Image(systemName: isCollected ? "heart.fill" : "heart")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(isCollected ? primary : chrome)
                     .frame(width: 44, height: 44)
                     .glassCircle()
@@ -824,6 +834,8 @@ struct DetailView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(isCollected ? "已收藏" : "收藏")
         }
+        // 行高与首页站点行同高（44），图标不再显矮（用户 2026-12-12）。
+        .frame(height: 44)
         .glassContainer(spacing: 8)
     }
 

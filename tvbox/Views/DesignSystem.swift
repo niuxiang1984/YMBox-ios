@@ -345,14 +345,17 @@ extension View {
 
     /// 玻璃容器（Rex 同款 GlassEffectContainer）：容器内多块玻璃
     /// 共享折射采样、靠近时液态融合；低版本无此概念，原样返回。
-    /// 与 trueGlass 同口径强制深色环境，容器采样不随主题翻转。
+    /// 不再对整容器强制深色环境：那会把容器内站点胶囊文字/右侧
+    /// 图标一并按深色解析，真机浅色主题下不跟随主题变色
+    /// （用户 2026-12-12 报告）；玻璃本体深色固定由 trueGlass
+    /// 在每块胶囊上单独强制，标签文字图标按真实主题解析
+    /// （浅色纯黑、深色纯白）。
     @ViewBuilder
     func glassContainer(spacing: CGFloat? = nil) -> some View {
         if #available(iOS 26.0, macOS 26.0, *) {
             GlassEffectContainer(spacing: spacing) { self }
-                .environment(\.colorScheme, .dark)
         } else {
-            self.environment(\.colorScheme, .dark)
+            self
         }
     }
 
