@@ -107,7 +107,7 @@ struct HomeView: View {
             }
             .navigationDestination(for: HomeCategoryRoute.self) { route in
                 CategoryListView(sort: route.sort, initialFilters: route.filters) { video in
-                    activeSheet = .search(HomeSearchRequest(keyword: video.name, searchOnAppear: true))
+                    searchSimilar(video)
                 }
             }
             #if os(iOS)
@@ -157,6 +157,17 @@ struct HomeView: View {
                         activeSheet = nil
                     }
                 )
+            case .cloudDrive:
+                // 接口「配置|中心」扫码配置条目拦截：打开原生网盘
+                // 设置（含本机 9988 扫码配置服务），不走裸地址。
+                NavigationStack {
+                    CloudDriveSettingsView()
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("关闭") { activeSheet = nil }
+                            }
+                        }
+                }
             case .searchSettings:
                 HomeSearchSettingsSheet()
             case .settings:
@@ -570,14 +581,21 @@ struct HomeView: View {
                     .padding(.bottom, 6)
 
                 ForEach(viewModel.visibleRecommendationSections) { section in
+                    // 配置中心分类（标题为 127.0.0.1:9988/website）：
+                    // 点标题或「全部」都进原生网盘配置页，不进分类列表。
+                    let isConfigCenter = ConfigCenterLink
+                        .isConfigCenterCategory(name: section.title)
                     HomeRecommendationSectionView(
                         section: section,
-                        more: {},
+                        more: isConfigCenter ? { activeSheet = .cloudDrive } : {},
                         retry: { viewModel.retrySection(section.id) },
                         favoriteKeys: favoriteKeys,
                         onToggleFavorite: toggleFavorite,
                         onSearchSimilar: searchSimilar,
-                        allRoute: HomeCategoryRoute(sort: section.sort, filters: section.filters)
+                        allRoute: isConfigCenter ? nil
+                            : HomeCategoryRoute(sort: section.sort, filters: section.filters),
+                        onTitleTap: isConfigCenter
+                            ? { activeSheet = .cloudDrive } : nil
                     )
                     .onAppear { viewModel.loadSectionIfNeeded(section.id) }
                 }
@@ -701,9 +719,14 @@ struct HomeView: View {
     private func categoryTab(_ sort: MovieSort.SortData) -> some View {
         let isSelected = viewModel.selectedSort?.id == sort.id
         return Button {
-            viewModel.selectSort(sort)
+            // 配置中心分类 Tab：点进原生网盘配置页。
+            if ConfigCenterLink.isConfigCenterCategory(name: sort.name) {
+                activeSheet = .cloudDrive
+            } else {
+                viewModel.selectSort(sort)
+            }
         } label: {
-            Text(sort.name)
+            Text(ConfigCenterLink.displayName(forCategory: sort.name))
                 .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
                 .foregroundStyle(isSelected ? AppTheme.primary : .primary.opacity(0.75))
                 .lineLimit(1)
@@ -855,6 +878,13 @@ struct HomeView: View {
     }
 
     private func searchSimilar(_ video: Movie.Video) {
+        // 配置中心「扫码配置」条目拦截：打开原生网盘设置，
+        // 不按片名搜索。
+        if ConfigCenterLink.isConfigCenterItem(name: video.name,
+                                               remark: video.note) {
+            activeSheet = .cloudDrive
+            return
+        }
         activeSheet = .search(HomeSearchRequest(keyword: video.name, searchOnAppear: true))
     }
 }
@@ -864,6 +894,7 @@ struct HomeView: View {
 /// 首页弹层（单锚点枚举，见 activeSheet）。
 enum HomeSheet: Identifiable {
     case sitePicker
+    case cloudDrive
     case searchSettings
     case settings
     case filter
@@ -872,6 +903,7 @@ enum HomeSheet: Identifiable {
     var id: String {
         switch self {
         case .sitePicker: return "sitePicker"
+        case .cloudDrive: return "cloudDrive"
         case .searchSettings: return "searchSettings"
         case .settings: return "settings"
         case .filter: return "filter"

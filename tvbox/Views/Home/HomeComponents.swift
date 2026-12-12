@@ -109,15 +109,19 @@ struct HomeSectionHeader: View {
     @Environment(\.homePushAction) private var pushAction
     let title: String
     var onAll: (() -> Void)? = nil
+    /// 标题点按（如配置中心分类标题点进配置页）；nil 时标题不可点。
+    var onTitleTap: (() -> Void)? = nil
     /// 「全部 ›」导航目标（独立分类列表页），优先于 onAll。
     var allRoute: HomeCategoryRoute? = nil
 
     var body: some View {
         HStack(alignment: .center) {
-            Text(title)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(heroTextColor ?? Color.primary)
-                .lineLimit(1)
+            if let onTitleTap {
+                Button(action: onTitleTap) { titleLabel }
+                    .buttonStyle(.plain)
+            } else {
+                titleLabel
+            }
             Spacer(minLength: 12)
             if let allRoute, let pushAction {
                 Button { pushAction.pushRoute(allRoute) } label: { allLabel }
@@ -135,6 +139,14 @@ struct HomeSectionHeader: View {
         }
         .padding(.leading, HomeGrid.horizontalPadding)
         .padding(.trailing, 8)
+    }
+
+    private var titleLabel: some View {
+        Text(title)
+            .font(.system(size: 18, weight: .semibold))
+            .foregroundStyle(heroTextColor ?? Color.primary)
+            .lineLimit(1)
+            .contentShape(Rectangle())
     }
 
     private var allLabel: some View {
@@ -196,10 +208,13 @@ struct HomeRecommendationSectionView: View {
     var onToggleFavorite: ((Movie.Video) -> Void)? = nil
     var onSearchSimilar: ((Movie.Video) -> Void)? = nil
     var allRoute: HomeCategoryRoute? = nil
+    var onTitleTap: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HomeSectionHeader(title: section.title, onAll: more, allRoute: allRoute)
+            HomeSectionHeader(
+                title: ConfigCenterLink.displayName(forCategory: section.title),
+                onAll: more, allRoute: allRoute, onTitleTap: onTitleTap)
             if !section.videos.isEmpty {
                 HomeShelfRow(videos: section.videos, favoriteKeys: favoriteKeys,
                              onToggleFavorite: onToggleFavorite, onSearchSimilar: onSearchSimilar)

@@ -12,6 +12,9 @@
     <array>
         <string>audio</string>
     </array>
+    <!-- 本机配置中心：网盘设置页打开期间监听 9988，局域网扫码填写凭据 -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>用于在同一 Wi-Fi 下扫码打开本机配置页，填写网盘凭据</string>
     <!-- 播放页截图保存到相册 -->
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>将播放截图保存到你的相册</string>

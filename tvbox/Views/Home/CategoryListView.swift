@@ -39,7 +39,7 @@ struct CategoryListView: View {
             .padding(.vertical, 12)
         }
         .background(FlowingLightBackground())
-        .navigationTitle(sort.name)
+        .navigationTitle(ConfigCenterLink.displayName(forCategory: sort.name))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
