@@ -66,10 +66,13 @@ class HomeViewModel: ObservableObject {
     }
     var filteredHomeVideos: [Movie.Video] { homeVideos }
     /// 下方分区不展示「推荐」分类：它只作 Hero 轮播数据，避免同内容重复出现。
+    /// 但过滤后一个分区都不剩时（源只有推荐/my0 分类）回退展示全部，
+    /// 不能把接口首页过滤成空白。
     var visibleRecommendationSections: [HomeRecommendationSection] {
-        recommendationSections.filter {
+        let filtered = recommendationSections.filter {
             !$0.sort.isRecommendation && $0.sort.id != Self.recommendationSortID && $0.sort.name != "推荐"
         }
+        return filtered.isEmpty ? recommendationSections : filtered
     }
     var displayedVideos: [Movie.Video] {
         selectedSort?.isRecommendation == true
@@ -116,8 +119,11 @@ class HomeViewModel: ObservableObject {
         fallbackSources: @escaping @MainActor () -> [SourceBean] = { ApiConfig.shared.sourceBeanList.filter { $0.isHomeEligible } },
         selectHomeSource: @escaping @MainActor (SourceBean) -> Void = { ApiConfig.shared.setHomeSource($0) },
         sortLoader: @escaping SortLoader = { try await SourceService.shared.getSort(sourceBean: $0, maxRetries: 0) },
-        homeBudgetSeconds: Double = 20,
-        homeRequestSeconds: Double = 6,
+        // 猫源冷启动要拉起内嵌 Node 引擎并下载 bundle，单请求 6 秒
+        // 会在首页数据回来前掐断并触发换源恢复，表现为首页不显示；
+        // 放宽到单请求 15 秒、总预算 35 秒（与网关 20 秒调用超时对齐）。
+        homeBudgetSeconds: Double = 35,
+        homeRequestSeconds: Double = 15,
         snapshotStore: HomeSnapshotStore? = nil,
         listLoader: @escaping ListLoader = { source, sort, page, filters in
             try await SourceService.shared.getList(sourceBean: source, sortData: sort, page: page, filters: filters)

@@ -42,8 +42,11 @@ struct HomeView: View {
                         .ignoresSafeArea()
                         .id(seedColorHex)
                     content(containerSize: geometry.size)
+                        // 无 Hero 时底色是浅色主题底，分区文字不能再用白色，
+                        // 否则浅色模式下标题白底白字看不见。
                         .environment(\.homeHeroTextColor,
-                                     isImmersive ? heroTextColor(containerHeight: geometry.size.height) : nil)
+                                     isImmersive && !viewModel.heroVideos.isEmpty
+                                        ? heroTextColor(containerHeight: geometry.size.height) : nil)
                     VStack(spacing: 6) {
                         topBar
                         statusBanner
@@ -330,12 +333,18 @@ struct HomeView: View {
                 }
 
                 if viewModel.visibleRecommendationSections.isEmpty
-                    && !viewModel.isLoadingHome && viewModel.errorMessage == nil
-                    && !viewModel.heroVideos.isEmpty {
-                    Text("暂无分类内容")
-                        .font(.system(size: 13)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+                    && !viewModel.isLoadingHome && !viewModel.isLoading
+                    && viewModel.errorMessage == nil {
+                    if viewModel.heroVideos.isEmpty {
+                        // 数据为空且无错误时也不能整页空白：给空态与重试/换站入口。
+                        emptyState(text: "暂无首页内容")
+                            .padding(.top, 160)
+                    } else {
+                        Text("暂无分类内容")
+                            .font(.system(size: 13)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                    }
                 }
             }
             .padding(.bottom, 24)

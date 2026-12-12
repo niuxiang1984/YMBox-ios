@@ -628,9 +628,12 @@ class ApiConfig: ObservableObject {
                 validKeys: Set(sources.filter(\.isSearchable).map(\.key))
             )
 
-            // 设置默认主页源：优先选择 Swift 支持的源
+            // 设置默认主页源：用户已保存的源只要还在当前配置里就保留，
+            // 不因首页资格口径变化（豆瓣推荐/gengxin 被排除）被静默换掉——
+            // 换到无首页内容的源会表现为接口首页整体不显示。资格只约束
+            // 默认挑选与站点弹层；保存源真失效时首页恢复逻辑会切走。
             if let saved = UserDefaults.standard.string(forKey: HawkConfig.HOME_API),
-               let found = sources.first(where: { $0.key == saved && $0.isHomeEligible }) {
+               let found = sources.first(where: { $0.key == saved && $0.isSupportedInSwift }) {
                 self.homeSourceBean = found
             } else {
                 // type=3 仅在配置了 Spider Gateway 时可作为主页源。
