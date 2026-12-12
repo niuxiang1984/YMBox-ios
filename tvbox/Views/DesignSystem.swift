@@ -8,12 +8,23 @@ import UIKit
 
 // MARK: - Animated Mist Background
 
-/// 动画渐变 + 游走红雾背景（对齐 Android 首页背景，18 秒周期）。
+/// 主题背景：竖向渐变打底 + 一团羽化红雾缓慢游走（对齐 Android
+/// `ThemeGradientBackground.drawThemeFlow`，18 秒周期）。
 ///
-/// - 底色随明暗模式变化；纯黑深色开启且处于深色模式时为纯黑底。
-/// - `heroColor` 非 nil 时，底色向该色过渡（首页 Hero 海报取色用）。
-/// - 开启「减弱动态效果」时红雾静止在固定位置。
-/// - 自身绑定种子色与纯黑开关的 `@AppStorage`，设置变化即时重绘。
+/// Android 真实配比（深色）：底是深酒红→近黑五档竖向渐变
+/// （#432B38→#171114），红雾只有**一团**、固定暗红 #8E2A3E
+/// （不随种子色变）、峰值 alpha 0.26×呼吸且中心档再乘 0.85、
+/// 半径 0.78×短边、多档羽化。红雾是点缀，不是满屏红——
+/// 旧实现误把 Hero 的三团柔光放大铺到所有页（满饱和种子色、
+/// 三团叠加 alpha 0.34 起、半径按长边），深色整屏发红。
+///
+/// - `heroColor` 非 nil（首页沉浸 Hero）：改走 Android
+///   `HomeHeroBackdrop` 机制——单层取色底随上滑插值到主题底
+///   （深 #211820 / 浅近白），叠三团同色柔光（alpha
+///   0.22/0.16/0.12，深色全量、浅色 0.55 倍，随上滑淡出，
+///   90 秒线性漂移）。
+/// - 纯黑深色开启且处于深色模式时底为纯黑，红雾照常点缀。
+/// - 开启「减弱动态效果」时红雾静止。
 struct AnimatedMistBackground: View {
     /// Hero 海报取色底（已按 Android heroBackdropTintOf 拉亮收饱和）。
     /// 非 nil 时整页只有这一层底色：Hero 羽化尾部与下方分区同色，无硬边。
@@ -23,11 +34,12 @@ struct AnimatedMistBackground: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
     @AppStorage(AppTheme.pureBlackStorageKey) private var pureBlackDark = false
 
-    /// 红雾游走周期（秒）。
+    /// 红雾游走周期（秒，Android GradientCycleMs）。
     private static let mistPeriod: Double = 18
+    /// Hero 柔光漂移周期（秒，Android HeroBackdropGlow 90 秒）。
+    private static let heroGlowPeriod: Double = 90
 
     init(heroColor: Color? = nil, heroProgress: Double = 0) {
         self.heroColor = heroColor
@@ -37,22 +49,60 @@ struct AnimatedMistBackground: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                // 单层底色：取色底随上滑插值到主题底，换页时颜色平滑转过去。
-                resolvedBaseColor
-                    .animation(.easeInOut(duration: 0.42), value: heroColorKey)
+                if heroColor != nil {
+                    // 单层底色：取色底随上滑插值到主题底，换页时颜色平滑转过去。
+                    resolvedBaseColor
+                        .animation(.easeInOut(duration: 0.42), value: heroColorKey)
+                } else if colorScheme == .dark && pureBlackDark {
+                    Color.black
+                } else {
+                    themeGradient
+                }
 
                 mistLayer(size: geometry.size)
-                    .opacity(heroColor == nil ? 1 : 0.55 * (1 - heroProgress))
             }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    /// 主题底色：纯黑深色优先，其次按明暗取种子色微染的底。
+    // MARK: Android 配色（ThemeGradientBackground 原值）
+
+    private static func rgb(_ hex: UInt32) -> Color {
+        Color(.sRGB,
+              red: Double((hex >> 16) & 0xFF) / 255,
+              green: Double((hex >> 8) & 0xFF) / 255,
+              blue: Double(hex & 0xFF) / 255,
+              opacity: 1)
+    }
+
+    /// 深色底：深酒红渐到近黑。
+    private static let darkStops: [(Double, UInt32)] = [
+        (0.00, 0x432B38), (0.20, 0x362634), (0.46, 0x2C202B),
+        (0.72, 0x211820), (1.00, 0x171114),
+    ]
+
+    /// 浅色底：米白打底，顶上一层淡玫瑰。
+    private static let lightStops: [(Double, UInt32)] = [
+        (0.00, 0xFDEDEF), (0.20, 0xF8EDF3), (0.46, 0xF1ECF8),
+        (0.72, 0xF7F1F5), (1.00, 0xFBF8FA),
+    ]
+
+    /// 红雾色：固定暗红/淡红，不随种子色变（Android DarkAccent/LightAccent）。
+    private var mistAccent: Color {
+        Self.rgb(colorScheme == .dark ? 0x8E2A3E : 0xEF6C74)
+    }
+
+    private var themeGradient: LinearGradient {
+        let stops = (colorScheme == .dark ? Self.darkStops : Self.lightStops)
+            .map { Gradient.Stop(color: Self.rgb($0.1), location: $0.0) }
+        return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
+    }
+
+    /// Hero 插值终点（Android：深色 #211820，浅色 surface 近白）。
     private var themeBaseColor: Color {
         if colorScheme == .dark {
-            return pureBlackDark ? .black : Color(.sRGB, red: 0.13, green: 0.094, blue: 0.125, opacity: 1)
+            return pureBlackDark ? .black : Self.rgb(0x211820)
         }
         return Color(.sRGB, red: 0.99, green: 0.985, blue: 0.99, opacity: 1)
     }
@@ -89,56 +139,80 @@ struct AnimatedMistBackground: View {
         heroColor.map { String(describing: $0) } ?? ""
     }
 
-    /// 红雾层：三团径向渐变雾气按李萨如轨迹游走，周期 18 秒。
+    // MARK: 红雾 / Hero 柔光
+
     @ViewBuilder
     private func mistLayer(size: CGSize) -> some View {
+        let period = heroColor == nil ? Self.mistPeriod : Self.heroGlowPeriod
         if reduceMotion {
-            mistBlobs(size: size, phase: 0.18)
+            mistContent(size: size, phase: 0.18)
         } else {
             TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
                 let elapsed = timeline.date.timeIntervalSinceReferenceDate
-                let phase = elapsed.truncatingRemainder(dividingBy: Self.mistPeriod) / Self.mistPeriod
-                mistBlobs(size: size, phase: phase)
+                let phase = elapsed.truncatingRemainder(dividingBy: period) / period
+                mistContent(size: size, phase: phase)
             }
         }
     }
 
-    private func mistBlobs(size: CGSize, phase: Double) -> some View {
-        let angle = phase * 2 * Double.pi
-        let diameter = max(size.width, size.height) * 1.15
-        let mistOpacity = colorScheme == .dark ? 0.34 : 0.20
-        // 引用 seedColorHex 使种子色变化时本视图重绘（AppTheme.primary 本身非响应式）。
-        _ = seedColorHex
-        return ZStack {
-            mistBlob(color: heroColor ?? AppTheme.primary, diameter: diameter)
-                .opacity(mistOpacity)
-                .position(
-                    x: size.width * (0.22 + 0.20 * sin(angle)),
-                    y: size.height * (0.16 + 0.14 * cos(angle * 0.9))
-                )
-            mistBlob(color: heroColor.map { Self.blend($0, .white, fraction: 0.35) } ?? AppTheme.lightenedPrimary(0.35), diameter: diameter * 0.85)
-                .opacity(mistOpacity * 0.8)
-                .position(
-                    x: size.width * (0.82 + 0.16 * cos(angle * 1.1)),
-                    y: size.height * (0.34 + 0.18 * sin(angle * 0.8))
-                )
-            mistBlob(color: heroColor.map { Self.blend($0, .black, fraction: 0.25) } ?? AppTheme.shadedPrimary(0.7), diameter: diameter * 0.95)
-                .opacity(mistOpacity * 0.65)
-                .position(
-                    x: size.width * (0.45 + 0.26 * sin(angle * 0.7 + 1.7)),
-                    y: size.height * (0.88 + 0.10 * cos(angle * 1.3))
-                )
+    @ViewBuilder
+    private func mistContent(size: CGSize, phase: Double) -> some View {
+        if let heroColor {
+            heroGlow(size: size, phase: phase, color: heroColor)
+        } else {
+            themeMist(size: size, phase: phase)
         }
     }
 
-    private func mistBlob(color: Color, diameter: CGFloat) -> some View {
+    /// 普通页红雾：单团、多档羽化、整数倍频率正弦轨迹（Android drawThemeFlow 原式）。
+    private func themeMist(size: CGSize, phase: Double) -> some View {
+        let t = phase * 2 * Double.pi
+        let nx = 0.60 * sin(t) + 0.28 * sin(2 * t + 0.9) + 0.12 * sin(3 * t + 2.2)
+        let ny = 0.55 * sin(t + 1.4) + 0.30 * sin(3 * t + 0.3) + 0.15 * sin(2 * t + 2.5)
+        let radius = min(size.width, size.height) * (0.78 + 0.06 * sin(2 * t + 0.6))
+        let breathe = 0.78 + 0.22 * sin(t + 0.2)
+        let peak = (colorScheme == .dark ? 0.26 : 0.14) * breathe
+        let accent = mistAccent
+        let stops: [Gradient.Stop] = [
+            .init(color: accent.opacity(peak * 0.85), location: 0.00),
+            .init(color: accent.opacity(peak * 0.66), location: 0.22),
+            .init(color: accent.opacity(peak * 0.40), location: 0.45),
+            .init(color: accent.opacity(peak * 0.20), location: 0.68),
+            .init(color: accent.opacity(peak * 0.07), location: 0.86),
+            .init(color: accent.opacity(0), location: 1.00),
+        ]
+        return RadialGradient(stops: stops, center: .center, startRadius: 0, endRadius: radius)
+            .frame(width: radius * 2, height: radius * 2)
+            .position(x: size.width * (0.5 + 0.30 * nx),
+                      y: size.height * (0.5 + 0.30 * ny))
+    }
+
+    /// Hero 柔光：三团同色（取色本身，不加白/压黑），线性漂移，
+    /// alpha 随上滑淡出（Android HeroBackdropGlow 原式）。
+    private func heroGlow(size: CGSize, phase: Double, color: Color) -> some View {
+        let alphaScale = (colorScheme == .dark ? 1.0 : 0.55) * (1 - heroProgress)
+        let d = max(size.width, size.height)
+        return ZStack {
+            glowBlob(color: color, alpha: 0.22 * alphaScale, radius: d * 0.62)
+                .position(x: size.width * (0.22 + 0.18 * phase),
+                          y: size.height * (0.06 + 0.10 * phase))
+            glowBlob(color: color, alpha: 0.16 * alphaScale, radius: d * 0.55)
+                .position(x: size.width * (0.86 - 0.16 * phase),
+                          y: size.height * (0.28 + 0.14 * phase))
+            glowBlob(color: color, alpha: 0.12 * alphaScale, radius: d * 0.45)
+                .position(x: size.width * (0.50 + 0.10 * phase),
+                          y: size.height * (0.55 - 0.08 * phase))
+        }
+    }
+
+    private func glowBlob(color: Color, alpha: Double, radius: CGFloat) -> some View {
         RadialGradient(
-            colors: [color, color.opacity(0)],
+            colors: [color.opacity(alpha), color.opacity(0)],
             center: .center,
             startRadius: 0,
-            endRadius: diameter / 2
+            endRadius: radius
         )
-        .frame(width: diameter, height: diameter)
+        .frame(width: radius * 2, height: radius * 2)
     }
 }
 
