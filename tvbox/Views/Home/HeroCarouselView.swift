@@ -119,9 +119,16 @@ struct HeroCarouselView: View {
                 .allowsHitTesting(false)
         }
         .contentShape(Rectangle())
-        // 左右滑切张：挂在含字幕层的整块上 simultaneous 并行识别，
-        // 横向占优才切张、不抢纵向滚动；旧版挂内层 ZStack 且字幕层
-        // 盖住底部，NavigationLink 按压+滚动取消后 onEnded 收不到。
+        // 左右滑切张：SwiftUI DragGesture 在纵向 ScrollView +
+        // NavigationLink 内会被滚动手势取消（simultaneous 版真机
+        // 仍滑不动，2026-12-12 第二次报告），改 UIKit pan 直接挂
+        // 祖先 UIScrollView 并行识别，触摸不拦截、点击照常进详情。
+        #if os(iOS)
+        .overlay {
+            HeroSwipeProbe { step in advance(by: step) }
+                .allowsHitTesting(false)
+        }
+        #else
         .simultaneousGesture(
             DragGesture(minimumDistance: 12)
                 .onEnded { value in
@@ -132,6 +139,7 @@ struct HeroCarouselView: View {
                     advance(by: dx < 0 ? 1 : -1)
                 }
         )
+        #endif
         .onAppear {
             reportColor()
             loadTmdb()
@@ -473,3 +481,105 @@ struct HeroCarouselView: View {
                             blue: Double(pixel[2]) / 255)
     }
 }
+
+#if os(iOS)
+/// Hero 横滑探针：零命中 overlay，只借其 UIView 沿父链找到祖先
+/// UIScrollView，把 pan 手势挂到滚动视图上与滚动并行识别。
+/// SwiftUI DragGesture 在 ScrollView 内会被滚动手势取消导致
+/// onEnded 收不到（真机两次报告滑不动），UIKit pan 不受此限；
+/// cancelsTouchesInView=false 保证点击 NavigationLink 不受影响，
+/// 起手位置须落在 Hero 区域内才切张，下方货架横滑不误触。
+private struct HeroSwipeProbe: UIViewRepresentable {
+    var onSwipe: (Int) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onSwipe: onSwipe) }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        context.coordinator.onSwipe = onSwipe
+        uiView.coordinator = context.coordinator
+        uiView.attachIfNeeded()
+    }
+
+    static func dismantleUIView(_ uiView: ProbeView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class ProbeView: UIView {
+        weak var coordinator: Coordinator?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            attachIfNeeded()
+        }
+        func attachIfNeeded() {
+            guard window != nil else { return }
+            coordinator?.attach(from: self)
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onSwipe: (Int) -> Void
+        private weak var scrollView: UIScrollView?
+        private weak var probeView: UIView?
+        private var pan: UIPanGestureRecognizer?
+        private var startInHero = false
+
+        init(onSwipe: @escaping (Int) -> Void) { self.onSwipe = onSwipe }
+
+        func attach(from probe: UIView) {
+            probeView = probe
+            guard pan == nil else { return }
+            var node: UIView? = probe.superview
+            while let current = node, !(current is UIScrollView) {
+                node = current.superview
+            }
+            guard let scroll = node as? UIScrollView else { return }
+            scrollView = scroll
+            // 横滑时锁定方向，避免页面跟着上下漂。
+            scroll.isDirectionalLockEnabled = true
+            let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            recognizer.delegate = self
+            recognizer.cancelsTouchesInView = false
+            recognizer.delaysTouchesBegan = false
+            recognizer.delaysTouchesEnded = false
+            scroll.addGestureRecognizer(recognizer)
+            pan = recognizer
+        }
+
+        func detach() {
+            if let pan { scrollView?.removeGestureRecognizer(pan) }
+            pan = nil
+        }
+
+        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let probeView else { return }
+            switch recognizer.state {
+            case .began:
+                let location = recognizer.location(in: probeView)
+                startInHero = probeView.bounds.contains(location)
+            case .ended:
+                guard startInHero, let scrollView else { return }
+                let translation = recognizer.translation(in: scrollView)
+                let dx = translation.x
+                let dy = translation.y
+                guard abs(dx) > 30, abs(dx) > abs(dy) * 1.2 else { return }
+                onSwipe(dx < 0 ? 1 : -1)
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
+    }
+}
+#endif

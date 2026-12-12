@@ -58,6 +58,15 @@ struct HomeView: View {
                         statusBanner
                     }
                     .padding(.top, 8)
+                    #if os(iOS)
+                    // 搜索全屏挂顶栏层，与外层 sheet 分锚点：sheet 与
+                    // fullScreenCover 挂同一视图会互相吞呈现，真机表现为
+                    // 点搜索按钮无反应（2026-12-12 报告）。
+                    .fullScreenCover(item: searchCoverBinding) { request in
+                        SearchView(initialKeyword: request.keyword, searchOnAppear: request.searchOnAppear)
+                            .edgeSwipeToDismiss()
+                    }
+                    #endif
                 }
             }
             .enableSwipeBack()
@@ -117,13 +126,6 @@ struct HomeView: View {
                 }
             }
         }
-        #if os(iOS)
-        // 搜索全屏（旧版 sheet 半屏带顶部空隙，不是全屏状态）。
-        .fullScreenCover(item: searchCoverBinding) { request in
-            SearchView(initialKeyword: request.keyword, searchOnAppear: request.searchOnAppear)
-                .edgeSwipeToDismiss()
-        }
-        #endif
     }
 
     /// sheet 绑定：搜索除外（走 fullScreenCover），避免双呈现。
