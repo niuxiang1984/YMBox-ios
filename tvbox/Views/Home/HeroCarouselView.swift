@@ -177,7 +177,7 @@ struct HeroCarouselView: View {
                 .onChanged { value in
                     let dx = value.translation.width
                     let dy = value.translation.height
-                    guard abs(dx) > abs(dy) * 1.2 else { return }
+                    guard abs(dx) >= abs(dy) else { return }
                     dragChanged(dx)
                 }
                 .onEnded { value in
@@ -655,7 +655,21 @@ private struct HeroSwipeProbe: UIViewRepresentable {
         private weak var probeView: UIView?
         private var pan: UIPanGestureRecognizer?
         private var startInHero = false
-        /// 横向占优后才接管跟手，纵向滚动不抢。
+        /// 方向锁（对齐 Rex 手感，用户 2026-12-12 真机感受）：
+        /// 起手位移达判定距离即按角度定方向，横向分量 >= 纵向
+        /// 分量（倾斜 <= 约 45°）锁横滑并停掉页面纵滚，纵向
+        /// 分量更大（倾斜 > 约 45°）锁纵滑不翻页；一次手势内
+        /// 不翻转，松手解除。旧实现等横移 >10pt 且横>纵×1.2
+        /// 才接管、且接管后不停纵滚，稍微倾斜页面就上下漂。
+        private enum DirectionLock { case undecided, horizontal, vertical }
+        private var directionLock: DirectionLock = .undecided
+        /// 定方向的起手位移（pt）：够小不拖沓，又避开起手抖动。
+        private static let decisionDistance: CGFloat = 8
+        /// 手势开始时的滚动位置，锁横滑时还原判定前漂移的几 pt。
+        private var startContentOffset: CGPoint = .zero
+        /// 是否已停掉滚动视图自身 pan（锁横滑期间），结束必恢复。
+        private var scrollPanDisabled = false
+        /// 横向锁定后接管跟手。
         private var engaged = false
 
         init(onDragChanged: @escaping (CGFloat) -> Void,
@@ -687,8 +701,18 @@ private struct HeroSwipeProbe: UIViewRepresentable {
         }
 
         func detach() {
+            restoreScrollPan()
             if let pan { scrollView?.removeGestureRecognizer(pan) }
             pan = nil
+        }
+
+        /// 恢复滚动视图自身 pan。锁横滑的每条结束路径
+        /// （松手/取消/失败/视图拆除/切 tab）都走这里，
+        /// 不留页面滑不动的死状态。
+        private func restoreScrollPan() {
+            guard scrollPanDisabled else { return }
+            scrollPanDisabled = false
+            scrollView?.panGestureRecognizer.isEnabled = true
         }
 
         @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
@@ -699,20 +723,39 @@ private struct HeroSwipeProbe: UIViewRepresentable {
             case .began:
                 let location = recognizer.location(in: probeView)
                 startInHero = probeView.bounds.contains(location)
+                directionLock = .undecided
                 engaged = false
+                startContentOffset = scrollView.contentOffset
             case .changed:
                 guard startInHero else { return }
-                if !engaged {
-                    guard abs(translation.x) > 10,
-                          abs(translation.x) > abs(translation.y) * 1.2 else { return }
-                    engaged = true
+                if directionLock == .undecided {
+                    // 起手 8pt 内定方向：横向分量 >= 纵向分量
+                    // （倾斜 <= 约 45°）锁横滑，否则锁纵滑。
+                    guard hypot(translation.x, translation.y) >= Self.decisionDistance else { return }
+                    if abs(translation.x) >= abs(translation.y) {
+                        directionLock = .horizontal
+                        engaged = true
+                        // 停掉页面纵滚并还原判定前漂移的几 pt，
+                        // 之后整段手势页面纹丝不动，只跟手横移。
+                        scrollView.panGestureRecognizer.isEnabled = false
+                        scrollPanDisabled = true
+                        scrollView.setContentOffset(startContentOffset, animated: false)
+                    } else {
+                        directionLock = .vertical
+                        return
+                    }
                 }
+                guard directionLock == .horizontal else { return }
                 onDragChanged(translation.x)
             case .ended:
+                restoreScrollPan()
+                directionLock = .undecided
                 guard engaged else { return }
                 engaged = false
                 onDragEnded(translation.x, recognizer.velocity(in: scrollView).x)
             case .cancelled, .failed:
+                restoreScrollPan()
+                directionLock = .undecided
                 guard engaged else { return }
                 engaged = false
                 onDragCancelled()
