@@ -5,15 +5,40 @@ import WebKit
 enum CloudDriveLoginProvider: String, Identifiable {
     case quark
     case ali
+    case uc
+    case pan115
+    case baidu
+    case tianyi
+    case xunlei
+
+    init?(_ provider: CloudDriveProvider) {
+        switch provider {
+        case .quark: self = .quark
+        case .ali: self = .ali
+        case .uc: self = .uc
+        case .pan115: self = .pan115
+        case .baidu: self = .baidu
+        case .tianyi: self = .tianyi
+        case .xunlei: self = .xunlei
+        case .pan123: return nil
+        }
+    }
+
+    var provider: CloudDriveProvider {
+        switch self {
+        case .quark: return .quark
+        case .ali: return .ali
+        case .uc: return .uc
+        case .pan115: return .pan115
+        case .baidu: return .baidu
+        case .tianyi: return .tianyi
+        case .xunlei: return .xunlei
+        }
+    }
 
     var id: String { rawValue }
 
-    var title: String {
-        switch self {
-        case .quark: return "夸克网盘"
-        case .ali: return "阿里云盘"
-        }
-    }
+    var title: String { provider.title }
 
     var loginURL: URL {
         switch self {
@@ -21,6 +46,42 @@ enum CloudDriveLoginProvider: String, Identifiable {
             return URL(string: "https://pan.quark.cn/")!
         case .ali:
             return URL(string: "https://www.alipan.com/drive")!
+        case .uc:
+            return URL(string: "https://drive.uc.cn/")!
+        case .pan115:
+            return URL(string: "https://115.com/")!
+        case .baidu:
+            return URL(string: "https://pan.baidu.com/")!
+        case .tianyi:
+            return URL(string: "https://cloud.189.cn/")!
+        case .xunlei:
+            return URL(string: "https://pan.xunlei.com/")!
+        }
+    }
+
+    /// 网页登录后抓 Cookie 的域名后缀与登录态标志 Cookie 名；
+    /// 阿里走 localStorage refresh_token，不走 Cookie。
+    var cookieDomain: String? {
+        switch self {
+        case .quark: return "quark.cn"
+        case .uc: return "uc.cn"
+        case .pan115: return "115.com"
+        case .baidu: return "baidu.com"
+        case .tianyi: return "189.cn"
+        case .xunlei: return "xunlei.com"
+        case .ali: return nil
+        }
+    }
+
+    var sessionCookieNames: [String] {
+        switch self {
+        case .quark: return ["__puus"]
+        case .uc: return ["__puus", "uc_login_token"]
+        case .pan115: return ["uid", "cid", "seid"]
+        case .baidu: return ["bduss", "stoken"]
+        case .tianyi: return ["sessionkey", "loginsession"]
+        case .xunlei: return ["sessionid", "userid"]
+        case .ali: return []
         }
     }
 
@@ -54,6 +115,35 @@ enum CloudDriveLoginCredentialExtractor {
             .map { "\($0.name)=\($0.value)" }
             .joined(separator: "; ")
         return cookieHeader.isEmpty ? nil : cookieHeader
+    }
+
+    /// 通用 Cookie 抓取：域名匹配且含登录态标志 Cookie 才算登录完成。
+    static func cookieHeader(
+        from cookies: [HTTPCookie],
+        domain: String,
+        sessionNames: [String]
+    ) -> String? {
+        let now = Date()
+        let matched = cookies.filter { cookie in
+            let host = cookie.domain.lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return (host == domain || host.hasSuffix(".\(domain)"))
+                && (cookie.expiresDate.map { $0 > now } ?? true)
+        }
+        guard matched.contains(where: {
+            sessionNames.contains($0.name.lowercased())
+                && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else {
+            return nil
+        }
+        let header = matched
+            .sorted {
+                if $0.name == $1.name { return $0.path < $1.path }
+                return $0.name < $1.name
+            }
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
+        return header.isEmpty ? nil : header
     }
 
     static func aliRefreshToken(from storageValues: [String]) -> String? {
@@ -251,9 +341,14 @@ private struct CloudDriveLoginWebView: PlatformViewRepresentable {
         private func pollCredential() {
             guard !completed, let webView else { return }
             switch provider {
-            case .quark:
+            case .quark, .uc, .pan115, .baidu, .tianyi, .xunlei:
+                guard let domain = provider.cookieDomain else { return }
                 webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-                    guard let credential = CloudDriveLoginCredentialExtractor.quarkCookie(from: cookies) else {
+                    guard let credential = CloudDriveLoginCredentialExtractor.cookieHeader(
+                        from: cookies,
+                        domain: domain,
+                        sessionNames: provider.sessionCookieNames
+                    ) else {
                         return
                     }
                     self?.complete(with: credential)

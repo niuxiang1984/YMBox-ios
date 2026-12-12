@@ -612,7 +612,7 @@ struct SettingsView: View {
                         icon: "externaldrive.badge.icloud",
                         title: "网盘设置",
                         value: CloudDriveCredentialStore.configuredCount == 0
-                            ? "123 无需凭据"
+                            ? "按接口识别 \(CloudDriveProvider.detected(from: apiConfig.sourceBeanList).count) 家"
                             : "已配置 \(CloudDriveCredentialStore.configuredCount) 项",
                         action: nil
                     )

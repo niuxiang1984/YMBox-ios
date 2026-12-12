@@ -1,39 +1,59 @@
 import SwiftUI
 
+/// 网盘设置：入口按当前接口实际用到的网盘动态生成（识别不到时全部兜底），
+/// 切换接口随之更新，已填凭据保留。
 struct CloudDriveSettingsView: View {
-    @State private var quarkCookie = ""
-    @State private var aliToken = ""
+    @ObservedObject private var apiConfig = ApiConfig.shared
+    @State private var values: [CloudDriveProvider: String] = [:]
     @State private var message = ""
     @State private var isError = false
     @State private var loginProvider: CloudDriveLoginProvider?
+
+    private var providers: [CloudDriveProvider] {
+        CloudDriveProvider.detected(from: apiConfig.sourceBeanList)
+    }
+
+    private var isFallbackAll: Bool {
+        providers.count == CloudDriveProvider.allCases.count
+            && !apiConfig.sourceBeanList.contains {
+                $0.key == SourceBean.cloudPanKey || $0.isCloudShareCatalog
+            }
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 SectionCard(title: "网盘凭据") {
-                    credentialField(
-                        title: "夸克 Cookie",
-                        placeholder: "从已登录夸克网盘的浏览器请求中复制 Cookie",
-                        text: $quarkCookie,
-                        provider: .quark
-                    )
-                    Divider().background(Color.primary.opacity(0.1))
-                    credentialField(
-                        title: "阿里云盘 Token",
-                        placeholder: "请输入阿里云盘 refresh token",
-                        text: $aliToken,
-                        provider: .ali
-                    )
+                    ForEach(Array(providers.enumerated()), id: \.element.id) { index, provider in
+                        if index > 0 {
+                            Divider().background(Color.primary.opacity(0.1))
+                        }
+                        if provider.credential != nil {
+                            credentialField(provider)
+                        } else {
+                            HStack {
+                                Text(provider.title)
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Text("无需登录凭据")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(16)
+                        }
+                    }
                 }
 
-                Text("123 网盘无需登录凭据。夸克 Cookie 和阿里 Token 只保存在本机私有目录，网盘源请求时自动使用。")
+                Text(isFallbackAll
+                     ? "当前接口未声明网盘类型，已列出全部支持的网盘。凭据只保存在本机私有目录，网盘源请求时自动使用。"
+                     : "已按当前接口用到的网盘生成入口，切换接口后自动更新。凭据只保存在本机私有目录，网盘源请求时自动使用。")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
                 if !message.isEmpty {
                     Text(message)
                         .font(.subheadline)
-                        .foregroundColor(isError ? AppTheme.primary : AppTheme.primary)
+                        .foregroundColor(AppTheme.primary)
                 }
 
                 Button(action: save) {
@@ -48,10 +68,7 @@ struct CloudDriveSettingsView: View {
         }
         .themedPageBackground()
         .navigationTitle("网盘设置")
-        .onAppear {
-            quarkCookie = CloudDriveCredentialStore.value(for: .quarkCookie)
-            aliToken = CloudDriveCredentialStore.value(for: .aliToken)
-        }
+        .onAppear(perform: loadValues)
         .sheet(item: $loginProvider) { provider in
             CloudDriveWebLoginView(provider: provider) { credential in
                 saveScannedCredential(credential, for: provider)
@@ -59,26 +76,23 @@ struct CloudDriveSettingsView: View {
         }
     }
 
-    private func credentialField(
-        title: String,
-        placeholder: String,
-        text: Binding<String>,
-        provider: CloudDriveLoginProvider
-    ) -> some View {
+    private func credentialField(_ provider: CloudDriveProvider) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(title)
+                Text(provider.credentialTitle)
                     .foregroundColor(.primary)
                 Spacer()
-                Button {
-                    loginProvider = provider
-                } label: {
-                    Label("扫码登录", systemImage: "qrcode.viewfinder")
+                if let login = CloudDriveLoginProvider(provider) {
+                    Button {
+                        loginProvider = login
+                    } label: {
+                        Label("扫码登录", systemImage: "qrcode.viewfinder")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(AppTheme.primary)
                 }
-                .buttonStyle(.bordered)
-                .tint(AppTheme.primary)
             }
-            SecureField(placeholder, text: text)
+            SecureField(provider.placeholder, text: binding(for: provider))
                 .textFieldStyle(.plain)
                 .padding(12)
                 .background(Color.primary.opacity(0.08))
@@ -87,20 +101,29 @@ struct CloudDriveSettingsView: View {
         .padding(16)
     }
 
-    private func saveScannedCredential(_ credential: String, for provider: CloudDriveLoginProvider) {
+    private func binding(for provider: CloudDriveProvider) -> Binding<String> {
+        Binding(
+            get: { values[provider] ?? "" },
+            set: { values[provider] = $0 }
+        )
+    }
+
+    private func loadValues() {
+        for provider in CloudDriveProvider.allCases {
+            guard let credential = provider.credential else { continue }
+            values[provider] = CloudDriveCredentialStore.value(for: credential)
+        }
+    }
+
+    private func saveScannedCredential(_ credential: String, for login: CloudDriveLoginProvider) {
+        let provider = login.provider
+        guard let target = provider.credential else { return }
         do {
-            switch provider {
-            case .quark:
-                quarkCookie = credential
-                try CloudDriveCredentialStore.save(credential, for: .quarkCookie)
-            case .ali:
-                aliToken = credential
-                try CloudDriveCredentialStore.save(credential, for: .aliToken)
-            }
+            values[provider] = credential
+            try CloudDriveCredentialStore.save(credential, for: target)
             #if os(macOS)
             EmbeddedSpiderGateway.shared.stop()
             #endif
-            // iOS 内置引擎每次请求都带最新 cloudConfig，无需停机。
             isError = false
             message = "\(provider.title)扫码登录成功，凭据已保存"
             loginProvider = nil
@@ -112,12 +135,13 @@ struct CloudDriveSettingsView: View {
 
     private func save() {
         do {
-            try CloudDriveCredentialStore.save(quarkCookie, for: .quarkCookie)
-            try CloudDriveCredentialStore.save(aliToken, for: .aliToken)
+            for provider in CloudDriveProvider.allCases {
+                guard let credential = provider.credential else { continue }
+                try CloudDriveCredentialStore.save(values[provider] ?? "", for: credential)
+            }
             #if os(macOS)
             EmbeddedSpiderGateway.shared.stop()
             #endif
-            // iOS 内置引擎每次请求都带最新 cloudConfig，无需停机。
             isError = false
             message = "已安全保存；下次网盘请求会自动使用新凭据"
         } catch {
