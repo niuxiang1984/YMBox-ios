@@ -83,11 +83,36 @@ var backdropPath: String?
 var logoPath: String?
 var cast: [TmdbCastMember]
 var overview: String
+// 详情元数据增项（Rex 对齐批）：旧缓存无此字段，全部可选解码。
+var releaseDate: String?
+var region: String?
+var episodeCountTotal: Int?
+var seasons: [TmdbSeasonInfo]?
+var networks: [TmdbNetworkInfo]?
+var genres: [String]?
+var runtimeMinutes: Int?
+var trailerKey: String?
+var backdropPaths: [String]?
+
+struct TmdbSeasonInfo: Codable, Equatable, Identifiable {
+var seasonNumber: Int
+var episodeCount: Int
+var name: String
+var id: Int { seasonNumber }
+}
+
+struct TmdbNetworkInfo: Codable, Equatable, Identifiable {
+var name: String
+var logoPath: String?
+var id: String { name }
+var logoURL: URL? { TmdbSettings.imageURL(path: logoPath, size: "w185") }
+}
 
 struct TmdbCastMember: Codable, Equatable, Identifiable {
 var name: String
 var character: String
 var profilePath: String?
+var personId: Int?
 var id: String { name + "|" + character}
 }
 
@@ -108,6 +133,9 @@ private var memoryCache: [String: TmdbMatch?] = [:]
 private var inFlight: [String: Task<TmdbMatch?, Never>] = [:]
 /// 本会话已补拉过 Logo 的缓存键（成功/确认无 Logo 才记，失败不记待重试）。
 private var logoRevalidated: Set<String> = []
+private var episodesCache: [String: [TmdbEpisodeInfo]] = [:]
+private var personCache: [Int: TmdbPersonInfo?] = [:]
+private var similarCache: [String: [TmdbSimilarItem]] = [:]
 /// 并发限流：同时最多 4 路 TMDB 请求，避免塞满网络。
 private var running = 0
 private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -131,11 +159,11 @@ let yearInt = Int(year.prefix(4)) ?? 0
 let cacheKey = Self.normalize(query) + "|" + String(yearInt)
 if let cached = memoryCache[cacheKey] {
 guard let cached else { return nil}
-return await revalidateLogo(cached, cacheKey: cacheKey)
+return await revalidate(cached, cacheKey: cacheKey)
 }
 if let disk = Self.diskCache()[cacheKey] {
 memoryCache[cacheKey] = disk
-return await revalidateLogo(disk, cacheKey: cacheKey)
+return await revalidate(disk, cacheKey: cacheKey)
 }
 if let task = inFlight[cacheKey] { return await task.value}
 let task = Task<TmdbMatch?, Never> { [weak self] in
@@ -167,6 +195,150 @@ let http = response as? HTTPURLResponse,
 return (http.value(forHTTPHeaderField: "Content-Type") ?? "").hasPrefix("image/")
 }
 
+
+// MARK: 元数据增项（季单集/人物/相似/预告，真接通无占位）
+
+/// 某季全部单集（剧照/日期/时长/集名/简介），失败返回空（调用方回退集名卡）。
+func seasonEpisodes(match: TmdbMatch, season: Int) async -> [TmdbEpisodeInfo] {
+guard TmdbSettings.isActive, match.mediaType == "tv" else { return [] }
+let key = "\(match.id)|\(season)"
+if let cached = episodesCache[key] { return cached }
+await acquire()
+defer { release() }
+var components = URLComponents(
+string: TmdbSettings.apiBase + "/3/tv/\(match.id)/season/\(season)")
+components?.queryItems = [URLQueryItem(name: "language", value: "zh-CN")]
+guard let url = components?.url, let data = await request(url),
+let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+let episodes = json["episodes"] as? [[String: Any]] else { return [] }
+let parsed: [TmdbEpisodeInfo] = episodes.compactMap { item in
+guard let number = item["episode_number"] as? Int else { return nil }
+return TmdbEpisodeInfo(
+seasonNumber: season,
+episodeNumber: number,
+name: item["name"] as? String ?? "",
+overview: item["overview"] as? String ?? "",
+airDate: item["air_date"] as? String ?? "",
+runtimeMinutes: item["runtime"] as? Int,
+stillPath: item["still_path"] as? String
+)
+}.sorted { $0.episodeNumber < $1.episodeNumber }
+episodesCache[key] = parsed
+return parsed
+}
+
+/// 人物简介（演职员弹窗）：中文传记为空时回退英文。
+func person(id: Int) async -> TmdbPersonInfo? {
+guard TmdbSettings.isActive, id > 0 else { return nil }
+if let cached = personCache[id] { return cached }
+await acquire()
+defer { release() }
+var result = await fetchPerson(id: id, language: "zh-CN")
+if result?.biography.isEmpty != false {
+if let english = await fetchPerson(id: id, language: "en-US") {
+if var merged = result {
+merged.biography = english.biography
+result = merged
+} else {
+result = english
+}
+}
+}
+personCache[id] = result
+return result
+}
+
+/// 站源演职员无 personId 时按姓名搜人物再取简介。
+func personByName(_ name: String) async -> TmdbPersonInfo? {
+guard TmdbSettings.isActive else { return nil }
+await acquire()
+var components = URLComponents(string: TmdbSettings.apiBase + "/3/search/person")
+components?.queryItems = [
+URLQueryItem(name: "query", value: name),
+URLQueryItem(name: "language", value: "zh-CN"),
+]
+let data: Data?
+if let url = components?.url { data = await request(url) } else { data = nil }
+release()
+guard let data,
+let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+let results = json["results"] as? [[String: Any]],
+let id = results.first?["id"] as? Int else { return nil }
+return await person(id: id)
+}
+
+private func fetchPerson(id: Int, language: String) async -> TmdbPersonInfo? {
+var components = URLComponents(string: TmdbSettings.apiBase + "/3/person/\(id)")
+components?.queryItems = [URLQueryItem(name: "language", value: language)]
+guard let url = components?.url, let data = await request(url),
+let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+else { return nil }
+return TmdbPersonInfo(
+id: id,
+name: json["name"] as? String ?? "",
+biography: json["biography"] as? String ?? "",
+birthday: json["birthday"] as? String ?? "",
+placeOfBirth: json["place_of_birth"] as? String ?? "",
+profilePath: json["profile_path"] as? String,
+knownForDepartment: json["known_for_department"] as? String ?? ""
+)
+}
+
+/// 相似作品（recommendations 优先，空则 similar）。
+func similar(match: TmdbMatch) async -> [TmdbSimilarItem] {
+guard TmdbSettings.isActive else { return [] }
+let key = match.mediaType + "|\(match.id)"
+if let cached = similarCache[key] { return cached }
+await acquire()
+defer { release() }
+for endpoint in ["recommendations", "similar"] {
+var components = URLComponents(
+string: TmdbSettings.apiBase + "/3/\(match.mediaType)/\(match.id)/\(endpoint)")
+components?.queryItems = [URLQueryItem(name: "language", value: "zh-CN")]
+guard let url = components?.url, let data = await request(url),
+let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+let results = json["results"] as? [[String: Any]] else { continue }
+let items: [TmdbSimilarItem] = results.compactMap { item in
+guard let id = item["id"] as? Int,
+let poster = item["poster_path"] as? String, !poster.isEmpty
+else { return nil }
+let title = (item["title"] as? String) ?? (item["name"] as? String) ?? ""
+guard !title.isEmpty else { return nil }
+let date = (item["release_date"] as? String)
+?? (item["first_air_date"] as? String) ?? ""
+return TmdbSimilarItem(
+id: id, title: title, posterPath: poster,
+year: String(date.prefix(4)),
+rating: (item["vote_average"] as? NSNumber)?.doubleValue ?? 0
+)
+}
+if !items.isEmpty {
+let trimmed = Array(items.prefix(18))
+similarCache[key] = trimmed
+return trimmed
+}
+}
+return []
+}
+
+/// 旧缓存匹配无 trailerKey 时单独补拉 videos。
+func trailerKey(match: TmdbMatch) async -> String? {
+if let key = match.trailerKey { return key }
+guard TmdbSettings.isActive else { return nil }
+await acquire()
+defer { release() }
+for language in ["zh-CN", "en-US"] {
+var components = URLComponents(
+string: TmdbSettings.apiBase + "/3/\(match.mediaType)/\(match.id)/videos")
+components?.queryItems = [URLQueryItem(name: "language", value: language)]
+guard let url = components?.url, let data = await request(url),
+let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+let results = json["results"] as? [[String: Any]] else { continue }
+if let key = Self.pickTrailerKey(results) { return key }
+}
+return nil
+}
+
 // MARK: 请求
 
 private func fetchMatch(query: String, year: Int, cacheKey: String) async -> TmdbMatch? {
@@ -190,7 +362,7 @@ string: TmdbSettings.apiBase + "/3/\(hit.mediaType)/\(hit.id)"
 )
 detailComponents?.queryItems = [
 URLQueryItem(name: "language", value: "zh-CN"),
-URLQueryItem(name: "append_to_response", value: "images,credits"),
+URLQueryItem(name: "append_to_response", value: "images,credits,videos"),
 URLQueryItem(name: "include_image_language", value: "zh,en,null"),
 ]
 var match = hit
@@ -218,7 +390,31 @@ Self.storeDisk(cacheKey, match)
 return match
 }
 
-/// 已缓存结果无 Logo 时补拉一次全语言 Logo，自愈旧版把失败结果落盘的负缓存。
+/// 旧缓存自愈：无 Logo 补拉 Logo；无元数据增项（日期/季/平台等，
+/// 增项批之前落盘的缓存）重拉详情合并回写，装新包不用清缓存。
+private func revalidate(_ match: TmdbMatch, cacheKey: String) async -> TmdbMatch {
+var current = match
+if current.releaseDate == nil, current.seasons == nil, current.networks == nil {
+await acquire()
+var components = URLComponents(
+string: TmdbSettings.apiBase + "/3/\(current.mediaType)/\(current.id)")
+components?.queryItems = [
+URLQueryItem(name: "language", value: "zh-CN"),
+URLQueryItem(name: "append_to_response", value: "images,credits,videos"),
+URLQueryItem(name: "include_image_language", value: "zh,en,null"),
+]
+let data: Data?
+if let url = components?.url { data = await request(url) } else { data = nil }
+release()
+if let data {
+current = Self.mergeDetail(current, data)
+memoryCache[cacheKey] = current
+Self.storeDisk(cacheKey, current)
+}
+}
+return await revalidateLogo(current, cacheKey: cacheKey)
+}
+
 private func revalidateLogo(_ match: TmdbMatch, cacheKey: String) async -> TmdbMatch {
 guard match.logoPath == nil, !logoRevalidated.contains(cacheKey) else { return match}
 await acquire()
@@ -372,16 +568,95 @@ match.logoPath = pickLogoPath(logos)
 }
 if let credits = json["credits"] as? [String: Any],
 let cast = credits["cast"] as? [[String: Any]] {
-match.cast = cast.prefix(12).compactMap { item in
+match.cast = cast.prefix(20).compactMap { item in
 guard let name = item["name"] as? String, !name.isEmpty else { return nil}
 return TmdbMatch.TmdbCastMember(
 name: name,
 character: item["character"] as? String ?? "",
-profilePath: item["profile_path"] as? String
+profilePath: item["profile_path"] as? String,
+personId: item["id"] as? Int
 )
 }
 }
+// 元数据增项：日期/地区/集数/季/平台/分类/时长/预告/剧照。
+match.releaseDate = (json["release_date"] as? String)
+?? (json["first_air_date"] as? String)
+match.region = Self.regionText(json)
+match.episodeCountTotal = json["number_of_episodes"] as? Int
+if let seasons = json["seasons"] as? [[String: Any]] {
+match.seasons = seasons.compactMap { item in
+guard let number = item["season_number"] as? Int else { return nil }
+return TmdbMatch.TmdbSeasonInfo(
+seasonNumber: number,
+episodeCount: item["episode_count"] as? Int ?? 0,
+name: item["name"] as? String ?? ""
+)
+}
+}
+if let networks = json["networks"] as? [[String: Any]] {
+match.networks = networks.compactMap { item in
+guard let name = item["name"] as? String, !name.isEmpty else { return nil }
+return TmdbMatch.TmdbNetworkInfo(name: name, logoPath: item["logo_path"] as? String)
+}
+}
+if let genres = json["genres"] as? [[String: Any]] {
+match.genres = genres.compactMap { $0["name"] as? String }
+}
+if let runtime = json["runtime"] as? Int, runtime > 0 {
+match.runtimeMinutes = runtime
+} else if let runs = json["episode_run_time"] as? [Int], let first = runs.first, first > 0 {
+match.runtimeMinutes = first
+}
+if let videos = json["videos"] as? [String: Any],
+let results = videos["results"] as? [[String: Any]] {
+match.trailerKey = Self.pickTrailerKey(results)
+}
+if let images = json["images"] as? [String: Any],
+let backdrops = images["backdrops"] as? [[String: Any]] {
+let paths = backdrops
+.sorted {
+(($0["vote_average"] as? NSNumber)?.doubleValue ?? 0)
+> (($1["vote_average"] as? NSNumber)?.doubleValue ?? 0)
+}
+.compactMap { $0["file_path"] as? String }
+if !paths.isEmpty { match.backdropPaths = Array(paths.prefix(12)) }
+}
 return match
+}
+
+/// 地区文案：origin_country 代码优先映射中文名，无则 production_countries。
+private static func regionText(_ json: [String: Any]) -> String? {
+let names: [String: String] = [
+"CN": "中国大陆", "HK": "中国香港", "TW": "中国台湾",
+"US": "美国", "GB": "英国", "JP": "日本", "KR": "韩国",
+"FR": "法国", "DE": "德国", "IN": "印度", "TH": "泰国",
+"ES": "西班牙", "IT": "意大利", "CA": "加拿大", "AU": "澳大利亚",
+]
+if let codes = json["origin_country"] as? [String], let first = codes.first {
+return names[first] ?? first
+}
+if let countries = json["production_countries"] as? [[String: Any]],
+let first = countries.first {
+if let code = first["iso_3166_1"] as? String, let mapped = names[code] {
+return mapped
+}
+return first["name"] as? String
+}
+return nil
+}
+
+/// 预告片选片：YouTube Trailer 优先，Teaser 次之，官方优先。
+private static func pickTrailerKey(_ results: [[String: Any]]) -> String? {
+let youtube = results.filter {
+($0["site"] as? String) == "YouTube"
+&& !(($0["key"] as? String) ?? "").isEmpty
+}
+func rank(_ item: [String: Any]) -> Int {
+let type = item["type"] as? String ?? ""
+let base = type == "Trailer" ? 0 : (type == "Teaser" ? 1 : 2)
+return base * 2 + ((item["official"] as? Bool) == true ? 0 : 1)
+}
+return youtube.sorted { rank($0) < rank($1) }.first?["key"] as? String
 }
 
 /// Logo 选图（同 Android TmdbApi.parseLogoPaths）：zh 优先，无语言与 en
@@ -464,4 +739,38 @@ if let data = try? JSONEncoder().encode(cache) {
 UserDefaults.standard.set(data, forKey: diskKey)
 }
 }
+}
+
+// MARK: - TMDB 增项模型
+
+struct TmdbEpisodeInfo: Equatable, Identifiable {
+var seasonNumber: Int
+var episodeNumber: Int
+var name: String
+var overview: String
+var airDate: String
+var runtimeMinutes: Int?
+var stillPath: String?
+var id: String { "\(seasonNumber)-\(episodeNumber)" }
+var stillURL: URL? { TmdbSettings.imageURL(path: stillPath, size: "w500") }
+}
+
+struct TmdbPersonInfo: Equatable, Identifiable {
+var id: Int
+var name: String
+var biography: String
+var birthday: String
+var placeOfBirth: String
+var profilePath: String?
+var knownForDepartment: String
+var profileURL: URL? { TmdbSettings.imageURL(path: profilePath, size: "w185") }
+}
+
+struct TmdbSimilarItem: Equatable, Identifiable {
+var id: Int
+var title: String
+var posterPath: String
+var year: String
+var rating: Double
+var posterURL: URL? { TmdbSettings.imageURL(path: posterPath, size: "w342") }
 }

@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import WebKit
 #if os(macOS)
 import AppKit
 #endif
@@ -72,6 +73,22 @@ struct DetailView: View {
     @State private var discRevealScale: CGFloat = 1
     /// TMDB 匹配（背景/Logo/评分/演职员头像增强，失败回退站点数据）。
     @State private var tmdbMatch: TmdbMatch?
+    /// dock 隐藏登记 token（preference 穿不过 NavigationStack，走共享状态）。
+    @State private var dockToken = UUID()
+    /// 站点集索引 → TMDB 单集（剧照卡/日历映射，映射失败为空回退集名卡）。
+    @State private var tmdbEpisodeByIndex: [Int: TmdbEpisodeInfo] = [:]
+    /// 站点集索引 → (季,集) 映射引用。
+    @State private var episodeRefs: [(season: Int, episode: Int)] = []
+    /// 播出日历全部单集（按播出日期排序）。
+    @State private var calendarEpisodes: [TmdbEpisodeInfo] = []
+    @State private var showCalendar = false
+    @State private var selectedCast: CastMember?
+    @State private var trailerKey: String?
+    @State private var showTrailer = false
+    @State private var similarItems: [TmdbSimilarItem] = []
+    @State private var similarKeyword: String?
+    @State private var stillViewerIndex: Int?
+    @State private var episodeRangeStart = 0
 
     /// 当前影片（换源后为新源影片，收藏/追剧/历史均以它为键）。
     private var effectiveVideo: Movie.Video { switchedVideo ?? video }
@@ -101,16 +118,22 @@ struct DetailView: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .top) {
-                DetailBlurredBackground(
-                    pic: displayPic, name: displayName, pureBlackDark: pureBlackDark
-                )
-                .equatable()
-                .ignoresSafeArea()
+                // 整页海报取色底 + 上滑双主题渐变（同首页 Rex 机制，
+                // 第 13 条）：浅色渐白、深色渐深灰，文字同步变色。
+                AnimatedMistBackground(heroColor: backdropTintColor,
+                                       heroProgress: scrollProgress(size: geometry.size))
+                    .ignoresSafeArea()
 
                 content(size: geometry.size, topInset: geometry.safeAreaInsets.top)
                     .scaleEffect(discEntering ? 1.25 : discRevealScale)
                     .animation(discEntering ? .timingCurve(0, 0, 0.2, 1, duration: 0.48) : nil,
                                value: discEntering)
+
+                // 顶部返回/收藏：首页同款真玻璃，固定不随上滑滑出（Rex 口径）。
+                topBar
+                    .padding(.horizontal, 16)
+                    .padding(.top, geometry.safeAreaInsets.top + 6)
+                    .zIndex(2)
 
                 // 顶部固定黑渐变遮罩：高 = 状态栏 + 24，alpha .32 随滚动 300 内淡出。
                 LinearGradient(
@@ -197,6 +220,47 @@ struct DetailView: View {
                 }
             )
         }
+        .sheet(isPresented: $showCalendar) {
+            DetailCalendarSheet(
+                title: displayName,
+                episodes: calendarEpisodes,
+                primary: primary,
+                playableIndex: { siteIndex(season: $0.seasonNumber, episode: $0.episodeNumber) },
+                onPlay: { index in
+                    showCalendar = false
+                    playEpisode(index: index, afterSheetDismiss: true)
+                }
+            )
+        }
+        .sheet(item: $selectedCast) { member in
+            DetailCastSheet(member: member, primary: primary)
+        }
+        .sheet(isPresented: $showTrailer) {
+            if let trailerKey {
+                DetailTrailerSheet(title: displayName, youtubeKey: trailerKey)
+            }
+        }
+        .sheet(item: Binding(
+            get: { similarKeyword.map { SimilarKeywordBox(keyword: $0) } },
+            set: { similarKeyword = $0?.keyword }
+        )) { box in
+            DetailSourceSwitchSheet(
+                keyword: box.keyword,
+                currentVideo: effectiveVideo,
+                primary: primary,
+                onSelect: { newVideo in
+                    similarKeyword = nil
+                    switchSource(to: newVideo)
+                }
+            )
+        }
+        .sheet(item: Binding(
+            get: { stillViewerIndex.map { StillIndexBox(index: $0) } },
+            set: { stillViewerIndex = $0?.index }
+        )) { box in
+            DetailStillViewer(paths: tmdbMatch?.backdropPaths ?? [],
+                              initialIndex: box.index)
+        }
         #if os(macOS)
         .toolbar((showFullScreen || pendingMacWindowFullScreen) ? .hidden : .visible, for: .windowToolbar)
         #endif
@@ -210,6 +274,10 @@ struct DetailView: View {
             guard TmdbSettings.isActive else { tmdbMatch = nil; return }
             tmdbMatch = await TmdbService.shared.match(name: displayName, year: displayYear)
         }
+        .task(id: "\(tmdbMatch?.id ?? 0)|\(viewModel.currentEpisodes.count)") {
+            await loadTmdbMetadata()
+        }
+        .onAppear { DockVisibilityStore.shared.hide(dockToken) }
         .onChange(of: viewModel.errorMessage) { _, message in
             // 有详情时的播放类错误走 Toast；无详情时由空状态文案承载。
             if let message, !message.isEmpty, viewModel.vodInfo != nil {
@@ -222,6 +290,7 @@ struct DetailView: View {
             }
         }
         .onDisappear {
+            DockVisibilityStore.shared.show(dockToken)
             viewModel.commitPlaybackProgressSnapshot()
             persistHistoryIfNeeded(force: true)
             // 全屏播放/弹窗呈现时底层视图也会收到 onDisappear：
@@ -413,8 +482,11 @@ struct DetailView: View {
                             .padding(.top, 24)
                     }
 
+                    platformSection
                     castSection
+                    stillsSection
                     categorySection
+                    similarSection
                 }
                 .padding(.bottom, bottomPadding)
                 .background(
@@ -438,14 +510,8 @@ struct DetailView: View {
         }
     }
 
-    /// 底 padding 32；iOS 另加悬浮底栏避让（底栏浮在详情之上）。
-    private var bottomPadding: CGFloat {
-        #if os(iOS)
-        return 32 + 76
-        #else
-        return 32
-        #endif
-    }
+    /// 底 padding 32（详情页 dock 已隐藏，不再留底栏避让）。
+    private var bottomPadding: CGFloat { 32 }
 
     private var inlinePlayerVisible: Bool {
         !showFullScreen && !isFullScreenDismissing && !discEntering
@@ -475,42 +541,81 @@ struct DetailView: View {
 
     // MARK: - Hero
 
-    private func hero(size: CGSize, topInset: CGFloat) -> some View {
-        let heroHeight = min(700, max(420, size.height * 0.80))
-        return ZStack(alignment: .bottom) {
-            heroPoster(width: size.width, height: heroHeight)
+    /// 上滑过渡进度（同首页 Rex 双主题）：底色/文字/海报淡出共用。
+    private func scrollProgress(size: CGSize) -> Double {
+        let endScroll = max(size.height * 0.45, 240)
+        let t = min(max(Double(scrollOffset / endScroll), 0), 1)
+        return t * t * (3 - 2 * t)
+    }
 
-            VStack(spacing: 0) {
-                // TMDB Logo 优先，无 Logo 用文字标题（居中 24/32 字重 800 最多 2 行）。
-                if let logoURL = tmdbMatch?.logoURL {
-                    CachedAsyncImage(url: logoURL, maxPixelSize: 800) { image in
-                        image.resizable().aspectRatio(contentMode: .fit)
-                    } placeholder: {
-                        // Logo 加载中/失败先显文字标题，不留空白。
+    /// 整页取色底（海报取色深色版，同首页 backdropTint）。
+    private var backdropTintColor: Color {
+        HeroCarouselView.backdropTint(of: posterColor ?? AppTheme.primary)
+    }
+
+    /// 页文字色：浅色上滑白→黑，深色一直白（同首页）。
+    private var pageTextColor: Color {
+        // progress 需屏高，取 scrollOffset 近似区间（与 scrollProgress 同曲线）。
+        guard colorScheme != .dark else { return .white }
+        let t = min(max(Double(scrollOffset / 380), 0), 1)
+        let smooth = t * t * (3 - 2 * t)
+        return AnimatedMistBackground.blend(.white, .black, fraction: smooth)
+    }
+
+    private var pageSecondaryColor: Color { pageTextColor.opacity(0.72) }
+
+    private func hero(size: CGSize, topInset: CGFloat) -> some View {
+        // 头图对齐 Rex（同首页）：全幅竖版海报约 62% 屏高，底部
+        // 羽化渐变到取色底，Logo/元信息叠在羽化区，播放行与简介
+        // 紧随其下，信息与海报一体无分段。
+        let posterHeight = min(700, max(460, size.height * 0.62))
+        return VStack(spacing: 0) {
+            ZStack(alignment: .bottom) {
+                heroPoster(width: size.width, height: posterHeight)
+                    .opacity(1 - scrollProgress(size: size) * 0.85)
+                    .blur(radius: scrollProgress(size: size) * 10)
+
+                VStack(spacing: 10) {
+                    if let logoURL = tmdbMatch?.logoURL {
+                        CachedAsyncImage(url: logoURL, maxPixelSize: 800) { image in
+                            image.resizable().aspectRatio(contentMode: .fit)
+                        } placeholder: {
+                            Text(displayName)
+                                .font(.system(size: 28, weight: .heavy))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                        }
+                        .frame(maxWidth: size.width * 0.70, maxHeight: 110)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+                    } else {
                         Text(displayName)
-                            .font(.system(size: 24, weight: .heavy))
+                            .font(.system(size: 28, weight: .heavy))
+                            .foregroundStyle(.white)
+                            .lineSpacing(3)
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
                     }
-                    .frame(maxWidth: 280, maxHeight: 72)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                } else {
-                    Text(displayName)
-                        .font(.system(size: 24, weight: .heavy))
-                        .lineSpacing(3)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .center)
+                    metaLine
                 }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 14)
+            }
+            .frame(height: posterHeight)
 
+            VStack(spacing: 0) {
+                playRow
                 if !synopsis.isEmpty {
                     Text(synopsis)
                         .font(.system(size: 14, weight: .medium))
                         .lineSpacing(3)
-                        .foregroundStyle(Color.primary.opacity(0.82))
+                        .foregroundStyle(pageTextColor.opacity(0.88))
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .lineLimit(synopsisExpanded ? nil : 3)
-                        .padding(.top, 8)
+                        .lineLimit(synopsisExpanded ? nil : 2)
+                        .padding(.top, 14)
                         .contentShape(Rectangle())
                         .onTapGesture {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
@@ -518,68 +623,112 @@ struct DetailView: View {
                             }
                         }
                 }
-
-                ratingRow
-                    .padding(.top, synopsis.isEmpty ? 8 : 6)
-
-                playRow
-                    .padding(.top, 12)
+                sourceRatingRow
+                    .padding(.top, 10)
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, 2)
         }
         .frame(maxWidth: .infinity)
-        .overlay(alignment: .top) {
-            topBar
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-                .padding(.top, topInset)
+    }
+
+    /// Logo 下一行：评分 · 日期 · 地区 · 集数（第 2 条）。
+    @ViewBuilder
+    private var metaLine: some View {
+        let parts = metaParts
+        if !parts.isEmpty {
+            HStack(spacing: 6) {
+                ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
+                    if index > 0 {
+                        Text("·").foregroundStyle(.white.opacity(0.6))
+                    }
+                    if part.hasPrefix("★") {
+                        HStack(spacing: 3) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color(hex: "FFC107"))
+                            Text(String(part.dropFirst()))
+                        }
+                    } else {
+                        Text(part)
+                    }
+                }
+            }
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .shadow(color: .black.opacity(0.4), radius: 4, y: 1)
         }
     }
 
-    private func heroPoster(width: CGFloat, height: CGFloat) -> some View {
-        // Android DetailHero PosterSize.LARGE(w780) 竖版海报；旧版用
-        // backdrop 横图裁竖框发糊。解码 1200 保高清。
-        CachedAsyncImage(url: tmdbMatch?.largePosterURL ?? URL.posterURL(from: displayPic),
-                         maxPixelSize: 1200) { image in
-            image.resizable().aspectRatio(contentMode: .fill)
-        } placeholder: {
-            VodCardView.placeholderColor(for: displayName)
-                .overlay(
-                    Text(VodCardView.placeholderInitial(for: displayName))
-                        .font(.system(size: 160, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                )
-        }
-        .frame(width: width, height: height)
-        .clipped()
-        // 底部约 28% 羽化淡出。
-        .mask(
-            LinearGradient(
-                stops: [
-                    .init(color: .black, location: 0),
-                    .init(color: .black.opacity(0.97), location: 0.72),
-                    .init(color: .black.opacity(0.58), location: 0.77),
-                    .init(color: .black.opacity(0.38), location: 0.83),
-                    .init(color: .black.opacity(0.20), location: 0.89),
-                    .init(color: .black.opacity(0.06), location: 0.95),
-                    .init(color: .clear, location: 1)
-                ],
-                startPoint: .top, endPoint: .bottom
-            )
-        )
-        .allowsHitTesting(false)
+    private var metaParts: [String] {
+        var parts: [String] = []
+        if let ratingText { parts.append("★" + ratingText) }
+        if let dateText = releaseDateText { parts.append(dateText) }
+        let region = tmdbMatch?.region
+            ?? (info?.area ?? effectiveVideo.area).trimmingCharacters(in: .whitespaces)
+        if !region.isEmpty { parts.append(region) }
+        let total = tmdbMatch?.episodeCountTotal ?? viewModel.currentEpisodes.count
+        if total > 1 { parts.append("\(total)集") }
+        return parts
     }
 
-    /// Hero 内顶栏：左返回右收藏，40×40 圆形玻璃（统一深色外观），图标 22，收藏实心 primary。
+    /// 上映/首播日期「2026年12月9日」，无 TMDB 日期回退年份。
+    private var releaseDateText: String? {
+        if let raw = tmdbMatch?.releaseDate, raw.count >= 10 {
+            let y = raw.prefix(4)
+            let m = Int(raw.dropFirst(5).prefix(2)) ?? 0
+            let d = Int(raw.dropFirst(8).prefix(2)) ?? 0
+            if m > 0, d > 0 { return "\(y)年\(m)月\(d)日" }
+            return "\(y)年"
+        }
+        let year = displayYear.trimmingCharacters(in: .whitespaces)
+        return year.isEmpty ? nil : "\(year)年"
+    }
+
+    /// 简介下行：来源在左（第 5 条），评分徽标在右。
+    private var sourceRatingRow: some View {
+        HStack(spacing: 8) {
+            if !sourceName.isEmpty {
+                Text("来源：\(sourceName)")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(pageSecondaryColor)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if let tmdbRating = tmdbMatch?.ratingText {
+                ratingBadge(text: "TMDB", color: Color(hex: "01B4E4"), value: tmdbRating)
+            }
+            if let douban = Self.doubanRating(in: noteText) {
+                ratingBadge(text: "豆", color: Color(hex: "00B51D"), value: douban)
+            }
+        }
+    }
+
+    private func ratingBadge(text: String, color: Color, value: String) -> some View {
+        HStack(spacing: 4) {
+            Text(text)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 5)
+                .frame(height: 16)
+                .background(color, in: RoundedRectangle(cornerRadius: 3))
+            Text(value)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(pageTextColor)
+        }
+    }
+
+    /// 固定顶栏：返回/收藏，首页同款真玻璃圆钮 44，文字图标按
+    /// 真实主题解析（浅色纯黑、深色纯白，同首页顶栏口径），
+    /// 固定在屏幕顶部不随上滑滑出（Rex 口径）。
     private var topBar: some View {
-        HStack {
+        let chrome = colorScheme == .dark ? Color.white : Color.black
+        return HStack {
             Button { dismiss() } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(Color.primary)
-                    .frame(width: 40, height: 40)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(chrome)
+                    .frame(width: 44, height: 44)
                     .glassCircle()
             }
             .buttonStyle(.plain)
@@ -589,14 +738,15 @@ struct DetailView: View {
 
             Button { toggleCollect() } label: {
                 Image(systemName: isCollected ? "heart.fill" : "heart")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(isCollected ? primary : Color.primary)
-                    .frame(width: 40, height: 40)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(isCollected ? primary : chrome)
+                    .frame(width: 44, height: 44)
                     .glassCircle()
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isCollected ? "已收藏" : "收藏")
         }
+        .glassContainer(spacing: 8)
     }
 
     // MARK: 评分/元信息行
@@ -622,59 +772,6 @@ struct DetailView: View {
         guard let number = VodCardView.ratingNumber(in: noteText),
               let value = Double(number) else { return nil }
         return String(format: "%.1f", value)
-    }
-
-    /// 元信息「备注·年份·地区·类型」：备注过滤纯数字/评分型，
-    /// 类型按 ,，、/|;； 切分后与各段统一以 " · " 重组。
-    private var metaText: String {
-        var parts: [String] = []
-        if !noteText.isEmpty, VodCardView.ratingNumber(in: noteText) == nil {
-            parts.append(noteText)
-        }
-        let year = (info?.year ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        parts.append(year.isEmpty ? effectiveVideo.year.trimmingCharacters(in: .whitespacesAndNewlines) : year)
-        let area = (info?.area ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        parts.append(area.isEmpty ? effectiveVideo.area.trimmingCharacters(in: .whitespacesAndNewlines) : area)
-        let type = (info?.typeName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let typeText = type.isEmpty ? effectiveVideo.type : type
-        parts.append(contentsOf: Self.splitTokens(typeText))
-        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
-    private var sourceName: String {
-        ApiConfig.shared.getSource(key: effectiveVideo.sourceKey)?.name ?? ""
-    }
-
-    @ViewBuilder
-    private var ratingRow: some View {
-        if ratingText != nil || !metaText.isEmpty || !sourceName.isEmpty {
-            HStack(alignment: .top, spacing: 12) {
-                HStack(spacing: 6) {
-                    if let ratingText {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 14))
-                            .foregroundStyle(Color(hex: "FFC107"))
-                        Text(ratingText)
-                            .font(.system(size: 16, weight: .medium))
-                    }
-                    if !metaText.isEmpty {
-                        Text(metaText)
-                            .font(.system(size: 16, weight: .medium))
-                            .lineLimit(2)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                if !sourceName.isEmpty {
-                    Text("来源：\(sourceName)")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.trailing)
-                        .lineLimit(2)
-                        .frame(maxWidth: 180, alignment: .trailing)
-                }
-            }
-        }
     }
 
     /// 按 ,，、/|;； 切分并去空白/去空。
@@ -703,73 +800,110 @@ struct DetailView: View {
         return min(max(progress / duration, 0), 1)
     }
 
+    /// 播放行对齐 Rex 截图：白底两行胶囊（继续播放/第1季·1集 4:48，
+    /// 带进度填充）+ 四键真玻璃胶囊；高度 56（旧 40 太窄），四键
+    /// 加长、播放胶囊同比缩短让位（约 46:54）。
     private var playRow: some View {
-        HStack(spacing: 12) {
-            Button { playTapped() } label: {
-                GeometryReader { proxy in
+        GeometryReader { proxy in
+            let spacing: CGFloat = 10
+            let playWidth = (proxy.size.width - spacing) * 0.46
+            HStack(spacing: spacing) {
+                Button { playTapped() } label: {
                     ZStack(alignment: .leading) {
-                        Capsule().fill(Color(hex: "F2F2F4"))
+                        Capsule().fill(Color.white)
                         if hasProgress, progressFraction > 0 {
-                            // 按百分比硬边填充（不圆角收尾，靠外层胶囊裁切）。
                             Rectangle()
-                                .fill(Color(hex: "D9DBDF"))
-                                .frame(width: proxy.size.width * progressFraction)
+                                .fill(Color(hex: "E4E4E8"))
+                                .frame(width: playWidth * progressFraction)
                         }
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             Image(systemName: "play.fill")
-                                .font(.system(size: 20, weight: .semibold))
-                            Text(hasProgress ? "继续播放" : "播放")
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.system(size: 18, weight: .semibold))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(hasProgress ? "继续播放" : "播放")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .lineLimit(1)
+                                Text(playSubtitle)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Color(hex: "6E6E73"))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
                         }
                         .foregroundStyle(Color(hex: "1A1A1C"))
+                        .padding(.horizontal, 18)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     .clipShape(Capsule())
                     .contentShape(Capsule())
+                    .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
                 }
-                .frame(height: 40)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(hasProgress ? "继续播放" : "播放")
+                .buttonStyle(.plain)
+                .frame(width: playWidth, height: 56)
+                .accessibilityLabel(hasProgress ? "继续播放" : "播放")
 
-            // 四键玻璃胶囊：音乐/换源/下载/追剧，34×34 点击区图标 22 无文字。
-            HStack(spacing: 0) {
-                fourKeyButton(icon: "music.note", label: "音乐", tint: Color.primary) {
-                    // iOS 无纯音频页，降级提示（形态保留四键）。
-                    showToast("暂不支持")
-                }
-                fourKeyButton(icon: "arrow.left.arrow.right", label: "换源", tint: Color.primary) {
-                    showSourceSwitch = true
-                }
-                fourKeyButton(icon: "arrow.down.to.line", label: "下载", tint: Color.primary) {
-                    if viewModel.currentEpisodes.isEmpty {
-                        showToast("暂无可播放的内容")
-                    } else {
-                        showDownloadSelection = true
+                // 四键 Rex 同款玻璃胶囊（取色 tint）：音乐/换源/下载/追剧。
+                HStack(spacing: 0) {
+                    fourKeyButton(icon: "music.note", label: "音乐", tint: .white) {
+                        showToast("暂不支持")
+                    }
+                    fourKeyButton(icon: "arrow.left.arrow.right", label: "换源", tint: .white) {
+                        showSourceSwitch = true
+                    }
+                    fourKeyButton(icon: "arrow.down.to.line", label: "下载", tint: .white) {
+                        if viewModel.currentEpisodes.isEmpty {
+                            showToast("暂无可播放的内容")
+                        } else {
+                            showDownloadSelection = true
+                        }
+                    }
+                    fourKeyButton(
+                        icon: isFollowing ? "calendar.badge.checkmark" : "calendar.badge.plus",
+                        label: isFollowing ? "已追剧" : "追剧",
+                        tint: isFollowing ? primary : .white
+                    ) {
+                        toggleFollow()
                     }
                 }
-                fourKeyButton(
-                    icon: isFollowing ? "calendar.badge.checkmark" : "calendar.badge.plus",
-                    label: isFollowing ? "已追剧" : "追剧",
-                    tint: isFollowing ? primary : Color.primary
-                ) {
-                    toggleFollow()
-                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 56)
+                .glassCapsule(interactive: true, tint: backdropTintColor.opacity(0.45))
             }
-            .padding(.horizontal, 3.5)
-            .frame(width: 143, height: 40)
-            .glassCapsule()
         }
+        .frame(height: 56)
+    }
+
+    /// 播放胶囊第二行：「第1季·1集 4:48」（季集取 TMDB 映射，
+    /// 时间为续播进度；无进度只显季集）。
+    private var playSubtitle: String {
+        let index = viewModel.selectedEpisodeIndex
+        let ref = episodeRefs.indices.contains(index) ? episodeRefs[index] : nil
+        let season = ref?.season ?? 1
+        let episode = ref?.episode ?? (index + 1)
+        var text = "第\(season)季·\(episode)集"
+        let progress = max(restoredState?.progressSeconds ?? 0, viewModel.resumeSeconds)
+        if hasProgress, progress > 0 {
+            text += " " + Self.clockText(progress)
+        }
+        return text
+    }
+
+    static func clockText(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds))
+        if total >= 3600 {
+            return String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+        }
+        return String(format: "%d:%02d", total / 60, total % 60)
     }
 
     private func fourKeyButton(icon: String, label: String, tint: Color,
                                action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 22, weight: .medium))
+                .font(.system(size: 21, weight: .medium))
                 .foregroundStyle(tint)
-                .frame(width: 34, height: 34)
+                .frame(maxWidth: .infinity)
+                .frame(height: 56)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -786,15 +920,34 @@ struct DetailView: View {
         return episodeDescending ? indices.reversed() : indices
     }
 
+    /// 当前季号（映射优先，无映射取 TMDB 首个正片季，再无为 1）。
+    private var currentSeasonNumber: Int {
+        if let ref = episodeRefs.first { return ref.season }
+        if let season = tmdbMatch?.seasons?.first(where: { $0.seasonNumber > 0 }) {
+            return season.seasonNumber
+        }
+        return 1
+    }
+
     private func episodeSection(pageWidth: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        // 继续观看卡同宽（首页公式）：约半屏一张、第二张露出。
+        let cardWidth = min(260, max(150, (pageWidth - 16 * 2 - 12) / 2))
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Image(systemName: "list.bullet.rectangle")
-                    .font(.system(size: 22, weight: .semibold))
-                Text("选集")
-                    .font(.system(size: 18, weight: .semibold))
+                Text("第\(currentSeasonNumber)季")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(pageTextColor)
                 Spacer()
-                // 排序钮文案为目标状态：正序时显「倒序」。
+                if trailerKey != nil {
+                    Button { showTrailer = true } label: {
+                        Text("预告片")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(pageSecondaryColor)
+                            .frame(minHeight: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
                 Button {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                         episodeDescending.toggle()
@@ -802,23 +955,11 @@ struct DetailView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.up.arrow.down")
-                            .font(.system(size: 16, weight: .medium))
+                            .font(.system(size: 15, weight: .medium))
                         Text(episodeDescending ? "正序" : "倒序")
                             .font(.system(size: 14, weight: .medium))
                     }
-                    .foregroundStyle(Color.primary)
-                    .frame(minHeight: 34)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                Button { showEpisodeSheet = true } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "square.grid.2x2")
-                            .font(.system(size: 16, weight: .medium))
-                        Text("全部")
-                            .font(.system(size: 14, weight: .medium))
-                    }
-                    .foregroundStyle(Color.primary)
+                    .foregroundStyle(pageTextColor)
                     .frame(minHeight: 34)
                     .contentShape(Rectangle())
                 }
@@ -826,35 +967,119 @@ struct DetailView: View {
             }
             .padding(.horizontal, 16)
 
-            // 无 TMDB 单集数据 → 纯名卡：一屏一张横滑翻页，进页滚到当前集。
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 10) {
-                        ForEach(orderedEpisodeIndices, id: \.self) { index in
-                            episodeNameCard(index: index, width: max(pageWidth - 32, 120))
-                                .id(index)
-                        }
-                    }
+            if !calendarEpisodes.isEmpty {
+                calendarRow
                     .padding(.horizontal, 16)
-                    .scrollTargetLayout()
-                }
-                .scrollTargetBehavior(.viewAligned)
-                .onAppear {
-                    scrollToCurrentEpisode(proxy)
-                }
-                .onChange(of: viewModel.selectedEpisodeIndex) { _, _ in
-                    scrollToCurrentEpisode(proxy)
-                }
-                .onChange(of: episodeDescending) { _, _ in
-                    scrollToCurrentEpisode(proxy)
+            }
+
+            ScrollViewReader { proxy in
+                VStack(alignment: .leading, spacing: 12) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: 12) {
+                            ForEach(orderedEpisodeIndices, id: \.self) { index in
+                                episodeCard(index: index, width: cardWidth)
+                                    .id(index)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .scrollTargetLayout()
+                    }
+                    .scrollTargetBehavior(.viewAligned)
+                    .onAppear { scrollToCurrentEpisode(proxy) }
+                    .onChange(of: viewModel.selectedEpisodeIndex) { _, _ in
+                        scrollToCurrentEpisode(proxy)
+                    }
+                    .onChange(of: episodeDescending) { _, _ in
+                        scrollToCurrentEpisode(proxy)
+                    }
+
+                    rangeCapsule(proxy: proxy)
+                        .padding(.horizontal, 16)
                 }
             }
+        }
+    }
+
+    /// 播出日历行（Rex）：玻璃整行，右侧「12-12 集 11/24 ›」，
+    /// 点开底部弹窗播出表。无 TMDB 单集数据整行隐藏。
+    private var calendarRow: some View {
+        Button { showCalendar = true } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "calendar")
+                    .font(.system(size: 16, weight: .medium))
+                Text("播出日历")
+                    .font(.system(size: 15, weight: .medium))
+                Spacer()
+                Text(calendarSummary)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(pageSecondaryColor)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(pageSecondaryColor)
+            }
+            .foregroundStyle(pageTextColor)
+            .padding(.horizontal, 16)
+            .frame(height: 52)
+            .trueGlass(in: RoundedRectangle(cornerRadius: 16),
+                       interactive: true, tint: backdropTintColor.opacity(0.35))
+            .contentShape(RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var calendarSummary: String {
+        let today = Self.todayText()
+        let aired = calendarEpisodes.filter { !$0.airDate.isEmpty && $0.airDate <= today }
+        let total = tmdbMatch?.episodeCountTotal ?? calendarEpisodes.count
+        let latest = aired.last
+        let datePart = latest.map { String($0.airDate.dropFirst(5)) } ?? ""
+        let countPart = "集 \(aired.count)/\(total)"
+        return datePart.isEmpty ? countPart : "\(datePart)  \(countPart)"
+    }
+
+    static func todayText() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: Date())
+    }
+
+    /// 集数范围胶囊（Rex「1 · 24」）：点开选范围滚到该段首集；
+    /// 集数少时点开选集弹窗。
+    private func rangeCapsule(proxy: ScrollViewProxy) -> some View {
+        let count = viewModel.currentEpisodes.count
+        let rangeSize = 20
+        let start = min(episodeRangeStart, max(0, count - 1))
+        let end = min(start + rangeSize, count)
+        return Menu {
+            if count > rangeSize {
+                ForEach(Array(stride(from: 0, to: count, by: rangeSize)), id: \.self) { rangeStart in
+                    Button("\(rangeStart + 1) - \(min(rangeStart + rangeSize, count))") {
+                        episodeRangeStart = rangeStart
+                        let target = episodeDescending
+                            ? count - 1 - rangeStart : rangeStart
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                            proxy.scrollTo(target, anchor: .leading)
+                        }
+                    }
+                }
+            }
+            Button("全部选集") { showEpisodeSheet = true }
+        } label: {
+            Text("\(start + 1) · \(end)")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(pageTextColor)
+                .padding(.horizontal, 14)
+                .frame(height: 32)
+                .glassCapsule(interactive: true, tint: backdropTintColor.opacity(0.35))
+                .contentShape(Capsule())
         }
     }
 
     private func scrollToCurrentEpisode(_ proxy: ScrollViewProxy) {
         let target = viewModel.selectedEpisodeIndex
         guard viewModel.currentEpisodes.indices.contains(target) else { return }
+        episodeRangeStart = (target / 20) * 20
         DispatchQueue.main.async {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
                 proxy.scrollTo(target, anchor: .center)
@@ -862,39 +1087,101 @@ struct DetailView: View {
         }
     }
 
-    private func episodeNameCard(index: Int, width: CGFloat) -> some View {
+    /// 选集卡（Rex）：16:9 剧照 + 日期 / 第X集·时长 / 集名 / 简介标题
+    /// 一行；无 TMDB 单集数据回退海报图 + 站源集名。
+    private func episodeCard(index: Int, width: CGFloat) -> some View {
         let episode = viewModel.currentEpisodes[index]
+        let meta = tmdbEpisodeByIndex[index]
         let isCurrent = index == viewModel.selectedEpisodeIndex
+        let ref = episodeRefs.indices.contains(index) ? episodeRefs[index] : nil
         return Button { playEpisode(index: index) } label: {
-            Text(episode.name)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(isCurrent ? primary : Color.primary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .trueGlass(in: RoundedRectangle(cornerRadius: 16))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16)
-                        .strokeBorder(
-                            isCurrent ? primary : Color.white.opacity(0.14),
-                            lineWidth: isCurrent ? 1.5 : 0.5
-                        )
-                )
-                .frame(width: width)
-                .contentShape(RoundedRectangle(cornerRadius: 16))
+            VStack(alignment: .leading, spacing: 6) {
+                ZStack(alignment: .bottomLeading) {
+                    CachedAsyncImage(
+                        url: meta?.stillURL ?? tmdbMatch?.backdropURL
+                            ?? URL.posterURL(from: displayPic),
+                        maxPixelSize: 640
+                    ) { image in
+                        image.resizable().aspectRatio(contentMode: .fill)
+                    } placeholder: {
+                        Rectangle().fill(Color.primary.opacity(0.08))
+                            .overlay(Image(systemName: "film.fill")
+                                .foregroundStyle(.secondary))
+                    }
+                    .frame(width: width, height: width * 9 / 16)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(isCurrent ? primary : Color.clear,
+                                          lineWidth: 2)
+                    )
+
+                    if isCurrent, hasProgress {
+                        let progress = max(restoredState?.progressSeconds ?? 0,
+                                           viewModel.resumeSeconds)
+                        if progress > 0 {
+                            Text("看到 \(Self.clockText(progress))")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(.black.opacity(0.65), in: Capsule())
+                                .padding(8)
+                        }
+                    }
+                }
+
+                if let meta, !meta.airDate.isEmpty {
+                    Text(meta.airDate)
+                        .font(.system(size: 12))
+                        .foregroundStyle(pageSecondaryColor)
+                        .lineLimit(1)
+                }
+                Text(episodeTitleLine(index: index, meta: meta, ref: ref))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(pageSecondaryColor)
+                    .lineLimit(1)
+                Text(meta?.name.isEmpty == false ? meta!.name : episode.name)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isCurrent ? primary : pageTextColor)
+                    .lineLimit(1)
+                if let meta, !meta.overview.isEmpty {
+                    Text(meta.overview)
+                        .font(.system(size: 12))
+                        .foregroundStyle(pageSecondaryColor)
+                        .lineLimit(1)
+                }
+            }
+            .frame(width: width, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(episode.name)
         .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
     }
 
+    private func episodeTitleLine(index: Int, meta: TmdbEpisodeInfo?,
+                                  ref: (season: Int, episode: Int)?) -> String {
+        var text = "第\(ref?.episode ?? (index + 1))集"
+        if let runtime = meta?.runtimeMinutes ?? tmdbMatch?.runtimeMinutes, runtime > 0 {
+            text += " · \(runtime)分钟"
+        }
+        return text
+    }
+
+    /// (季,集) → 站点集索引（日历弹窗点播用）。
+    private func siteIndex(season: Int, episode: Int) -> Int? {
+        episodeRefs.firstIndex { $0.season == season && $0.episode == episode }
+    }
+
     // MARK: - 演职员 / 分类（站源字段降级，字段为空整段隐藏）
 
-    private struct CastMember: Identifiable {
+    struct CastMember: Identifiable {
         let name: String
         let role: String
         var profileURL: URL? = nil
+        var personId: Int? = nil
         var id: String { "\(role)-\(name)" }
     }
 
@@ -905,7 +1192,8 @@ struct DetailView: View {
                 CastMember(
                     name: $0.name,
                     role: $0.character.isEmpty ? "演员" : $0.character,
-                    profileURL: TmdbSettings.imageURL(path: $0.profilePath, size: "w185")
+                    profileURL: TmdbSettings.imageURL(path: $0.profilePath, size: "w185"),
+                    personId: $0.personId
                 )
             }
         }
@@ -933,11 +1221,13 @@ struct DetailView: View {
                         .font(.system(size: 18, weight: .semibold))
                     Spacer()
                 }
+                .foregroundStyle(pageTextColor)
                 .padding(.horizontal, 16)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
                         ForEach(castMembers) { member in
+                          Button { selectedCast = member } label: {
                             VStack(spacing: 6) {
                                 CachedAsyncImage(url: member.profileURL) { image in
                                     image.resizable().aspectRatio(contentMode: .fill)
@@ -954,13 +1244,19 @@ struct DetailView: View {
                                 .clipShape(Circle())
                                 Text(member.name)
                                     .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(pageTextColor)
                                     .multilineTextAlignment(.center)
                                     .lineLimit(2)
                                 Text(member.role)
                                     .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(pageSecondaryColor)
+                                    .lineLimit(1)
                             }
                             .frame(width: 92)
+                            .contentShape(Rectangle())
+                          }
+                          .buttonStyle(.plain)
+                          .accessibilityLabel("\(member.name) 简介")
                         }
                     }
                     .padding(.horizontal, 16)
@@ -971,8 +1267,133 @@ struct DetailView: View {
     }
 
     private var categoryTokens: [String] {
+        if let genres = tmdbMatch?.genres, !genres.isEmpty { return genres }
         let type = (info?.typeName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return Self.splitTokens(type.isEmpty ? effectiveVideo.type : type)
+    }
+
+    // MARK: 平台 / 剧照 / 相似（TMDB 元数据，无数据隐藏）
+
+    @ViewBuilder
+    private var platformSection: some View {
+        if let network = tmdbMatch?.networks?.first {
+            Group {
+                if let logoURL = network.logoURL {
+                    CachedAsyncImage(url: logoURL, maxPixelSize: 370) { image in
+                        image.resizable().aspectRatio(contentMode: .fit)
+                    } placeholder: {
+                        Text(network.name)
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(pageTextColor)
+                    }
+                    .frame(height: 30)
+                } else {
+                    Text(network.name)
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(pageTextColor)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.top, 20)
+            .accessibilityLabel("播出平台 \(network.name)")
+        }
+    }
+
+    @ViewBuilder
+    private var stillsSection: some View {
+        let paths = tmdbMatch?.backdropPaths ?? []
+        if !paths.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 20, weight: .semibold))
+                    Text("剧照")
+                        .font(.system(size: 18, weight: .semibold))
+                    Spacer()
+                }
+                .foregroundStyle(pageTextColor)
+                .padding(.horizontal, 16)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 12) {
+                        ForEach(Array(paths.enumerated()), id: \.offset) { index, path in
+                            Button { stillViewerIndex = index } label: {
+                                CachedAsyncImage(
+                                    url: TmdbSettings.imageURL(path: path, size: "w780"),
+                                    maxPixelSize: 780
+                                ) { image in
+                                    image.resizable().aspectRatio(contentMode: .fill)
+                                } placeholder: {
+                                    Rectangle().fill(Color.primary.opacity(0.08))
+                                }
+                                .frame(width: 260, height: 146)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
+                                .contentShape(RoundedRectangle(cornerRadius: 14))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("剧照 \(index + 1)")
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            .padding(.top, 20)
+        }
+    }
+
+    @ViewBuilder
+    private var similarSection: some View {
+        if !similarItems.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.system(size: 20, weight: .semibold))
+                    Text("相似作品")
+                        .font(.system(size: 18, weight: .semibold))
+                    Spacer()
+                }
+                .foregroundStyle(pageTextColor)
+                .padding(.horizontal, 16)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 12) {
+                        ForEach(similarItems) { item in
+                            Button { similarKeyword = item.title } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    CachedAsyncImage(url: item.posterURL, maxPixelSize: 420) { image in
+                                        image.resizable().aspectRatio(contentMode: .fill)
+                                    } placeholder: {
+                                        Rectangle().fill(Color.primary.opacity(0.08))
+                                            .overlay(Image(systemName: "film.fill")
+                                                .foregroundStyle(.secondary))
+                                    }
+                                    .frame(width: 110, height: 165)
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                    Text(item.title)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(pageTextColor)
+                                        .lineLimit(1)
+                                    Text([item.year,
+                                          item.rating > 0 ? String(format: "★ %.1f", item.rating) : ""]
+                                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(pageSecondaryColor)
+                                        .lineLimit(1)
+                                }
+                                .frame(width: 110, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(item.title)，查找片源")
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            .padding(.top, 20)
+        }
     }
 
     @ViewBuilder
@@ -986,10 +1407,12 @@ struct DetailView: View {
                         .font(.system(size: 18, weight: .semibold))
                     Spacer()
                 }
+                .foregroundStyle(pageTextColor)
                 DetailFlowLayout(spacing: 8) {
                     ForEach(categoryTokens, id: \.self) { token in
                         Text(token)
                             .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(pageTextColor)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6)
                             .trueGlass(in: RoundedRectangle(cornerRadius: 20))
@@ -1018,10 +1441,6 @@ struct DetailView: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            topBar
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-                .padding(.top, topInset)
         }
         .ignoresSafeArea(.container, edges: .top)
     }
@@ -1052,10 +1471,6 @@ struct DetailView: View {
                 .disabled(viewModel.isLoading)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            topBar
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-                .padding(.top, topInset)
         }
         .ignoresSafeArea(.container, edges: .top)
     }
@@ -1523,59 +1938,6 @@ struct DetailView: View {
     #endif
 }
 
-// MARK: - 固定模糊背景
-
-/// 全屏海报模糊层：Crop 铺满放大 1.3、模糊 40，叠 surface 渐变
-/// alpha .22/.48/.80；固定不动（不随滚动）。Equatable 避免滚动逐帧重算模糊。
-private struct DetailBlurredBackground: View, Equatable {
-    let pic: String
-    let name: String
-    let pureBlackDark: Bool
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    static func == (lhs: DetailBlurredBackground, rhs: DetailBlurredBackground) -> Bool {
-        lhs.pic == rhs.pic && lhs.name == rhs.name && lhs.pureBlackDark == rhs.pureBlackDark
-    }
-
-    private var surface: Color {
-        if colorScheme == .dark {
-            return pureBlackDark ? .black : Color(hex: "121212")
-        }
-        return .white
-    }
-
-    var body: some View {
-        GeometryReader { geometry in
-            ZStack {
-                surface
-                CachedAsyncImage(url: URL.posterURL(from: pic), maxPixelSize: 1200) { image in
-                    image.resizable().aspectRatio(contentMode: .fill)
-                } placeholder: {
-                    VodCardView.placeholderColor(for: name)
-                }
-                .frame(width: geometry.size.width, height: geometry.size.height)
-                .clipped()
-                .scaleEffect(1.3)
-                .blur(radius: 40)
-
-                LinearGradient(
-                    stops: [
-                        .init(color: surface.opacity(0.22), location: 0),
-                        .init(color: surface.opacity(0.48), location: 0.5),
-                        .init(color: surface.opacity(0.80), location: 1)
-                    ],
-                    startPoint: .top, endPoint: .bottom
-                )
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            .clipped()
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-}
-
 // MARK: - 流式布局（分类 chip 换行）
 
 private struct DetailFlowLayout: Layout {
@@ -1744,5 +2106,407 @@ struct FullScreenPlayerView: View {
                 )
             }
         }
+    }
+}
+
+// MARK: - TMDB 元数据加载与集映射（口径同 Android TmdbApi.mapEpisodes）
+
+extension DetailView {
+    /// 单集/日历/预告/相似真接通：映射成功才显剧照卡与日历，
+    /// 失败回退集名卡且日历隐藏，不做假入口。
+    func loadTmdbMetadata() async {
+        guard let match = tmdbMatch else {
+            tmdbEpisodeByIndex = [:]
+            episodeRefs = []
+            calendarEpisodes = []
+            trailerKey = nil
+            similarItems = []
+            return
+        }
+        trailerKey = await TmdbService.shared.trailerKey(match: match)
+        similarItems = await TmdbService.shared.similar(match: match)
+        let count = viewModel.currentEpisodes.count
+        guard match.mediaType == "tv", count > 0,
+              let refs = Self.mapEpisodes(
+                seasons: match.seasons ?? [],
+                episodeCount: count,
+                seasonHint: Self.seasonHint(in: displayName + " " + noteText)
+              ) else {
+            tmdbEpisodeByIndex = [:]
+            episodeRefs = []
+            calendarEpisodes = []
+            return
+        }
+        episodeRefs = refs
+        var byIndex: [Int: TmdbEpisodeInfo] = [:]
+        var calendar: [TmdbEpisodeInfo] = []
+        for season in Set(refs.map(\.season)).sorted() {
+            let episodes = await TmdbService.shared.seasonEpisodes(match: match, season: season)
+            calendar.append(contentsOf: episodes)
+            let byNumber = Dictionary(uniqueKeysWithValues: episodes.map { ($0.episodeNumber, $0) })
+            for (index, ref) in refs.enumerated() where ref.season == season {
+                if let info = byNumber[ref.episode] { byIndex[index] = info }
+            }
+        }
+        tmdbEpisodeByIndex = byIndex
+        calendarEpisodes = calendar.sorted {
+            ($0.airDate, $0.seasonNumber, $0.episodeNumber)
+                < ($1.airDate, $1.seasonNumber, $1.episodeNumber)
+        }
+    }
+
+    /// 站点集数 → TMDB (季,集) 映射（Android mapEpisodes 全口径：
+    /// 季号提示精确 / 单季精确 / 单季更新中取前 N / 多季总和 /
+    /// 特别篇并入 / 分段折叠）。
+    static func mapEpisodes(seasons: [TmdbMatch.TmdbSeasonInfo],
+                            episodeCount: Int,
+                            seasonHint: Int?) -> [(season: Int, episode: Int)]? {
+        guard episodeCount > 0 else { return nil }
+        let ordered = seasons
+            .filter { $0.seasonNumber > 0 && $0.episodeCount > 0 }
+            .sorted { $0.seasonNumber < $1.seasonNumber }
+        guard !ordered.isEmpty else { return nil }
+        func refs(_ season: TmdbMatch.TmdbSeasonInfo, _ count: Int)
+            -> [(season: Int, episode: Int)] {
+            (1...count).map { (season.seasonNumber, $0) }
+        }
+        if let hint = seasonHint,
+           let hinted = ordered.first(where: {
+               $0.seasonNumber == hint && $0.episodeCount == episodeCount
+           }) {
+            return refs(hinted, episodeCount)
+        }
+        let exact = ordered.filter { $0.episodeCount == episodeCount }
+        if exact.count == 1 { return refs(exact[0], episodeCount) }
+        if seasonHint == nil, ordered.count == 1,
+           episodeCount < ordered[0].episodeCount {
+            return refs(ordered[0], episodeCount)
+        }
+        if ordered.reduce(0, { $0 + $1.episodeCount }) == episodeCount {
+            return ordered.flatMap { refs($0, $0.episodeCount) }
+        }
+        if seasonHint == nil {
+            let specials = seasons.filter { $0.seasonNumber == 0 && $0.episodeCount > 0 }
+            let specialsTotal = specials.reduce(0) { $0 + $1.episodeCount }
+            let orderedTotal = ordered.reduce(0) { $0 + $1.episodeCount }
+            if specialsTotal > 0, episodeCount <= specialsTotal + orderedTotal {
+                var result: [(season: Int, episode: Int)] = []
+                for season in specials + ordered {
+                    for episode in 1...season.episodeCount {
+                        if result.count >= episodeCount { return result }
+                        result.append((season.seasonNumber, episode))
+                    }
+                }
+                return result
+            }
+        }
+        // 分段折叠：站点把一集拆成多段（集数成倍）。
+        if seasonHint == nil, ordered.count == 1 {
+            let seasonCount = ordered[0].episodeCount
+            if seasonCount > 0, episodeCount % seasonCount == 0 {
+                let ratio = episodeCount / seasonCount
+                if (2...4).contains(ratio) {
+                    return (1...episodeCount).map {
+                        (ordered[0].seasonNumber, ($0 + ratio - 1) / ratio)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 片名/备注季号提示：「第2季」「Season 2」「S02」。
+    static func seasonHint(in text: String) -> Int? {
+        let patterns = [#"第\s*([0-9]+)\s*季"#, #"(?i)season\s*([0-9]+)"#, #"(?i)\bS([0-9]{1,2})\b"#]
+        for pattern in patterns {
+            if let range = text.range(of: pattern, options: .regularExpression) {
+                let matched = String(text[range])
+                let digits = matched.filter(\.isNumber)
+                if let value = Int(digits), value > 0 { return value }
+            }
+        }
+        let cn: [Character: Int] = ["一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+                                    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10]
+        if let range = text.range(of: #"第[一二三四五六七八九十]季"#,
+                                  options: .regularExpression) {
+            let matched = String(text[range])
+            for char in matched {
+                if let value = cn[char] { return value }
+            }
+        }
+        return nil
+    }
+}
+
+private struct SimilarKeywordBox: Identifiable {
+    let keyword: String
+    var id: String { keyword }
+}
+
+private struct StillIndexBox: Identifiable {
+    let index: Int
+    var id: Int { index }
+}
+
+// MARK: - 播出日历弹窗（Rex 弹窗形式，TMDB 单集播出日期驱动）
+
+private struct DetailCalendarSheet: View {
+    let title: String
+    let episodes: [TmdbEpisodeInfo]
+    let primary: Color
+    let playableIndex: (TmdbEpisodeInfo) -> Int?
+    let onPlay: (Int) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List(episodes) { episode in
+                let aired = !episode.airDate.isEmpty
+                    && episode.airDate <= DetailView.todayText()
+                let siteIndex = playableIndex(episode)
+                Button {
+                    if let siteIndex { onPlay(siteIndex) }
+                } label: {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(episode.airDate.isEmpty ? "日期待定" : episode.airDate)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(aired ? primary : .secondary)
+                            Text("第\(episode.seasonNumber)季 · 第\(episode.episodeNumber)集"
+                                 + (episode.runtimeMinutes.map { " · \($0)分钟" } ?? ""))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(episode.name.isEmpty
+                                 ? "第\(episode.episodeNumber)集" : episode.name)
+                                .font(.system(size: 15, weight: .medium))
+                                .lineLimit(1)
+                            if !episode.overview.isEmpty {
+                                Text(episode.overview)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        Text(aired ? (siteIndex == nil ? "已播出" : "播放") : "未播出")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(aired && siteIndex != nil ? primary : .secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(siteIndex == nil)
+            }
+            .navigationTitle("\(title) 播出日历")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.fraction(0.72), .large])
+        .presentationDragIndicator(.visible)
+        #else
+        .frame(minWidth: 520, idealWidth: 620, minHeight: 440, idealHeight: 600)
+        #endif
+    }
+}
+
+// MARK: - 演职员简介弹窗（同 YMBox Android TmdbCastSheet：底部 60%）
+
+private struct DetailCastSheet: View {
+    let member: DetailView.CastMember
+    let primary: Color
+
+    @State private var person: TmdbPersonInfo?
+    @State private var loading = true
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                CachedAsyncImage(url: person?.profileURL ?? member.profileURL,
+                                 maxPixelSize: 370) { image in
+                    image.resizable().aspectRatio(contentMode: .fill)
+                } placeholder: {
+                    Circle()
+                        .fill(VodCardView.placeholderColor(for: member.name))
+                        .overlay(
+                            Text(VodCardView.placeholderInitial(for: member.name))
+                                .font(.system(size: 40, weight: .bold))
+                                .foregroundStyle(.white)
+                        )
+                }
+                .frame(width: 96, height: 96)
+                .clipShape(Circle())
+
+                VStack(spacing: 4) {
+                    Text(person?.name.isEmpty == false ? person!.name : member.name)
+                        .font(.system(size: 20, weight: .bold))
+                    Text(member.role)
+                        .font(.system(size: 14))
+                        .foregroundStyle(primary)
+                    let meta = [person?.birthday ?? "", person?.placeOfBirth ?? ""]
+                        .filter { !$0.isEmpty }.joined(separator: " · ")
+                    if !meta.isEmpty {
+                        Text(meta)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if loading {
+                    ProgressView().padding(.top, 12)
+                } else if let biography = person?.biography, !biography.isEmpty {
+                    Text(biography)
+                        .font(.system(size: 15))
+                        .lineSpacing(4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text("暂无简介")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 12)
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity)
+        }
+        #if os(iOS)
+        .presentationDetents([.fraction(0.60), .large])
+        .presentationDragIndicator(.visible)
+        #else
+        .frame(minWidth: 440, idealWidth: 520, minHeight: 420, idealHeight: 560)
+        #endif
+        .task {
+            if let personId = member.personId {
+                person = await TmdbService.shared.person(id: personId)
+            } else {
+                person = await TmdbService.shared.personByName(member.name)
+            }
+            loading = false
+        }
+    }
+}
+
+// MARK: - 预告片弹窗（TMDB videos YouTube 内嵌播放）
+
+private struct DetailTrailerSheet: View {
+    let title: String
+    let youtubeKey: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            TrailerWebView(youtubeKey: youtubeKey)
+                .ignoresSafeArea(edges: .bottom)
+                .navigationTitle("\(title) 预告片")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { dismiss() }
+                    }
+                }
+        }
+        #if os(iOS)
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        #else
+        .frame(minWidth: 640, idealWidth: 800, minHeight: 420, idealHeight: 520)
+        #endif
+    }
+}
+
+private struct TrailerWebView {
+    let youtubeKey: String
+
+    func makeWebView() -> WKWebView {
+        let config = WKWebViewConfiguration()
+        #if os(iOS)
+        config.allowsInlineMediaPlayback = true
+        #endif
+        config.mediaTypesRequiringUserActionForPlayback = []
+        let webView = WKWebView(frame: .zero, configuration: config)
+        let html = """
+        <!doctype html><html><head><meta name="viewport" \
+        content="width=device-width,initial-scale=1">\
+        <style>body{margin:0;background:#000}iframe{width:100vw;height:100vh;border:0}</style>\
+        </head><body><iframe src="https://www.youtube-nocookie.com/embed/\(youtubeKey)?autoplay=1&playsinline=1&rel=0" \
+        allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe></body></html>
+        """
+        webView.loadHTMLString(html, baseURL: URL(string: "https://www.youtube-nocookie.com"))
+        return webView
+    }
+}
+
+#if os(iOS)
+extension TrailerWebView: UIViewRepresentable {
+    func makeUIView(context: Context) -> WKWebView { makeWebView() }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+#else
+extension TrailerWebView: NSViewRepresentable {
+    func makeNSView(context: Context) -> WKWebView { makeWebView() }
+    func updateNSView(_ nsView: WKWebView, context: Context) {}
+}
+#endif
+
+// MARK: - 剧照查看器
+
+private struct DetailStillViewer: View {
+    let paths: [String]
+    let initialIndex: Int
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection = 0
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.ignoresSafeArea()
+            #if os(iOS)
+            TabView(selection: $selection) {
+                ForEach(Array(paths.enumerated()), id: \.offset) { index, path in
+                    CachedAsyncImage(
+                        url: TmdbSettings.imageURL(path: path, size: "original"),
+                        maxPixelSize: 1600
+                    ) { image in
+                        image.resizable().aspectRatio(contentMode: .fit)
+                    } placeholder: {
+                        ProgressView().tint(.white)
+                    }
+                    .tag(index)
+                }
+            }
+            .tabViewStyle(.page)
+            #else
+            CachedAsyncImage(
+                url: TmdbSettings.imageURL(
+                    path: paths.indices.contains(selection) ? paths[selection] : nil,
+                    size: "original"),
+                maxPixelSize: 1600
+            ) { image in
+                image.resizable().aspectRatio(contentMode: .fit)
+            } placeholder: {
+                ProgressView()
+            }
+            #endif
+
+            Button { dismiss() } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding()
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭")
+        }
+        .onAppear { selection = initialIndex }
     }
 }

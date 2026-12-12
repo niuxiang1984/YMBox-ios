@@ -171,7 +171,12 @@ struct FollowTicketOverlay: View {
         motionManager.accelerometerUpdateInterval = 1.0 / 60.0
         motionManager.startAccelerometerUpdates(to: .main) { data, _ in
             guard let x = data?.acceleration.x else { return }
-            tilt = min(max(CGFloat(-x / 0.4), -1), 1)
+            // 抖动根源：原始加速度计含手抖高频噪声，60Hz 直驱
+            // rotation/drift 使票根肉眼抖。低通滤波（α=0.12）+
+            // 死区平滑，只保留缓慢倾斜趋势（Android 传感器同有滤波）。
+            let raw = min(max(CGFloat(-x / 0.4), -1), 1)
+            let filtered = tilt + (raw - tilt) * 0.12
+            tilt = abs(filtered) < 0.02 ? 0 : filtered
         }
         #endif
     }

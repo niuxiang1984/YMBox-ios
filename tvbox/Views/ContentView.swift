@@ -21,6 +21,7 @@ struct ContentView: View {
     @State private var selectedTab = ContentView.initialTab()
     /// 子页面（详情等全屏页）经 preference 请求隐藏悬浮 dock。
     @State private var dockHiddenByPage = false
+    @ObservedObject private var dockVisibility = DockVisibilityStore.shared
     /// 首页当前整页底色（preference 上行）：dock 玻璃 tint 同步
     /// 海报色（Rex 口径），仅首页 tab 生效。
     @State private var homeHeroTint: HomeHeroTint?
@@ -202,7 +203,7 @@ struct ContentView: View {
             homeHeroTint = tint
         }
         .overlay(alignment: .bottom) {
-            if selectedTab != 2 && !dockHiddenByPage {
+            if selectedTab != 2 && !dockHiddenByPage && !dockVisibility.isHidden {
                 floatingTabBar
                     .padding(.horizontal, 21)
                     .padding(.bottom, 10)
@@ -703,9 +704,23 @@ struct ConfigRestoreView: View {
 
 
 /// 全屏子页面请求隐藏悬浮 dock 的 preference（详情页置 true）。
+/// 注意：preference 无法穿透 NavigationStack 的 UIKit 托管边界上行到
+/// TabView，真机详情页 dock 照样出现；实际隐藏走 DockVisibilityStore
+/// 共享状态，preference 只作同层级兜底。
 struct DockHiddenPreferenceKey: PreferenceKey {
     static var defaultValue: Bool { false }
     static func reduce(value: inout Bool, nextValue: () -> Bool) {
         value = value || nextValue()
     }
+}
+
+/// dock 隐藏共享状态：详情页 onAppear 登记 token、onDisappear 注销，
+/// ContentView 观察集合非空即隐藏。token 集合防多详情叠栈/弹窗
+/// 覆盖时计数错乱。
+final class DockVisibilityStore: ObservableObject {
+    static let shared = DockVisibilityStore()
+    @Published private(set) var hiddenTokens: Set<UUID> = []
+    var isHidden: Bool { !hiddenTokens.isEmpty }
+    func hide(_ token: UUID) { hiddenTokens.insert(token) }
+    func show(_ token: UUID) { hiddenTokens.remove(token) }
 }
