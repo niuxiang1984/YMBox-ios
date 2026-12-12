@@ -106,6 +106,8 @@ static let shared = TmdbService()
 
 private var memoryCache: [String: TmdbMatch?] = [:]
 private var inFlight: [String: Task<TmdbMatch?, Never>] = [:]
+/// 本会话已补拉过 Logo 的缓存键（成功/确认无 Logo 才记，失败不记待重试）。
+private var logoRevalidated: Set<String> = []
 /// 并发限流：同时最多 4 路 TMDB 请求，避免塞满网络。
 private var running = 0
 private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -127,10 +129,13 @@ let query = Self.cleanTitle(name)
 guard !query.isEmpty else { return nil}
 let yearInt = Int(year.prefix(4)) ?? 0
 let cacheKey = Self.normalize(query) + "|" + String(yearInt)
-if let cached = memoryCache[cacheKey] { return cached}
+if let cached = memoryCache[cacheKey] {
+guard let cached else { return nil}
+return await revalidateLogo(cached, cacheKey: cacheKey)
+}
 if let disk = Self.diskCache()[cacheKey] {
 memoryCache[cacheKey] = disk
-return disk
+return await revalidateLogo(disk, cacheKey: cacheKey)
 }
 if let task = inFlight[cacheKey] { return await task.value}
 let task = Task<TmdbMatch?, Never> { [weak self] in
@@ -189,12 +194,62 @@ URLQueryItem(name: "append_to_response", value: "images,credits"),
 URLQueryItem(name: "include_image_language", value: "zh,en,null"),
 ]
 var match = hit
+var complete = false
 if let detailURL = detailComponents?.url, let detailData = await request(detailURL) {
 match = Self.mergeDetail(hit, detailData)
+complete = true
 }
+if match.logoPath == nil {
+// 详情 append 的 images 受 include_image_language=zh,en,null 限制，只有
+// 日/韩等语言 Logo 的片子（动漫/韩剧常见）会漏；Android 单独请求
+// /images 不带语言过滤、全语言兜底，这里同口径补拉。
+if let fetched = await fetchLogoPath(mediaType: hit.mediaType, id: hit.id) {
+match.logoPath = fetched
+} else {
+complete = false
+}
+}
+if complete {
 memoryCache[cacheKey] = match
 Self.storeDisk(cacheKey, match)
+}
+// 请求失败的结果不落缓存（Android 失败不缓存、空结果才负缓存），
+// 否则一次超时就把无 Logo/无演职员的结果永久钉死，Logo 时有时无。
 return match
+}
+
+/// 已缓存结果无 Logo 时补拉一次全语言 Logo，自愈旧版把失败结果落盘的负缓存。
+private func revalidateLogo(_ match: TmdbMatch, cacheKey: String) async -> TmdbMatch {
+guard match.logoPath == nil, !logoRevalidated.contains(cacheKey) else { return match}
+await acquire()
+let fetched = await fetchLogoPath(mediaType: match.mediaType, id: match.id)
+release()
+switch fetched {
+case .some(.some(let path)):
+logoRevalidated.insert(cacheKey)
+var updated = match
+updated.logoPath = path
+memoryCache[cacheKey] = updated
+Self.storeDisk(cacheKey, updated)
+return updated
+case .some(nil):
+// 请求成功但确实无可用 Logo：本会话不再重复拉。
+logoRevalidated.insert(cacheKey)
+return match
+case nil:
+// 请求失败不标记，下次调用重试。
+return match
+}
+}
+
+/// 单独请求 /images 取 Logo，不带语言过滤（同 Android TmdbApi.logos）。
+/// 外层 nil = 请求失败；内层 nil = 请求成功但无可用 Logo。
+private func fetchLogoPath(mediaType: String, id: Int) async -> String?? {
+guard let url = URL(string: TmdbSettings.apiBase + "/3/\(mediaType)/\(id)/images"),
+let data = await request(url),
+let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+let logos = json["logos"] as? [[String: Any]] else { return nil}
+return .some(Self.pickLogoPath(logos))
 }
 
 private func request(_ url: URL) async -> Data? {
@@ -312,20 +367,7 @@ let paths = posters
 if !paths.isEmpty { match.posterPaths = Array(paths.prefix(10))}
 }
 if let logos = images["logos"] as? [[String: Any]] {
-// Logo 语言优先 zh → en → 无语言，跳过 svg（同 Android/YMYS 口径）。
-let candidates = logos.filter {
-!(($0["file_path"] as? String) ?? "").hasSuffix(".svg")
-}
-func rank(_ item: [String: Any]) -> Int {
-switch item["iso_639_1"] as? String {
-case "zh": return 0
-case "en": return 1
-case nil: return 2
-default: return 3
-}
-}
-match.logoPath = candidates.sorted { rank($0) < rank($1)}
-.first?["file_path"] as? String
+match.logoPath = pickLogoPath(logos)
 }
 }
 if let credits = json["credits"] as? [String: Any],
@@ -340,6 +382,28 @@ profilePath: item["profile_path"] as? String
 }
 }
 return match
+}
+
+/// Logo 选图（同 Android TmdbApi.parseLogoPaths）：zh 优先，无语言与 en
+/// 次之，其它语言兜底，同档 vote_average 降序。iOS 解码不支持 svg，跳过。
+private static func pickLogoPath(_ logos: [[String: Any]]) -> String? {
+func rank(_ iso: String?) -> Int {
+guard let iso else { return 1}
+let lower = iso.lowercased()
+if lower.hasPrefix("zh") { return 0}
+if lower.hasPrefix("en") { return 1}
+return 2
+}
+return logos
+.filter { !(($0["file_path"] as? String) ?? "").hasSuffix(".svg")}
+.sorted { a, b in
+let ra = rank(a["iso_639_1"] as? String)
+let rb = rank(b["iso_639_1"] as? String)
+if ra != rb { return ra < rb}
+return ((a["vote_average"] as? NSNumber)?.doubleValue ?? 0)
+> ((b["vote_average"] as? NSNumber)?.doubleValue ?? 0)
+}
+.first?["file_path"] as? String
 }
 
 // MARK: 片名清洗/归一化（简化版 Android cleanTitle/normalizeForMatch）

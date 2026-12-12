@@ -468,10 +468,12 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
     
     init(
         url: URL?,
+        maxPixelSize: CGFloat = 420,
         @ViewBuilder content: @escaping (Image) -> Content,
         @ViewBuilder placeholder: @escaping () -> Placeholder
     ) {
         self.url = url
+        self.maxPixelSize = maxPixelSize
         self.content = content
         self.placeholder = placeholder
     }

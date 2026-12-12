@@ -239,7 +239,13 @@ struct HeroCarouselView: View {
                     CachedAsyncImage(url: logoURL, maxPixelSize: 800) { image in
                         image.resizable().aspectRatio(contentMode: .fit)
                     } placeholder: {
-                        Color.clear
+                        // Logo 加载中/失败先显文字标题，不留空白（真机反馈时有时无）。
+                        Text(video.name)
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundStyle(captionColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: 260, maxHeight: 64)
                     // 白 Logo 在浅色羽化底上靠暗投影保可读（内容仍 YMBox 规格）。

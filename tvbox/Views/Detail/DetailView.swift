@@ -480,10 +480,14 @@ struct DetailView: View {
             VStack(spacing: 0) {
                 // TMDB Logo 优先，无 Logo 用文字标题（居中 24/32 字重 800 最多 2 行）。
                 if let logoURL = tmdbMatch?.logoURL {
-                    CachedAsyncImage(url: logoURL) { image in
+                    CachedAsyncImage(url: logoURL, maxPixelSize: 800) { image in
                         image.resizable().aspectRatio(contentMode: .fit)
                     } placeholder: {
-                        Color.clear
+                        // Logo 加载中/失败先显文字标题，不留空白。
+                        Text(displayName)
+                            .font(.system(size: 24, weight: .heavy))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
                     }
                     .frame(maxWidth: 280, maxHeight: 72)
                     .frame(maxWidth: .infinity, alignment: .center)
