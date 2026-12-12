@@ -194,9 +194,14 @@ struct DetailView: View {
                                value: discEntering)
 
                 // 顶部返回/收藏：首页同款真玻璃，固定不随上滑滑出（Rex 口径）。
+                // 位置与首页站点行对齐：GeometryReader 已在安全区内，
+                // 旧版顶距再加 safeAreaInsets.top，整行比首页低一个
+                // 状态栏高度（用户 2026-12-12 报告位置未调整）。现行
+                // 高 52 容纳命中区，顶距 4、横距 12，视觉圆（44）的
+                // 上/左边缘与首页站点行（顶 8、横 16）完全对齐。
                 topBar
-                    .padding(.horizontal, 16)
-                    .padding(.top, geometry.safeAreaInsets.top + 8)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 4)
                     .zIndex(2)
 
                 // 顶部固定黑渐变遮罩：高 = 状态栏 + 24，alpha .32 随滚动 300 内淡出。
@@ -844,12 +849,19 @@ struct DetailView: View {
     private var topBar: some View {
         let chrome = colorScheme == .dark ? Color.white : Color.black
         return HStack {
+            // 命中区对齐首页顶栏按钮口径：contentShape(Circle) 把
+            // 整圆纳入命中。旧版无 contentShape，命中只剩图标笔画，
+            // 点圆心/玻璃面
+            // 没反应、要点好几次（用户 2026-12-12 真机报告）。
+            // 视觉圆 44，命中扩到 52。
             Button { dismiss() } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(chrome)
                     .frame(width: 44, height: 44)
                     .glassCircle()
+                    .frame(width: 52, height: 52)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("返回")
@@ -862,12 +874,15 @@ struct DetailView: View {
                     .foregroundStyle(isCollected ? primary : chrome)
                     .frame(width: 44, height: 44)
                     .glassCircle()
+                    .frame(width: 52, height: 52)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isCollected ? "已收藏" : "收藏")
         }
-        // 行高与首页站点行同高（44），图标不再显矮（用户 2026-12-12）。
-        .frame(height: 44)
+        // 行高 52 容纳扩大的命中区；视觉圆 44 居中，顶距相应
+        // 减 4（见 body 处 padding），圆面位置与首页站点行对齐。
+        .frame(height: 52)
         .glassContainer(spacing: 8)
     }
 
