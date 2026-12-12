@@ -60,6 +60,7 @@ struct HomeView: View {
                     .padding(.top, 8)
                 }
             }
+            .enableSwipeBack()
             .navigationDestination(for: Movie.Video.self) { video in
                 DetailView(video: video)
             }
@@ -120,6 +121,7 @@ struct HomeView: View {
         // 搜索全屏（旧版 sheet 半屏带顶部空隙，不是全屏状态）。
         .fullScreenCover(item: searchCoverBinding) { request in
             SearchView(initialKeyword: request.keyword, searchOnAppear: request.searchOnAppear)
+                .edgeSwipeToDismiss()
         }
         #endif
     }

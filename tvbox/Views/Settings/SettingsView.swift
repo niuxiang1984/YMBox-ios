@@ -231,6 +231,7 @@ struct SettingsView: View {
                 .padding(.vertical, 24)
             }
             .themedPageBackground()
+            .enableSwipeBack()
             .navigationTitle(settingsHomeTitle)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)

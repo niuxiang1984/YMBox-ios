@@ -35,6 +35,7 @@ struct FollowView: View {
                 }
             }
             .themedPageBackground()
+            .enableSwipeBack()
             .navigationTitle("追剧")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)

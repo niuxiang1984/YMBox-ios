@@ -174,6 +174,7 @@ struct SearchView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
         #endif
+        .enableSwipeBack()
         .navigationDestination(for: SearchResultGroup.self) { selected in
             let current = viewModel.groupedResults.first {
                 $0.resources.contains { $0.resourceID == selected.resources.first?.resourceID }

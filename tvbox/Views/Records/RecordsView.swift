@@ -51,6 +51,7 @@ struct RecordsView: View {
                 }
             }
             .themedPageBackground()
+            .enableSwipeBack()
             .navigationTitle(segment == .downloads ? "下载管理" : "记录")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
