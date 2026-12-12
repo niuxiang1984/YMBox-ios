@@ -74,7 +74,11 @@ class CatVodSession {
     });
     processValue.once("exit", () => {
       this.closed = true;
-      this.#fail(new GatewayError("CATVOD_EXITED", "CatVod exited unexpectedly", 502));
+      const tail = typeof processValue.stderrTail === "function"
+        ? processValue.stderrTail() : "";
+      this.#fail(new GatewayError("CATVOD_EXITED",
+        tail ? `CatVod exited unexpectedly: ${tail.slice(0, 300)}`
+          : "CatVod exited unexpectedly", 502));
     });
   }
 
@@ -199,15 +203,36 @@ export class CatVodManager {
 
   async #create(artifact) {
     if (this.sessions.size >= this.maxSessions) this.#evictOldest();
-    await mkdir(this.runtimeRoot, { recursive: true, mode: 0o700 });
+    try {
+      return await this.#createAttempt(artifact, {
+        persistent: this.persistentRuntime, disableListen: false
+      });
+    } catch (error) {
+      if (this.closed) throw error;
+      // Never ship a dead catalog because of the config-center listener
+      // or the persistent runtime directory: retry once with an
+      // ephemeral runtime and no HTTP listener (injection only).
+      console.error("CatVod session start failed, retrying degraded:",
+        error?.message || error);
+      return this.#createAttempt(artifact, {
+        persistent: false, disableListen: true, ephemeralRoot: true
+      });
+    }
+  }
+
+  async #createAttempt(artifact, { persistent, disableListen, ephemeralRoot = false }) {
+    const runtimeRoot = ephemeralRoot
+      ? path.join(path.dirname(artifact.path), "runtime")
+      : this.runtimeRoot;
+    await mkdir(runtimeRoot, { recursive: true, mode: 0o700 });
     // Provider databases are disposable session state by default. On
     // mobile the runtime dir is persistent per bundle: the engine's
     // /website config center stores netdisk credentials in its local
     // config file there, which must survive session restarts.
-    const runtimeDir = this.persistentRuntime
-      ? path.join(this.runtimeRoot, artifact.digest)
-      : await mkdtemp(path.join(this.runtimeRoot, `${artifact.digest}-`));
-    if (this.persistentRuntime) {
+    const runtimeDir = persistent
+      ? path.join(runtimeRoot, artifact.digest)
+      : await mkdtemp(path.join(runtimeRoot, `${artifact.digest}-`));
+    if (persistent) {
       await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
     }
     if (this.closed) {
@@ -218,7 +243,7 @@ export class CatVodManager {
     // outbound HTTP, while older supported Node releases do not expose this flag.
     const child = this.createProcess
       ? this.createProcess({ bundlePath: artifact.path, runtimeDir, runnerPath,
-          maxLineBytes: this.maxLineBytes })
+          maxLineBytes: this.maxLineBytes, disableListen })
       : spawn(process.execPath, [
       "--max-old-space-size=256",
       ...catVodPermissionArguments(),
@@ -236,12 +261,13 @@ export class CatVodManager {
         LANG: "C.UTF-8",
         NODE_ENV: "development",
         NODE_PATH: runtimeDir,
+        ...(disableListen ? { CATVOD_DISABLE_LISTEN: "1" } : {}),
         ...safeProxyEnvironment()
       }
     });
     // Wait for the process and its streams to close before removing its
     // files. Persistent runtime dirs keep the engine config database.
-    if (!this.persistentRuntime) {
+    if (!persistent) {
       child.once("close", () => {
         void rm(runtimeDir, { recursive: true, force: true }).catch(() => {});
       });

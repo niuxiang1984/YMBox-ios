@@ -1,6 +1,6 @@
 // Minimal CatVod route with mutable initialization state and guest-cookie setup.
 var A=null,B=1,D={},activeExt="",guestCookie;async function C(t){A={
-register(){},async ready(){guestCookie=t.biliCookie;},async close(){},inject(){
+register(){},async listen(){guestCookie=t.biliCookie;},async ready(){guestCookie=t.biliCookie;},async close(){},inject(){
 const response=value=>({body:JSON.stringify(value),statusCode:200,json(){return value;}});
 return {get:async()=>response({video:{sites:[{key:"config",api:"/spider/config/3"}]}}),
 post(route){return {payload:async payload=>{

@@ -5,7 +5,7 @@ import { Worker } from 'node:worker_threads';
 
 // The manager owns the same bounded request protocol on both platforms. iOS
 // cannot spawn a process, so each untrusted bundle gets a disposable V8 worker.
-export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, maxLineBytes }) {
+export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, maxLineBytes, disableListen }) {
   const result = new EventEmitter();
   const control = new PassThrough();
   const permissions = [
@@ -19,7 +19,7 @@ export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, 
   // them with their own file allowlist and no addons, subprocesses or workers.
   if (process.allowedNodeEnvironmentFlags.has('--allow-net')) permissions.push('--allow-net');
   const worker = new Worker(new URL('./mobile-catvod-worker.mjs', import.meta.url), {
-    workerData: { bundlePath, runtimeDir, maxLineBytes },
+    workerData: { bundlePath, runtimeDir, maxLineBytes, disableListen: disableListen === true },
     execArgv: permissions,
     env: { NODE_ENV: 'development', UNDICI_NO_WASM_SIMD: '1' },
     argv: [], stdout: true, stderr: true,
@@ -27,8 +27,12 @@ export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, 
     name: 'tvbox-catvod'
   });
   let closed = false;
+  let stderrTail = '';
   worker.stdout.resume();
-  worker.stderr.resume();
+  worker.stderr.on('data', chunk => {
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2048);
+  });
+  result.stderrTail = () => stderrTail.trim().split('\n').filter(Boolean).slice(-3).join(' | ');
   worker.on('message', line => {
     if (typeof line !== 'string' || Buffer.byteLength(line) > maxLineBytes) {
       result.emit('error', new Error('CatVod response exceeds the size limit'));

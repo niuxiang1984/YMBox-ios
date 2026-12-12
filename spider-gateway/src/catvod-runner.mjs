@@ -10,7 +10,8 @@ function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function patchBundle(source) {
+export function patchBundle(source, options = {}) {
+  const listen = options.listen !== false;
   const legacyLifecycle = source.match(
     /var ([A-Za-z_$][\w$]*)=null,[\s\S]{0,1000}?;async function ([A-Za-z_$][\w$]*)\(t\)\{\1=/
   );
@@ -39,9 +40,13 @@ export function patchBundle(source) {
     if (!listenPattern.test(source)) throw new Error("Unsupported CatVod bundle listener");
     // Keep the engine's own HTTP listener (config center /website on
     // 9988); injection and listening coexist on the same Fastify server.
+    // Listening is best-effort: a bind failure (iOS local-network policy,
+    // port conflicts) must never take down site injection/catalog.
     patched = source.replace(
       listenPattern,
-      `$1,await ${serverName}.listen({port:process.env.DEV_HTTP_PORT||9988,host:"127.0.0.1"}),globalThis.__catvodServer=${serverName}`
+      listen
+        ? `$1,await (async()=>{for(let p=Number(process.env.DEV_HTTP_PORT||9988);p<Number(process.env.DEV_HTTP_PORT||9988)+10;p++){try{await ${serverName}.listen({port:p,host:"127.0.0.1"});break}catch(e){if(e?.code!=="EADDRINUSE"){console.error("CatVod listen failed",e?.code||e?.message||e);break}}}})(),globalThis.__catvodServer=${serverName}`
+        : `$1,await ${serverName}.ready(),globalThis.__catvodServer=${serverName}`
     );
     startExport = startName;
   } else {
@@ -51,15 +56,21 @@ export function patchBundle(source) {
     );
     if (!stopPattern.test(source)) throw new Error("Unsupported CatVod bundle stop lifecycle");
     const listenerPattern = new RegExp(
-      `(,await [A-Za-z_$][\\w$]*\\(Number\\(process\\.env\\.DEV_HTTP_PORT\\|\\|process\\.env\\.PORT\\|\\|9988\\)\\))\\}async function ${escapeRegex(stopName)}`
+      `,await ([A-Za-z_$][\\w$]*)\\((Number\\(process\\.env\\.DEV_HTTP_PORT\\|\\|process\\.env\\.PORT\\|\\|9988\\))\\)\\}async function ${escapeRegex(stopName)}`
     );
-    if (!listenerPattern.test(source)) throw new Error("Unsupported CatVod bundle listener");
+    const listenerMatch = source.match(listenerPattern);
+    if (!listenerMatch) throw new Error("Unsupported CatVod bundle listener");
     // Keep the engine's own HTTP listener: it binds HOST||0.0.0.0:9988
     // (EADDRINUSE increments) and serves /website config center; the
     // QR card image and LAN config URL come from the engine itself.
+    // Listening is best-effort: if binding 0.0.0.0 fails on iOS, retry
+    // loopback-only; if that also fails, injection/catalog still work.
+    const [, listenHelper, portExpression] = listenerMatch;
     patched = source.replace(
       listenerPattern,
-      `$1,globalThis.__catvodServer=${serverName}}async function ${stopName}`
+      listen
+        ? `,await (async()=>{try{await ${listenHelper}(${portExpression})}catch(e){console.error("CatVod listen failed, retrying loopback",e?.code||e?.message||e);try{process.env.HOST="127.0.0.1";await ${listenHelper}(${portExpression})}catch(e2){console.error("CatVod loopback listen failed",e2?.code||e2?.message||e2)}}})(),globalThis.__catvodServer=${serverName}}async function ${stopName}`
+        : `,await ${serverName}.ready(),globalThis.__catvodServer=${serverName}}async function ${stopName}`
     );
     // Newer bundles take a large internal default config. Passing the legacy
     // cloud credential object would replace that config instead of extending it.
@@ -180,7 +191,7 @@ export async function runCatVod(bundlePath, options = {}) {
   globalThis.catDartServerPort = () => 0;
 
   const source = await readFile(bundlePath, "utf8");
-  const patched = patchBundle(source);
+  const patched = patchBundle(source, { listen: !options.disableListen });
   const baseRequire = createRequire(pathToFileURL(bundlePath));
   const localRequire = options.wrapRequire ? options.wrapRequire(baseRequire) : baseRequire;
   new Function("require", "module", "exports", patched)(localRequire, { exports: {} }, {});
@@ -264,7 +275,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
   startParentWatchdog(async () => {
     await globalThis.__catvodExports?.stop?.();
   });
-  runCatVod(process.argv[2]).catch((error) => {
+  runCatVod(process.argv[2], {
+    disableListen: process.env.CATVOD_DISABLE_LISTEN === "1"
+  }).catch((error) => {
     process.stderr.write(`${error.stack || error}\n`);
     process.exitCode = 1;
   });

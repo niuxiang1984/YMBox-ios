@@ -5,7 +5,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { runCatVod } from './catvod-runner.mjs';
 import { restrictMobileFileDescriptors } from './mobile-file-descriptors.mjs';
 
-const { bundlePath, runtimeDir, maxLineBytes } = workerData;
+const { bundlePath, runtimeDir, maxLineBytes, disableListen } = workerData;
 restrictMobileFileDescriptors();
 // chdir() is process-wide and unavailable in workers. Resolve legacy relative
 // provider databases inside this session without changing the native app's cwd.
@@ -45,6 +45,7 @@ parentPort.on('message', message => {
 try {
   await runCatVod(bundlePath, {
     input,
+    disableListen: disableListen === true,
     writeLine: line => parentPort.postMessage(line),
     wrapRequire: original => name => {
       if (name === 'fs' || name === 'node:fs') return scopedFS(fs);

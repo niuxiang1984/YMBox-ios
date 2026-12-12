@@ -150,7 +150,9 @@ test("private address detection blocks common local ranges", () => {
 test("patchBundle keeps the CatVod listener for the /website config center", () => {
   const source = 'var A=null,B=1;async function C(t){A={},A.register(D),A.listen({port:process.env.DEV_HTTP_PORT||0,host:"127.0.0.1"})}async function E(){A&&(A.close()),A=null}0&&(module.exports={start,stop});';
   const patched = patchBundle(source);
-  assert.match(patched, /await A\.listen\(\{port:process\.env\.DEV_HTTP_PORT\|\|9988,host:"127\.0\.0\.1"\}\),globalThis\.__catvodServer=A/);
+  assert.match(patched, /await A\.listen\(\{port:p,host:"127\.0\.0\.1"\}\)/);
+  assert.match(patched, /CatVod listen failed/);
+  assert.match(patched, /globalThis\.__catvodServer=A/);
   assert.match(patched, /globalThis\.__catvodExports=\{start:C,stop:E\}/);
 });
 
@@ -158,7 +160,12 @@ test("patchBundle supports current CatVod lifecycle without replacing its defaul
   const source = 'var S=null;async function A(e=D){S&&await Z();S=await F({config:e}),S.address=function(){let x=this.server.address();return x},await L(Number(process.env.DEV_HTTP_PORT||process.env.PORT||9988))}async function Z(){S&&(await S.close(),S=null)}async function L(e){await S.listen({port:e})}0&&(module.exports={start,stop});';
   const patched = patchBundle(source);
 
-  assert.match(patched, /await L\(Number\(process\.env\.DEV_HTTP_PORT\|\|process\.env\.PORT\|\|9988\)\),globalThis\.__catvodServer=S/);
+  assert.match(patched, /await L\(Number\(process\.env\.DEV_HTTP_PORT\|\|process\.env\.PORT\|\|9988\)\)/);
+  assert.match(patched, /retrying loopback/);
+  assert.match(patched, /globalThis\.__catvodServer=S/);
+  const noListen = patchBundle(source, { listen: false });
+  assert.match(noListen, /await S\.ready\(\),globalThis\.__catvodServer=S/);
+  assert.doesNotMatch(noListen, /await L\(/);
   assert.match(patched, /globalThis\.__catvodExports=\{start:\(\)=>A\(\),stop:Z\}/);
   assert.match(
     patched,
