@@ -27,11 +27,13 @@ struct HomeView: View {
     @State private var activeSheet: HomeSheet?
     @State private var pendingSettingsAfterSitePicker = false
     /// 下拉刷新（Rex 时序，用户 2026-12-12 真机描述）：下拉只
-    /// 放大海报盖屏顶、Logo 以下只下移；拉到阈值轻震一下并
-    /// 立即开始刷新；松手轻震两下、海报还原，Logo 以下保持
-    /// 下移，刷新完成后才回弹。顶部花瓣指示。
+    /// 放大海报盖屏顶、Logo 以下只下移；按住拉到阈值只轻震
+    /// 一下提示，不刷新、不出指示器；松手才轻震两下、海报
+    /// 还原、弹出花瓣缓冲图标并开始刷新，Logo 以下保持下移，
+    /// 刷新完成后才回弹。
     @State private var isPullRefreshing = false
-    /// 本次下拉已过阈值触发（防重复震/重复刷新）。
+    /// 本次下拉已过阈值并震动提示（防重复震；松手时以当时
+    /// 是否仍达阈值决定是否刷新）。
     @State private var pullTriggered = false
     /// 滚动手势按住中（UIKit isDragging，松手判定用）。
     @State private var isScrollDragging = false
@@ -76,15 +78,11 @@ struct HomeView: View {
                             topBar(containerHeight: geometry.size.height)
                         }
                         statusBanner
-                        if isImmersive, pullDistance > 6 || isPullRefreshing {
-                            YimiPetalLoadingView(
-                                size: 40,
-                                progress: isPullRefreshing ? nil
-                                    : Double(pullDistance / Self.pullRefreshThreshold)
-                            )
-                            .opacity(isPullRefreshing ? 1
-                                     : min(1, pullDistance / Self.pullRefreshThreshold))
-                            .allowsHitTesting(false)
+                        // 花瓣缓冲图标松手开始刷新时才弹出，按住下拉
+                        // 期间不出现（用户 2026-12-12 纠正口径）。
+                        if isImmersive, isPullRefreshing {
+                            YimiPetalLoadingView(size: 40, progress: nil)
+                                .allowsHitTesting(false)
                         }
                     }
                     .padding(.top, 8)
@@ -126,15 +124,14 @@ struct HomeView: View {
         }
         .onChange(of: layoutMode) { _, _ in syncSelectionWithLayout() }
         .onChange(of: scrollOffset) { _, _ in
-            // 下拉过阈值：轻震一下 + 立即触发刷新（按住期间开始，
-            // Rex 口径）；每次下拉只触发一次。
-            guard isImmersive, !pullTriggered, !isPullRefreshing,
+            // 按住下拉过阈值：只轻震一下提示已达触发点，不刷新、
+            // 不出花瓣图标；松手才开始刷新。每次下拉只震一次。
+            guard isImmersive, isScrollDragging, !pullTriggered, !isPullRefreshing,
                   pullDistance >= Self.pullRefreshThreshold else { return }
             pullTriggered = true
             #if os(iOS)
             HapticManager.shared.lightImpact(intensity: 0.6)
             #endif
-            startPullRefresh()
         }
         .onChange(of: viewModel.categorySorts.map(\.id)) { _, _ in syncSelectionWithLayout() }
         .sheet(item: sheetBinding, onDismiss: {
@@ -260,9 +257,10 @@ struct HomeView: View {
         }
     }
 
-    /// 滚动按住/松手（UIKit isDragging）：松手且已触发刷新时
-    /// 轻震两下（间隔 100ms）并记录保持位置；新一轮按住取消
-    /// 保持、重置触发标记。
+    /// 滚动按住/松手（UIKit isDragging）：松手时仍达阈值才
+    /// 开始刷新——轻震两下（间隔 100ms）、记录保持位置、弹出
+    /// 花瓣图标；推回阈值内松手不刷新无双震。新一轮按住取消
+    /// 保持、重置震动提示标记。
     private func handleScrollDragging(_ dragging: Bool) {
         isScrollDragging = dragging
         if dragging {
@@ -272,7 +270,9 @@ struct HomeView: View {
             if !isPullRefreshing, pullDistance < Self.pullRefreshThreshold {
                 pullTriggered = false
             }
-        } else if pullTriggered, isPullRefreshing, holdOffset == 0 {
+        } else if isImmersive, !isPullRefreshing,
+                  pullDistance >= Self.pullRefreshThreshold {
+            pullTriggered = true
             holdOffset = pullDistance
             #if os(iOS)
             HapticManager.shared.lightImpact(intensity: 0.6)
@@ -281,6 +281,10 @@ struct HomeView: View {
                 HapticManager.shared.lightImpact(intensity: 0.6)
             }
             #endif
+            startPullRefresh()
+        } else if !isPullRefreshing {
+            // 未达阈值松手（含拉过又推回）：不刷新，重置提示标记。
+            pullTriggered = false
         }
     }
 
