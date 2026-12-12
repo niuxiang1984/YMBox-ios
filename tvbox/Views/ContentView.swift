@@ -38,8 +38,6 @@ struct ContentView: View {
     /// 导航栏隐藏直播（偏好设置）：隐藏底栏/侧栏直播入口。
     @AppStorage(HawkConfig.PREF_HIDE_LIVE_TAB) private var hideLiveTab = false
     #if os(iOS)
-    /// 已访问过的主页签（保活挂载，保留各页状态；直播除外，见 iosMainView）。
-    @State private var visitedTabs: Set<Int> = [ContentView.initialTab()]
     /// 底栏选中指示胶囊滑动动画命名空间。
     @Namespace private var tabIndicatorNamespace
     #endif
@@ -155,12 +153,40 @@ struct ContentView: View {
     // MARK: - iOS 悬浮玻璃胶囊底栏（对齐项20/21/23）
 
     /// 五槽：首页 / 记录 / 直播（正中动作项）/ 追剧 / 我的（直达设置）。
-    /// 自绘替代系统 TabView；页间左右滑切与各页 NavigationStack 返回手势冲突，
-    /// 故不做滑切，只靠底栏点击切换。搜索不再占 Tab，入口在首页，网盘聚合源保留在搜索页内。
+    /// 页容器用系统 TabView 承载（保活、命中、呈现锚点交 UIKit），
+    /// 每页隐藏系统 tabBar，悬浮玻璃底栏以 overlay 浮在其上；
+    /// 旧版自绘 ZStack 五页叠放会让隐形页的 NavigationStack 拦截命中/
+    /// 盖住呈现锚点，表现为首页点卡/点搜索进不去。
+    /// 页间左右滑切与各页 NavigationStack 返回手势冲突，故不做滑切，
+    /// 只靠底栏点击切换。搜索不再占 Tab，入口在首页。
     private var iosMainView: some View {
-        ZStack(alignment: .bottom) {
-            iosPageStack
-            // 直播为全屏动作页，播放时隐藏底栏，退出经 onExit 回首页。
+        TabView(selection: $selectedTab) {
+            configurationContent { HomeView() }
+                .tag(0)
+                .toolbar(.hidden, for: .tabBar)
+            RecordsView()
+                .tag(1)
+                .toolbar(.hidden, for: .tabBar)
+            if !hideLiveTab {
+                // 直播为全屏动作页：选中即进入、底栏隐藏，退出经 onExit 回首页。
+                configurationContent {
+                    LiveView(onExit: { selectedTab = 0 })
+                }
+                .tag(2)
+                .toolbar(.hidden, for: .tabBar)
+            }
+            FollowView(isActive: selectedTab == 3)
+                .tag(3)
+                .toolbar(.hidden, for: .tabBar)
+            // 我的直达设置；底部留白避开悬浮底栏。
+            SettingsView()
+                .safeAreaInset(edge: .bottom) {
+                    Color.clear.frame(height: 84)
+                }
+                .tag(4)
+                .toolbar(.hidden, for: .tabBar)
+        }
+        .overlay(alignment: .bottom) {
             if selectedTab != 2 {
                 floatingTabBar
                     .padding(.horizontal, 16)
@@ -169,41 +195,8 @@ struct ContentView: View {
             }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: selectedTab)
-        .onChange(of: selectedTab) { _, newValue in
-            visitedTabs.insert(newValue)
+        .onChange(of: selectedTab) { _, _ in
             HapticManager.shared.selection()
-        }
-    }
-
-    /// 各页保活挂载（首次访问后保留状态）；直播只在选中时挂载，
-    /// 避免未进入就加载频道/起播，离开即卸载触发其 onDisappear 清理。
-    private var iosPageStack: some View {
-        ZStack {
-            iosPage(tab: 0) { configurationContent { HomeView() } }
-            iosPage(tab: 1) { RecordsView() }
-            if selectedTab == 2 {
-                configurationContent {
-                    LiveView(onExit: { selectedTab = 0 })
-                }
-            }
-            iosPage(tab: 3) { FollowView(isActive: selectedTab == 3) }
-            iosPage(tab: 4) {
-                // 我的直达设置；底部留白避开悬浮底栏（SettingsView 不在本批次改动内）。
-                SettingsView()
-                    .safeAreaInset(edge: .bottom) {
-                        Color.clear.frame(height: 84)
-                    }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func iosPage<Content: View>(tab: Int, @ViewBuilder content: () -> Content) -> some View {
-        if visitedTabs.contains(tab) {
-            content()
-                .opacity(selectedTab == tab ? 1 : 0)
-                .allowsHitTesting(selectedTab == tab)
-                .accessibilityHidden(selectedTab != tab)
         }
     }
 

@@ -56,7 +56,6 @@ struct HomeVideoCardLink: View {
 // MARK: - 分区标题
 
 struct HomeSectionHeader: View {
-    @Environment(\.homeHeroTextColor) private var heroTextColor
     let title: String
     var onAll: (() -> Void)? = nil
     /// 「全部 ›」导航目标（独立分类列表页），优先于 onAll。
@@ -66,7 +65,7 @@ struct HomeSectionHeader: View {
         HStack(alignment: .center) {
             Text(title)
                 .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(heroTextColor ?? Color.primary)
+                .foregroundStyle(.primary)
                 .lineLimit(1)
             Spacer(minLength: 12)
             if let allRoute {
@@ -79,22 +78,15 @@ struct HomeSectionHeader: View {
                     .accessibilityLabel("全部\(title)")
             }
         }
-        .padding(.leading, HomeGrid.horizontalPadding)
-        .padding(.trailing, 8)
+        .padding(.horizontal, HomeGrid.horizontalPadding)
     }
 
     private var allLabel: some View {
-        HStack(spacing: 0) {
-            Text("全部")
-                .font(.system(size: 14))
-            Image(systemName: "chevron.right")
-                .font(.system(size: 13, weight: .semibold))
-                .frame(width: 18, height: 18)
-        }
-        .foregroundStyle(heroTextColor ?? Color.secondary)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
+        Text("全部 ›")
+            .font(.system(size: 14))
+            .foregroundStyle(.secondary)
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
     }
 }
 
@@ -142,7 +134,7 @@ struct HomeRecommendationSectionView: View {
     var allRoute: HomeCategoryRoute? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 12) {
             HomeSectionHeader(title: section.title, onAll: more, allRoute: allRoute)
             if !section.videos.isEmpty {
                 HomeShelfRow(videos: section.videos, favoriteKeys: favoriteKeys,
@@ -174,7 +166,6 @@ struct HomeRecommendationSectionView: View {
                 .padding(.horizontal, HomeGrid.horizontalPadding)
             }
         }
-        .padding(.vertical, 8)
     }
 }
 

@@ -1,10 +1,5 @@
 import SwiftUI
 import Foundation
-#if os(macOS)
-import AppKit
-#else
-import UIKit
-#endif
 
 // MARK: - Animated Mist Background
 
@@ -15,11 +10,8 @@ import UIKit
 /// - 开启「减弱动态效果」时红雾静止在固定位置。
 /// - 自身绑定种子色与纯黑开关的 `@AppStorage`，设置变化即时重绘。
 struct AnimatedMistBackground: View {
-    /// Hero 海报取色底（已按 Android heroBackdropTintOf 拉亮收饱和）。
-    /// 非 nil 时整页只有这一层底色：Hero 羽化尾部与下方分区同色，无硬边。
+    /// Hero 取色；非 nil 时底色向该色过渡。
     var heroColor: Color? = nil
-    /// 上滑进度 0→1：底色由海报取色插值到主题底色（Android vc120 单层机制）。
-    var heroProgress: Double = 0
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -29,60 +21,35 @@ struct AnimatedMistBackground: View {
     /// 红雾游走周期（秒）。
     private static let mistPeriod: Double = 18
 
-    init(heroColor: Color? = nil, heroProgress: Double = 0) {
+    init(heroColor: Color? = nil) {
         self.heroColor = heroColor
-        self.heroProgress = min(max(heroProgress, 0), 1)
     }
 
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                // 单层底色：取色底随上滑插值到主题底，换页时颜色平滑转过去。
-                resolvedBaseColor
-                    .animation(.easeInOut(duration: 0.42), value: heroColorKey)
+                baseColor
+
+                if let heroColor {
+                    // Hero 取色层：颜色变化时平滑过渡。
+                    heroColor
+                        .opacity(colorScheme == .dark ? 0.45 : 0.30)
+                        .animation(.easeInOut(duration: 0.6), value: heroColorKey)
+                }
 
                 mistLayer(size: geometry.size)
-                    .opacity(heroColor == nil ? 1 : 0.55 * (1 - heroProgress))
             }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    /// 主题底色：纯黑深色优先，其次按明暗取种子色微染的底。
-    private var themeBaseColor: Color {
+    /// 底色：纯黑深色优先，其次按明暗取种子色微染的底。
+    private var baseColor: Color {
         if colorScheme == .dark {
-            return pureBlackDark ? .black : Color(.sRGB, red: 0.13, green: 0.094, blue: 0.125, opacity: 1)
+            return pureBlackDark ? .black : AppTheme.shadedPrimary(0.16)
         }
-        return Color(.sRGB, red: 0.99, green: 0.985, blue: 0.99, opacity: 1)
-    }
-
-    /// 实际底色：有 Hero 取色时由取色底按上滑进度插值到主题底。
-    private var resolvedBaseColor: Color {
-        guard let heroColor else { return themeBaseColor }
-        return Self.blend(heroColor, themeBaseColor, fraction: heroProgress)
-    }
-
-    /// sRGB 线性插值（跨 iOS/macOS，不依赖 UIColor/NSColor 动态色解析）。
-    static func blend(_ from: Color, _ to: Color, fraction: Double) -> Color {
-        let a = components(of: from), b = components(of: to)
-        let t = min(max(fraction, 0), 1)
-        return Color(.sRGB,
-                     red: a.0 + (b.0 - a.0) * t,
-                     green: a.1 + (b.1 - a.1) * t,
-                     blue: a.2 + (b.2 - a.2) * t,
-                     opacity: 1)
-    }
-
-    static func components(of color: Color) -> (Double, Double, Double) {
-        #if os(macOS)
-        let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
-        return (Double(ns.redComponent), Double(ns.greenComponent), Double(ns.blueComponent))
-        #else
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a)
-        return (Double(r), Double(g), Double(b))
-        #endif
+        return AppTheme.lightenedPrimary(0.94)
     }
 
     private var heroColorKey: String {
@@ -110,19 +77,19 @@ struct AnimatedMistBackground: View {
         // 引用 seedColorHex 使种子色变化时本视图重绘（AppTheme.primary 本身非响应式）。
         _ = seedColorHex
         return ZStack {
-            mistBlob(color: heroColor ?? AppTheme.primary, diameter: diameter)
+            mistBlob(color: AppTheme.primary, diameter: diameter)
                 .opacity(mistOpacity)
                 .position(
                     x: size.width * (0.22 + 0.20 * sin(angle)),
                     y: size.height * (0.16 + 0.14 * cos(angle * 0.9))
                 )
-            mistBlob(color: heroColor.map { Self.blend($0, .white, fraction: 0.35) } ?? AppTheme.lightenedPrimary(0.35), diameter: diameter * 0.85)
+            mistBlob(color: AppTheme.lightenedPrimary(0.35), diameter: diameter * 0.85)
                 .opacity(mistOpacity * 0.8)
                 .position(
                     x: size.width * (0.82 + 0.16 * cos(angle * 1.1)),
                     y: size.height * (0.34 + 0.18 * sin(angle * 0.8))
                 )
-            mistBlob(color: heroColor.map { Self.blend($0, .black, fraction: 0.25) } ?? AppTheme.shadedPrimary(0.7), diameter: diameter * 0.95)
+            mistBlob(color: AppTheme.shadedPrimary(0.7), diameter: diameter * 0.95)
                 .opacity(mistOpacity * 0.65)
                 .position(
                     x: size.width * (0.45 + 0.26 * sin(angle * 0.7 + 1.7)),
@@ -142,77 +109,16 @@ struct AnimatedMistBackground: View {
     }
 }
 
-// MARK: - True Glass（真玻璃，参考 Rex / iOS 26 Liquid Glass）
+// MARK: - Glass Capsule
 
 extension View {
-    /// 真玻璃表面：iOS/macOS 26 用系统 Liquid Glass（折射+高光+交互形变），
-    /// 低版本回退超薄材质 + 顶部高光描边 + 内阴影 + 柔和投影，模拟玻璃厚度。
-    /// 部署目标 iOS 17，故必须运行时分流，不能直接写死 glassEffect。
-    @ViewBuilder
-    func trueGlass<S: InsettableShape>(in shape: S, interactive: Bool = false) -> some View {
-        if #available(iOS 26.0, macOS 26.0, *) {
-            if interactive {
-                glassEffect(.regular.interactive(), in: shape)
-            } else {
-                glassEffect(.regular, in: shape)
-            }
-        } else {
-            background {
-                shape.fill(.ultraThinMaterial)
-                    .overlay {
-                        // 玻璃体微染：上亮下透，压住材质的灰感。
-                        shape.fill(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.22), Color.white.opacity(0.05), Color.black.opacity(0.04)],
-                                startPoint: .top, endPoint: .bottom
-                            )
-                        )
-                    }
-                    .overlay {
-                        // 顶部高光边：光从上沿打进玻璃的亮线，向下渐隐。
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.85), Color.white.opacity(0.18), Color.white.opacity(0.35)],
-                                startPoint: .top, endPoint: .bottom
-                            ),
-                            lineWidth: 1
-                        )
-                    }
-                    .overlay {
-                        // 内阴影：下沿暗线，做出玻璃厚度与悬浮感。
-                        shape.strokeBorder(Color.black.opacity(0.16), lineWidth: 2)
-                            .blur(radius: 2)
-                            .offset(y: 1.5)
-                            .clipShape(shape)
-                    }
-                    .shadow(color: .black.opacity(0.16), radius: 14, y: 5)
+    /// 玻璃胶囊：超薄材质底 + 细描边，供浮动按钮、筛选条等使用。
+    func glassCapsule() -> some View {
+        background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
                     .allowsHitTesting(false)
-            }
-        }
-    }
-
-    /// 真玻璃胶囊：站点胶囊、右上角按钮组、dock 底栏共用。
-    func glassCapsule(interactive: Bool = false) -> some View {
-        trueGlass(in: Capsule(), interactive: interactive)
-    }
-
-    /// 真玻璃圆形按钮。
-    func glassCircle(interactive: Bool = true) -> some View {
-        trueGlass(in: Circle(), interactive: interactive)
-    }
-}
-
-// MARK: - Hero 文字色环境（沉浸首页白→黑切换，Android vc118）
-
-private struct HomeHeroTextColorKey: EnvironmentKey {
-    static let defaultValue: Color? = nil
-}
-
-extension EnvironmentValues {
-    /// 沉浸首页当前文字色（Hero 与下方分区标题/卡片标题共用，保证整页同时切换）。
-    var homeHeroTextColor: Color? {
-        get { self[HomeHeroTextColorKey.self] }
-        set { self[HomeHeroTextColorKey.self] = newValue }
+            )
     }
 }
 
