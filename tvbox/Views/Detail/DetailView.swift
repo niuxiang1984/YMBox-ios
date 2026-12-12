@@ -109,6 +109,37 @@ struct DetailView: View {
         return pic.isEmpty ? effectiveVideo.pic : pic
     }
 
+    /// 来源站点名（简介下行左侧展示）。
+    private var sourceName: String {
+        ApiConfig.shared.getSource(key: effectiveVideo.sourceKey)?.name ?? ""
+    }
+
+    /// 头图海报：TMDB 竖版原图优先，无则背景图/站点海报；
+    /// 底部羽化渐隐融入整页取色底，无硬边。
+    private func heroPoster(width: CGFloat, height: CGFloat) -> some View {
+        CachedAsyncImage(
+            url: tmdbMatch?.fullPosterURL ?? tmdbMatch?.backdropURL
+                ?? URL.posterURL(from: displayPic),
+            maxPixelSize: 1600
+        ) { image in
+            image.resizable().aspectRatio(contentMode: .fill)
+        } placeholder: {
+            Rectangle().fill(backdropTintColor)
+        }
+        .frame(width: width, height: height)
+        .clipped()
+        .mask(
+            LinearGradient(
+                stops: [
+                    .init(color: .black, location: 0),
+                    .init(color: .black, location: 0.72),
+                    .init(color: .clear, location: 1)
+                ],
+                startPoint: .top, endPoint: .bottom
+            )
+        )
+    }
+
     private var displayYear: String {
         let year = (info?.year ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return year.isEmpty ? effectiveVideo.year : year

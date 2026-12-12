@@ -96,11 +96,10 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         }
         options.startPlayTime = max(startPosition, 0)
         options.startPlayRate = playbackRate
-        options.isAutoPlay = true
         // 直播/点播都允许后台播放（配合 UIBackgroundModes=audio）。
         options.registerRemoteControll = false
 
-        let newLayer = KSComplexPlayerLayer(url: url, options: options, delegate: self)
+        let newLayer = KSPlayerLayer(url: url, isAutoPlay: true, options: options, delegate: self)
         layer = newLayer
         newLayer.play()
     }
@@ -122,7 +121,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         layer.delegate = nil
         layer.pause()
         layer.stop()
-        layer.player.view.removeFromSuperview()
+        layer.player.view?.removeFromSuperview()
         self.layer = nil
     }
 
@@ -140,7 +139,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     func seek(to seconds: Double) {
         let target = max(seconds, 0)
         currentTimeSeconds = target
-        layer?.seek(time: target)
+        layer?.seek(time: target, autoPlay: wantsPlay) { _ in }
     }
 
     func seek(by offset: Double) {
@@ -173,11 +172,11 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
 
     #if os(iOS)
     func startPictureInPicture() -> Bool {
-        guard let complex = layer as? KSComplexPlayerLayer else { return false }
-        if complex.isPictureInPictureActive {
-            complex.pipStop(restoreUserInterface: true)
+        guard let pip = layer?.player.pipController else { return false }
+        if pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
         } else {
-            complex.pipStart()
+            pip.startPictureInPicture()
         }
         return true
     }
