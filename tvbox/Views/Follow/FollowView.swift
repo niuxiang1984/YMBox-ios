@@ -43,7 +43,7 @@ struct FollowView: View {
             .toolbar {
                 if isChecking {
                     ToolbarItem(placement: .automatic) {
-                        ProgressView().controlSize(.small)
+                        YimiPetalLoadingView(size: 20)
                     }
                 }
             }

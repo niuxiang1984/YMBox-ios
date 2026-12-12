@@ -214,24 +214,8 @@ struct HomeGridSkeleton: View {
 // MARK: - 整页加载动画（种子红脉冲圆点组，Reduce Motion 静态）
 
 struct HomeLoadingDots: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase = false
-
     var body: some View {
-        HStack(spacing: 8) {
-            ForEach(0..<3, id: \.self) { index in
-                Circle()
-                    .fill(AppTheme.primary)
-                    .frame(width: 10, height: 10)
-                    .scaleEffect(reduceMotion ? 1 : (phase ? 1.35 : 0.7))
-                    .opacity(reduceMotion ? 0.8 : (phase ? 1 : 0.35))
-                    .animation(reduceMotion ? nil :
-                        .easeInOut(duration: 0.55).repeatForever(autoreverses: true).delay(Double(index) * 0.16),
-                        value: phase)
-            }
-        }
-        .onAppear { if !reduceMotion { phase = true } }
-        .accessibilityLabel("正在加载")
+        YimiPetalLoadingView(size: 36)
     }
 }
 

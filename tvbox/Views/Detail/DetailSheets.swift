@@ -494,7 +494,7 @@ struct DetailSourceSwitchSheet: View {
     private var resultList: some View {
         if isSearching && results.isEmpty {
             VStack(spacing: 12) {
-                ProgressView()
+                YimiPetalLoadingView(size: 32)
                 Text("正在搜索其它片源…")
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
@@ -512,7 +512,7 @@ struct DetailSourceSwitchSheet: View {
                         resultCard(result)
                     }
                     if isSearching {
-                        ProgressView()
+                        YimiPetalLoadingView(size: 32)
                             .padding(.vertical, 8)
                     }
                 }

@@ -775,9 +775,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     private var bufferingLayer: some View {
         if model.isPreparing, model.errorMessage == nil {
             VStack(spacing: 14) {
-                ProgressView()
-                    .tint(.white)
-                    .scaleEffect(1.4)
+                YimiPetalLoadingView(size: 48)
                 if let text = model.bufferingText, !text.isEmpty {
                     Text(text)
                         .font(.system(size: 13, weight: .medium, design: .monospaced))
@@ -792,7 +790,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         VStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 36))
-                .foregroundStyle(.yellow)
+                .foregroundStyle(AppTheme.primary)
             Text("播放失败")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)

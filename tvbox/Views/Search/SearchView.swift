@@ -205,7 +205,7 @@ struct SearchView: View {
     private var searchingState: some View {
         VStack(spacing: 10) {
             Spacer()
-            ProgressView()
+            YimiPetalLoadingView(size: 32)
                 .tint(AppTheme.primary)
             Text("正在搜索影视与网盘资源…")
                 .font(.system(size: 14))
@@ -504,7 +504,7 @@ struct SearchView: View {
         return VStack(spacing: 0) {
             if viewModel.isSearching {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
+                    YimiPetalLoadingView(size: 20)
                     Text("正在补充更多来源及网盘资源…")
                         .font(.caption)
                         .foregroundStyle(.secondary)

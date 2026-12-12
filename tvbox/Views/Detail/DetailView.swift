@@ -495,7 +495,7 @@ struct DetailView: View {
                         }
                     } else {
                         VStack(spacing: 16) {
-                            ProgressView().tint(.white).scaleEffect(1.4)
+                            YimiPetalLoadingView(size: 44)
                             Text("正在解析播放地址…")
                                 .font(.system(size: 14, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.85))
@@ -1553,7 +1553,7 @@ struct DetailView: View {
     private func loadingState(topInset: CGFloat) -> some View {
         ZStack(alignment: .top) {
             VStack(spacing: 16) {
-                ProgressView()
+                YimiPetalLoadingView(size: 32)
                     .controlSize(.large)
                     .scaleEffect(1.3)
                 Text("正在加载…")
@@ -2760,7 +2760,7 @@ private struct DetailCastSheet: View {
                 }
 
                 if loading {
-                    ProgressView().padding(.top, 12)
+                    YimiPetalLoadingView(size: 32).padding(.top, 12)
                 } else if let biography = person?.biography, !biography.isEmpty {
                     Text(biography)
                         .font(.system(size: 15))
@@ -2877,7 +2877,7 @@ private struct DetailStillViewer: View {
                     ) { image in
                         image.resizable().aspectRatio(contentMode: .fit)
                     } placeholder: {
-                        ProgressView().tint(.white)
+                        YimiPetalLoadingView(size: 30)
                     }
                     .tag(index)
                 }
@@ -2892,7 +2892,7 @@ private struct DetailStillViewer: View {
             ) { image in
                 image.resizable().aspectRatio(contentMode: .fit)
             } placeholder: {
-                ProgressView()
+                YimiPetalLoadingView(size: 32)
             }
             #endif
 

@@ -25,6 +25,8 @@ struct HomeView: View {
     /// 会互相盖呈现锚点，出现点搜索/站点无反应。
     @State private var activeSheet: HomeSheet?
     @State private var pendingSettingsAfterSitePicker = false
+    /// 下拉刷新（Rex 动画：大海报下拉放大、松手弹回，顶部花瓣指示）。
+    @State private var isPullRefreshing = false
 
     private var isImmersive: Bool { layoutMode != "normal" }
     private var favoriteKeys: Set<String> {
@@ -58,6 +60,16 @@ struct HomeView: View {
                     VStack(spacing: 8) {
                         topBar(containerHeight: geometry.size.height)
                         statusBanner
+                        if isImmersive, pullDistance > 12 || isPullRefreshing {
+                            YimiPetalLoadingView(
+                                size: 40,
+                                progress: isPullRefreshing ? nil
+                                    : Double(pullDistance / Self.pullRefreshThreshold)
+                            )
+                            .opacity(isPullRefreshing ? 1
+                                     : min(1, pullDistance / Self.pullRefreshThreshold))
+                            .allowsHitTesting(false)
+                        }
                     }
                     .padding(.top, 8)
                     #if os(iOS)
@@ -90,6 +102,16 @@ struct HomeView: View {
             syncSelectionWithLayout()
         }
         .onChange(of: layoutMode) { _, _ in syncSelectionWithLayout() }
+        .onChange(of: scrollOffset) { _, _ in
+            // 下拉过阈值触发刷新首页（沉浸布局，Rex 口径）。
+            guard isImmersive, !isPullRefreshing,
+                  pullDistance >= Self.pullRefreshThreshold else { return }
+            isPullRefreshing = true
+            Task {
+                await viewModel.refresh()
+                isPullRefreshing = false
+            }
+        }
         .onChange(of: viewModel.categorySorts.map(\.id)) { _, _ in syncSelectionWithLayout() }
         .sheet(item: sheetBinding, onDismiss: {
             if pendingSettingsAfterSitePicker {
@@ -162,6 +184,11 @@ struct HomeView: View {
         HeroCarouselView.scrollTransitionProgress(scrollOffset: scrollOffset,
                                                   containerHeight: containerHeight)
     }
+
+    /// 下拉距离（停顶为 0，下拉为正）。
+    private var pullDistance: CGFloat { max(0, -scrollOffset) }
+    /// 下拉刷新阈值。
+    private static let pullRefreshThreshold: CGFloat = 90
 
     /// 当前整页实际底色（取色底按上滑进度插值到白/深灰终点），
     /// 经 preference 上行给 dock 做玻璃 tint；无 Hero 时 nil。
@@ -364,6 +391,8 @@ struct HomeView: View {
                         // 2026-12-12 纠正，不进详情/跨源兜底）。
                         onTap: searchSimilar
                     )
+                    // Rex 下拉动画：大海报随下拉放大，松手弹回。
+                    .scaleEffect(1 + min(pullDistance, 160) / 640, anchor: .top)
                 } else if viewModel.isLoadingHome || viewModel.isLoading {
                     heroSkeleton(containerHeight: containerSize.height)
                 } else if let error = viewModel.errorMessage {
@@ -418,7 +447,6 @@ struct HomeView: View {
             Color.clear.frame(height: 96)
         }
         #endif
-        .refreshable { await viewModel.refresh() }
     }
 
     private func heroSkeleton(containerHeight: CGFloat) -> some View {

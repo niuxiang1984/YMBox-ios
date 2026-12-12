@@ -243,7 +243,7 @@ struct TmdbSettingsView: View {
         Button(action: action) {
             HStack(spacing: 6) {
                 if loading {
-                    ProgressView()
+                    YimiPetalLoadingView(size: 32)
                         .controlSize(.small)
                 }
                 Text(title)
@@ -282,7 +282,7 @@ struct TmdbSettingsView: View {
             if invalid {
                 Text("地址无效,请填写 http/https 开头的完整地址")
                     .font(.caption)
-                    .foregroundColor(.red)
+                    .foregroundColor(AppTheme.primary)
             }
         }
         .padding(.horizontal, 16)

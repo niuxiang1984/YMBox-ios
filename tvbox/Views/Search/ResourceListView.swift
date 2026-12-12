@@ -89,7 +89,7 @@ struct ResourceListView: View {
             }
             HStack {
                 Text("\(group.resources.filter { viewModel.states[$0.resourceID]?.detail != nil }.count) 个已找到剧集")
-                    .foregroundStyle(.green)
+                    .foregroundStyle(AppTheme.primary)
                 Spacer()
                 Text("已检查 \(checkedCount)/\(group.resources.count)").foregroundStyle(.secondary)
             }
@@ -162,7 +162,7 @@ struct ResourceRowView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var statusColor: Color {
-        if state?.detail != nil { return .green }
+        if state?.detail != nil { return AppTheme.primary }
         return state?.isComplete == true ? AppTheme.primary : .secondary
     }
 
@@ -190,7 +190,7 @@ struct ResourceRowView: View {
             if state?.detail != nil {
                 Image(systemName: "chevron.right").foregroundStyle(.secondary).padding(.top, 8)
             } else if let state, case .checking = state {
-                ProgressView().controlSize(.small).padding(.top, 8)
+                YimiPetalLoadingView(size: 20).padding(.top, 8)
             }
         }
         .padding(14)

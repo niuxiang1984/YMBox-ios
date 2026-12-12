@@ -157,7 +157,7 @@ private struct MPVPlayerContent: View {
         ZStack {
             Color.black
             MPVSurface(controller: controller, onKeyboardAction: handleKeyboardAction)
-            if controller.isPreparing { ProgressView().tint(.white).allowsHitTesting(false) }
+            if controller.isPreparing { YimiPetalLoadingView(size: 40).allowsHitTesting(false) }
             if let message = controller.errorMessage {
                 VStack(spacing: 12) {
                     Text(message).multilineTextAlignment(.center)

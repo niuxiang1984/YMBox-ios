@@ -76,7 +76,7 @@ struct SitePickerSheet: View {
             Text("选择站点").font(.system(size: 17, weight: .semibold))
             Spacer()
             if settingsVM.isLoadingConfig {
-                ProgressView().controlSize(.small)
+                YimiPetalLoadingView(size: 20)
             }
             Button("完成") { dismiss() }
                 .foregroundStyle(AppTheme.primary)
@@ -142,7 +142,7 @@ struct SitePickerSheet: View {
                     }
                 }
                 if let error = settingsVM.configError {
-                    Text(error).font(.system(size: 12)).foregroundStyle(.red)
+                    Text(error).font(.system(size: 12)).foregroundStyle(AppTheme.primary)
                 }
             }
         }

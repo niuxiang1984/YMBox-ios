@@ -445,8 +445,7 @@ struct ContentView: View {
                 } label: {
                     HStack(spacing: 8) {
                         if settingsVM.isLoadingConfig {
-                            ProgressView()
-                                .tint(.white)
+                            YimiPetalLoadingView(size: 20)
                         }
                         Text(settingsVM.isLoadingConfig ? "正在解析配置..." : "保存")
                             .font(.system(size: 15, weight: .semibold))
@@ -541,9 +540,7 @@ struct ContentView: View {
                 Text("网络连接已断开")
                     .font(.system(size: 13, weight: .medium))
                 if appState.isRetryingConfig {
-                    ProgressView()
-                        .scaleEffect(0.7)
-                        .tint(.white)
+                    YimiPetalLoadingView(size: 18)
                 }
             }
             .foregroundColor(.white)
@@ -639,7 +636,7 @@ struct ConfigRestoreView: View {
                     Button("修改接口", action: edit).buttonStyle(.bordered)
                 }
             } else {
-                ProgressView("正在加载首页…")
+                YimiPetalLoadingView(size: 40, label: "正在加载首页…")
                 Text("正在恢复已保存的接口").font(.caption).foregroundStyle(.secondary)
             }
         }

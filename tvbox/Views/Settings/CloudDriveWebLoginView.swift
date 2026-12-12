@@ -132,7 +132,7 @@ struct CloudDriveWebLoginView: View {
             Divider()
 
             HStack(spacing: 8) {
-                ProgressView()
+                YimiPetalLoadingView(size: 32)
                     .controlSize(.small)
                 Text(status)
                     .font(.caption)

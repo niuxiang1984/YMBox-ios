@@ -26,7 +26,7 @@ struct DownloadsView: View {
         .navigationTitle("下载管理")
         .safeAreaInset(edge: .bottom) {
             if let error = manager.storageError {
-                Text(error).font(.callout).foregroundStyle(.red).padding()
+                Text(error).font(.callout).foregroundStyle(AppTheme.primary).padding()
             } else {
                 Text("下载保存在此设备；退出应用会暂停任务。")
                     .font(.caption).foregroundStyle(.secondary).padding(10)
@@ -54,7 +54,7 @@ struct DownloadsView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: item.status == .completed ? "checkmark.circle.fill" : "arrow.down.circle")
-                    .font(.title2).foregroundStyle(item.status == .completed ? .green : AppTheme.primary)
+                    .font(.title2).foregroundStyle(item.status == .completed ? AppTheme.primary : AppTheme.primary)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(item.title).font(.headline).lineLimit(2)
                     Text("\(item.episodeName) · \(item.flag)").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
@@ -64,10 +64,10 @@ struct DownloadsView: View {
             }
             if item.status != .completed {
                 if let fraction = item.fractionCompleted { ProgressView(value: fraction).tint(AppTheme.primary) }
-                else if [.preparing, .downloading].contains(item.status) { ProgressView().controlSize(.small) }
+                else if [.preparing, .downloading].contains(item.status) { YimiPetalLoadingView(size: 20) }
             }
             HStack {
-                Text(item.errorMessage ?? item.status.title).foregroundStyle(item.status == .failed ? .red : .secondary)
+                Text(item.errorMessage ?? item.status.title).foregroundStyle(item.status == .failed ? AppTheme.primary : .secondary)
                 Spacer()
                 if item.totalSegments > 0 { Text("\(item.completedSegments)/\(item.totalSegments) 片段") }
                 Text(byteLabel(item))

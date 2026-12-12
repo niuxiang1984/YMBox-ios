@@ -76,7 +76,7 @@ struct LiveView: View {
                 if ApiConfig.shared.isLoaded {
                     emptyState
                 } else {
-                    ProgressView()
+                    YimiPetalLoadingView(size: 32)
                         .controlSize(.large)
                 }
             } else {
@@ -535,7 +535,7 @@ struct LiveView: View {
                 if viewModel.epgList.isEmpty {
                     VStack(spacing: 12) {
                         if viewModel.isEpgLoading {
-                            ProgressView()
+                            YimiPetalLoadingView(size: 32)
                         }
                         Text("暂无节目单")
                             .font(.system(size: 15))

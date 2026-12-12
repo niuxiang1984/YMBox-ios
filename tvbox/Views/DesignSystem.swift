@@ -635,3 +635,101 @@ struct VodCardSkeleton: View {
         }
     }
 }
+
+// MARK: - YMBox 花瓣加载动画
+
+/// YMBox Android `YimiLoadingIndicator` 原样移植（用户
+/// 2026-12-12：所有缓冲图标改花瓣动画）：极坐标花瓣团块
+/// r = R(1 + a·cos4θ + b·cos8θ)，四叶↔八叶偏圆周期变形
+/// （morph 4.2s 往返），呼吸 a 0.20↔0.34（1.7s 往返），
+/// 团块旋转 7.2s/圈，彩虹环形渐变旋转 3.6s/圈，出现时
+/// 弹性放大。颜色为 Android 原彩虹色标（非种子色）。
+/// `progress` 非 nil 时按下拉进度放大形变（下拉刷新用）。
+struct YimiPetalLoadingView: View {
+    var size: CGFloat = 36
+    var label: String? = nil
+    var progress: Double? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
+
+    private static let gradientColors: [Color] = [
+        Color(red: 0x2F / 255, green: 0x6B / 255, blue: 1),
+        Color(red: 0, green: 0xC2 / 255, blue: 1),
+        Color(red: 0x21 / 255, green: 0xD0 / 255, blue: 0x7A / 255),
+        Color(red: 0xB8 / 255, green: 0xE6 / 255, blue: 0x3C / 255),
+        Color(red: 1, green: 0xD2 / 255, blue: 0x3F / 255),
+        Color(red: 1, green: 0x7A / 255, blue: 0x3D / 255),
+        Color(red: 1, green: 0x3D / 255, blue: 0x6E / 255),
+        Color(red: 0xB4 / 255, green: 0x4D / 255, blue: 1),
+        Color(red: 0x2F / 255, green: 0x6B / 255, blue: 1),
+    ]
+
+    var body: some View {
+        VStack(spacing: 10) {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { timeline in
+                Canvas { context, canvasSize in
+                    draw(context: &context, size: canvasSize,
+                         time: timeline.date.timeIntervalSinceReferenceDate)
+                }
+                .frame(width: size, height: size)
+            }
+            if let label {
+                Text(label)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .scaleEffect(appeared ? 1 : 0.55)
+        .onAppear {
+            withAnimation(.spring(response: 0.55, dampingFraction: 0.55)) {
+                appeared = true
+            }
+        }
+        .accessibilityLabel(label ?? "正在加载")
+    }
+
+    private func draw(context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
+        let twoPi = Double.pi * 2
+        let spin = reduceMotion ? 0 : (time.truncatingRemainder(dividingBy: 7.2) / 7.2) * twoPi
+        let hue = reduceMotion ? 0 : (time.truncatingRemainder(dividingBy: 3.6) / 3.6) * 360
+        let breath = 0.27 + 0.07 * triangle(time: time, period: 3.4)
+        let morph = 0.5 + 0.5 * triangle(time: time, period: 8.4)
+        let fraction = progress ?? 1
+        let scale = 0.72 + 0.28 * min(max(fraction, 0), 1)
+        let extraSpin = fraction > 1 ? (fraction - 1) * Double.pi : 0
+        let totalSpin = spin + extraSpin
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        let baseRadius = min(size.width, size.height) / 2 * 0.80 * scale * (1 + 0.03 * morph)
+
+        var path = Path()
+        let steps = 360
+        for step in 0...steps {
+            let angle = Double(step) / Double(steps) * twoPi
+            let lobe = angle - totalSpin
+            let radius = baseRadius * (
+                1 + (1 - morph) * breath * cos(4 * lobe)
+                    + (0.05 * (1 - morph) + 0.115 * morph) * cos(8 * lobe)
+            )
+            let point = CGPoint(x: center.x + radius * cos(angle),
+                                y: center.y + radius * sin(angle))
+            if step == 0 { path.move(to: point) } else { path.addLine(to: point) }
+        }
+        path.closeSubpath()
+        context.fill(
+            path,
+            with: .conicGradient(
+                Gradient(colors: Self.gradientColors),
+                center: center,
+                angle: .degrees(hue)
+            )
+        )
+    }
+
+    /// -1↔1 三角波（Android FastOutSlowIn 往返的近似）。
+    private func triangle(time: TimeInterval, period: Double) -> Double {
+        let phase = time.truncatingRemainder(dividingBy: period) / period
+        let raw = phase < 0.5 ? phase * 4 - 1 : 3 - phase * 4
+        return sin(raw * Double.pi / 2)
+    }
+}

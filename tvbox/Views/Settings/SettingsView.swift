@@ -931,7 +931,7 @@ struct SettingsView: View {
             if let error = viewModel.configError {
                 Text(error)
                     .font(.caption)
-                    .foregroundColor(.red)
+                    .foregroundColor(AppTheme.primary)
             }
 
             Spacer()
@@ -967,7 +967,7 @@ struct SettingsView: View {
                     }
                 } label: {
                     if viewModel.isLoadingConfig {
-                        ProgressView()
+                        YimiPetalLoadingView(size: 32)
                     } else {
                         Text("加载并使用")
                     }
@@ -1080,18 +1080,18 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 if viewModel.isLoadingConfig {
-                    ProgressView("正在切换配置…")
+                    YimiPetalLoadingView(size: 40, label: "正在切换配置…")
                         .tint(AppTheme.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else if let error = viewModel.configError {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .font(.caption)
-                        .foregroundColor(.red)
+                        .foregroundColor(AppTheme.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else if let message = configSwitchMessage {
                     Label(message, systemImage: "checkmark.circle.fill")
                         .font(.caption)
-                        .foregroundColor(.green)
+                        .foregroundColor(AppTheme.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
@@ -1135,7 +1135,7 @@ struct SettingsView: View {
                             } label: {
                                 HStack(alignment: .top, spacing: 14) {
                                     Image(systemName: config.compatibility == .incompatible ? "exclamationmark.triangle" : "server.rack")
-                                        .foregroundColor(config.compatibility == .incompatible ? .red : AppTheme.primary)
+                                        .foregroundColor(config.compatibility == .incompatible ? AppTheme.primary : AppTheme.primary)
                                     .frame(width: 22)
 
                                     VStack(alignment: .leading, spacing: 7) {
@@ -1146,7 +1146,7 @@ struct SettingsView: View {
                                             Group {
                                                 Text(compatibilityLabel(for: config))
                                                     .font(.system(size: 10, weight: .bold))
-                                                    .foregroundColor(config.compatibility == .compatible ? .green : AppTheme.primary)
+                                                    .foregroundColor(config.compatibility == .compatible ? AppTheme.primary : AppTheme.primary)
                                                     .padding(.horizontal, 6)
                                                     .padding(.vertical, 3)
                                                     .background(Capsule().fill(Color.primary.opacity(0.08)))
@@ -1166,7 +1166,7 @@ struct SettingsView: View {
                                     if ApiConfig.normalizeConfigUrl(viewModel.vodApiUrl)
                                         == ApiConfig.normalizeConfigUrl(config.url) {
                                         if viewModel.isLoadingConfig {
-                                            ProgressView().controlSize(.small)
+                                            YimiPetalLoadingView(size: 20)
                                             Text("切换中…").font(.caption).foregroundColor(AppTheme.primary)
                                         } else {
                                             Label("当前使用", systemImage: "checkmark.circle.fill")
@@ -1291,7 +1291,7 @@ struct SettingsView: View {
             if isCurrent {
                 HStack {
                     if isChecking {
-                        ProgressView().controlSize(.small)
+                        YimiPetalLoadingView(size: 20)
                         Text("本轮已测 \(verificationProbe.completedCount)/\(verificationProbe.totalCount)")
                         Button("停止检测") { verificationProbe.stop() }
                     } else {
@@ -1406,10 +1406,10 @@ struct SettingsView: View {
                                         if !source.isSupportedInSwift {
                                             Text(unsupportedReason(for: source))
                                                 .font(.system(size: 10, weight: .medium))
-                                                .foregroundColor(.red.opacity(0.8))
+                                                .foregroundColor(AppTheme.primary.opacity(0.8))
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 3)
-                                                .background(Capsule().fill(Color.red.opacity(0.15)))
+                                                .background(Capsule().fill(AppTheme.primary.opacity(0.15)))
                                         }
                                     }
                                     
@@ -1425,7 +1425,7 @@ struct SettingsView: View {
                                     if source.isSearchable {
                                         Image(systemName: "magnifyingglass")
                                             .font(.system(size: 14, weight: .medium))
-                                            .foregroundColor(.green.opacity(0.8))
+                                            .foregroundColor(AppTheme.primary.opacity(0.8))
                                     }
                                     
                                     if source.key == apiConfig.homeSourceBean?.key {
