@@ -60,8 +60,16 @@ struct DetailView: View {
     @State private var restoredState: VodPlaybackState?
     @State private var toastMessage: String?
     @State private var toastGeneration = 0
-    /// 收藏/追剧加入时的票根动画（文案区分两种加入）。
-    @State private var ticketCaption: String?
+    /// 收藏/追剧加入时的票根动画（Android FollowTicket 同口径）。
+    @State private var ticketData: FollowTicketData?
+    @State private var ticketToken = 0
+    /// 移除提示（绿色真玻璃胶囊）。
+    @State private var removedToastText: String?
+    @State private var removedToken = 0
+    /// 光碟进出场转场：进场覆盖层 / 出场覆盖层 / 出场后详情页放大长开。
+    @State private var discEntering = false
+    @State private var discExiting = false
+    @State private var discRevealScale: CGFloat = 1
     /// TMDB 匹配（背景/Logo/评分/演职员头像增强，失败回退站点数据）。
     @State private var tmdbMatch: TmdbMatch?
 
@@ -100,6 +108,9 @@ struct DetailView: View {
                 .ignoresSafeArea()
 
                 content(size: geometry.size, topInset: geometry.safeAreaInsets.top)
+                    .scaleEffect(discEntering ? 1.25 : discRevealScale)
+                    .animation(discEntering ? .timingCurve(0, 0, 0.2, 1, duration: 0.48) : nil,
+                               value: discEntering)
 
                 // 顶部固定黑渐变遮罩：高 = 状态栏 + 24，alpha .32 随滚动 300 内淡出。
                 LinearGradient(
@@ -113,8 +124,26 @@ struct DetailView: View {
                 if let toastMessage {
                     toastView(toastMessage)
                 }
-                if let ticketCaption {
-                    ticketOverlay(caption: ticketCaption, size: geometry.size)
+                if let ticketData {
+                    FollowTicketOverlay(data: ticketData, playToken: ticketToken) {
+                        self.ticketData = nil
+                    }
+                    .zIndex(4)
+                }
+                if let removedToastText {
+                    FollowRemovedToast(text: removedToastText, playToken: removedToken) {
+                        self.removedToastText = nil
+                    }
+                    .zIndex(4)
+                }
+                if discEntering {
+                    DetailDiscTransitionOverlay(
+                        posterURL: URL.posterURL(from: displayPic), mode: .enter
+                    ) {
+                        discEntering = false
+                        presentFullScreenPlayer()
+                    }
+                    .zIndex(5)
                 }
             }
         }
@@ -245,7 +274,16 @@ struct DetailView: View {
         #if os(iOS)
         .fullScreenCover(isPresented: $showFullScreen, onDismiss: {
             isFullScreenDismissing = false
+            discExiting = false
+            // 光碟交棒后详情页 200ms 放大长开（Android exitReveal 同口径）。
+            discRevealScale = 0.56
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                withAnimation(.timingCurve(0.18, 0.92, 0.22, 1, duration: 0.2)) {
+                    discRevealScale = 1
+                }
+            }
         }) {
+          ZStack {
             if let url = viewModel.playUrl {
                 FullScreenPlayerView(
                     urlString: url,
@@ -259,10 +297,7 @@ struct DetailView: View {
                     systemController: sharedSystemController,
                     vlcController: sharedVLCController,
                     mpvController: sharedMPVController,
-                    onCloseRequested: {
-                        isFullScreenDismissing = true
-                        showFullScreen = false
-                    },
+                    onCloseRequested: { startDiscExit() },
                     hostContext: fullScreenHostContext
                 )
             } else {
@@ -323,6 +358,18 @@ struct DetailView: View {
                     }
                 }
             }
+            if discExiting {
+                DetailDiscTransitionOverlay(
+                    posterURL: URL.posterURL(from: displayPic), mode: .exit
+                ) {
+                    isFullScreenDismissing = true
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { showFullScreen = false }
+                }
+                .zIndex(10)
+            }
+          }
         }
         #endif
     }
@@ -1040,112 +1087,62 @@ struct DetailView: View {
         }
     }
 
-    /// 收藏/追剧加入的简化全屏票根：取色底 + 海报/标题/简介/评分，
-    /// 弹簧入场后自动收起，点按任意处关闭。
-    private func ticketOverlay(caption: String, size: CGSize) -> some View {
-        ZStack {
-            Color.black.opacity(0.45)
-                .ignoresSafeArea()
-                .onTapGesture { dismissTicket() }
-
-            VStack(spacing: 0) {
-                CachedAsyncImage(url: URL.posterURL(from: displayPic)) { image in
-                    image.resizable().aspectRatio(contentMode: .fill)
-                } placeholder: {
-                    VodCardView.placeholderColor(for: displayName)
-                        .overlay(
-                            Text(VodCardView.placeholderInitial(for: displayName))
-                                .font(.system(size: 72, weight: .bold))
-                                .foregroundStyle(.white)
-                        )
-                }
-                .frame(height: 200)
-                .frame(maxWidth: .infinity)
-                .clipped()
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(displayName)
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                    if let ratingText {
-                        HStack(spacing: 4) {
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(Color(hex: "FFC107"))
-                            Text(ratingText)
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(.white)
-                            if !metaText.isEmpty {
-                                Text(metaText)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(.white.opacity(0.85))
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    if !synopsis.isEmpty {
-                        Text(synopsis)
-                            .font(.system(size: 13))
-                            .foregroundStyle(.white.opacity(0.85))
-                            .lineLimit(3)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
-
-                // 票根撕线 + 加入文案。
-                HStack(spacing: 6) {
-                    ForEach(0..<24, id: \.self) { _ in
-                        Capsule().fill(Color.white.opacity(0.5))
-                            .frame(width: 6, height: 1.5)
-                    }
-                }
-                .padding(.horizontal, 12)
-
-                HStack(spacing: 8) {
-                    Image(systemName: caption.contains("收藏") ? "heart.fill" : "calendar.badge.checkmark")
-                        .font(.system(size: 16, weight: .semibold))
-                    Text(caption)
-                        .font(.system(size: 15, weight: .semibold))
-                }
-                .foregroundStyle(.white)
-                .padding(.vertical, 14)
-            }
-            .frame(width: min(320, max(size.width - 64, 240)))
-            .background(
-                LinearGradient(colors: [primary, primary.opacity(0.82)],
-                               startPoint: .top, endPoint: .bottom)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 20))
-            .shadow(color: .black.opacity(0.35), radius: 24, y: 10)
-            .onTapGesture { dismissTicket() }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .transition(
-            reduceMotion
-                ? .opacity
-                : .scale(scale: 0.82).combined(with: .opacity).combined(with: .offset(y: 40))
+    /// 加入票根数据（Android FollowTicketData 同口径：简介源优先 TMDB 回退，
+    /// 日期行「YYYY年M月D日 上映」，双评分豆瓣备注解析 + TMDB）。
+    private func makeTicketData() -> FollowTicketData {
+        FollowTicketData(
+            title: displayName,
+            description: synopsis.replacingOccurrences(of: "\n", with: " "),
+            dateText: ticketDateText,
+            posterURL: URL.posterURL(from: displayPic),
+            seedColor: posterColor,
+            tmdbRating: tmdbMatch?.ratingText,
+            doubanRating: Self.doubanRating(in: noteText)
         )
-        .zIndex(4)
     }
 
-    private func showTicket(caption: String) {
-        withAnimation(reduceMotion ? .easeInOut(duration: 0.2)
-                                   : .spring(response: 0.45, dampingFraction: 0.82)) {
-            ticketCaption = caption
-        }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_900_000_000)
-            dismissTicket()
-        }
+    private var ticketDateText: String {
+        let year = Int(displayYear.filter(\.isNumber).prefix(4)) ?? 0
+        return year > 0 ? "\(year)年 上映" : ""
     }
 
-    private func dismissTicket() {
-        guard ticketCaption != nil else { return }
-        withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .easeInOut(duration: 0.25)) {
-            ticketCaption = nil
+    private static func doubanRating(in note: String) -> String? {
+        if let range = note.range(of: #"豆瓣[^0-9]{0,4}([0-9]+(?:\.[0-9])?)"#,
+                                  options: .regularExpression) {
+            let matched = String(note[range])
+            if let number = matched.range(of: #"[0-9]+(?:\.[0-9])?"#,
+                                          options: .regularExpression) {
+                return String(matched[number])
+            }
         }
+        guard let score = Double(note.trimmingCharacters(in: .whitespaces)), score > 0
+        else { return nil }
+        return String(format: "%.1f", score)
+    }
+
+    private func showTicket() {
+        ticketData = makeTicketData()
+        ticketToken += 1
+    }
+
+    private func showRemovedToast(_ text: String) {
+        removedToastText = text
+        removedToken += 1
+    }
+
+    /// 出场：先在全屏内放光碟倒放（托盘带碟滑出→落到交棒点），再无动画关 cover。
+    private func startDiscExit() {
+        #if os(iOS)
+        if reduceMotion {
+            isFullScreenDismissing = true
+            showFullScreen = false
+            return
+        }
+        discExiting = true
+        #else
+        isFullScreenDismissing = true
+        showFullScreen = false
+        #endif
     }
 
     // MARK: - 动作
@@ -1347,21 +1344,21 @@ struct DetailView: View {
                 context: modelContext
             )
             refreshCollectState()
-            showToast("已移出收藏夹")
+            showRemovedToast("已移出收藏夹")
         } else {
             var target = effectiveVideo
             target.name = displayName
             target.pic = displayPic
             CacheStore.shared.addCollect(target, context: modelContext)
             refreshCollectState()
-            showTicket(caption: "已加入收藏")
+            showTicket()
         }
     }
 
     private func toggleFollow() {
         if isFollowing {
             followStore.remove(vodId: effectiveVideo.id, sourceKey: effectiveVideo.sourceKey)
-            showToast("已从追剧日历移除")
+            showRemovedToast("已从追剧日历移除")
         } else {
             followStore.add(
                 vodId: effectiveVideo.id,
@@ -1370,7 +1367,7 @@ struct DetailView: View {
                 pic: displayPic,
                 note: noteText
             )
-            showTicket(caption: "已加入追剧")
+            showTicket()
         }
     }
 
@@ -1392,15 +1389,36 @@ struct DetailView: View {
         }
     }
 
+    /// 光碟进场结束（或 Reduce Motion）后无动画呈现全屏播放器，
+    /// 与转场末帧黑底衔接不跳帧。
+    private func presentFullScreenPlayer(afterSheetDismiss: Bool = false) {
+        #if os(iOS)
+        let present = {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { showFullScreen = true }
+        }
+        if afterSheetDismiss {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: present)
+        } else {
+            present()
+        }
+        #else
+        openFullScreenPlayer(afterSheetDismiss: afterSheetDismiss)
+        #endif
+    }
+
     private func openFullScreenPlayer(afterSheetDismiss: Bool = false) {
         #if os(iOS)
-        if afterSheetDismiss {
-            // 等选集弹窗收起后再呈现全屏，避免呈现冲突被吞。
+        if reduceMotion {
+            presentFullScreenPlayer(afterSheetDismiss: afterSheetDismiss)
+        } else if afterSheetDismiss {
+            // 等选集弹窗收起后再放光碟进场，避免呈现冲突被吞。
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                showFullScreen = true
+                discEntering = true
             }
         } else {
-            showFullScreen = true
+            discEntering = true
         }
         #else
         guard viewModel.playUrl != nil else { return }
