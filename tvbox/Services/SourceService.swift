@@ -682,28 +682,83 @@ class SourceService {
 
     /// 单源搜索超时竞速：超时/失败都如实回传，不再一律吞成空结果。
     /// 超时从该源真正开跑（进 4 路窗口）起算，排队等待不计入。
+    /// 不用 withTaskGroup：其作用域会等被取消的子任务真正结束才返回，
+    /// 子任务若卡在不响应取消的等待里（网关单会话队列/门控排队），
+    /// 超时形同虚设，整轮搜索无限转圈（二次搜索卡死真机报告）。
+    /// 改非结构化竞速：先到者胜出立即返回，败者只发取消不等它收尾。
     private func searchWithTimeout(source: SourceBean, keyword: String) async -> SourceSearchResult {
-        await withTaskGroup(of: SourceSearchResult.self) { group in
-            group.addTask { [self] in
-                do {
-                    return .success(try await search(sourceBean: source, keyword: keyword))
-                } catch is CancellationError {
-                    return .failure("搜索已取消")
-                } catch {
-                    return .failure(error.localizedDescription)
+        let race = SearchTimeoutRace()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                race.setContinuation(continuation)
+                let searchTask = Task { [self] in
+                    do {
+                        race.finish(.success(try await search(sourceBean: source, keyword: keyword)))
+                    } catch is CancellationError {
+                        race.finish(.failure("搜索已取消"))
+                    } catch {
+                        race.finish(.failure(error.localizedDescription))
+                    }
                 }
-            }
-            group.addTask {
-                do {
-                    try await Task.sleep(nanoseconds: Self.searchTimeoutNanoseconds(for: source))
-                } catch {
-                    return .failure("搜索已取消")
+                let timeoutTask = Task {
+                    do {
+                        try await Task.sleep(nanoseconds: Self.searchTimeoutNanoseconds(for: source))
+                    } catch {
+                        return
+                    }
+                    race.finish(.timedOut)
                 }
-                return .timedOut
+                race.attach(searchTask: searchTask, timeoutTask: timeoutTask)
             }
-            let result = await group.next() ?? .failure("搜索无响应")
-            group.cancelAll()
-            return result
+        } onCancel: {
+            race.finish(.failure("搜索已取消"))
+        }
+    }
+
+    /// 超时竞速的先到者裁决：只 resume 一次，胜出即取消败者但不等待。
+    private final class SearchTimeoutRace: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<SourceSearchResult, Never>?
+        private var tasks: [Task<Void, Never>] = []
+        private var finishedResult: SourceSearchResult?
+
+        func setContinuation(_ continuation: CheckedContinuation<SourceSearchResult, Never>) {
+            lock.lock()
+            if let finishedResult {
+                lock.unlock()
+                continuation.resume(returning: finishedResult)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func attach(searchTask: Task<Void, Never>, timeoutTask: Task<Void, Never>) {
+            lock.lock()
+            if finishedResult != nil {
+                lock.unlock()
+                searchTask.cancel()
+                timeoutTask.cancel()
+                return
+            }
+            tasks = [searchTask, timeoutTask]
+            lock.unlock()
+        }
+
+        func finish(_ result: SourceSearchResult) {
+            lock.lock()
+            guard finishedResult == nil else {
+                lock.unlock()
+                return
+            }
+            finishedResult = result
+            let continuation = self.continuation
+            self.continuation = nil
+            let tasks = self.tasks
+            self.tasks = []
+            lock.unlock()
+            tasks.forEach { $0.cancel() }
+            continuation?.resume(returning: result)
         }
     }
 

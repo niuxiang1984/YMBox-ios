@@ -84,6 +84,7 @@ class CatVodSession {
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        this.lastUsedAt = Date.now();
         this.pending.delete(id);
         reject(new GatewayError("CATVOD_TIMEOUT", "CatVod execution timed out", 504));
         this.close();
@@ -106,6 +107,7 @@ class CatVodSession {
     }
     const pending = this.pending.get(message.id);
     if (!pending) return;
+    this.lastUsedAt = Date.now();
     clearTimeout(pending.timer);
     this.pending.delete(message.id);
     if (message.ok === true) pending.resolve(message.result ?? null);

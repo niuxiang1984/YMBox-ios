@@ -35,6 +35,9 @@ class SearchViewModel: ObservableObject {
     private var latestSearchRequestId: UUID = UUID()
     /// 当前搜索任务；新搜索会取消旧任务，避免后台继续占用连接。
     private var searchTask: Task<Void, Never>?
+    /// 整轮搜索总时限看门狗：单源超时已竞速兜底，这里再防整轮
+    /// （12 源滑动窗口）极端情况下无限转圈，到时保留已到结果并报错可重试。
+    private var searchWatchdogTask: Task<Void, Never>?
     private var suggestTask: Task<Void, Never>?
     
     /// 初始化时同步加载本地历史记录，确保搜索页首次渲染即可展示。
@@ -47,19 +50,45 @@ class SearchViewModel: ObservableObject {
     /// 提交搜索并取消尚未完成的旧请求。`sources` 非 nil 时只搜指定站源
     /// （首页搜索设置勾选），与全量搜索共用同一条 4 路限并发/超时/错误回传路径。
     func submitSearch(sources: [SourceBean]? = nil) {
-        latestSearchRequestId = UUID()
+        let requestId = UUID()
+        latestSearchRequestId = requestId
         searchTask?.cancel()
+        searchWatchdogTask?.cancel()
         searchTask = Task { [weak self] in
-            await self?.search(sources: sources)
+            await self?.search(sources: sources, requestId: requestId)
+        }
+        searchWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            guard let self, !Task.isCancelled,
+                  requestId == self.latestSearchRequestId, self.isSearching else { return }
+            self.latestSearchRequestId = UUID()
+            self.searchTask?.cancel()
+            self.searchTask = nil
+            self.isSearching = false
+            self.errorMessage = "搜索超时，请重试"
         }
     }
 
-    /// 执行搜索
-    func search(sources: [SourceBean]? = nil) async {
+    /// 执行搜索。requestId 由 submitSearch 统一发放，旧任务迟到运行
+    /// 不得再改写 latestSearchRequestId/isSearching 污染新一轮状态。
+    func search(sources: [SourceBean]? = nil, requestId: UUID? = nil) async {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let requestId = UUID()
-        latestSearchRequestId = requestId
+        let requestId = requestId ?? UUID()
+        if requestId != latestSearchRequestId {
+            // 直接调用（非 submitSearch）时才登记为最新一轮；
+            // submitSearch 已登记的旧任务迟到则直接放弃。
+            guard !Task.isCancelled else { return }
+            latestSearchRequestId = requestId
+        }
+        guard !Task.isCancelled else { return }
+        defer {
+            if requestId == latestSearchRequestId {
+                isSearching = false
+                searchWatchdogTask?.cancel()
+                searchWatchdogTask = nil
+            }
+        }
 
         isSearching = true
         errorMessage = nil
@@ -80,8 +109,6 @@ class SearchViewModel: ObservableObject {
         // 错误不吞：无站源/超时/失败与真无结果分开，首个错误保留给空态显示；
         // 真无结果时 errorMessage 留 nil，由页面按关键词/精准设置组织文案。
         errorMessage = Self.errorMessage(for: outcome)
-
-        isSearching = false
     }
 
     static func errorMessage(for outcome: SourceService.SearchOutcome) -> String? {
@@ -123,6 +150,8 @@ class SearchViewModel: ObservableObject {
         latestSearchRequestId = UUID()
         searchTask?.cancel()
         searchTask = nil
+        searchWatchdogTask?.cancel()
+        searchWatchdogTask = nil
         isSearching = false
     }
     
@@ -132,10 +161,13 @@ class SearchViewModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
         let requestId = UUID()
         latestSearchRequestId = requestId
-        
+        defer {
+            if requestId == latestSearchRequestId { isSearching = false }
+        }
+
         isSearching = true
         errorMessage = nil
-        
+
         do {
             let videos = try await sourceService.search(sourceBean: source, keyword: trimmed)
             guard requestId == latestSearchRequestId else { return }
@@ -144,8 +176,6 @@ class SearchViewModel: ObservableObject {
             guard requestId == latestSearchRequestId else { return }
             errorMessage = error.localizedDescription
         }
-        
-        isSearching = false
     }
     
     // MARK: - 搜索历史

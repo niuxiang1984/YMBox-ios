@@ -16,7 +16,9 @@ export async function startMobileGateway(bridge, dependencies = {}) {
     nodeBundleCacheDir: path.join(initial.cacheRoot, 'bundles'),
     nodeBundleRuntimeDir: path.join(initial.cacheRoot, 'runtime'),
     nodeBundleAllowHTTP: initial.nodeBundleAllowedURLs.some(url => url.startsWith('http://')),
-    catVodMaxSessions: 1, catVodIdleMs: 15000
+    // Idle recycle at 15s forced a full bundle reload between searches;
+    // keep the single session warm for two minutes instead.
+    catVodMaxSessions: 1, catVodIdleMs: 120000
   });
   const nodeBundleCache = new NodeBundleCache(config);
   const catVod = new CatVodManager({ ...config, createProcess: createMobileCatVodProcess });

@@ -188,8 +188,8 @@ struct SearchView: View {
         } else if sitesEmpty && hasSubmitted {
             emptyText("未选择搜索站点，请到首页「搜索设置」里勾选")
         } else if hasSubmitted, let error = viewModel.errorMessage {
-            // 超时/失败/无站源：显示首个错误，与真无结果区分。
-            emptyText(error)
+            // 超时/失败/无站源：显示首个错误，与真无结果区分，可直接重试。
+            emptyText(error, retry: true)
         } else if hasSubmitted {
             emptyText(preciseSearch
                 ? "未找到与「\(submittedKeyword)」完全一致的结果"
@@ -210,19 +210,34 @@ struct SearchView: View {
             Text("网盘资源通常需要 10–20 秒")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            Button("取消搜索") {
+                viewModel.cancelSearch()
+                hasSubmitted = false
+            }
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(AppTheme.primary)
+            .padding(.top, 8)
             Spacer()
         }
         .frame(maxWidth: .infinity)
     }
 
-    private func emptyText(_ text: String) -> some View {
-        VStack {
+    private func emptyText(_ text: String, retry: Bool = false) -> some View {
+        VStack(spacing: 12) {
             Spacer()
             Text(text)
                 .font(.system(size: 15))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
+            if retry {
+                Button("重试") { submitSearch() }
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 8)
+                    .background(AppTheme.primary, in: Capsule())
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity)

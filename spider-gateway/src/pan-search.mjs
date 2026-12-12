@@ -101,6 +101,7 @@ export async function searchKuafuResources(keyword, fetchValue = fetch, endpoint
   url.searchParams.set("page", "1");
   url.searchParams.set("q", query);
   const response = await fetchValue(url, {
+    signal: AbortSignal.timeout(15000),
     headers: {
       accept: "text/html,application/xhtml+xml",
       "user-agent": USER_AGENT
@@ -133,6 +134,7 @@ export async function searchFunletuResources(keyword, fetchValue = fetch, endpoi
   const query = String(keyword || "").trim();
   if (!query) return [];
   const response = await fetchValue(endpoint, {
+    signal: AbortSignal.timeout(15000),
     method: "POST",
     headers: {
       accept: "application/json",
@@ -212,6 +214,7 @@ export async function searchYYetsResources(keyword, fetchValue = fetch, endpoint
   url.searchParams.set("keyword", query);
   url.searchParams.set("type", "default");
   const response = await fetchValue(url, {
+    signal: AbortSignal.timeout(15000),
     headers: {
       accept: "application/json",
       referer: `https://yyets.click/search?keyword=${encodeURIComponent(query)}&type=default`,
@@ -262,6 +265,7 @@ export async function searchKKPansResources(
   url.searchParams.set("platform", "quark");
   url.searchParams.set("sort", "featured");
   const response = await fetchValue(url, {
+    signal: AbortSignal.timeout(15000),
     headers: {
       accept: "application/json",
       referer: "https://www.kkpans.com/",
@@ -311,6 +315,7 @@ export async function searchQuarkShareCatalog(keyword, fetchValue = fetch, listU
     throw new Error("夸克分享清单必须使用 HTTP 或 HTTPS 地址");
   }
   const response = await fetchValue(url, {
+    signal: AbortSignal.timeout(15000),
     headers: {
       accept: "text/plain,*/*",
       "user-agent": USER_AGENT
