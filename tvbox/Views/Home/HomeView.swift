@@ -74,7 +74,7 @@ struct HomeView: View {
         }
         .onChange(of: layoutMode) { _, _ in syncSelectionWithLayout() }
         .onChange(of: viewModel.categorySorts.map(\.id)) { _, _ in syncSelectionWithLayout() }
-        .sheet(item: $activeSheet, onDismiss: {
+        .sheet(item: sheetBinding, onDismiss: {
             if pendingSettingsAfterSitePicker {
                 pendingSettingsAfterSitePicker = false
                 activeSheet = .settings
@@ -102,14 +102,47 @@ struct HomeView: View {
             case .settings:
                 SettingsView()
                     .environmentObject(appState)
-            case .search(let request):
-                SearchView(initialKeyword: request.keyword, searchOnAppear: request.searchOnAppear)
+            case .search:
+                // 搜索走 fullScreenCover 全屏呈现（见下方），sheet 内不渲染。
+                Color.clear
             case .filter:
                 HomeFilterSheet(filters: viewModel.browseFilters, selections: viewModel.activeFilters) { selections in
                     viewModel.applyFilters(selections)
                 }
             }
         }
+        #if os(iOS)
+        // 搜索全屏（旧版 sheet 半屏带顶部空隙，不是全屏状态）。
+        .fullScreenCover(item: searchCoverBinding) { request in
+            SearchView(initialKeyword: request.keyword, searchOnAppear: request.searchOnAppear)
+        }
+        #endif
+    }
+
+    /// sheet 绑定：搜索除外（走 fullScreenCover），避免双呈现。
+    private var sheetBinding: Binding<HomeSheet?> {
+        Binding(
+            get: {
+                if case .search = activeSheet { return nil }
+                return activeSheet
+            },
+            set: { newValue in
+                if newValue == nil { activeSheet = nil }
+            }
+        )
+    }
+
+    /// 搜索全屏呈现绑定：activeSheet 为 .search 时映射出请求。
+    private var searchCoverBinding: Binding<HomeSearchRequest?> {
+        Binding(
+            get: {
+                if case .search(let request) = activeSheet { return request }
+                return nil
+            },
+            set: { newValue in
+                if newValue == nil { activeSheet = nil }
+            }
+        )
     }
 
     /// Hero 总高（海报盒 + 116 底部块），与 HeroCarouselView 同口径。

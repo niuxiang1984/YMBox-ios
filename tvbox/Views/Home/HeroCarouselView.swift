@@ -93,24 +93,28 @@ struct HeroCarouselView: View {
             .frame(width: geometry.size.width, height: height)
             .clipped()
             .contentShape(Rectangle())
-            // 左右滑切张（TV 无手势，iOS 保留）：横向位移占优才触发，
-            // 不抢首页纵向滚动。
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 24)
-                    .onEnded { value in
-                        guard videos.count > 1 else { return }
-                        let dx = value.translation.width
-                        let dy = value.translation.height
-                        guard abs(dx) > 40, abs(dx) > abs(dy) * 1.5 else { return }
-                        advance(by: dx < 0 ? 1 : -1)
-                    }
-            )
         }
         .frame(height: height)
         .clipped()
         .overlay(alignment: .bottom) {
             caption
+                // 字幕层不吃触摸，否则底部区域横滑被它吞掉（真机反馈滑不动）。
+                .allowsHitTesting(false)
         }
+        .contentShape(Rectangle())
+        // 左右滑切张：挂在含字幕层的整块上 simultaneous 并行识别，
+        // 横向占优才切张、不抢纵向滚动；旧版挂内层 ZStack 且字幕层
+        // 盖住底部，NavigationLink 按压+滚动取消后 onEnded 收不到。
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 12)
+                .onEnded { value in
+                    guard videos.count > 1 else { return }
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    guard abs(dx) > 30, abs(dx) > abs(dy) * 1.2 else { return }
+                    advance(by: dx < 0 ? 1 : -1)
+                }
+        )
         .onAppear {
             reportColor()
             loadTmdb()
@@ -166,9 +170,20 @@ struct HeroCarouselView: View {
         loadTmdb()
     }
 
+    /// Hero 图源：横宽盒用 backdrop，竖屏用海报 original（Android heroPosterSize）。
+    private func heroImageURL(_ video: Movie.Video, width: CGFloat) -> URL? {
+        let match = tmdbCache[video.resourceID]
+        if width > height {
+            return match?.backdropURL ?? match?.fullPosterURL ?? URL.posterURL(from: video.pic)
+        }
+        return match?.fullPosterURL ?? match?.backdropURL ?? URL.posterURL(from: video.pic)
+    }
+
     private func page(_ video: Movie.Video, width: CGFloat) -> some View {
         ZStack {
-            CachedAsyncImage(url: tmdbCache[video.resourceID]?.backdropURL ?? URL.posterURL(from: video.pic)) { image in
+            // Android 口径：竖屏 Hero 用竖版海报 FULL(original)，横屏才用
+            // backdrop w1280；旧版竖屏裁 backdrop 横图必然糊。解码 1600。
+            CachedAsyncImage(url: heroImageURL(video, width: width), maxPixelSize: 1600) { image in
                 image.resizable().aspectRatio(contentMode: .fill)
             } placeholder: {
                 Rectangle().fill(AppTheme.primary.opacity(0.35))
@@ -221,7 +236,7 @@ struct HeroCarouselView: View {
             VStack(spacing: 0) {
                 // TMDB Logo 优先，无 Logo 回退文字标题（84 高占位不变）。
                 if let logoURL = tmdbCache[video.resourceID]?.logoURL {
-                    CachedAsyncImage(url: logoURL) { image in
+                    CachedAsyncImage(url: logoURL, maxPixelSize: 800) { image in
                         image.resizable().aspectRatio(contentMode: .fit)
                     } placeholder: {
                         Color.clear
@@ -344,7 +359,7 @@ struct HeroCarouselView: View {
             ?? URL.posterURL(from: video.pic) else { return }
         Task { @MainActor in
             let image: PlatformImage?
-            if let cached = ImageCache.shared.get(for: url) {
+            if let cached = ImageCache.shared.get(forKey: url.absoluteString + "|420") {
                 image = cached
             } else {
                 image = try? await ImageLoader.shared.load(url: url)

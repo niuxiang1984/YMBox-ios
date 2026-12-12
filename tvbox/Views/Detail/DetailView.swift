@@ -150,6 +150,9 @@ struct DetailView: View {
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
+        // 详情全屏：通知根视图隐藏悬浮 dock（旧版 dock 浮层一直盖在
+        // 详情底部，看起来不是全屏）。
+        .preference(key: DockHiddenPreferenceKey.self, value: true)
         #endif
         .sheet(isPresented: $showDownloadSelection) {
             if let info {
@@ -528,7 +531,10 @@ struct DetailView: View {
     }
 
     private func heroPoster(width: CGFloat, height: CGFloat) -> some View {
-        CachedAsyncImage(url: URL.posterURL(from: displayPic)) { image in
+        // Android DetailHero PosterSize.LARGE(w780) 竖版海报；旧版用
+        // backdrop 横图裁竖框发糊。解码 1200 保高清。
+        CachedAsyncImage(url: tmdbMatch?.largePosterURL ?? URL.posterURL(from: displayPic),
+                         maxPixelSize: 1200) { image in
             image.resizable().aspectRatio(contentMode: .fill)
         } placeholder: {
             VodCardView.placeholderColor(for: displayName)
@@ -1445,7 +1451,7 @@ struct DetailView: View {
             return
         }
         let image: PlatformImage?
-        if let cached = ImageCache.shared.get(for: url) {
+        if let cached = ImageCache.shared.get(forKey: url.absoluteString + "|420") {
             image = cached
         } else {
             image = try? await ImageLoader.shared.load(url: url)
@@ -1538,7 +1544,7 @@ private struct DetailBlurredBackground: View, Equatable {
         GeometryReader { geometry in
             ZStack {
                 surface
-                CachedAsyncImage(url: URL.posterURL(from: pic)) { image in
+                CachedAsyncImage(url: URL.posterURL(from: pic), maxPixelSize: 1200) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: {
                     VodCardView.placeholderColor(for: name)

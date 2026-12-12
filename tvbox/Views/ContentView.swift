@@ -21,6 +21,8 @@ struct ContentView: View {
     @StateObject private var settingsVM = SettingsViewModel()
     /// 当前主标签索引。初值按设置页「默认启动页」：点播=首页(0)，直播 iOS=2 / macOS=1。
     @State private var selectedTab = ContentView.initialTab()
+    /// 子页面（详情等全屏页）经 preference 请求隐藏悬浮 dock。
+    @State private var dockHiddenByPage = false
 
     private static func initialTab() -> Int {
         // 导航栏隐藏直播时，默认启动页为直播也回退首页，避免落到无入口的页面。
@@ -188,8 +190,11 @@ struct ContentView: View {
                 .tag(4)
                 .toolbar(.hidden, for: .tabBar)
         }
+        .onPreferenceChange(DockHiddenPreferenceKey.self) { hidden in
+            dockHiddenByPage = hidden
+        }
         .overlay(alignment: .bottom) {
-            if selectedTab != 2 {
+            if selectedTab != 2 && !dockHiddenByPage {
                 floatingTabBar
                     .padding(.horizontal, 21)
                     .padding(.bottom, 10)
@@ -671,5 +676,14 @@ struct ConfigRestoreView: View {
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AnimatedMistBackground().ignoresSafeArea())
+    }
+}
+
+
+/// 全屏子页面请求隐藏悬浮 dock 的 preference（详情页置 true）。
+struct DockHiddenPreferenceKey: PreferenceKey {
+    static var defaultValue: Bool { false }
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
     }
 }

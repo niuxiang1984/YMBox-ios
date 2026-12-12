@@ -91,7 +91,11 @@ var profilePath: String?
 var id: String { name + "|" + character}
 }
 
-var posterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: "w342")}
+var posterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: "w500")}
+/// LARGE 档（Android PosterSize.LARGE）：详情海报。
+var largePosterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: "w780")}
+/// FULL 档（Android PosterSize.FULL）：竖屏 Hero（屏宽像素 >800 时 Android 即取 original）。
+var fullPosterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: "original")}
 var backdropURL: URL? { TmdbSettings.imageURL(path: backdropPath, size: "w1280")}
 var logoURL: URL? { TmdbSettings.imageURL(path: logoPath, size: "original")}
 var ratingText: String? { rating > 0 ? String(format: "%.1f", rating) : nil}

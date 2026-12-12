@@ -81,7 +81,7 @@ struct VodCardView: View {
         default:
             index = 0
         }
-        return TmdbSettings.imageURL(path: tmdbPosterPaths[index], size: "w342")
+        return TmdbSettings.imageURL(path: tmdbPosterPaths[index], size: "w500")
             ?? URL.posterURL(from: video.pic)
     }
 
@@ -91,7 +91,7 @@ struct VodCardView: View {
         GeometryReader { geometry in
             // CachedAsyncImage 无失败回调：加载中与失败都走 placeholder，
             // 因此占位即首字图，失败时自然停留在首字占位。
-            CachedAsyncImage(url: displayPosterURL) { image in
+            CachedAsyncImage(url: displayPosterURL, maxPixelSize: 540) { image in
                 image
                     .resizable()
                     .aspectRatio(contentMode: .fill)

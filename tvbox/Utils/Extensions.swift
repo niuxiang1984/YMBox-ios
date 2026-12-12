@@ -458,6 +458,9 @@ extension URL {
 /// 此组件通过自定义 URLSession 发起请求，解决海报永远加载不出来的问题
 struct CachedAsyncImage<Content: View, Placeholder: View>: View {
     let url: URL?
+    /// 解码长边上限（像素）：卡片 420 默认，Hero/详情大图须传大值，
+    /// 否则 w1280/original 高清图也被降采样成 420px 糊图（真机反馈）。
+    var maxPixelSize: CGFloat = 420
     @ViewBuilder let content: (Image) -> Content
     @ViewBuilder let placeholder: () -> Placeholder
     
@@ -488,6 +491,9 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
         .task(id: url) {
             await loadImage()
         }
+        .task(id: maxPixelSize) {
+            await loadImage()
+        }
         // 不在 onDisappear 清空 loadedImage：列表滚动复用时会闪回占位图。
         // 内存由 ImageCache(NSCache) 在压力下自动回收，@State 随视图身份释放。
     }
@@ -498,15 +504,16 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
             return
         }
         
-        if let cached = ImageCache.shared.get(for: url) {
+        let cacheKey = url.absoluteString + "|" + String(Int(maxPixelSize))
+        if let cached = ImageCache.shared.get(forKey: cacheKey) {
             loadedImage = cached
             return
         }
-        
+
         do {
-            let image = try await ImageLoader.shared.load(url: url)
+            let image = try await ImageLoader.shared.load(url: url, maxPixelSize: maxPixelSize)
             guard !Task.isCancelled else { return }
-            ImageCache.shared.set(image, for: url)
+            ImageCache.shared.set(image, forKey: cacheKey)
             loadedImage = image
         } catch {
             guard !Task.isCancelled else { return }
@@ -642,7 +649,7 @@ final class ImageLoader {
         return request
     }
 
-    func load(url: URL) async throws -> PlatformImage {
+    func load(url: URL, maxPixelSize: CGFloat = 420) async throws -> PlatformImage {
         let request = try Self.makeImageRequest(url: url)
         var lastError: Error = ImageLoadError.invalidData
         let totalAttempts = Self.maxImageRetries + 1
@@ -686,7 +693,6 @@ final class ImageLoader {
                     actualByteCount: data.count
                 )
                 
-                let maxPixelSize = thumbnailMaxPixelSize
                 guard let image = try await Self.decodeImage(
                     data: data,
                     maxPixelSize: maxPixelSize
@@ -794,19 +800,19 @@ enum ImageLoadError: Error {
 final class ImageCache {
     static let shared = ImageCache()
     
-    private let cache = NSCache<NSURL, PlatformImage>()
+    private let cache = NSCache<NSString, PlatformImage>()
     
     private init() {
         cache.countLimit = 120
         cache.totalCostLimit = 40 * 1024 * 1024
     }
     
-    func get(for url: URL) -> PlatformImage? {
-        cache.object(forKey: url as NSURL)
+    func get(forKey key: String) -> PlatformImage? {
+        cache.object(forKey: key as NSString)
     }
-    
-    func set(_ image: PlatformImage, for url: URL) {
-        cache.setObject(image, forKey: url as NSURL, cost: image.memoryCost)
+
+    func set(_ image: PlatformImage, forKey key: String) {
+        cache.setObject(image, forKey: key as NSString, cost: image.memoryCost)
     }
     
     func clear() {
