@@ -107,10 +107,18 @@ class SettingsViewModel: ObservableObject {
         loadApiHistory()
         let hasLegacyPlayer = defaults.object(forKey: HawkConfig.PLAY_TYPE) != nil
         let legacyPlayerRaw = defaults.integer(forKey: HawkConfig.PLAY_TYPE)
-        let defaultVodRaw = PlayerEngine.system.rawValue
-        let defaultLiveRaw = PlayerEngine.isVLCAvailable
-            ? PlayerEngine.vlc.rawValue
-            : PlayerEngine.system.rawValue
+        // 默认内核 KSPlayer（对齐 Rex）：点播/直播同口径。
+        let defaultVodRaw = PlayerEngine.defaultEngine.rawValue
+        let defaultLiveRaw = PlayerEngine.defaultEngine.rawValue
+        // 一次性迁移：旧版把默认系统/VLC 写进了存储，与用户手动选择
+        // 无法区分；换内核要求下统一切 KSPlayer，之后用户在设置里
+        // 改回其它内核不再被覆盖（迁移标记只跑一次）。
+        if PlayerEngine.isKSAvailable,
+           !defaults.bool(forKey: HawkConfig.PLAY_KS_DEFAULT_MIGRATED) {
+            defaults.set(true, forKey: HawkConfig.PLAY_KS_DEFAULT_MIGRATED)
+            defaults.set(PlayerEngine.ksplayer.rawValue, forKey: HawkConfig.PLAY_TYPE_VOD)
+            defaults.set(PlayerEngine.ksplayer.rawValue, forKey: HawkConfig.PLAY_TYPE_LIVE)
+        }
         if defaults.object(forKey: HawkConfig.PLAY_TYPE_VOD) == nil {
             defaults.set(hasLegacyPlayer ? legacyPlayerRaw : defaultVodRaw, forKey: HawkConfig.PLAY_TYPE_VOD)
         }

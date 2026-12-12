@@ -1,0 +1,623 @@
+import SwiftUI
+#if canImport(KSPlayer)
+import KSPlayer
+#endif
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
+
+// MARK: - KSPlayer 内核（对齐 Rex）
+//
+// Rex 内核为 KSPlayer（AVPlayer + FFmpeg 双引擎：HLS/MP4 走系统硬解，
+// MKV/FLV/TS/AVI/DV/ASS 字幕走 FFmpeg KSMEPlayer）。本文件把 KSPlayer
+// 接到现有共享 PlayerChrome/手势层，UI 形态不变，只换解码内核。
+// 依赖锁定 2.3.4（最后源码版；5.x 免费版二进制无 iPhone 真机切片）。
+
+#if canImport(KSPlayer)
+
+/// KSPlayer 会话控制器：内联与全屏复用同一 KSPlayerLayer，避免重复拉流
+/// （与 System/VLC 共享控制器同口径）。
+@MainActor
+final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayerDelegate {
+    static let supportedPlaybackRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+
+    @Published var isPlaying = false
+    @Published var isPreparing = true
+    @Published var currentTimeSeconds: Double = 0
+    @Published var durationSeconds: Double = 0
+    @Published var playbackRate: Float = 1.0
+    @Published var playbackError: String?
+    @Published var audioTracks: [PlayerTrackChoice] = []
+    @Published var selectedAudioTrackID: Int?
+
+    var isActuallyPlaying: Bool { isPlaying }
+
+    private(set) var layer: KSPlayerLayer?
+    private var currentURLString: String?
+    private var currentHeaders: [String: String] = [:]
+    private var wantsPlay = false
+    private var didReportFailure = false
+    private var onProgressChanged: ((Double, Double?) -> Void)?
+    private var onPlaybackEnded: (() -> Void)?
+    private var onPlaybackFailed: (() -> Void)?
+
+    private static var didConfigureEngine = false
+
+    /// 全局引擎配置：第一引擎 AVPlayer（HLS 硬解/PiP），第二引擎
+    /// FFmpeg KSMEPlayer（MKV/DV/ASS 等系统不支持的格式自动切换）。
+    private static func configureEngineIfNeeded() {
+        guard !didConfigureEngine else { return }
+        didConfigureEngine = true
+        KSOptions.secondPlayerType = KSMEPlayer.self
+        KSOptions.isAutoPlay = true
+        KSOptions.canBackgroundPlay = true
+    }
+
+    func play(
+        url: URL,
+        startPosition: Double,
+        headers: [String: String] = [:],
+        onProgressChanged: ((Double, Double?) -> Void)?,
+        onPlaybackEnded: (() -> Void)?,
+        onPlaybackFailed: (() -> Void)?
+    ) {
+        Self.configureEngineIfNeeded()
+        PlayerAudioSession.activate()
+        self.onProgressChanged = onProgressChanged
+        self.onPlaybackEnded = onPlaybackEnded
+        self.onPlaybackFailed = onPlaybackFailed
+        wantsPlay = true
+
+        // 同地址同请求头复用会话（内联↔全屏切换不重新拉流）。
+        if let layer, currentURLString == url.absoluteString, currentHeaders == headers {
+            if !layer.state.isPlaying { layer.play() }
+            return
+        }
+
+        stopLayer()
+        didReportFailure = false
+        playbackError = nil
+        isPreparing = true
+        isPlaying = false
+        currentTimeSeconds = max(startPosition, 0)
+        durationSeconds = 0
+        audioTracks = []
+        selectedAudioTrackID = nil
+        currentURLString = url.absoluteString
+        currentHeaders = headers
+
+        let options = KSOptions()
+        if !headers.isEmpty {
+            // 猫源/CMS 的 User-Agent、Referer、Cookie 等全部透传，
+            // 不像 VLC 路径只认三件套。
+            options.appendHeader(headers)
+        }
+        options.startPlayTime = max(startPosition, 0)
+        options.startPlayRate = playbackRate
+        options.isAutoPlay = true
+        // 直播/点播都允许后台播放（配合 UIBackgroundModes=audio）。
+        options.registerRemoteControll = false
+
+        let newLayer = KSComplexPlayerLayer(url: url, options: options, delegate: self)
+        layer = newLayer
+        newLayer.play()
+    }
+
+    func stop() {
+        wantsPlay = false
+        onProgressChanged = nil
+        onPlaybackEnded = nil
+        onPlaybackFailed = nil
+        stopLayer()
+        currentURLString = nil
+        currentHeaders = [:]
+        isPlaying = false
+        isPreparing = false
+    }
+
+    private func stopLayer() {
+        guard let layer else { return }
+        layer.delegate = nil
+        layer.pause()
+        layer.stop()
+        layer.player.view.removeFromSuperview()
+        self.layer = nil
+    }
+
+    func togglePlayback() {
+        guard let layer else { return }
+        if layer.state.isPlaying {
+            wantsPlay = false
+            layer.pause()
+        } else {
+            wantsPlay = true
+            layer.play()
+        }
+    }
+
+    func seek(to seconds: Double) {
+        let target = max(seconds, 0)
+        currentTimeSeconds = target
+        layer?.seek(time: target)
+    }
+
+    func seek(by offset: Double) {
+        seek(to: currentTimeSeconds + offset)
+    }
+
+    func setPlaybackRate(_ rate: Float) {
+        let normalized = Self.supportedPlaybackRates.min(by: { abs($0 - rate) < abs($1 - rate) }) ?? 1.0
+        playbackRate = normalized
+        layer?.player.playbackRate = normalized
+        UserDefaults.standard.set(Double(normalized), forKey: HawkConfig.PLAY_SPEED)
+    }
+
+    /// 长按倍速：只改底层 rate 不落盘，松开恢复。
+    func setRateTransient(_ rate: Float) {
+        layer?.player.playbackRate = rate
+    }
+
+    func restorePlaybackRate() {
+        layer?.player.playbackRate = playbackRate
+    }
+
+    func selectAudioTrack(id: Int) {
+        guard let layer else { return }
+        let tracks = layer.player.tracks(mediaType: .audio)
+        guard tracks.indices.contains(id) else { return }
+        layer.player.select(track: tracks[id])
+        selectedAudioTrackID = id
+    }
+
+    #if os(iOS)
+    func startPictureInPicture() -> Bool {
+        guard let complex = layer as? KSComplexPlayerLayer else { return false }
+        if complex.isPictureInPictureActive {
+            complex.pipStop(restoreUserInterface: true)
+        } else {
+            complex.pipStart()
+        }
+        return true
+    }
+    #endif
+
+    // MARK: KSPlayerLayerDelegate
+
+    func player(layer: KSPlayerLayer, state: KSPlayerState) {
+        guard layer === self.layer else { return }
+        switch state {
+        case .readyToPlay:
+            isPreparing = false
+            playbackError = nil
+            durationSeconds = max(layer.player.duration, 0)
+            refreshAudioTracks(layer: layer)
+            layer.player.playbackRate = playbackRate
+            if wantsPlay { layer.play() }
+        case .buffering, .preparing, .initialized:
+            isPreparing = true
+        case .bufferFinished:
+            isPreparing = false
+        case .paused:
+            isPlaying = false
+            isPreparing = false
+        case .playedToTheEnd:
+            isPlaying = false
+            isPreparing = false
+        case .error:
+            isPlaying = false
+            isPreparing = false
+            reportFailure(message: playbackError ?? "KSPlayer 播放失败，正在切换内核重试")
+        }
+        if state.isPlaying {
+            isPlaying = true
+            isPreparing = false
+        }
+    }
+
+    func player(layer: KSPlayerLayer, currentTime: TimeInterval, totalTime: TimeInterval) {
+        guard layer === self.layer else { return }
+        if currentTime.isFinite, currentTime >= 0 {
+            currentTimeSeconds = currentTime
+        }
+        if totalTime.isFinite, totalTime > 0 {
+            durationSeconds = totalTime
+        }
+        onProgressChanged?(currentTimeSeconds, durationSeconds > 0 ? durationSeconds : nil)
+    }
+
+    func player(layer: KSPlayerLayer, finish error: Error?) {
+        guard layer === self.layer else { return }
+        isPlaying = false
+        isPreparing = false
+        if let error {
+            reportFailure(message: error.localizedDescription)
+        } else {
+            onPlaybackEnded?()
+        }
+    }
+
+    func player(layer: KSPlayerLayer, bufferedCount: Int, consumeTime: TimeInterval) {
+        guard layer === self.layer else { return }
+        if bufferedCount > 0, !isPlaying {
+            isPreparing = true
+        }
+    }
+
+    func playerDidClear(layer: KSPlayerLayer) {}
+
+    private func reportFailure(message: String) {
+        playbackError = message
+        guard !didReportFailure else { return }
+        didReportFailure = true
+        onPlaybackFailed?()
+    }
+
+    private func refreshAudioTracks(layer: KSPlayerLayer) {
+        let tracks = layer.player.tracks(mediaType: .audio)
+        audioTracks = tracks.enumerated().map { index, track in
+            let name = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return PlayerTrackChoice(
+                id: index,
+                name: name.isEmpty ? "音轨 \(index + 1)" : name
+            )
+        }
+        selectedAudioTrackID = tracks.firstIndex(where: { $0.isEnabled })
+    }
+}
+
+/// KSPlayer 渲染面：把 layer.player.view 挂进 SwiftUI 容器。
+private struct KSPlayerSurfaceView: UIViewRepresentable {
+    let controller: KSPlayerSessionController
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        container.backgroundColor = .black
+        attach(to: container)
+        return container
+    }
+
+    func updateUIView(_ container: UIView, context: Context) {
+        attach(to: container)
+    }
+
+    private func attach(to container: UIView) {
+        guard let playerView = controller.layer?.player.view else { return }
+        if playerView.superview === container {
+            playerView.frame = container.bounds
+            return
+        }
+        playerView.removeFromSuperview()
+        playerView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(playerView)
+        NSLayoutConstraint.activate([
+            playerView.topAnchor.constraint(equalTo: container.topAnchor),
+            playerView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            playerView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            playerView.trailingAnchor.constraint(equalTo: container.trailingAnchor)
+        ])
+    }
+}
+
+#else
+
+/// 无 KSPlayer 构建时的占位控制器（保持调用方签名一致）。
+@MainActor
+final class KSPlayerSessionController: ObservableObject {
+    @Published var isPlaying = false
+    @Published var isPreparing = false
+    @Published var currentTimeSeconds: Double = 0
+    @Published var durationSeconds: Double = 0
+    @Published var playbackRate: Float = 1.0
+    @Published var playbackError: String? = "当前构建不含 KSPlayer 内核"
+    @Published var audioTracks: [PlayerTrackChoice] = []
+    @Published var selectedAudioTrackID: Int?
+    var isActuallyPlaying: Bool { false }
+
+    func play(url: URL, startPosition: Double, headers: [String: String] = [:],
+              onProgressChanged: ((Double, Double?) -> Void)?,
+              onPlaybackEnded: (() -> Void)?,
+              onPlaybackFailed: (() -> Void)?) {
+        onPlaybackFailed?()
+    }
+    func stop() {}
+    func togglePlayback() {}
+    func seek(to seconds: Double) {}
+    func seek(by offset: Double) {}
+    func setPlaybackRate(_ rate: Float) { playbackRate = rate }
+    func setRateTransient(_ rate: Float) {}
+    func restorePlaybackRate() {}
+    func selectAudioTrack(id: Int) {}
+    #if os(iOS)
+    func startPictureInPicture() -> Bool { false }
+    #endif
+}
+
+#endif
+
+/// KSPlayer 点播视图：共享 Chrome/手势与 AV/VLC 同形态。
+struct KSPlayerContentView: View {
+    let urlString: String
+    var headers: [String: String] = [:]
+    var startPosition: Double = 0
+    var onProgressChanged: ((Double, Double?) -> Void)? = nil
+    var onPlaybackEnded: (() -> Void)? = nil
+    var onToggleFullScreen: (() -> Void)? = nil
+    var canPlayNext: Bool = false
+    var onPlayNext: (() -> Void)? = nil
+    var sharedController: KSPlayerSessionController? = nil
+    var chromeContext: PlayerChromeContext? = nil
+    var onPlaybackFailed: (() -> Void)? = nil
+    var onSwitchEngine: (() -> Void)? = nil
+    var onRetry: (() -> Void)? = nil
+    /// 直播预览等场景关 Chrome/手势（外层自有 OSD 与手势）。
+    var interactive: Bool = true
+
+    @StateObject private var ownedController = KSPlayerSessionController()
+    @StateObject private var chrome = PlayerChromeState()
+    @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
+    @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
+    @State private var scrubPreviewSeconds: Double?
+    @State private var sleepPreventionOwner = UUID()
+    @State private var videoZoomScale: CGFloat = 1.0
+    @State private var isBoosting = false
+
+    private var controller: KSPlayerSessionController {
+        sharedController ?? ownedController
+    }
+
+    private var isFullScreen: Bool { chromeContext?.isFullScreen == true }
+    private var aspectFill: Bool { playScaleRaw == 1 }
+
+    var body: some View {
+        ZStack {
+            Color.black
+            #if canImport(KSPlayer) && os(iOS)
+            KSPlayerSurfaceView(controller: controller)
+                .scaleEffect(videoZoomScale)
+            #else
+            Text(controller.playbackError ?? "KSPlayer 内核不可用")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.white.opacity(0.85))
+            #endif
+        }
+        #if os(iOS)
+        .overlay {
+            if interactive {
+                PlayerGestureLayer(
+                    onSeekPreview: { scrubPreviewSeconds = $0 },
+                    onSeekCommit: { controller.seek(to: $0) },
+                    onDoubleTap: handleDoubleTap,
+                    onToggleControls: { chrome.toggleControls() },
+                    onZoomChanged: { scale in
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            videoZoomScale = scale
+                        }
+                    },
+                    onLongPressStart: startBoost,
+                    onLongPressEnd: endBoost,
+                    isLocked: chrome.locked,
+                    currentTime: controller.currentTimeSeconds,
+                    duration: controller.durationSeconds
+                )
+            }
+        }
+        #endif
+        .overlay {
+            if interactive {
+                PlayerChromeOverlay(
+                    state: chrome,
+                    context: chromeContext,
+                    model: chromeModel,
+                    actions: chromeActions
+                ) {
+                    // 内嵌字幕由 KSPlayer 自行渲染（ASS/SRT/PGS）；
+                    // 外挂字幕菜单暂无可选轨时不渲染假 UI。
+                    EmptyView()
+                }
+            }
+        }
+        .onAppear {
+            startPlayback()
+            chrome.wake()
+            chrome.setPlaying(controller.isPlaying)
+            if interactive { beginNowPlaying() }
+        }
+        .onChange(of: urlString) { _, _ in
+            startPlayback()
+            chrome.wake()
+            if interactive { beginNowPlaying() }
+        }
+        .onChange(of: headers) { _, _ in
+            startPlayback()
+            chrome.wake()
+        }
+        .onChange(of: controller.isPlaying) { _, playing in
+            chrome.setPlaying(playing)
+            PlayerIdleTimer.shared.setActive(playing, owner: sleepPreventionOwner)
+            updateNowPlaying()
+        }
+        .onChange(of: controller.currentTimeSeconds) { _, _ in
+            updateNowPlaying()
+        }
+        .onDisappear {
+            PlayerIdleTimer.shared.end(owner: sleepPreventionOwner)
+            PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
+            #if os(iOS)
+            if isFullScreen { PlayerOrientation.restore() }
+            #endif
+            if sharedController == nil {
+                controller.stop()
+            }
+        }
+    }
+
+    private var chromeModel: PlayerChromeModel {
+        var model = PlayerChromeModel()
+        model.isPlaying = controller.isPlaying
+        model.currentTime = scrubPreviewSeconds ?? controller.currentTimeSeconds
+        model.duration = controller.durationSeconds
+        model.bufferedSeconds = nil
+        model.rate = controller.playbackRate
+        model.rates = KSPlayerSessionController.supportedPlaybackRates
+        model.isPreparing = controller.isPreparing
+        model.bufferingText = nil
+        model.errorMessage = controller.playbackError
+        model.danmakuOn = danmakuOn
+        model.audioTracks = controller.audioTracks
+        model.selectedAudioTrackID = controller.selectedAudioTrackID
+        model.aspectFill = aspectFill
+        #if os(iOS)
+        model.pictureInPictureAvailable = isFullScreen
+        model.screenshotAvailable = false
+        #endif
+        return model
+    }
+
+    private var chromeActions: PlayerChromeActions {
+        var actions = PlayerChromeActions()
+        actions.onTogglePlayPause = { togglePlaybackWithOSD() }
+        actions.onSeekBy = { offset in
+            controller.seek(by: offset)
+            chrome.showOSD(icon: offset < 0 ? "gobackward.10" : "goforward.10",
+                           text: offset < 0 ? "-10s" : "+10s")
+        }
+        actions.onSeekTo = { controller.seek(to: $0) }
+        actions.onScrubbing = { scrubPreviewSeconds = $0 }
+        actions.onSelectRate = { controller.setPlaybackRate($0) }
+        actions.onToggleFullScreen = onToggleFullScreen
+        actions.onToggleDanmaku = {
+            danmakuOn.toggle()
+            chrome.showOSD(icon: danmakuOn ? "text.bubble.fill" : "text.bubble",
+                           text: danmakuOn ? "弹幕已开启 · 暂无弹幕源" : "弹幕已关闭")
+        }
+        actions.onSelectAudioTrack = { id in
+            controller.selectAudioTrack(id: id)
+            if let name = controller.audioTracks.first(where: { $0.id == id })?.name {
+                chrome.showOSD(icon: "waveform", text: name)
+            }
+        }
+        actions.onToggleAspect = {
+            playScaleRaw = aspectFill ? 0 : 1
+            applyAspectFill()
+            chrome.showOSD(text: aspectFill ? "画面填充" : "画面适应")
+        }
+        #if os(iOS)
+        actions.onPictureInPicture = {
+            if !controller.startPictureInPicture() {
+                chrome.showOSD(text: "当前环境不支持画中画")
+            }
+        }
+        actions.onRotate = { PlayerOrientation.rotate() }
+        #endif
+        actions.onRetry = onRetry
+        actions.onSwitchEngine = onSwitchEngine
+        actions.onInteract = { chrome.wake() }
+        return actions
+    }
+
+    private func applyAspectFill() {
+        #if canImport(KSPlayer)
+        controller.layer?.player.contentMode = aspectFill ? .scaleAspectFill : .scaleAspectFit
+        #endif
+    }
+
+    private func handleDoubleTap(_ zone: PlayerDoubleTapZone) {
+        switch zone {
+        case .left:
+            controller.seek(by: -10)
+            chrome.showOSD(icon: "gobackward.10", text: "-10s")
+        case .right:
+            controller.seek(by: 10)
+            chrome.showOSD(icon: "goforward.10", text: "+10s")
+        case .center:
+            togglePlaybackWithOSD()
+        }
+    }
+
+    private func startBoost() {
+        guard controller.isPlaying else { return }
+        isBoosting = true
+        let speed = Float(AppSettings.longPressSpeed)
+        controller.setRateTransient(speed)
+        chrome.showOSD(icon: "forward.fill", text: String(format: "%.1fx", speed), persistent: true)
+    }
+
+    private func endBoost() {
+        guard isBoosting else { return }
+        isBoosting = false
+        chrome.clearOSD()
+        controller.restorePlaybackRate()
+    }
+
+    private func togglePlaybackWithOSD() {
+        let willPlay = !controller.isPlaying
+        controller.togglePlayback()
+        chrome.showOSD(icon: willPlay ? "play.fill" : "pause.fill")
+    }
+
+    private func startPlayback() {
+        guard let url = Self.sanitizedURL(from: urlString) else {
+            controller.playbackError = "播放地址无效"
+            onPlaybackFailed?()
+            return
+        }
+        // 恢复保存倍速（与 AV/VLC 同键）。
+        let savedRate = UserDefaults.standard.object(forKey: HawkConfig.PLAY_SPEED)
+            .map { _ in Float(UserDefaults.standard.double(forKey: HawkConfig.PLAY_SPEED)) } ?? 1.0
+        if savedRate > 0 {
+            controller.playbackRate = KSPlayerSessionController.supportedPlaybackRates
+                .min(by: { abs($0 - savedRate) < abs($1 - savedRate) }) ?? 1.0
+        }
+        controller.play(
+            url: url,
+            startPosition: max(startPosition, 0),
+            headers: headers,
+            onProgressChanged: onProgressChanged,
+            onPlaybackEnded: onPlaybackEnded,
+            onPlaybackFailed: onPlaybackFailed
+        )
+        applyAspectFill()
+    }
+
+    private func beginNowPlaying() {
+        PlayerNowPlaying.shared.begin(
+            owner: sleepPreventionOwner,
+            title: chromeContext?.title ?? "",
+            subtitle: chromeContext?.subtitle ?? "",
+            actions: PlayerRemoteActions(
+                onPlay: { if !controller.isPlaying { controller.togglePlayback() } },
+                onPause: { if controller.isPlaying { controller.togglePlayback() } },
+                onToggle: { controller.togglePlayback() },
+                onSeekBy: { controller.seek(by: $0) },
+                onSeekTo: { controller.seek(to: $0) },
+                onNext: onPlayNext,
+                onPrevious: chromeContext?.onPlayPrevious
+            )
+        )
+        updateNowPlaying()
+    }
+
+    private func updateNowPlaying() {
+        PlayerNowPlaying.shared.update(
+            owner: sleepPreventionOwner,
+            isPlaying: controller.isPlaying,
+            elapsed: controller.currentTimeSeconds,
+            duration: controller.durationSeconds,
+            rate: controller.playbackRate
+        )
+    }
+
+    private static func sanitizedURL(from urlString: String) -> URL? {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: trimmed), url.scheme != nil {
+            return url
+        }
+        if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let url = URL(string: encoded), url.scheme != nil {
+            return url
+        }
+        return nil
+    }
+}

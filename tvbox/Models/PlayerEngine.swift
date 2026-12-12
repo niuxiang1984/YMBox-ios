@@ -7,6 +7,8 @@ enum PlayerEngine: Int, CaseIterable, Identifiable {
     /// VLC 内核（需编译时可导入 VLCKitSPM）。
     case vlc = 10
     case mpv = 20
+    /// KSPlayer 内核（AVPlayer + FFmpeg 双引擎，对齐 Rex；默认内核）。
+    case ksplayer = 30
     
     var id: Int { rawValue }
     
@@ -19,6 +21,8 @@ enum PlayerEngine: Int, CaseIterable, Identifiable {
             return "VLC播放器"
         case .mpv:
             return "mpv播放器"
+        case .ksplayer:
+            return "KSPlayer内核"
         }
     }
     
@@ -34,12 +38,41 @@ enum PlayerEngine: Int, CaseIterable, Identifiable {
     /// 实际可供用户选择的播放器列表。
     /// 当 VLC 不可用时，仅暴露系统播放器，避免无效配置。
     static var availableEngines: [PlayerEngine] {
-        var engines: [PlayerEngine] = [.system]
+        var engines: [PlayerEngine] = []
+        if isKSAvailable { engines.append(.ksplayer) }
+        engines.append(.system)
         if isVLCAvailable {
             engines.append(.vlc)
         }
         if isMPVAvailable { engines.append(.mpv) }
         return engines
+    }
+
+    /// 当前构建产物是否包含 KSPlayer 能力。
+    static var isKSAvailable: Bool {
+        #if os(iOS) && canImport(KSPlayer)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// 默认内核：KSPlayer（对齐 Rex）；不可用时回退系统/VLC。
+    static var defaultEngine: PlayerEngine {
+        if isKSAvailable { return .ksplayer }
+        return isVLCAvailable ? .vlc : .system
+    }
+
+    /// 自动回退链（每集每内核只试一次）：KSPlayer → VLC → 系统。
+    /// 旧链只有一跳且默认系统内核，MKV/FLV/TS 等格式 AVPlayer 起播
+    /// 失败或无限缓冲时兜不住，表现为「播不了」。
+    var fallbackChain: [PlayerEngine] {
+        switch self {
+        case .ksplayer: return [.vlc, .system].filter { Self.availableEngines.contains($0) }
+        case .vlc: return [.ksplayer, .system].filter { Self.availableEngines.contains($0) }
+        case .system: return [.ksplayer, .vlc].filter { Self.availableEngines.contains($0) }
+        case .mpv: return [.ksplayer, .system].filter { Self.availableEngines.contains($0) }
+        }
     }
 
     static var isMPVAvailable: Bool {
@@ -53,11 +86,11 @@ enum PlayerEngine: Int, CaseIterable, Identifiable {
     /// 从持久化值恢复播放器选项，并自动兜底到可用引擎。
     static func fromStoredValue(_ rawValue: Int) -> PlayerEngine {
         guard let engine = PlayerEngine(rawValue: rawValue) else {
-            return .system
+            return defaultEngine
         }
-        
+
         if !availableEngines.contains(engine) {
-            return .system
+            return defaultEngine
         }
         
         return engine

@@ -124,6 +124,7 @@ private struct OfflinePlaybackView: View {
     @StateObject private var system = SystemPlayerSessionController()
     @StateObject private var vlc = VLCPlayerController()
     @StateObject private var mpv = MPVPlayerController()
+    @StateObject private var ks = KSPlayerSessionController()
     #if os(iOS)
     @State private var fullScreen = false
     #endif
@@ -144,19 +145,19 @@ private struct OfflinePlaybackView: View {
                 #if os(iOS)
                 guard !fullScreen else { return }
                 #endif
-                system.stop(); vlc.stop(); mpv.stop()
+                system.stop(); vlc.stop(); mpv.stop(); ks.stop()
             }
             #if os(iOS)
             .fullScreenCover(isPresented: $fullScreen) {
                 FullScreenPlayerView(urlString: url.absoluteString, systemController: system,
-                                     vlcController: vlc, mpvController: mpv)
+                                     vlcController: vlc, mpvController: mpv, ksController: ks)
             }
             #endif
     }
 
     private var player: some View {
         PlayerView(urlString: url.absoluteString, onToggleFullScreen: toggleFullScreen,
-                   systemController: system, vlcController: vlc, mpvController: mpv)
+                   systemController: system, vlcController: vlc, mpvController: mpv, ksController: ks)
     }
 
     private func toggleFullScreen() {

@@ -29,6 +29,7 @@ struct DetailView: View {
     @StateObject private var sharedSystemController = SystemPlayerSessionController()
     @StateObject private var sharedVLCController = VLCPlayerController()
     @StateObject private var sharedMPVController = MPVPlayerController()
+    @StateObject private var sharedKSController = KSPlayerSessionController()
     @ObservedObject private var followStore = FollowStore.shared
     @EnvironmentObject var appState: AppState
     @Environment(\.modelContext) private var modelContext
@@ -233,6 +234,7 @@ struct DetailView: View {
             sharedSystemController.stop()
             sharedVLCController.stop()
             sharedMPVController.stop()
+            sharedKSController.stop()
             #if os(macOS)
             pendingMacWindowFullScreen = false
             appState.exitPlayerFullScreen()
@@ -253,6 +255,7 @@ struct DetailView: View {
                     systemController: sharedSystemController,
                     vlcController: sharedVLCController,
                     mpvController: sharedMPVController,
+                    ksController: sharedKSController,
                     onCloseRequested: closeMacFullScreenOverlay,
                     hostContext: fullScreenHostContext
                 )
@@ -300,6 +303,7 @@ struct DetailView: View {
                     systemController: sharedSystemController,
                     vlcController: sharedVLCController,
                     mpvController: sharedMPVController,
+                    ksController: sharedKSController,
                     onCloseRequested: { startDiscExit() },
                     hostContext: fullScreenHostContext
                 )
@@ -393,8 +397,10 @@ struct DetailView: View {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 0) {
                     // 内联播放器（全屏退出后在顶部续播；点播本身进全屏）。
-                    if !showFullScreen, !isFullScreenDismissing, viewModel.isPlaying,
-                       let url = viewModel.playUrl {
+                    // 光碟进场期间不挂内联播放器：否则它先起播、全屏再挂
+                    // 第二个，两内核抢同一共享会话/drawable 导致黑屏无声。
+                    if !showFullScreen, !isFullScreenDismissing, !discEntering,
+                       viewModel.isPlaying, let url = viewModel.playUrl {
                         inlinePlayer(url: url)
                     }
 
@@ -446,7 +452,8 @@ struct DetailView: View {
     }
 
     private var inlinePlayerVisible: Bool {
-        !showFullScreen && !isFullScreenDismissing && viewModel.isPlaying && viewModel.playUrl != nil
+        !showFullScreen && !isFullScreenDismissing && !discEntering
+            && viewModel.isPlaying && viewModel.playUrl != nil
     }
 
     private func inlinePlayer(url: String) -> some View {
@@ -462,7 +469,8 @@ struct DetailView: View {
             onPlayNext: playNextEpisodeIfNeeded,
             systemController: sharedSystemController,
             vlcController: sharedVLCController,
-            mpvController: sharedMPVController
+            mpvController: sharedMPVController,
+            ksController: sharedKSController
         )
         .id("\(viewModel.selectedFlag)-\(viewModel.selectedEpisodeIndex)-\(url)")
         .aspectRatio(16 / 9, contentMode: .fit)
@@ -1176,6 +1184,7 @@ struct DetailView: View {
         sharedSystemController.stop()
         sharedVLCController.stop()
         sharedMPVController.stop()
+        sharedKSController.stop()
         posterColor = nil
         switchedVideo = newVideo
     }
@@ -1299,7 +1308,7 @@ struct DetailView: View {
     }
 
     private func handlePlaybackProgress(_ seconds: Double, _ duration: Double?) {
-        viewModel.observePlaybackEvidence(seconds: seconds, playing: sharedSystemController.isActuallyPlaying || sharedVLCController.isActuallyPlaying || sharedMPVController.isActuallyPlaying)
+        viewModel.observePlaybackEvidence(seconds: seconds, playing: sharedSystemController.isActuallyPlaying || sharedVLCController.isActuallyPlaying || sharedMPVController.isActuallyPlaying || sharedKSController.isActuallyPlaying)
         viewModel.updatePlaybackProgress(seconds: seconds, duration: duration)
         persistHistoryIfNeeded(force: false, currentProgress: seconds)
     }
@@ -1658,6 +1667,7 @@ struct FullScreenPlayerView: View {
     var systemController: SystemPlayerSessionController? = nil
     var vlcController: VLCPlayerController? = nil
     var mpvController: MPVPlayerController? = nil
+    var ksController: KSPlayerSessionController? = nil
     var onCloseRequested: (() -> Void)? = nil
     var hostContext: FullScreenHostContext? = nil
     @Environment(\.dismiss) private var dismiss
@@ -1716,6 +1726,7 @@ struct FullScreenPlayerView: View {
                 systemController: systemController,
                 vlcController: vlcController,
                 mpvController: mpvController,
+                ksController: ksController,
                 chromeContext: chromeContext
             )
                 .ignoresSafeArea()

@@ -8,6 +8,12 @@ TVBox-Swift uses third-party components that keep their own licenses:
   project. Distributors of an App/DMG/IPA are responsible for meeting the
   LGPL requirements, including providing the applicable license and source or
   relinking materials.
+- **KSPlayer / FFmpegKit** — KSPlayer 2.3.4 (GPL-3.0) is the default
+  playback kernel, matching the Rex reference app. Source and license:
+  <https://github.com/kingslay/KSPlayer/tree/2.3.4>. Distributors of an
+  App/IPA are responsible for meeting the GPL requirements. The 5.x free
+  build is a binary without an iPhone-device slice, so the version is
+  pinned to the last source release.
 - **Node.js** — the macOS packaging step embeds an official Node.js runtime.
   Its upstream `LICENSE` file is copied into the App next to the runtime by
   `scripts/prepare_embedded_gateway.sh`.

@@ -49,15 +49,17 @@ struct LiveView: View {
 
     private var selectedEngine: PlayerEngine {
         let defaults = UserDefaults.standard
+        if PlayerEngine.isKSAvailable,
+           !defaults.bool(forKey: HawkConfig.PLAY_KS_DEFAULT_MIGRATED) {
+            return .ksplayer
+        }
         let rawValue: Int
         if defaults.object(forKey: HawkConfig.PLAY_TYPE_LIVE) != nil {
             rawValue = livePlayTypeRaw
         } else if defaults.object(forKey: HawkConfig.PLAY_TYPE) != nil {
             rawValue = legacyPlayTypeRaw
         } else {
-            rawValue = PlayerEngine.isVLCAvailable
-                ? PlayerEngine.vlc.rawValue
-                : PlayerEngine.system.rawValue
+            rawValue = PlayerEngine.defaultEngine.rawValue
         }
         return PlayerEngine.fromStoredValue(rawValue)
     }
@@ -290,6 +292,22 @@ struct LiveView: View {
                     .id("mpv-live-\(url)-\(viewModel.currentChannel?.id ?? "")-\(reloadToken)")
             }
             #endif
+        } else if selectedEngine == .ksplayer {
+            if !url.isEmpty {
+                KSPlayerContentView(
+                    urlString: url,
+                    headers: ["User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"],
+                    onProgressChanged: { seconds, _ in
+                        if seconds > 0 {
+                            playbackStarted = true
+                            autoSwitchCount = 0
+                        }
+                    },
+                    onPlaybackFailed: { handlePlaybackFailure() },
+                    interactive: false
+                )
+                .id("ks-live-\(url)-\(viewModel.currentChannel?.id ?? "")-\(reloadToken)")
+            }
         } else if selectedEngine == .vlc {
             if !url.isEmpty {
                 VLCLivePlayerView(

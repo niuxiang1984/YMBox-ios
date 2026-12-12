@@ -134,13 +134,19 @@ struct PlayerView: View {
     var systemController: SystemPlayerSessionController? = nil
     var vlcController: VLCPlayerController? = nil
     var mpvController: MPVPlayerController? = nil
+    var ksController: KSPlayerSessionController? = nil
     /// 全屏宿主上下文（标题/集名/线路/选集入口等）；nil 为内联紧凑形态。
     var chromeContext: PlayerChromeContext? = nil
     @AppStorage(HawkConfig.PLAY_TYPE_VOD) private var vodPlayTypeRaw = -1
     @AppStorage(HawkConfig.PLAY_TYPE) private var legacyPlayTypeRaw = PlayerEngine.system.rawValue
 
     @State private var overrideEngine: PlayerEngine?
-    @State private var autoFallbackURL: String?
+    /// 本集已自动试过的内核（回退链每内核只试一次）。
+    @State private var triedEngines: Set<PlayerEngine> = []
+    /// 起播看门狗：进度真正推进过才算起播成功。
+    @State private var playbackStarted = false
+    /// 全部内核都起播失败（错误必须可见，不许黑屏转圈装死）。
+    @State private var allEnginesFailed = false
     @State private var reloadToken = 0
     /// 最近播放位置：切内核/重试后从此处续播，而不是回到起始位置。
     @State private var lastKnownPosition: Double = 0
@@ -149,13 +155,19 @@ struct PlayerView: View {
 
     private var preferredEngine: PlayerEngine {
         let defaults = UserDefaults.standard
+        // KSPlayer 默认内核迁移未跑时（没进过设置页）也直接用 KS，
+        // 不等 SettingsViewModel 落盘。
+        if PlayerEngine.isKSAvailable,
+           !defaults.bool(forKey: HawkConfig.PLAY_KS_DEFAULT_MIGRATED) {
+            return OfflinePlaybackPolicy.engine(for: URL(string: urlString), preferred: .ksplayer)
+        }
         let rawValue: Int
         if defaults.object(forKey: HawkConfig.PLAY_TYPE_VOD) != nil {
             rawValue = vodPlayTypeRaw
         } else if defaults.object(forKey: HawkConfig.PLAY_TYPE) != nil {
             rawValue = legacyPlayTypeRaw
         } else {
-            rawValue = PlayerEngine.system.rawValue
+            rawValue = PlayerEngine.defaultEngine.rawValue
         }
         return OfflinePlaybackPolicy.engine(for: URL(string: urlString), preferred: PlayerEngine.fromStoredValue(rawValue))
     }
@@ -164,8 +176,12 @@ struct PlayerView: View {
 
     private var childStartPosition: Double {
         if overrideEngine != nil || reloadToken > 0 {
-            // 切内核/重试续播当前位置，不再套跳过片头。
-            return max(lastKnownPosition, 0)
+            // 切内核/重试：已起播过续播当前位置；从未起播（起播失败
+            // 回退）保留续播点与跳过片头，不从 0 重来。
+            if playbackStarted {
+                return max(lastKnownPosition, 0)
+            }
+            return max(lastKnownPosition, startPosition, Double(AppSettings.skipIntroSeconds))
         }
         // 跳过片头（播放设置）：起播点取续播进度与片头点较大者，
         // 续播进度已过片头点时不回跳。系统/VLC/MPV 三内核共用此分发层。
@@ -173,6 +189,9 @@ struct PlayerView: View {
     }
 
     private func handleProgress(_ seconds: Double, _ duration: Double?) {
+        if seconds > 0.5 {
+            playbackStarted = true
+        }
         if abs(seconds - lastKnownPosition) > 1 {
             lastKnownPosition = seconds
         }
@@ -193,24 +212,31 @@ struct PlayerView: View {
         onPlaybackEnded?()
     }
 
+    /// 下一个可试内核：回退链里第一个没试过的（手动切换不看已试集）。
     private var alternateEngine: PlayerEngine? {
-        switch selectedEngine {
-        case .system: return PlayerEngine.isVLCAvailable ? .vlc : nil
-        case .vlc: return .system
-        case .mpv: return .system
-        }
+        selectedEngine.fallbackChain.first
     }
 
-    /// 内核报告播放失败：未自动切过则切另一内核重试一次。
+    private var nextUntriedEngine: PlayerEngine? {
+        selectedEngine.fallbackChain.first { !triedEngines.contains($0) }
+    }
+
+    /// 内核报告播放失败/起播超时：沿回退链逐个试（KS→VLC→系统），
+    /// 全部失败才停在当前内核的可见错误态（带重试/换内核按钮）。
     private func handleEngineFailure() {
-        guard autoFallbackURL != urlString, let alternate = alternateEngine else { return }
-        autoFallbackURL = urlString
-        overrideEngine = alternate
+        guard !playbackStarted else { return }
+        triedEngines.insert(selectedEngine)
+        guard let next = nextUntriedEngine else {
+            allEnginesFailed = true
+            return
+        }
+        overrideEngine = next
     }
 
     private func switchEngineManually() {
         guard let alternate = alternateEngine else { return }
-        autoFallbackURL = urlString
+        triedEngines.insert(selectedEngine)
+        playbackStarted = false
         overrideEngine = alternate
     }
 
@@ -218,6 +244,10 @@ struct PlayerView: View {
         // 先停共享会话，避免复用已失败的 item/media，再重建子视图。
         systemController?.stop()
         vlcController?.stop()
+        ksController?.stop()
+        playbackStarted = false
+        allEnginesFailed = false
+        triedEngines = []
         reloadToken += 1
     }
 
@@ -249,6 +279,22 @@ struct PlayerView: View {
                 #else
                 Text("当前平台暂不支持 mpv")
                 #endif
+            case .ksplayer:
+                KSPlayerContentView(
+                    urlString: urlString,
+                    headers: headers,
+                    startPosition: childStartPosition,
+                    onProgressChanged: handleProgress,
+                    onPlaybackEnded: onPlaybackEnded,
+                    onToggleFullScreen: onToggleFullScreen,
+                    canPlayNext: canPlayNext,
+                    onPlayNext: onPlayNext,
+                    sharedController: ksController,
+                    chromeContext: chromeContext,
+                    onPlaybackFailed: handleEngineFailure,
+                    onSwitchEngine: alternateEngine == nil ? nil : switchEngineManually,
+                    onRetry: retryCurrentEngine
+                )
             case .vlc:
                 VLCVodPlayerView(
                     urlString: urlString,
@@ -265,6 +311,24 @@ struct PlayerView: View {
                     onSwitchEngine: alternateEngine == nil ? nil : switchEngineManually,
                     onRetry: retryCurrentEngine
                 )
+            }
+        }
+        .overlay {
+            if allEnginesFailed {
+                VStack(spacing: 14) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 34))
+                        .foregroundStyle(.yellow)
+                    Text("全部内核起播失败，请重试或换源/换线路")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .multilineTextAlignment(.center)
+                    Button("重试") { retryCurrentEngine() }
+                        .buttonStyle(.borderedProminent)
+                }
+                .padding(24)
+                .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 18))
+                .padding(.horizontal, 32)
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -298,10 +362,20 @@ struct PlayerView: View {
         .onChange(of: urlString) { _, _ in
             // 换集/换线路后恢复设置内核，自动兜底重新计数。
             overrideEngine = nil
-            autoFallbackURL = nil
+            triedEngines = []
+            playbackStarted = false
+            allEnginesFailed = false
             reloadToken = 0
             lastKnownPosition = 0
             outroTriggeredURL = nil
+        }
+        .task(id: "\(selectedEngine.rawValue)-\(urlString)-\(reloadToken)") {
+            // 起播看门狗：25 秒进度没推进（无限缓冲/黑屏卡死，旧版
+            // AVPlayer waiting 状态永不报错）判定起播失败，换下一内核。
+            // 已起播后中途卡顿不触发，避免误切。
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            guard !Task.isCancelled, !playbackStarted else { return }
+            handleEngineFailure()
         }
     }
 
@@ -312,6 +386,9 @@ struct PlayerView: View {
         if selectedEngine != .mpv { mpvController?.stop() }
         if selectedEngine != .vlc {
             vlcController?.stop()
+        }
+        if selectedEngine != .ksplayer {
+            ksController?.stop()
         }
     }
 }
