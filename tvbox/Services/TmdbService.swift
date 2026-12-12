@@ -22,7 +22,7 @@ static let defaultImageBase = "https://images.tmdb.org/t/p"
 static let builtinApiKey = "d7040155454e7fdf547c4d889ebbcca7"
 
 static var isEnabled: Bool {
-UserDefaults.standard.object(forKey: enableKey) as? Bool?? true
+UserDefaults.standard.object(forKey: enableKey) as? Bool ?? true
 }
 
 /// 海报展示样式：0 固定 / 1 随机 / 2 轮播（对齐 Android TmdbPosterStyle）。
@@ -31,18 +31,18 @@ min(max(UserDefaults.standard.integer(forKey: posterStyleKey), 0), 2)
 }
 
 static var customApiKey: String {
-(UserDefaults.standard.string(forKey: apiKeyKey)?? "")
-.trimmingCharacters(in:.whitespacesAndNewlines)
+(UserDefaults.standard.string(forKey: apiKeyKey) ?? "")
+.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 static var effectiveApiKey: String {
-customApiKey.isEmpty? builtinApiKey: customApiKey
+customApiKey.isEmpty ? builtinApiKey : customApiKey
 }
 
-static var isActive: Bool { isEnabled &&!effectiveApiKey.isEmpty}
+static var isActive: Bool { isEnabled && !effectiveApiKey.isEmpty}
 
 static func normalizeBase(_ raw: String) -> String {
-var value = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 while value.hasSuffix("/") { value.removeLast()}
 return value
 }
@@ -50,24 +50,24 @@ return value
 static func isValidBase(_ value: String) -> Bool {
 let normalized = normalizeBase(value)
 guard normalized.hasPrefix("http://") || normalized.hasPrefix("https://") else { return false}
-return URL(string: normalized)?.host!= nil
+return URL(string: normalized)?.host != nil
 }
 
 static var apiBase: String {
-let configured = normalizeBase(UserDefaults.standard.string(forKey: apiBaseKey)?? "")
-return configured.isEmpty? defaultApiBase: configured
+let configured = normalizeBase(UserDefaults.standard.string(forKey: apiBaseKey) ?? "")
+return configured.isEmpty ? defaultApiBase : configured
 }
 
 /// 图片地址必须带 /t/p，用户只填域名时自动补（同 Android）。
 static var imageBase: String {
-var base = normalizeBase(UserDefaults.standard.string(forKey: imageBaseKey)?? "")
+var base = normalizeBase(UserDefaults.standard.string(forKey: imageBaseKey) ?? "")
 if base.isEmpty { return defaultImageBase}
-if!base.hasSuffix("/t/p") { base += "/t/p"}
+if !base.hasSuffix("/t/p") { base += "/t/p"}
 return base
 }
 
 static func imageURL(path: String?, size: String) -> URL? {
-guard let path,!path.isEmpty else { return nil}
+guard let path, !path.isEmpty else { return nil}
 return URL(string: imageBase + "/" + size + path)
 }
 }
@@ -94,7 +94,7 @@ var id: String { name + "|" + character}
 var posterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: "w342")}
 var backdropURL: URL? { TmdbSettings.imageURL(path: backdropPath, size: "w1280")}
 var logoURL: URL? { TmdbSettings.imageURL(path: logoPath, size: "original")}
-var ratingText: String? { rating > 0? String(format: "%.1f", rating): nil}
+var ratingText: String? { rating > 0 ? String(format: "%.1f", rating) : nil}
 }
 
 actor TmdbService {
@@ -120,8 +120,8 @@ private init() {}
 func match(name: String, year: String) async -> TmdbMatch? {
 guard TmdbSettings.isActive else { return nil}
 let query = Self.cleanTitle(name)
-guard!query.isEmpty else { return nil}
-let yearInt = Int(year.prefix(4))?? 0
+guard !query.isEmpty else { return nil}
+let yearInt = Int(year.prefix(4)) ?? 0
 let cacheKey = Self.normalize(query) + "|" + String(yearInt)
 if let cached = memoryCache[cacheKey] { return cached}
 if let disk = Self.diskCache()[cacheKey] {
@@ -142,7 +142,7 @@ return result
 /// 测试接口（对齐 Android 测试按钮）：configuration 请求 2xx 为通过。
 func testApi() async -> Bool {
 guard let url = URL(string: TmdbSettings.apiBase + "/3/configuration") else { return false}
-return await request(url)!= nil
+return await request(url) != nil
 }
 
 /// 测试图片：固定测试海报 w92 且 content-type 为图片。
@@ -155,7 +155,7 @@ req.timeoutInterval = 12
 guard let (_, response) = try? await session.data(for: req),
 let http = response as? HTTPURLResponse,
 (200...299).contains(http.statusCode) else { return false}
-return (http.value(forHTTPHeaderField: "Content-Type")?? "").hasPrefix("image/")
+return (http.value(forHTTPHeaderField: "Content-Type") ?? "").hasPrefix("image/")
 }
 
 // MARK: 请求
@@ -200,7 +200,7 @@ let key = TmdbSettings.effectiveApiKey
 if key.hasPrefix("eyJ") {
 req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
 } else if var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-var items = components.queryItems?? []
+var items = components.queryItems ?? []
 items.append(URLQueryItem(name: "api_key", value: key))
 components.queryItems = items
 if let withKey = components.url { req.url = withKey}
@@ -222,7 +222,7 @@ running += 1
 
 private func release() {
 running -= 1
-if!waiters.isEmpty {
+if !waiters.isEmpty {
 waiters.removeFirst().resume()
 }
 }
@@ -240,44 +240,44 @@ var language: String
 }
 var hits: [Hit] = []
 for item in results {
-let mediaType = item["media_type"] as? String?? ""
+let mediaType = item["media_type"] as? String ?? ""
 guard mediaType == "movie" || mediaType == "tv",
 let id = item["id"] as? Int else { continue}
-let title = (item["title"] as? String)?? (item["name"] as? String)?? ""
-let original = (item["original_title"] as? String)?? (item["original_name"] as? String)?? ""
+let title = (item["title"] as? String) ?? (item["name"] as? String) ?? ""
+let original = (item["original_title"] as? String) ?? (item["original_name"] as? String) ?? ""
 guard normalize(title) == target || normalize(original) == target else { continue}
 let poster = item["poster_path"] as? String
-guard let poster,!poster.isEmpty else { continue}
-let date = (item["release_date"] as? String)?? (item["first_air_date"] as? String)?? ""
+guard let poster, !poster.isEmpty else { continue}
+let date = (item["release_date"] as? String) ?? (item["first_air_date"] as? String) ?? ""
 hits.append(Hit(
 match: TmdbMatch(
 id: id,
 mediaType: mediaType,
 title: title,
-rating: (item["vote_average"] as? NSNumber)?.doubleValue?? 0,
+rating: (item["vote_average"] as? NSNumber)?.doubleValue ?? 0,
 posterPaths: [poster],
 backdropPath: item["backdrop_path"] as? String,
 logoPath: nil,
 cast: [],
-overview: item["overview"] as? String?? ""
+overview: item["overview"] as? String ?? ""
 ),
-year: Int(date.prefix(4))?? 0,
-language: item["original_language"] as? String?? ""
+year: Int(date.prefix(4)) ?? 0,
+language: item["original_language"] as? String ?? ""
 ))
 }
-guard!hits.isEmpty else { return nil}
+guard !hits.isEmpty else { return nil}
 let sorted = hits.sorted { a, b in
-let da = year > 0? abs(a.year - year): 0
-let db = year > 0? abs(b.year - year): 0
-if da!= db { return da < db}
+let da = year > 0 ? abs(a.year - year) : 0
+let db = year > 0 ? abs(b.year - year) : 0
+if da != db { return da < db}
 if year == 0 {
-let ya = a.year > 0? a.year: Int.max
-let yb = b.year > 0? b.year: Int.max
-if ya!= yb { return ya < yb}
+let ya = a.year > 0 ? a.year : Int.max
+let yb = b.year > 0 ? b.year : Int.max
+if ya != yb { return ya < yb}
 }
-let za = a.language == "zh"? 0: 1
-let zb = b.language == "zh"? 0: 1
-if za!= zb { return za < zb}
+let za = a.language == "zh" ? 0 : 1
+let zb = b.language == "zh" ? 0 : 1
+if za != zb { return za < zb}
 return a.match.id < b.match.id
 }
 return sorted.first?.match
@@ -291,26 +291,26 @@ var match = base
 if let rating = (json["vote_average"] as? NSNumber)?.doubleValue, rating > 0 {
 match.rating = rating
 }
-if let overview = json["overview"] as? String,!overview.isEmpty {
+if let overview = json["overview"] as? String, !overview.isEmpty {
 match.overview = overview
 }
-if let backdrop = json["backdrop_path"] as? String,!backdrop.isEmpty {
+if let backdrop = json["backdrop_path"] as? String, !backdrop.isEmpty {
 match.backdropPath = backdrop
 }
 if let images = json["images"] as? [String: Any] {
 if let posters = images["posters"] as? [[String: Any]] {
 let paths = posters
 .sorted {
-(($0["vote_average"] as? NSNumber)?.doubleValue?? 0)
-> (($1["vote_average"] as? NSNumber)?.doubleValue?? 0)
+(($0["vote_average"] as? NSNumber)?.doubleValue ?? 0)
+> (($1["vote_average"] as? NSNumber)?.doubleValue ?? 0)
 }
 .compactMap { $0["file_path"] as? String}
-if!paths.isEmpty { match.posterPaths = Array(paths.prefix(10))}
+if !paths.isEmpty { match.posterPaths = Array(paths.prefix(10))}
 }
 if let logos = images["logos"] as? [[String: Any]] {
 // Logo 语言优先 zh → en → 无语言，跳过 svg（同 Android/YMYS 口径）。
 let candidates = logos.filter {
-!(($0["file_path"] as? String)?? "").hasSuffix(".svg")
+!(($0["file_path"] as? String) ?? "").hasSuffix(".svg")
 }
 func rank(_ item: [String: Any]) -> Int {
 switch item["iso_639_1"] as? String {
@@ -327,10 +327,10 @@ match.logoPath = candidates.sorted { rank($0) < rank($1)}
 if let credits = json["credits"] as? [String: Any],
 let cast = credits["cast"] as? [[String: Any]] {
 match.cast = cast.prefix(12).compactMap { item in
-guard let name = item["name"] as? String,!name.isEmpty else { return nil}
+guard let name = item["name"] as? String, !name.isEmpty else { return nil}
 return TmdbMatch.TmdbCastMember(
 name: name,
-character: item["character"] as? String?? "",
+character: item["character"] as? String ?? "",
 profilePath: item["profile_path"] as? String
 )
 }
@@ -341,9 +341,9 @@ return match
 // MARK: 片名清洗/归一化（简化版 Android cleanTitle/normalizeForMatch）
 
 static func cleanTitle(_ raw: String) -> String {
-var text = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 if let slash = text.firstIndex(of: "/") {
-text = String(text[..<slash]).trimmingCharacters(in:.whitespaces)
+text = String(text[..<slash]).trimmingCharacters(in: .whitespaces)
 }
 // 去括号组与季号、尾部画质/版本标签。
 text = text.replacingOccurrences(
@@ -356,14 +356,14 @@ with: "", options:.regularExpression
 )
 let trailing = #"\s*(更新至\d+集|连载至\d+集|杜比视界|杜比全景声|全景声|中英双字|国语版|粤语版|台版|港版|日版|美版|英版|韩版|未删减|无删减|删减版|加长版|导演剪辑版|完结|国语|粤语|英语|中字|双语|原声|高清|超清|蓝光|HDR|2160P|1080P|720P|4K|8K|HD|HEVC|X265|X264|60帧|120帧|杜比)$"#
 var previous = ""
-while previous!= text {
+while previous != text {
 previous = text
 text = text.replacingOccurrences(
 of: trailing, with: "",
 options: [.regularExpression,.caseInsensitive]
-).trimmingCharacters(in:.whitespaces)
+).trimmingCharacters(in: .whitespaces)
 }
-return text.isEmpty? raw.trimmingCharacters(in:.whitespacesAndNewlines): text
+return text.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : text
 }
 
 static func normalize(_ raw: String) -> String {
