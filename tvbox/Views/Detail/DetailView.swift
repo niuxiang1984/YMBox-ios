@@ -571,7 +571,7 @@ struct DetailView: View {
 
                     if !viewModel.currentEpisodes.isEmpty {
                         episodeSection(pageWidth: size.width)
-                            .padding(.top, 8)
+                            .padding(.top, 2)
                     } else if !viewModel.isLoading {
                         Text("暂无片源,可尝试换源或搜索")
                             .font(.system(size: 14))
@@ -710,7 +710,7 @@ struct DetailView: View {
                     metaLine
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, 14)
+                .padding(.bottom, 8)
             }
             .frame(height: posterHeight)
 
@@ -718,7 +718,7 @@ struct DetailView: View {
                 // 顺序（用户 2026-12-12）：双评分行 → 简介两行 →
                 // 播放/四键行 → 来源行。
                 dualRatingRow
-                    .padding(.top, 12)
+                    .padding(.top, 8)
                 if !synopsis.isEmpty {
                     Text(synopsis)
                         .font(.system(size: 14, weight: .medium))
@@ -726,7 +726,7 @@ struct DetailView: View {
                         .foregroundStyle(pageTextColor.opacity(0.88))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .lineLimit(synopsisExpanded ? nil : 2)
-                        .padding(.top, 12)
+                        .padding(.top, 8)
                         .contentShape(Rectangle())
                         .onTapGesture {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
@@ -735,25 +735,29 @@ struct DetailView: View {
                         }
                 }
                 playRow
-                    .padding(.top, 14)
+                    .padding(.top, 10)
                 HStack(spacing: 8) {
                     if !sourceName.isEmpty {
                         Text("来源：\(sourceName)")
-                            .font(.system(size: 20, weight: .bold))
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(pageTextColor)
                             .lineLimit(1)
                     }
                     Spacer()
                     Button { showEpisodeSheet = true } label: {
-                        Text("全部")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(pageTextColor)
-                            .frame(minHeight: 34)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.grid.2x2")
+                                .font(.system(size: 13, weight: .medium))
+                            Text("全部")
+                                .font(.system(size: 14, weight: .medium))
+                        }
+                        .foregroundStyle(pageTextColor)
+                        .frame(minHeight: 28)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.top, 16)
+                .padding(.top, 6)
             }
             .padding(.horizontal, 16)
         }
@@ -1072,7 +1076,7 @@ struct DetailView: View {
     private func episodeSection(pageWidth: CGFloat) -> some View {
         // 继续观看卡同宽（首页公式）：约半屏一张、第二张露出。
         let cardWidth = min(260, max(150, (pageWidth - 16 * 2 - 12) / 2))
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text("第\(currentSeasonNumber)季")
                     .font(.system(size: 20, weight: .bold))
@@ -1113,7 +1117,7 @@ struct DetailView: View {
             }
 
             ScrollViewReader { proxy in
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: 12) {
                             ForEach(orderedEpisodeIndices, id: \.self) { index in
@@ -1159,7 +1163,7 @@ struct DetailView: View {
             }
             .foregroundStyle(pageTextColor)
             .padding(.horizontal, 16)
-            .frame(height: 52)
+            .frame(height: 46)
             .trueGlass(in: RoundedRectangle(cornerRadius: 16),
                        interactive: true, tint: backdropTintColor.opacity(0.35))
             .contentShape(RoundedRectangle(cornerRadius: 16))
