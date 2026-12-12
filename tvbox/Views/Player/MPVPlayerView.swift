@@ -219,7 +219,7 @@ private struct MPVPlayerContent: View {
     private var playbackOptions: some View {
         HStack(spacing: 16) {
             Menu {
-                ForEach([0.5, 0.75, 1, 1.25, 1.5, 2], id: \.self) { rate in
+                ForEach([0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4], id: \.self) { rate in
                     Button("\(rate.formatted())×") { controller.setRate(rate) }
                 }
             } label: { Text("\(controller.playbackRate.formatted())×") }

@@ -56,8 +56,8 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.PLAY_AUTO_NEXT) private var autoPlayNext = true
     @AppStorage(HawkConfig.PLAY_SKIP_INTRO) private var skipIntroSeconds = 0
     @AppStorage(HawkConfig.PLAY_SKIP_OUTRO) private var skipOutroSeconds = 0
-    /// 长按倍速（默认 2，KS 内核上限 2 倍）。
-    @AppStorage(HawkConfig.PLAY_LONG_PRESS_SPEED) private var longPressSpeed = 2.0
+    /// 长按倍速（默认 3，最高 4 倍对齐 Rex）。
+    @AppStorage(HawkConfig.PLAY_LONG_PRESS_SPEED) private var longPressSpeed = 3.0
     /// 滑杆草稿：拖动中只改草稿，松手才落盘（见 SettingsSliderRow）。
     /// 无痕模式（默认关）：开启不写播放历史。
     @AppStorage(HawkConfig.PREF_INCOGNITO) private var incognitoMode = false
@@ -75,7 +75,7 @@ struct SettingsView: View {
     @AppStorage(TmdbSettings.enableKey) private var tmdbEnabled = true
     @State private var skipIntroDraft: Double = 0
     @State private var skipOutroDraft: Double = 0
-    @State private var longPressSpeedDraft: Double = 2
+    @State private var longPressSpeedDraft: Double = 3
 
     enum PickerType {
         case none
@@ -98,7 +98,7 @@ struct SettingsView: View {
     }
 
     private var defaultSpeedOptions: [SpeedOption] {
-        [0.5, 0.75, 1.0, 1.25, 1.5, 2.0].map { SpeedOption(value: $0) }
+        [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0].map { SpeedOption(value: $0) }
     }
 
     /// 当前默认倍速的最近档位（存储值可能来自播放器内选择）。
@@ -509,8 +509,8 @@ struct SettingsView: View {
                         title: "长按倍速",
                         valueText: String(format: "%.1fx", longPressSpeedDraft),
                         draft: $longPressSpeedDraft,
-                        range: 1.5...2,
-                        step: 0.25
+                        range: 2...4,
+                        step: 0.5
                     ) {
                         longPressSpeed = longPressSpeedDraft
                     }
@@ -534,7 +534,7 @@ struct SettingsView: View {
         .onAppear {
             skipIntroDraft = Double(skipIntroSeconds)
             skipOutroDraft = Double(skipOutroSeconds)
-            longPressSpeedDraft = min(max(longPressSpeed, 1.5), 2)
+            longPressSpeedDraft = min(max(longPressSpeed, 2), 4)
             longPressSpeed = longPressSpeedDraft
         }
         #if os(iOS)

@@ -375,7 +375,7 @@ struct PlayerView: View {
 
 /// 基于系统 AVPlayer 的点播播放器实现
 struct AVPlayerContentView: View {
-    private static let supportedPlaybackRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    private static let supportedPlaybackRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]
     let urlString: String
     var headers: [String: String] = [:]
     var startPosition: Double = 0
@@ -629,7 +629,7 @@ struct AVPlayerContentView: View {
     private func startBoost() {
         guard let player, player.rate > 0, !isBoosting else { return }
         isBoosting = true
-        // 长按倍速（播放设置，默认 2x，上限 2 倍）；不落盘、不覆盖默认倍速，松开恢复。
+        // 长按倍速（播放设置，默认 3x，最高 4 倍）；不落盘、不覆盖默认倍速，松开恢复。
         let speed = Float(AppSettings.longPressSpeed)
         player.rate = speed
         chrome.showOSD(icon: "forward.fill", text: String(format: "%.1fx", speed), persistent: true)

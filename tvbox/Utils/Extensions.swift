@@ -39,8 +39,10 @@ struct HawkConfig {
     static let PLAY_SKIP_OUTRO = "play_skip_outro_seconds"
     /// 自动连播开关（默认开）：关则播完停住，手动下一集不受影响。
     static let PLAY_AUTO_NEXT = "play_auto_next"
-    /// 长按倍速（1.5...2，默认 2；KS 内核官方长按/倍速菜单上限 2 倍，
-    /// AVPlayer 引擎多数流不支持 >2 倍，故封顶 2）。
+    /// 长按倍速（2...4，默认 3；倍速档位对齐 Rex 最高 4 倍。
+    /// KS 2.3.4 代码层不钳倍速：FFmpeg 引擎 timePitch 上限 32，
+    /// AVPlayer 引擎直写 player.rate，>2 倍取决于流的
+    /// canPlayFastForward，Rex 同内核已提供 4 倍档）。
     static let PLAY_LONG_PRESS_SPEED = "play_long_press_speed"
     /// 无痕模式（默认关）：开启不写播放历史。
     static let PREF_INCOGNITO = "pref_incognito_mode"
@@ -112,11 +114,11 @@ enum AppSettings {
         UserDefaults.standard.bool(forKey: HawkConfig.PREF_HIDE_LIVE_TAB)
     }
 
-    /// 长按倍速（默认 2，钳制 1.5...2；旧存值 3 等自动钳到 2）。
+    /// 长按倍速（默认 3，钳制 2...4）。
     static var longPressSpeed: Double {
         let defaults = UserDefaults.standard
-        guard defaults.object(forKey: HawkConfig.PLAY_LONG_PRESS_SPEED) != nil else { return 2 }
-        return min(max(defaults.double(forKey: HawkConfig.PLAY_LONG_PRESS_SPEED), 1.5), 2)
+        guard defaults.object(forKey: HawkConfig.PLAY_LONG_PRESS_SPEED) != nil else { return 3 }
+        return min(max(defaults.double(forKey: HawkConfig.PLAY_LONG_PRESS_SPEED), 2), 4)
     }
 }
 

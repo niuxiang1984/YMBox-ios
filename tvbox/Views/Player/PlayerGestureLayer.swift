@@ -21,7 +21,7 @@ enum PlayerDoubleTapZone {
 
 /// 播放器手势交互层（对齐 Android player/gesture/VideoGestureHandler）：
 /// - 单击显隐控制栏（等双击窗口 300ms 后确认，与 Android doubleTapTimeoutMs 一致）
-/// - 双击左/右区快退/快进、中间暂停；长按 500ms 起长按倍速（默认 2x，KS 上限 2 倍），松开恢复
+/// - 双击左/右区快退/快进、中间暂停；长按 500ms 起长按倍速（默认 3x，最高 4 倍），松开恢复
 /// - 横滑进度预览（松开落地）；左半竖滑真写 UIScreen.brightness，
 ///   右半竖滑真改系统音量（MPVolumeView 滑杆，见 PlayerSystemVolume）
 /// - 捏合缩放 1~3；锁定态只响应单击（闪现解锁钮）

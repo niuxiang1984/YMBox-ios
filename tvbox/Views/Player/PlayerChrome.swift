@@ -173,7 +173,7 @@ struct PlayerChromeModel {
     /// 已缓冲到的秒数（AV loadedTimeRanges；无可靠值时 nil，不画缓冲段）。
     var bufferedSeconds: Double? = nil
     var rate: Float = 1
-    var rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    var rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]
     var isPreparing = false
     /// 缓冲层副文案：网速 / 缓冲百分比，能取才传。
     var bufferingText: String? = nil

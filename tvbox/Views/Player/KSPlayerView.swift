@@ -21,7 +21,7 @@ import AppKit
 /// （与系统/mpv 共享控制器同口径）。
 @MainActor
 final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayerDelegate {
-    static let supportedPlaybackRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    static let supportedPlaybackRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]
 
     @Published var isPlaying = false
     @Published var isPreparing = true
@@ -229,10 +229,9 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     }
 
     /// 长按倍速：只改底层 rate 不落盘，松开恢复。
-    /// KS 官方长按/倍速菜单上限 2 倍，AVPlayer 引擎多数流
-    /// 不支持 >2 倍（canPlayFastForward 为 false），封顶 2。
+    /// 倍速上限 4 倍对齐 Rex（KS 代码层不钳倍速）。
     func setRateTransient(_ rate: Float) {
-        layer?.player.playbackRate = min(max(rate, 0.5), 2.0)
+        layer?.player.playbackRate = min(max(rate, 0.5), 4.0)
     }
 
     func restorePlaybackRate() {
