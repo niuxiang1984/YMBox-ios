@@ -214,8 +214,7 @@ struct ContentView: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 64)
-        .glassCapsule()
-        .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
+        .glassCapsule(interactive: true)
     }
 
     private func tabSlot(tab: Int, title: String, icon: String) -> some View {
@@ -240,8 +239,20 @@ struct ContentView: View {
             .frame(height: 48)
             .background {
                 if isSelected {
+                    // 选中指示也是玻璃：种子色半透 + 顶部高光边，不用实色块。
                     Capsule()
-                        .fill(AppTheme.primary)
+                        .fill(AppTheme.primary.opacity(0.82))
+                        .overlay {
+                            Capsule().strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.65), Color.white.opacity(0.12)],
+                                    startPoint: .top, endPoint: .bottom
+                                ),
+                                lineWidth: 1
+                            )
+                            .allowsHitTesting(false)
+                        }
+                        .shadow(color: AppTheme.primary.opacity(0.35), radius: 8, y: 3)
                         .matchedGeometryEffect(id: "tabIndicator", in: tabIndicatorNamespace)
                 }
             }

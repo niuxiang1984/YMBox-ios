@@ -35,10 +35,15 @@ struct HomeView: View {
         NavigationStack {
             GeometryReader { geometry in
                 ZStack(alignment: .top) {
-                    AnimatedMistBackground(heroColor: isImmersive ? heroColor : nil)
+                    AnimatedMistBackground(
+                        heroColor: isImmersive ? heroColor : nil,
+                        heroProgress: isImmersive ? heroBackdropProgress(containerHeight: geometry.size.height) : 0
+                    )
                         .ignoresSafeArea()
                         .id(seedColorHex)
                     content(containerSize: geometry.size)
+                        .environment(\.homeHeroTextColor,
+                                     isImmersive ? heroTextColor(containerHeight: geometry.size.height) : nil)
                     VStack(spacing: 6) {
                         topBar
                         statusBanner
@@ -102,6 +107,28 @@ struct HomeView: View {
         }
     }
 
+    /// Hero 总高（海报盒 + 116 底部块），与 HeroCarouselView 同口径。
+    private func heroTotalHeight(containerHeight: CGFloat) -> CGFloat {
+        min(560, max(360, containerHeight * 0.58)) + HeroCarouselView.bottomBlockHeight
+    }
+
+    /// 底色插值进度：圆点上移到屏高 1/12 处时取色底完全变主题底（Android vc126）。
+    private func heroBackdropProgress(containerHeight: CGFloat) -> Double {
+        let heroPx = heroTotalHeight(containerHeight: containerHeight)
+        guard heroPx > 0, containerHeight > 0 else { return 0 }
+        let end = min(max((heroPx * 0.95 - containerHeight / 12) / heroPx, 0.02), 0.90)
+        let fraction = min(max(scrollOffset / heroPx, 0), 1)
+        return Double(min(max(fraction / end, 0), 1))
+    }
+
+    /// 分区文字色：圆点越过屏幕中线整页白→主色（Android vc118，与 Hero 标题同阈值）。
+    private func heroTextColor(containerHeight: CGFloat) -> Color {
+        let heroPx = heroTotalHeight(containerHeight: containerHeight)
+        guard heroPx > 0, containerHeight > 0 else { return .white }
+        let switchFraction = min(max((heroPx * 0.95 - containerHeight * 0.5) / heroPx, 0.02), 0.90)
+        return scrollOffset / heroPx >= switchFraction ? Color.primary : Color.white
+    }
+
     /// 沉浸选中“推荐”，普通选中首个源分类（Tab 直出）。
     private func syncSelectionWithLayout() {
         if isImmersive {
@@ -119,37 +146,44 @@ struct HomeView: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             Button { activeSheet = .sitePicker } label: {
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     Image("AppIcon")
                         .resizable()
                         .frame(width: 26, height: 26)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
+                    // 站点名决定胶囊长短：短名收紧、长名撑开，过长尾部省略。
                     Text(apiConfig.homeSourceBean?.name ?? "选择站点")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 20, height: 20)
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 12)
                 .frame(height: 40)
-                .frame(maxWidth: 240, alignment: .leading)
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .glassCapsule()
+            .glassCapsule(interactive: true)
             .accessibilityLabel("当前站点：\(apiConfig.homeSourceBean?.name ?? "未选择")，点按切换")
 
             Spacer(minLength: 0)
 
-            topBarIconButton(systemName: "ellipsis", rotated: true, label: "搜索设置") {
-                activeSheet = .searchSettings
+            // 右上角双钮同装一个真玻璃胶囊（Android actions 胶囊，各 40×40）。
+            HStack(spacing: 0) {
+                topBarIconButton(systemName: "ellipsis", rotated: true, label: "搜索设置") {
+                    activeSheet = .searchSettings
+                }
+                topBarIconButton(systemName: "magnifyingglass", rotated: false, label: "搜索") {
+                    activeSheet = .search(HomeSearchRequest(keyword: "", searchOnAppear: false))
+                }
             }
-            topBarIconButton(systemName: "magnifyingglass", rotated: false, label: "搜索") {
-                activeSheet = .search(HomeSearchRequest(keyword: "", searchOnAppear: false))
-            }
+            .frame(height: 40)
+            .glassCapsule(interactive: true)
         }
         .padding(.horizontal, 16)
         .frame(height: 64)
@@ -166,7 +200,6 @@ struct HomeView: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .glassCapsule()
         .accessibilityLabel(label)
     }
 
@@ -252,7 +285,7 @@ struct HomeView: View {
 
     private func immersiveContent(containerSize: CGSize) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 0) {
                 GeometryReader { proxy in
                     Color.clear.preference(
                         key: HomeScrollOffsetKey.self,
@@ -262,7 +295,7 @@ struct HomeView: View {
 
                 if !viewModel.heroVideos.isEmpty {
                     HeroCarouselView(
-                        videos: Array(viewModel.heroVideos.prefix(8)),
+                        videos: Array(viewModel.heroVideos.prefix(20)),
                         containerHeight: containerSize.height,
                         scrollOffset: scrollOffset
                     ) { color in
@@ -275,15 +308,10 @@ struct HomeView: View {
                         .padding(.top, 96)
                 }
 
+                // 「推荐」分类只作 Hero 轮播（20 张），下方分区不再重复展示。
                 ContinueWatchingRow(containerWidth: containerSize.width)
-
-                if !viewModel.homeVideos.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HomeSectionHeader(title: "精选推荐")
-                        HomeShelfRow(videos: viewModel.homeVideos, favoriteKeys: favoriteKeys,
-                                     onToggleFavorite: toggleFavorite, onSearchSimilar: searchSimilar)
-                    }
-                }
+                    .padding(.top, 4)
+                    .padding(.bottom, 6)
 
                 ForEach(viewModel.visibleRecommendationSections) { section in
                     HomeRecommendationSectionView(
@@ -304,6 +332,7 @@ struct HomeView: View {
                     Text("暂无分类内容")
                         .font(.system(size: 13)).foregroundStyle(.secondary)
                         .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
                 }
             }
             .padding(.bottom, 24)
@@ -324,7 +353,7 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 22) {
             Rectangle()
                 .fill(Color.primary.opacity(0.08))
-                .frame(height: min(560, max(360, containerHeight * 0.58)))
+                .frame(height: min(560, max(360, containerHeight * 0.58)) + HeroCarouselView.bottomBlockHeight)
                 .overlay(HomeLoadingDots())
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 12) {
