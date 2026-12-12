@@ -79,7 +79,9 @@ struct SearchView: View {
         }
         .onDisappear {
             viewModel.cancelSearch()
-            resourceChecks.cancelChecking()
+            // 资源检查不在此取消：点卡片直达详情时本页也会 disappear，
+            // 检查转后台继续（3 路并发、单资源 12 秒超时），结果留作
+            // 返回后再次点开的 initialInfo 复用；新搜索开始时才取消。
         }
         .onChange(of: viewModel.isSearching) { _, searching in
             if searching { resourceChecks.cancelChecking() }
@@ -173,13 +175,23 @@ struct SearchView: View {
         .toolbar(.hidden, for: .navigationBar)
         #endif
         .enableSwipeBack()
-        .navigationDestination(for: SearchResultGroup.self) { selected in
-            let current = viewModel.groupedResults.first {
-                $0.resources.contains { $0.resourceID == selected.resources.first?.resourceID }
-            } ?? selected
-            ResourceListView(group: current, viewModel: resourceChecks,
-                             initialKind: viewModel.resourceKind)
-        }
+    }
+
+    /// 搜索卡片点击直达详情，不再经资源检查列表中间页：
+    /// 优先取当前站源分区/筛选下的资源，其次已检查出剧集的资源，
+    /// 否则取首个；详情页内换源可切其它资源。点击同时后台启动
+    /// 该组资源检查（不阻塞跳转），已就绪的详情直接作 initialInfo。
+    private func detailDestination(_ group: SearchResultGroup,
+                                   preferredSourceKey: String?) -> some View {
+        let current = viewModel.groupedResults.first {
+            $0.resources.contains { $0.resourceID == group.resources.first?.resourceID }
+        } ?? group
+        let video = current.resources.first { $0.sourceKey == preferredSourceKey }
+            ?? current.resources.first { resourceChecks.states[$0.resourceID]?.detail != nil }
+            ?? current.resources[0]
+        let state = resourceChecks.states[video.resourceID]
+        return DetailView(video: video, initialInfo: state?.detail,
+                          initialInfoCheckedAt: state?.checkedAt)
     }
 
     @ViewBuilder
@@ -602,7 +614,7 @@ struct SearchView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(alignment: .top, spacing: 12) {
                                 ForEach(section.groups) { group in
-                                    groupCard(group)
+                                    groupCard(group, preferredSourceKey: section.key)
                                         .frame(width: 110)
                                 }
                             }
@@ -643,9 +655,13 @@ struct SearchView: View {
             .background(AppTheme.primary, in: Capsule())
     }
 
-    private func groupCard(_ group: SearchResultGroup) -> some View {
+    private func groupCard(_ group: SearchResultGroup,
+                           preferredSourceKey: String? = nil) -> some View {
         // contextMenu 挂卡内层，不挂 NavigationLink 本体，避免手势仲裁吞点按。
-        NavigationLink(value: group) {
+        // 点击直达详情；同时后台启动该组资源检查，不阻塞跳转。
+        NavigationLink {
+            detailDestination(group, preferredSourceKey: preferredSourceKey)
+        } label: {
             VStack(alignment: .leading, spacing: 4) {
                 VodCardView(video: group.poster)
                 Text("\(group.resources.count) 个资源")
@@ -655,6 +671,9 @@ struct SearchView: View {
             }
             .contextMenu { groupMenu(group) }
         }
+        .simultaneousGesture(TapGesture().onEnded {
+            resourceChecks.startChecking(group.resources)
+        })
         #if os(iOS)
         .buttonStyle(VodCardPressStyle())
         #else
@@ -678,7 +697,7 @@ struct SearchView: View {
         ScrollView {
             LazyVGrid(columns: HomeGrid.columns, spacing: HomeGrid.rowSpacing) {
                 ForEach(section.groups) { group in
-                    groupCard(group)
+                    groupCard(group, preferredSourceKey: section.key)
                 }
             }
             .padding(.horizontal, HomeGrid.horizontalPadding)
@@ -803,7 +822,10 @@ struct SearchView: View {
         let siteNames = sections.filter { section in
             group.resources.contains { $0.sourceKey == section.key }
         }.map(\.name)
-        return NavigationLink(value: group) {
+        // 点击直达详情（优先当前筛选站源的资源）；资源检查后台启动不阻塞。
+        return NavigationLink {
+            detailDestination(group, preferredSourceKey: selectedSource)
+        } label: {
             HStack(spacing: 0) {
                 CachedAsyncImage(url: URL.posterURL(from: video.pic)) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
@@ -860,6 +882,9 @@ struct SearchView: View {
             .contentShape(RoundedRectangle(cornerRadius: 16))
             .contextMenu { groupMenu(group) }
         }
+        .simultaneousGesture(TapGesture().onEnded {
+            resourceChecks.startChecking(group.resources)
+        })
         .buttonStyle(.plain)
     }
 
