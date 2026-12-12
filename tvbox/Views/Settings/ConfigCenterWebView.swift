@@ -11,9 +11,11 @@ import WebKit
 /// 实际端口生成），手机浏览器直接输入该网址也能打开。
 enum ConfigCenterLink {
     static func isConfigCenterCategory(name: String) -> Bool {
+        // 分类名是引擎生成的配置网址：本接口为 127.0.0.1:9988，
+        // 其它版本取局域网网卡 IP（如 172.x），都以 /website 结尾。
         let lower = name.lowercased()
-        return lower.contains("/website")
-            && (lower.contains("127.0.0.1") || lower.contains("localhost"))
+            .trimmingCharacters(in: .whitespaces)
+        return lower.hasPrefix("http") && lower.contains("/website")
     }
 
     static func isConfigCenterItem(name: String, remark: String?) -> Bool {
