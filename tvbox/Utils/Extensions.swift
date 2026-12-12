@@ -576,9 +576,15 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
     /// 解码长边上限（像素）：卡片 420 默认，Hero/详情大图须传大值，
     /// 否则 w1280/original 高清图也被降采样成 420px 糊图（真机反馈）。
     var maxPixelSize: CGFloat = 420
-    /// URL 切换时保留旧图直到新图就绪（Hero/详情 TMDB 换图不闪空白）；
-    /// 列表卡片默认关，避免复用时串图。
+    /// URL 切换时保留旧图直到新图就绪（同一片内站点图→TMDB
+    /// 高清图不闪空白）；列表卡片默认关，避免复用时串图。
+    /// 跨片复用必须靠调用方 .id(片身份) 隔离，否则旧图会冒充
+    /// 新片（Hero 借图 bug，用户 2026-12-12 报告）。
     var keepPreviousOnURLChange: Bool = false
+    /// 本片预取/低清图候选（站点图、备选图）：高清图未就绪时
+    /// 先显示已缓存的本片预取图垫底，无缓存则空着占位，
+    /// 绝不借其他片的图。
+    var previewURLs: [URL] = []
     @ViewBuilder let content: (Image) -> Content
     @ViewBuilder let placeholder: () -> Placeholder
     
@@ -588,19 +594,34 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
         url: URL?,
         maxPixelSize: CGFloat = 420,
         keepPreviousOnURLChange: Bool = false,
+        previewURLs: [URL] = [],
         @ViewBuilder content: @escaping (Image) -> Content,
         @ViewBuilder placeholder: @escaping () -> Placeholder
     ) {
         self.url = url
         self.maxPixelSize = maxPixelSize
         self.keepPreviousOnURLChange = keepPreviousOnURLChange
+        self.previewURLs = previewURLs
         self.content = content
         self.placeholder = placeholder
         // 首帧同步命中内存缓存：旧版 loadedImage 恒 nil 起步、
         // 靠 .task 异步回填，缓存命中也要闪一帧占位（进详情/
         // 切 Hero 明显）。同 URL 低档位缓存（卡片 540）也先顶上，
-        // 高清图就绪再无闪烁替换。
-        _loadedImage = State(initialValue: Self.cachedImage(url: url, maxPixelSize: maxPixelSize))
+        // 高清图就绪再无闪烁替换；高清未缓存时用本片预取图
+        // 垫底，都没有就空着，绝不借其他片的图。
+        _loadedImage = State(initialValue:
+            Self.cachedImage(url: url, maxPixelSize: maxPixelSize)
+            ?? Self.cachedPreview(previewURLs: previewURLs, excluding: url))
+    }
+
+    /// 本片预取图缓存命中（任一档位），排除与主图相同的 URL。
+    static func cachedPreview(previewURLs: [URL], excluding mainURL: URL?) -> PlatformImage? {
+        for preview in previewURLs where preview != mainURL {
+            if let hit = cachedImage(url: preview, maxPixelSize: 1600) {
+                return hit
+            }
+        }
+        return nil
     }
 
     static func cachedImage(url: URL?, maxPixelSize: CGFloat) -> PlatformImage? {
@@ -640,12 +661,17 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
     
     private func loadImage() async {
         guard let url = url else {
-            loadedImage = nil
+            // 无主图时只留本片预取图，没有就空着。
+            loadedImage = Self.cachedPreview(previewURLs: previewURLs, excluding: nil)
             return
         }
-        if !keepPreviousOnURLChange,
-           Self.cachedImage(url: url, maxPixelSize: maxPixelSize) == nil {
-            loadedImage = nil
+        if Self.cachedImage(url: url, maxPixelSize: maxPixelSize) == nil {
+            if keepPreviousOnURLChange, loadedImage != nil {
+                // 同一片内换高清图：旧图（本片站点/预取图）垫底。
+            } else {
+                // 本片预取图垫底，无缓存空着，不借其他片图。
+                loadedImage = Self.cachedPreview(previewURLs: previewURLs, excluding: url)
+            }
         }
         let cacheKey = url.absoluteString + "|" + String(Int(maxPixelSize))
         if let cached = ImageCache.shared.get(forKey: cacheKey) {
@@ -660,7 +686,9 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
             loadedImage = image
         } catch {
             guard !Task.isCancelled else { return }
-            if !keepPreviousOnURLChange { loadedImage = nil }
+            if !keepPreviousOnURLChange {
+                loadedImage = Self.cachedPreview(previewURLs: previewURLs, excluding: url)
+            }
         }
     }
 }

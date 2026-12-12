@@ -135,6 +135,15 @@ struct HeroCarouselView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        // 页身份按片隔离：旧版身份只有相对位置，
+                        // 切张落位后中间页换片不换视图，保留旧图
+                        // 逻辑把上一张大海报顶在当前片上（用户
+                        // 2026-12-12 报告借图混淆片源）。按
+                        // 相对位置+片 id 建身份，换片即新视图，
+                        // 只同步命中本片缓存/预取图，无图空着；
+                        // Logo 同理不串。同一片内站点图→TMDB
+                        // 高清图身份不变，保留旧图垫底不闪。
+                        .id("\(relative)|\(video.resourceID)")
                         .offset(x: CGFloat(relative) * geometry.size.width + dragOffset)
                     }
                 }
@@ -310,16 +319,32 @@ struct HeroCarouselView: View {
         return poster ?? match?.backdropURL ?? URL.posterURL(from: video.pic)
     }
 
+    /// 本片预取图候选：站点图（小卡片已缓存的概率高）、
+    /// TMDB 低清海报、备选横图。高清大海报未就绪时先出
+    /// 已缓存的本片预取图垫底，没有就空着（用户口径：
+    /// 绝不借上一张/邻片的图冒充当前片）。
+    private func heroPreviewURLs(_ video: Movie.Video) -> [URL] {
+        let match = tmdbCache[video.resourceID]
+        return [
+            URL.posterURL(from: video.pic),
+            match?.selectedPosterURL(name: video.name, size: "w500"),
+            match?.backdropURL,
+            match?.selectedPosterURL(name: video.name, size: "w1280"),
+        ].compactMap { $0 }
+    }
+
     private func page(_ video: Movie.Video, width: CGFloat) -> some View {
         ZStack {
             // Android 口径：竖屏 Hero 用竖版海报 FULL(original)，横屏才用
             // backdrop w1280；旧版竖屏裁 backdrop 横图必然糊。解码 1600。
-            CachedAsyncImage(url: heroImageURL(video, width: width), maxPixelSize: 1600, keepPreviousOnURLChange: true) { image in
+            CachedAsyncImage(url: heroImageURL(video, width: width), maxPixelSize: 1600,
+                             keepPreviousOnURLChange: true,
+                             previewURLs: heroPreviewURLs(video)) { image in
                 image.resizable().aspectRatio(contentMode: .fill)
             } placeholder: {
-                Rectangle().fill(AppTheme.primary.opacity(0.35))
-                    .overlay(Image(systemName: "film.fill")
-                        .font(.system(size: 44)).foregroundStyle(.white.opacity(0.5)))
+                // 无本片缓存图就空着，只露整页取色底，
+                // 不放图标不借图，文字信息照常显示本片。
+                Color.clear
             }
             .frame(width: width, height: height + 80)
             .clipped()
@@ -515,11 +540,15 @@ struct HeroCarouselView: View {
         guard !videos.isEmpty else { return }
         let width = containerWidth > 0 ? containerWidth : 402
         var urls: [URL] = []
+        var previewURLs: [URL] = []
         for offset in [-2, -1, 0, 1, 2] {
             let index = (currentIndex + offset + videos.count) % videos.count
             if let url = heroImageURL(videos[index], width: width) { urls.append(url) }
+            // 本片预取图（站点图）一并预取低档，高清未到时垫底。
+            if let site = URL.posterURL(from: videos[index].pic) { previewURLs.append(site) }
         }
         ImageLoader.shared.prefetch(urls: urls, maxPixelSize: 1600)
+        ImageLoader.shared.prefetch(urls: previewURLs, maxPixelSize: 540)
     }
 
     private func loadTmdb() {
