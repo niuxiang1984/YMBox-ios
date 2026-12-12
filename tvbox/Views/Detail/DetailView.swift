@@ -1216,13 +1216,13 @@ struct DetailView: View {
 
                 // 四键 Rex 同款玻璃胶囊（dock 同款 clear 透明玻璃）：音乐/换源/下载/追剧。
                 HStack(spacing: 0) {
-                    fourKeyButton(icon: "music.note", label: "音乐", tint: .white) {
+                    fourKeyButton(icon: "music.note", label: "音乐", tint: pageTextColor) {
                         musicTapped()
                     }
-                    fourKeyButton(icon: "arrow.left.arrow.right", label: "换源", tint: .white) {
+                    fourKeyButton(icon: "arrow.left.arrow.right", label: "换源", tint: pageTextColor) {
                         showSourceSwitch = true
                     }
-                    fourKeyButton(icon: "arrow.down.to.line", label: "下载", tint: .white) {
+                    fourKeyButton(icon: "arrow.down.to.line", label: "下载", tint: pageTextColor) {
                         if viewModel.currentEpisodes.isEmpty {
                             showToast("暂无可播放的内容")
                         } else {
@@ -1232,7 +1232,7 @@ struct DetailView: View {
                     fourKeyButton(
                         icon: isFollowing ? "calendar.badge.checkmark" : "calendar.badge.plus",
                         label: isFollowing ? "已追剧" : "追剧",
-                        tint: isFollowing ? primary : .white
+                        tint: isFollowing ? primary : pageTextColor
                     ) {
                         toggleFollow()
                     }
