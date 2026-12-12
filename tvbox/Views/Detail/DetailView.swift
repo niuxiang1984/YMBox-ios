@@ -89,6 +89,10 @@ struct DetailView: View {
     @State private var similarKeyword: String?
     @State private var stillViewerIndex: Int?
     @State private var episodeRangeStart = 0
+    /// 跨源兜底搜索进行中（豆瓣推荐等无详情 id 的条目点开时）。
+    @State private var isResolvingFallback = false
+    /// 已尝试过跨源兜底的入参影片，避免失败后反复搜索；手动重试时清除。
+    @State private var fallbackAttemptedIDs: Set<String> = []
 
     /// 当前影片（换源后为新源影片，收藏/追剧/历史均以它为键）。
     private var effectiveVideo: Movie.Video { switchedVideo ?? video }
@@ -485,7 +489,7 @@ struct DetailView: View {
 
     @ViewBuilder
     private func content(size: CGSize, topInset: CGFloat) -> some View {
-        if viewModel.isLoading && info == nil {
+        if (viewModel.isLoading || isResolvingFallback) && info == nil {
             loadingState(topInset: topInset)
         } else if info == nil {
             emptyState(topInset: topInset)
@@ -1489,6 +1493,8 @@ struct DetailView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 32)
                 Button {
+                    // 手动重试允许再次跨源兜底搜索。
+                    fallbackAttemptedIDs.remove(effectiveVideo.resourceID)
                     Task { await loadCurrentVideo() }
                 } label: {
                     Text("重试")
@@ -1612,9 +1618,81 @@ struct DetailView: View {
         let freshInfo = isOriginal
             && initialInfoCheckedAt.map { Date().timeIntervalSince($0) < 60 } == true
             ? initialInfo : nil
+        // 豆瓣推荐等目录源只提供推荐列表、没有媒体详情 id，拿它的 id
+        // 请求详情必然返回空（真机「未找到资源详情」）；这类条目直接
+        // 跨源搜片名进首个可用源详情，同 Android 换源匹配机制。
+        let source = ApiConfig.shared.getSource(key: effectiveVideo.sourceKey)
+        if isOriginal, freshInfo == nil, source?.isRecommendationCatalog == true {
+            if await resolveViaCrossSourceSearch() { return }
+            refreshCollectState()
+            return
+        }
         await viewModel.loadDetail(video: effectiveVideo, initialInfo: freshInfo)
+        // 详情为空/无剧集时跨源兜底（仅入参影片，手动换源失败不自动
+        // 再跳，避免在坏源之间来回弹）；兜底成功会切源重载。
+        if isOriginal, info == nil || viewModel.currentEpisodes.isEmpty {
+            if await resolveViaCrossSourceSearch() { return }
+        }
         restorePlaybackFromHistory(applyPreferredFlag: isOriginal)
         refreshCollectState()
+    }
+
+    /// 跨源兜底：按片名多源搜索，取同名（年份一致优先）候选逐个验
+    /// 详情有剧集，首个可用即切源进详情；全失败给可见错误文案。
+    private func resolveViaCrossSourceSearch() async -> Bool {
+        let target = effectiveVideo
+        let name = target.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty,
+              !fallbackAttemptedIDs.contains(target.resourceID) else { return false }
+        fallbackAttemptedIDs.insert(target.resourceID)
+        isResolvingFallback = true
+        viewModel.errorMessage = nil
+        defer { isResolvingFallback = false }
+
+        let results = await SourceService.shared.searchAll(keyword: name)
+        guard !Task.isCancelled else { return false }
+        let normalizedName = Self.normalizedTitle(name)
+        let targetYear = Self.yearDigits(target.year)
+        let candidates = results
+            .filter {
+                $0.sourceKey != target.sourceKey
+                    && Self.normalizedTitle($0.name) == normalizedName
+            }
+            .sorted { lhs, rhs in
+                let lhsYearMatch = !targetYear.isEmpty
+                    && Self.yearDigits(lhs.year) == targetYear
+                let rhsYearMatch = !targetYear.isEmpty
+                    && Self.yearDigits(rhs.year) == targetYear
+                if lhsYearMatch != rhsYearMatch { return lhsYearMatch }
+                return false
+            }
+        for candidate in candidates.prefix(6) {
+            guard !Task.isCancelled else { return false }
+            guard let candidateSource = ApiConfig.shared.getSource(key: candidate.sourceKey),
+                  let detail = try? await SourceService.shared.getDetail(
+                      sourceBean: candidateSource, vodId: candidate.id),
+                  let detail, !detail.playFlags.isEmpty,
+                  detail.playUrlMap.values.contains(where: { !$0.isEmpty })
+            else { continue }
+            switchSource(to: candidate)
+            return true
+        }
+        viewModel.errorMessage = "未在其他来源找到《\(name)》，请换源或搜索"
+        return false
+    }
+
+    /// 标题归一化：大小写/全半角折叠后只留字母数字，同名判定用。
+    private static func normalizedTitle(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .widthInsensitive],
+                     locale: Locale(identifier: "zh_CN"))
+            .filter { $0.isLetter || $0.isNumber }
+            .lowercased()
+    }
+
+    /// 提取首个四位年份数字串，无则空。
+    private static func yearDigits(_ text: String) -> String {
+        let digits = text.filter(\.isNumber)
+        return digits.count >= 4 ? String(digits.prefix(4)) : ""
     }
 
     /// 换源：停掉当前播放，切到新源影片重载详情（task 以 resourceID 为键自动重跑）。
