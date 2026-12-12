@@ -53,29 +53,33 @@ struct HomeView: View {
     var body: some View {
         NavigationStack(path: $navigationPath) {
             GeometryReader { geometry in
+                // Hero 几何按上一包口径：原生 toolbar/tab bar 占掉的
+                // 安全区不算进容器高折减（见 legacyContainerSize），
+                // 否则 Hero 按 0.58 算矮约 60、羽化终点上移。
+                let containerSize = legacyContainerSize(geometry)
                 ZStack(alignment: .top) {
                     AnimatedMistBackground(
                         heroColor: isImmersive ? heroColor : nil,
-                        heroProgress: isImmersive ? heroBackdropProgress(containerHeight: geometry.size.height) : 0,
+                        heroProgress: isImmersive ? heroBackdropProgress(containerHeight: containerSize.height) : 0,
                         // 上滑后终点背景上加 YMMusic 两团雾随进度淡入。
                         scrollMists: isImmersive
                     )
                         .ignoresSafeArea()
                         .id(seedColorHex)
-                    content(containerSize: geometry.size)
+                    content(containerSize: containerSize)
                         // 当前整页底色上行，dock 玻璃 tint 同步海报色。
                         .preference(key: HomeHeroTintPreferenceKey.self,
-                                    value: heroTint(containerHeight: geometry.size.height))
+                                    value: heroTint(containerHeight: containerSize.height))
                         // 无 Hero 时底色是浅色主题底，分区文字不能再用白色，
                         // 否则浅色模式下标题白底白字看不见。
                         .environment(\.homeHeroTextColor,
                                      isImmersive && !viewModel.heroVideos.isEmpty
-                                        ? heroTextColor(containerHeight: geometry.size.height) : nil)
+                                        ? heroTextColor(containerHeight: containerSize.height) : nil)
                     VStack(spacing: 8) {
                         // iOS 26 顶栏走原生 toolbar（见 nativeTopBarContent），
                         // overlay 只留状态条/下拉指示；低版本自绘胶囊不变。
                         if !usesNativeTopBar {
-                            topBar(containerHeight: geometry.size.height)
+                            topBar(containerHeight: containerSize.height)
                         }
                         statusBanner
                         // 花瓣缓冲图标松手开始刷新时才弹出，按住下拉
@@ -410,6 +414,28 @@ struct HomeView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+
+    /// 上一包（原生化前）容器高口径：当时导航栏/tab bar 均隐藏、
+    /// 自绘顶栏与 dock 悬浮，GeometryReader 只扣状态栏与 Home
+    /// 指示条；iOS 26 原生 toolbar + 原生 tab bar 各占一截安全区，
+    /// 容器高少约 100，Hero 高（容器×0.58）随之矮约 60，
+    /// 羽化终点/Logo/圆点整体上移（用户 2026-12-12 纠正：
+    /// 上版本羽化比这版本更低）。把超出设备安全区的部分加回，
+    /// 恢复上一包 Hero 几何；低版本/无原生栏时差值为 0 不变。
+    private func legacyContainerSize(_ geometry: GeometryProxy) -> CGSize {
+        #if os(iOS)
+        let windowInsets = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }?.safeAreaInsets ?? .zero
+        let extraTop = max(0, geometry.safeAreaInsets.top - windowInsets.top)
+        let extraBottom = max(0, geometry.safeAreaInsets.bottom - windowInsets.bottom)
+        return CGSize(width: geometry.size.width,
+                      height: geometry.size.height + extraTop + extraBottom)
+        #else
+        return geometry.size
+        #endif
     }
 
     /// iOS 26 原生顶栏开关（同 dock 分流：新编译器 + iOS 26）。
