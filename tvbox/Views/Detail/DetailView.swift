@@ -151,9 +151,14 @@ struct DetailView: View {
     }
 
     /// 头图海报：TMDB 竖版原图优先，无则背景图/站点海报；
-    /// 底部羽化渐隐融入整页取色底，无硬边。轮播档切图交叉淡入淡出。
+    /// 底部长羽化渐隐融入整页取色底。轮播档切图交叉淡入淡出。
+    /// 旧版 72%→100% 单段线性羽化：起点斜率从 0 突变到线性，
+    /// 亮海报上就是一条横直线（真机 2026-12-12 截图红框）。
+    /// 改与首页同口径共用长羽化曲线：羽化带拉长到约 300
+    /// （原约 150），24 段采样缓动、起止斜率归零消拐点。
     private func heroPoster(width: CGFloat, height: CGFloat) -> some View {
-        CachedAsyncImage(
+        let featherStart = min(max(1 - 300 / max(height, 1), 0.42), 0.58)
+        return CachedAsyncImage(
             url: detailHeroPosterURL(width: width),
             maxPixelSize: 1600
         ) { image in
@@ -165,16 +170,7 @@ struct DetailView: View {
         .transition(.opacity)
         .frame(width: width, height: height)
         .clipped()
-        .mask(
-            LinearGradient(
-                stops: [
-                    .init(color: .black, location: 0),
-                    .init(color: .black, location: 0.72),
-                    .init(color: .clear, location: 1)
-                ],
-                startPoint: .top, endPoint: .bottom
-            )
-        )
+        .mask(HeroCarouselView.longFeatherMask(start: featherStart))
     }
 
     private var displayYear: String {
@@ -208,11 +204,11 @@ struct DetailView: View {
                     .padding(.top, 4)
                     .zIndex(2)
 
-                // 顶部固定黑渐变遮罩：高 = 状态栏 + 24，alpha .32 随滚动 300 内淡出。
-                LinearGradient(
-                    colors: [.black.opacity(topScrimAlpha), .clear],
-                    startPoint: .top, endPoint: .bottom
-                )
+                // 顶部固定黑渐变遮罩：高 = 状态栏 + 24，alpha .32 随滚动
+                // 300 内淡出。同长羽化缓动曲线，尾端无拐点横线。
+                HeroCarouselView.longFeatherMask(start: 0, color: .black,
+                                                 peakOpacity: topScrimAlpha,
+                                                 exponent: 1)
                 .frame(height: geometry.safeAreaInsets.top + 24)
                 .ignoresSafeArea(.container, edges: .top)
                 .allowsHitTesting(false)

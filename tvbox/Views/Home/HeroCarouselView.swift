@@ -315,36 +315,61 @@ struct HeroCarouselView: View {
             .offset(y: parallax - 40)
             .blur(radius: blurRadius)
             .opacity(imageAlpha)
-            // 长羽化蒙版：海报细节自盒高约 55–60% 起缓入缓出淡进取色底，
+            // 长羽化蒙版：海报细节自盒高约 40–46% 起缓入缓出淡进取色底，
             // 盒底完全透明，下方分区与羽化尾部同色，不露硬边（Android vc117）。
             .mask(featherMask)
 
             // 顶栏可读性：仅顶部一层极淡暗渐变，不压海报主体。
-            LinearGradient(
-                colors: [.black.opacity(0.22), .clear],
-                startPoint: .top, endPoint: .center
-            )
-            .allowsHitTesting(false)
+            // 同长羽化缓动曲线（原单段线性尾端有拐点横线）。
+            Self.longFeatherMask(start: 0, color: .black,
+                                 peakOpacity: 0.22, exponent: 1)
+                .frame(height: height / 2)
+                .frame(maxHeight: .infinity, alignment: .top)
+                .allowsHitTesting(false)
         }
         .frame(width: width, height: height)
         .clipped()
         .contentShape(Rectangle())
     }
 
-    /// 羽化曲线（Android HeroLongFadeProfile）：alpha 为底色覆盖度，蒙版取
-    /// 1-alpha。羽化带延长到 320 且 alpha 在 88% 处先到 1、尾部整段完全
-    /// 透明——底部露出与下方分区完全相同的取色底+红雾，不留硬切分割线
-    /// （真机反馈：原 200 带在圆点下硬切到米色底）。
+    /// 羽化曲线：羽化带拉长到 400（原 320，真机 2026-12-12
+    /// 反馈仍能看出一条直线），且不再用 8 档折线档位——折线
+    /// 每档拐点斜率突变，亮海报上就是一条横线。改共用长羽化
+    /// 曲线（见 longFeatherMask）：24 段采样缓动、起止斜率
+    /// 归零，尾部整段完全透明，底部露出与下方分区完全相同
+    /// 的取色底，不留硬切分割线。
     private var featherMask: LinearGradient {
-        let start = min(max(1 - 320 / max(height, 1), 0.28), 0.55)
-        let profile: [(CGFloat, CGFloat)] = [
-            (0, 0.02), (0.14, 0.07), (0.30, 0.18), (0.46, 0.34),
-            (0.62, 0.55), (0.76, 0.78), (0.88, 1), (1, 1),
+        let start = min(max(1 - 400 / max(height, 1), 0.28), 0.55)
+        return Self.longFeatherMask(start: start)
+    }
+
+    /// 首页/详情共用长羽化蒙版（用户 2026-12-12：两处同口径
+    /// 拉长消硬边）。底色覆盖度 = smoothstep(t)^1.5：t 为羽化
+    /// 带内进度，指数 1.5 让前段淡得更慢（海报主体/Logo 区
+    /// 不过早发灰）、后段加速收尾；smoothstep 起止斜率为 0，
+    /// 与上方纯海报、与下方纯底色衔接处都没有斜率拐点，
+    /// 看不出直线。24 段采样逼近连续曲线（段间斜率差可忽略），
+    /// 覆盖度在带内 96% 处先到 1，尾部整段完全透明防底边硬切。
+    /// color/peakOpacity/exponent 供顶部暗渐变遮罩复用同一曲线
+    /// （黑、峰值 alpha、指数 1 不延迟），其线性版尾端同样有拐点。
+    static func longFeatherMask(start: CGFloat,
+                                color: Color = .white,
+                                peakOpacity: Double = 1,
+                                exponent: Double = 1.5) -> LinearGradient {
+        let clampedStart = min(max(start, 0), 0.9)
+        let samples = 24
+        var stops: [Gradient.Stop] = [
+            Gradient.Stop(color: color.opacity(peakOpacity), location: 0),
+            Gradient.Stop(color: color.opacity(peakOpacity), location: clampedStart),
         ]
-        var stops: [Gradient.Stop] = [Gradient.Stop(color: .white, location: 0)]
-        for (position, alpha) in profile {
-            let location = start + (1 - start) * position
-            stops.append(Gradient.Stop(color: .white.opacity(1 - alpha), location: location))
+        for index in 1...samples {
+            let position = CGFloat(index) / CGFloat(samples)
+            let t = min(position / 0.96, 1)
+            let smooth = t * t * (3 - 2 * t)
+            let cover = pow(Double(smooth), exponent)
+            let location = clampedStart + (1 - clampedStart) * position
+            stops.append(Gradient.Stop(color: color.opacity(peakOpacity * (1 - cover)),
+                                       location: location))
         }
         return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
     }
