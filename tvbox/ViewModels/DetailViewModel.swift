@@ -335,11 +335,34 @@ class DetailViewModel: ObservableObject {
         playUrl = nil
         playbackResolveTask = Task { [source, episodeID, flag] in
             do {
-                let result = try await sourceService.resolvePlayback(
-                    sourceBean: source,
-                    flag: flag,
-                    episodeID: episodeID
-                )
+                // 解析超时兜底：引擎队列塞满/源无响应时 35 秒报错可见，
+                // 不让全屏占位无限转圈（表现为点播放没用）。
+                let result = try await withThrowingTaskGroup(of: SpiderPlaybackResult.self) { group in
+                    group.addTask {
+                        try await self.sourceService.resolvePlayback(
+                            sourceBean: source,
+                            flag: flag,
+                            episodeID: episodeID
+                        )
+                    }
+                    group.addTask {
+                        try await Task.sleep(nanoseconds: 35_000_000_000)
+                        throw NSError(
+                            domain: "YMBoxPlaybackResolve",
+                            code: -1001,
+                            userInfo: [NSLocalizedDescriptionKey: "解析播放地址超时，请重试或换源"]
+                        )
+                    }
+                    guard let first = try await group.next() else {
+                        throw NSError(
+                            domain: "YMBoxPlaybackResolve",
+                            code: -1002,
+                            userInfo: [NSLocalizedDescriptionKey: "解析播放地址失败，请重试或换源"]
+                        )
+                    }
+                    group.cancelAll()
+                    return first
+                }
                 guard !Task.isCancelled, playbackResolveToken == token else { return }
                 playbackHeaders = result.headers
                 sourceSubtitles = result.subtitles

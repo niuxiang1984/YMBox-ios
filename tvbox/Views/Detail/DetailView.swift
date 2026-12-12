@@ -192,7 +192,12 @@ struct DetailView: View {
         .onDisappear {
             viewModel.commitPlaybackProgressSnapshot()
             persistHistoryIfNeeded(force: true)
-            showFullScreen = false
+            // 全屏播放/弹窗呈现时底层视图也会收到 onDisappear：
+            // 此时重置 showFullScreen 或停共享控制器会让刚点开的
+            // 播放器被立刻关掉/停掉，表现为「点播放没用」。
+            // 仅在真正离开详情页（无任何呈现）时才清理。
+            guard !showFullScreen, !showEpisodeSheet,
+                  !showDownloadSelection, !showSourceSwitch else { return }
             sharedSystemController.stop()
             sharedVLCController.stop()
             sharedMPVController.stop()
@@ -261,14 +266,45 @@ struct DetailView: View {
                     hostContext: fullScreenHostContext
                 )
             } else {
-                // Spider 解析中先全屏占位，地址到达后自动切到播放器；解析失败可关闭。
+                // Spider 解析中先全屏占位，地址到达后自动切到播放器；
+                // 解析失败必须在全屏内可见（底层 Toast 被盖住等于静默失败），
+                // 给重试/关闭，不再无限转圈。
                 ZStack {
                     Color.black.ignoresSafeArea()
-                    VStack(spacing: 16) {
-                        ProgressView().tint(.white).scaleEffect(1.4)
-                        Text("正在解析播放地址…")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.85))
+                    if let message = viewModel.errorMessage, !message.isEmpty,
+                       !viewModel.isPlaying {
+                        VStack(spacing: 16) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 36))
+                                .foregroundStyle(.yellow)
+                            Text(message)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 32)
+                            HStack(spacing: 12) {
+                                Button("重试") {
+                                    viewModel.errorMessage = nil
+                                    if viewModel.playCurrent() {
+                                        saveHistoryForCurrentEpisode()
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                Button("关闭") {
+                                    isFullScreenDismissing = true
+                                    showFullScreen = false
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(.white)
+                            }
+                        }
+                    } else {
+                        VStack(spacing: 16) {
+                            ProgressView().tint(.white).scaleEffect(1.4)
+                            Text("正在解析播放地址…")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
                     }
                     VStack {
                         HStack {
@@ -631,8 +667,10 @@ struct DetailView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     .clipShape(Capsule())
+                    .contentShape(Capsule())
                 }
                 .frame(height: 40)
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(hasProgress ? "继续播放" : "播放")
