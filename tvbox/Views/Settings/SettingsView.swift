@@ -595,7 +595,7 @@ struct SettingsView: View {
                         HStack(spacing: 16) {
                             Image(systemName: "link")
                                 .font(.system(size: 16))
-                                .foregroundColor(.orange)
+                                .foregroundColor(AppTheme.primary)
                                 .frame(width: 24)
                             Text("弹幕API")
                                 .font(.body)
@@ -1081,7 +1081,7 @@ struct SettingsView: View {
 
                 if viewModel.isLoadingConfig {
                     ProgressView("正在切换配置…")
-                        .tint(.orange)
+                        .tint(AppTheme.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else if let error = viewModel.configError {
                     Label(error, systemImage: "exclamationmark.triangle")
@@ -1107,7 +1107,7 @@ struct SettingsView: View {
                     VStack(spacing: 12) {
                         Image(systemName: "tray")
                             .font(.system(size: 28))
-                            .foregroundColor(.orange.opacity(0.8))
+                            .foregroundColor(AppTheme.primary.opacity(0.8))
                         Text("还没有保存的点播配置")
                             .font(.headline)
                             .foregroundColor(.primary)
@@ -1135,7 +1135,7 @@ struct SettingsView: View {
                             } label: {
                                 HStack(alignment: .top, spacing: 14) {
                                     Image(systemName: config.compatibility == .incompatible ? "exclamationmark.triangle" : "server.rack")
-                                        .foregroundColor(config.compatibility == .incompatible ? .red : .orange)
+                                        .foregroundColor(config.compatibility == .incompatible ? .red : AppTheme.primary)
                                     .frame(width: 22)
 
                                     VStack(alignment: .leading, spacing: 7) {
@@ -1146,7 +1146,7 @@ struct SettingsView: View {
                                             Group {
                                                 Text(compatibilityLabel(for: config))
                                                     .font(.system(size: 10, weight: .bold))
-                                                    .foregroundColor(config.compatibility == .compatible ? .green : .orange)
+                                                    .foregroundColor(config.compatibility == .compatible ? .green : AppTheme.primary)
                                                     .padding(.horizontal, 6)
                                                     .padding(.vertical, 3)
                                                     .background(Capsule().fill(Color.primary.opacity(0.08)))
@@ -1167,11 +1167,11 @@ struct SettingsView: View {
                                         == ApiConfig.normalizeConfigUrl(config.url) {
                                         if viewModel.isLoadingConfig {
                                             ProgressView().controlSize(.small)
-                                            Text("切换中…").font(.caption).foregroundColor(.orange)
+                                            Text("切换中…").font(.caption).foregroundColor(AppTheme.primary)
                                         } else {
                                             Label("当前使用", systemImage: "checkmark.circle.fill")
                                                 .font(.caption)
-                                                .foregroundColor(.orange)
+                                                .foregroundColor(AppTheme.primary)
                                         }
                                     }
                                 }
@@ -1220,7 +1220,7 @@ struct SettingsView: View {
                         } label: {
                             HStack(spacing: 14) {
                                 Image(systemName: "shippingbox")
-                                    .foregroundColor(.orange)
+                                    .foregroundColor(AppTheme.primary)
                                     .frame(width: 22)
                                 VStack(alignment: .leading, spacing: 6) {
                                     Text(preset.name)
@@ -1323,7 +1323,7 @@ struct SettingsView: View {
                 }
             }
             if sourceVerification.persistenceFailed {
-                Text("检测记录暂未保存到磁盘，本次结果仅在当前运行期间保留").foregroundStyle(.orange)
+                Text("检测记录暂未保存到磁盘，本次结果仅在当前运行期间保留").foregroundStyle(AppTheme.primary)
             }
         }
         .font(.caption)
@@ -1394,12 +1394,12 @@ struct SettingsView: View {
                                         // 类型标签
                                         Text(source.typeDescription)
                                             .font(.system(size: 10, weight: .bold))
-                                            .foregroundColor(source.isSupportedInSwift ? .orange : .gray)
+                                            .foregroundColor(source.isSupportedInSwift ? AppTheme.primary : .gray)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 3)
                                             .background(
                                                 Capsule().fill(
-                                                    source.isSupportedInSwift ? Color.orange.opacity(0.2) : Color.gray.opacity(0.2)
+                                                    source.isSupportedInSwift ? AppTheme.primary.opacity(0.2) : Color.gray.opacity(0.2)
                                                 )
                                             )
                                         
@@ -1431,7 +1431,7 @@ struct SettingsView: View {
                                     if source.key == apiConfig.homeSourceBean?.key {
                                         Image(systemName: "checkmark.circle.fill")
                                             .font(.system(size: 20))
-                                            .foregroundColor(.orange)
+                                            .foregroundColor(AppTheme.primary)
                                     } else {
                                         Circle()
                                             .strokeBorder(Color.primary.opacity(0.2), lineWidth: 1)
@@ -1444,7 +1444,7 @@ struct SettingsView: View {
                             .overlay(
                                 RoundedRectangle(cornerRadius: 16)
                                     .stroke(
-                                        source.key == apiConfig.homeSourceBean?.key ? Color.orange.opacity(0.5) : Color.clear,
+                                        source.key == apiConfig.homeSourceBean?.key ? AppTheme.primary.opacity(0.5) : Color.clear,
                                         lineWidth: 1
                                     )
                                             )
@@ -1524,7 +1524,7 @@ struct SettingsRow: View {
         HStack(spacing: 16) {
             Image(systemName: icon)
                 .font(.system(size: 16))
-                .foregroundColor(.orange)
+                .foregroundColor(AppTheme.primary)
                 .frame(width: 24)
             
             VStack(alignment: .leading, spacing: 2) {
@@ -1566,7 +1566,7 @@ struct SettingsHelpRow: View {
         HStack(alignment: .top, spacing: 16) {
             Image(systemName: "info.circle")
                 .font(.system(size: 16))
-                .foregroundColor(.orange)
+                .foregroundColor(AppTheme.primary)
                 .frame(width: 24)
 
             Text(text)
@@ -1592,7 +1592,7 @@ struct SettingsToggleRow: View {
         HStack(spacing: 16) {
             Image(systemName: icon)
                 .font(.system(size: 16))
-                .foregroundColor(.orange)
+                .foregroundColor(AppTheme.primary)
                 .frame(width: 24)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -1640,7 +1640,7 @@ struct SettingsSliderRow: View {
             HStack(spacing: 16) {
                 Image(systemName: icon)
                     .font(.system(size: 16))
-                    .foregroundColor(.orange)
+                    .foregroundColor(AppTheme.primary)
                     .frame(width: 24)
                 Text(title)
                     .font(.body)

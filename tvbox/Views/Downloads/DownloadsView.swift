@@ -54,7 +54,7 @@ struct DownloadsView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: item.status == .completed ? "checkmark.circle.fill" : "arrow.down.circle")
-                    .font(.title2).foregroundStyle(item.status == .completed ? .green : .orange)
+                    .font(.title2).foregroundStyle(item.status == .completed ? .green : AppTheme.primary)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(item.title).font(.headline).lineLimit(2)
                     Text("\(item.episodeName) · \(item.flag)").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
@@ -63,7 +63,7 @@ struct DownloadsView: View {
                 actions(item)
             }
             if item.status != .completed {
-                if let fraction = item.fractionCompleted { ProgressView(value: fraction).tint(.orange) }
+                if let fraction = item.fractionCompleted { ProgressView(value: fraction).tint(AppTheme.primary) }
                 else if [.preparing, .downloading].contains(item.status) { ProgressView().controlSize(.small) }
             }
             HStack {
@@ -95,7 +95,7 @@ struct DownloadsView: View {
                     NavigationLink {
                         OfflinePlaybackView(url: url, title: "\(item.title) · \(item.episodeName)")
                     } label: { Label("播放", systemImage: "play.fill") }
-                    .buttonStyle(.borderedProminent).tint(.orange)
+                    .buttonStyle(.borderedProminent).tint(AppTheme.primary)
                 } else {
                     Button("重新下载") { perform { try manager.resume(item.id) } }
                 }

@@ -36,7 +36,7 @@ struct TmdbSettingsView: View {
                     HStack(spacing: 16) {
                         Image(systemName: "photo.on.rectangle.angled")
                             .font(.system(size: 16))
-                            .foregroundColor(.orange)
+                            .foregroundColor(AppTheme.primary)
                             .frame(width: 24)
                         Text("海报展示样式")
                             .font(.body)
@@ -76,7 +76,7 @@ struct TmdbSettingsView: View {
                     HStack(spacing: 16) {
                         Image(systemName: "globe")
                             .font(.system(size: 16))
-                            .foregroundColor(.orange)
+                            .foregroundColor(AppTheme.primary)
                             .frame(width: 24)
                         Text("海报语言")
                             .font(.body)
@@ -221,7 +221,7 @@ struct TmdbSettingsView: View {
         HStack(spacing: 16) {
             Image(systemName: icon)
                 .font(.system(size: 16))
-                .foregroundColor(.orange)
+                .foregroundColor(AppTheme.primary)
                 .frame(width: 24)
             Text(title)
                 .font(.body)

@@ -16,7 +16,7 @@ struct ConfigInspectionResultView: View {
                 .textSelection(.enabled)
             Button(buttonTitle, action: onFinish)
                 .buttonStyle(.borderedProminent)
-                .tint(.orange)
+                .tint(AppTheme.primary)
                 .accessibilityIdentifier("config.inspection.finish")
         }
         .frame(maxWidth: .infinity, alignment: .leading)

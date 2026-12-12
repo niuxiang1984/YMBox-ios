@@ -95,7 +95,7 @@ struct ResourceListView: View {
             }
             .font(.caption)
             ProgressView(value: Double(checkedCount), total: Double(max(1, group.resources.count)))
-                .tint(.orange)
+                .tint(AppTheme.primary)
                 .accessibilityLabel("资源检查进度")
             Text("打开资源时检查剧集目录，点任意资源进入详情播放。")
                 .font(.caption)
@@ -163,7 +163,7 @@ struct ResourceRowView: View {
 
     private var statusColor: Color {
         if state?.detail != nil { return .green }
-        return state?.isComplete == true ? .orange : .secondary
+        return state?.isComplete == true ? AppTheme.primary : .secondary
     }
 
     var body: some View {
@@ -177,7 +177,7 @@ struct ResourceRowView: View {
                 Text(sourceName).font(.headline).foregroundStyle(.primary)
                 Text(video.name).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
                 if ["夸克网盘", "阿里云盘", "123网盘"].contains(video.note) {
-                    Text(video.note).font(.caption).foregroundStyle(.orange)
+                    Text(video.note).font(.caption).foregroundStyle(AppTheme.primary)
                 }
                 Text(state?.label ?? "等待检查…")
                     .font(.caption)

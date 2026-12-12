@@ -43,7 +43,7 @@ struct CloudDriveSettingsView: View {
                         .padding(.vertical, 12)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.orange)
+                .tint(AppTheme.primary)
             }
             .padding(24)
         }
@@ -77,7 +77,7 @@ struct CloudDriveSettingsView: View {
                     Label("扫码登录", systemImage: "qrcode.viewfinder")
                 }
                 .buttonStyle(.bordered)
-                .tint(.orange)
+                .tint(AppTheme.primary)
             }
             SecureField(placeholder, text: text)
                 .textFieldStyle(.plain)

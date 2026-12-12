@@ -880,7 +880,7 @@ struct SelectionModal<Item: Identifiable & Equatable>: View {
                     ZStack {
                         // 动态光晕背景
                         Circle()
-                            .fill(LinearGradient(colors: [.orange, .red], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .fill(LinearGradient(colors: [AppTheme.primary, AppTheme.lightenedPrimary(0.28)], startPoint: .topLeading, endPoint: .bottomTrailing))
                             .frame(width: 56, height: 56)
                             .blur(radius: 20)
                             .opacity(0.4)
@@ -926,9 +926,9 @@ struct SelectionModal<Item: Identifiable & Equatable>: View {
                                     
                                     if item == selectedItem {
                                         Image(systemName: "checkmark.circle.fill")
-                                            .foregroundColor(.orange)
+                                            .foregroundColor(AppTheme.primary)
                                             .font(.system(size: 18))
-                                            .shadow(color: Color.orange.opacity(0.4), radius: 4)
+                                            .shadow(color: AppTheme.primary.opacity(0.4), radius: 4)
                                     } else {
                                         Circle()
                                             .strokeBorder(Color.primary.opacity(0.15), lineWidth: 1.5)
@@ -997,7 +997,7 @@ struct SelectionModal<Item: Identifiable & Equatable>: View {
     
     private func selectionBackground(item: Item) -> Color {
         if item == selectedItem {
-            return Color.orange.opacity(0.2)
+            return AppTheme.primary.opacity(0.2)
         } else if item.id == hoverItemId {
             return Color.primary.opacity(0.1)
         } else {
@@ -1007,7 +1007,7 @@ struct SelectionModal<Item: Identifiable & Equatable>: View {
     
     private func selectionStroke(item: Item) -> Color {
         if item == selectedItem {
-            return Color.orange.opacity(0.6)
+            return AppTheme.primary.opacity(0.6)
         } else if item.id == hoverItemId {
             return Color.primary.opacity(0.2)
         } else {
