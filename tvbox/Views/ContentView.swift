@@ -215,6 +215,8 @@ struct ContentView: View {
         .padding(.horizontal, 8)
         .frame(height: 64)
         .glassCapsule(interactive: true)
+        // Rex 同款：dock 整体进玻璃容器，选中指示与底栏玻璃液态融合。
+        .glassContainer(spacing: 4)
     }
 
     private func tabSlot(tab: Int, title: String, icon: String) -> some View {
@@ -234,25 +236,16 @@ struct ContentView: View {
                         .fixedSize()
                 }
             }
-            .foregroundStyle(isSelected ? Color.white : Color.secondary)
+            .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.55))
             .padding(.horizontal, isSelected ? 16 : 10)
             .frame(height: 48)
             .background {
                 if isSelected {
-                    // 选中指示也是玻璃：种子色半透 + 顶部高光边，不用实色块。
+                    // Rex 同款选中指示：种子色 tint 的真玻璃胶囊（非实色块），
+                    // 在玻璃容器内随 matchedGeometry 液态滑动形变到新槽位。
                     Capsule()
-                        .fill(AppTheme.primary.opacity(0.82))
-                        .overlay {
-                            Capsule().strokeBorder(
-                                LinearGradient(
-                                    colors: [Color.white.opacity(0.65), Color.white.opacity(0.12)],
-                                    startPoint: .top, endPoint: .bottom
-                                ),
-                                lineWidth: 1
-                            )
-                            .allowsHitTesting(false)
-                        }
-                        .shadow(color: AppTheme.primary.opacity(0.35), radius: 8, y: 3)
+                        .fill(Color.clear)
+                        .glassCapsule(interactive: true, tint: AppTheme.primary)
                         .matchedGeometryEffect(id: "tabIndicator", in: tabIndicatorNamespace)
                 }
             }
@@ -371,7 +364,7 @@ struct ContentView: View {
                 Text(title)
                     .font(.system(size: 14, weight: .semibold))
             }
-            .foregroundStyle(isSelected ? Color.white : Color.secondary)
+            .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.55))
             .frame(maxWidth: .infinity)
             .frame(height: 40)
             .background {

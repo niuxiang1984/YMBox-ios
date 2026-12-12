@@ -149,12 +149,14 @@ extension View {
     /// 低版本回退超薄材质 + 顶部高光描边 + 内阴影 + 柔和投影，模拟玻璃厚度。
     /// 部署目标 iOS 17，故必须运行时分流，不能直接写死 glassEffect。
     @ViewBuilder
-    func trueGlass<S: InsettableShape>(in shape: S, interactive: Bool = false) -> some View {
+    func trueGlass<S: InsettableShape>(in shape: S, interactive: Bool = false, tint: Color? = nil) -> some View {
         if #available(iOS 26.0, macOS 26.0, *) {
+            // Rex 同款：系统 Liquid Glass + tint 着色（其二进制含
+            // GlassEffectContainer / Glass.tint / UIGlassContainerEffect）。
             if interactive {
-                glassEffect(.regular.interactive(), in: shape)
+                glassEffect(.regular.tint(tint).interactive(), in: shape)
             } else {
-                glassEffect(.regular, in: shape)
+                glassEffect(.regular.tint(tint), in: shape)
             }
         } else {
             background {
@@ -167,6 +169,9 @@ extension View {
                                 startPoint: .top, endPoint: .bottom
                             )
                         )
+                        if let tint {
+                            shape.fill(tint.opacity(0.55))
+                        }
                     }
                     .overlay {
                         // 顶部高光边：光从上沿打进玻璃的亮线，向下渐隐。
@@ -192,8 +197,19 @@ extension View {
     }
 
     /// 真玻璃胶囊：站点胶囊、右上角按钮组、dock 底栏共用。
-    func glassCapsule(interactive: Bool = false) -> some View {
-        trueGlass(in: Capsule(), interactive: interactive)
+    func glassCapsule(interactive: Bool = false, tint: Color? = nil) -> some View {
+        trueGlass(in: Capsule(), interactive: interactive, tint: tint)
+    }
+
+    /// 玻璃容器（Rex 同款 GlassEffectContainer）：容器内多块玻璃
+    /// 共享折射采样、靠近时液态融合；低版本无此概念，原样返回。
+    @ViewBuilder
+    func glassContainer(spacing: CGFloat? = nil) -> some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) { self }
+        } else {
+            self
+        }
     }
 
     /// 真玻璃圆形按钮。

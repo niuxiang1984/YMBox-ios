@@ -188,6 +188,8 @@ struct HomeView: View {
         }
         .padding(.horizontal, 16)
         .frame(height: 64)
+        // Rex 同款：顶栏两组胶囊进同一玻璃容器，共享折射采样。
+        .glassContainer(spacing: 10)
     }
 
     private func topBarIconButton(systemName: String, rotated: Bool, label: String,
