@@ -277,8 +277,9 @@ extension View {
     /// 都用深色主题的样子，不随系统主题翻转。入口处强制
     /// `colorScheme = .dark` 环境——玻璃材质/tint 按深色解析，内部
     /// `.primary`/`.secondary` 文字图标同步固定为深色口径（白/白灰）。
-    /// 调用点若显式按主题算色（如首页顶栏 chrome、dock wash tint），
-    /// 须自行固定为深色值，环境覆盖不了显式颜色。
+    /// 调用点显式颜色不受环境覆盖：玻璃本体 tint 固定深色值；胶囊内
+    /// 文字图标按用户口径在调用点用真实 colorScheme 解析（浅色纯黑、
+    /// 深色纯白，如首页顶栏 chrome、dock 未选中色）。
     @ViewBuilder
     func trueGlass<S: InsettableShape>(in shape: S, interactive: Bool = false, tint: Color? = nil) -> some View {
         if #available(iOS 26.0, macOS 26.0, *) {

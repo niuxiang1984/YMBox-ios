@@ -199,9 +199,12 @@ struct HomeView: View {
     // MARK: - 顶栏（Rex：44 高玻璃胶囊/圆钮，距边 16、间距 8）
 
     private func topBar(containerHeight: CGFloat) -> some View {
-        // 玻璃胶囊统一深色外观（深/浅主题一样），顶栏文字图标固定白色，
-        // 不再随上滑/主题变黑；分区/卡片文字仍走 heroTextColor 变色。
-        let chrome = Color.white
+        // 玻璃本体统一深色外观（深/浅主题一样），但胶囊内文字图标按
+        // 真实主题解析（用户 2026-12-12，同 dock 未选中口径）：浅色
+        // 纯黑、深色纯白。colorScheme 在 HomeView 根层读取，不受玻璃
+        // 强制深色环境覆盖；壹米图标为图片不染色，保持不变。
+        // 分区/卡片文字仍走 heroTextColor 上滑变色。
+        let chrome = colorScheme == .dark ? Color.white : Color.black
         return HStack(spacing: 8) {
             Button { activeSheet = .sitePicker } label: {
                 HStack(spacing: 6) {
@@ -219,7 +222,7 @@ struct HomeView: View {
                         .layoutPriority(1)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(chrome.opacity(0.6))
+                        .foregroundStyle(chrome)
                         .frame(width: 18, height: 18)
                 }
                 .padding(.horizontal, 14)
