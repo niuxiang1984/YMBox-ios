@@ -20,7 +20,8 @@ struct FollowTicketData {
     var description: String
     var dateText: String
     var posterURL: URL?
-    var seedColor: Color?
+    /// 票面底色源：当前海报取色优先，无海报/取色失败由调用方回退种子色。
+    var tintColor: Color?
     var tmdbRating: String?
     var doubanRating: String?
 }
@@ -222,7 +223,7 @@ private struct FollowTicketCard: View {
     var body: some View {
         GeometryReader { geometry in
             let h = geometry.size.height
-            let base = ticketTint(data.seedColor)
+            let base = ticketTint(data.tintColor)
             HStack(spacing: 0) {
                 poster(height: h)
                 Spacer().frame(width: h * 0.06)
@@ -741,9 +742,10 @@ private func easeOutCubic(_ t: CGFloat) -> CGFloat {
     return 1 + x * x * x
 }
 
-/// 票根底色：种子色压暗保留色相（Android ticketTint 同公式，色源改种子色）。
-private func ticketTint(_ seed: Color?) -> Color {
-    guard let seed, let rgb = seed.rgbComponents else {
+/// 票根底色：海报主色（无海报/取色失败回退种子色）压暗保留色相
+/// （Android ticketTint 同公式同色源）。
+private func ticketTint(_ source: Color?) -> Color {
+    guard let source, let rgb = source.rgbComponents else {
         return Color(red: 0.42, green: 0.29, blue: 0.27)
     }
     return Color(

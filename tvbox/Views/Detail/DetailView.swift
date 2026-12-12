@@ -18,7 +18,8 @@ private struct DetailScrollOffsetKey: PreferenceKey {
 /// 骨架：单列滚动，依次 Hero（海报+标题+简介+评分行+播放/四键）、选集、
 /// 演职员、分类；无相关推荐、无分享、无线路区块（线路只在选集/下载弹窗），
 /// 顶栏在 Hero 内随滚走，系统导航栏隐藏。背景为固定全屏海报模糊层，
-/// 整页背景海报取色；强调色（选框/文字/图标/按钮/选中态）统一种子色。
+/// 整页背景海报取色；强调色（选框/文字/图标/按钮/选中态）统一种子色，
+/// 收藏/追剧票根动画例外，取当前海报主色（无海报/取色失败回退种子色）。
 /// 播放只有全屏（横/竖屏）：点播进全屏，返回直接退出播放，
 /// 详情页不挂内联小窗（用户 2026-12-12）。
 struct DetailView: View {
@@ -63,7 +64,7 @@ struct DetailView: View {
     @State private var showSourceSwitch = false
     /// 换源后的当前影片；nil 表示仍是入参影片。
     @State private var switchedVideo: Movie.Video?
-    /// 海报取色（仅整页背景底）；强调色一律种子色，不随海报。
+    /// 海报取色（整页背景底 + 票根动画）；其余强调色一律种子色，不随海报。
     @State private var posterColor: Color?
     @State private var synopsisExpanded = false
     /// 原生顶栏收藏长按简介弹窗（iOS 26 路径）。
@@ -116,7 +117,7 @@ struct DetailView: View {
     private var effectiveVideo: Movie.Video { switchedVideo ?? video }
     /// 强调色：统一种子色（收藏/追剧图标、弹窗选中态、错误按钮等
     /// 选框/文字/图标/按钮/徽标全走种子色，不随海报取色；
-    /// 海报取色只保留整页背景底 backdropTintColor）。
+    /// 海报取色保留整页背景底 backdropTintColor 与票根动画）。
     private var primary: Color { seedColor }
     /// 种子色（正在播放线框/选集标题/日历笔刷，不随海报取色）。
     private var seedColor: Color {
@@ -1921,14 +1922,15 @@ struct DetailView: View {
     }
 
     /// 加入票根数据（Android FollowTicketData 同口径：简介源优先 TMDB 回退，
-    /// 日期行「YYYY年M月D日 上映」，双评分豆瓣备注解析 + TMDB）。
+    /// 日期行「YYYY年M月D日 上映」，双评分豆瓣备注解析 + TMDB；
+    /// 票面色复用整页海报取色 posterColor，无海报/取色失败回退种子色）。
     private func makeTicketData() -> FollowTicketData {
         FollowTicketData(
             title: displayName,
             description: synopsis.replacingOccurrences(of: "\n", with: " "),
             dateText: ticketDateText,
             posterURL: URL.posterURL(from: displayPic),
-            seedColor: seedColor,
+            tintColor: posterColor ?? seedColor,
             tmdbRating: tmdbMatch?.ratingText,
             doubanRating: Self.doubanRating(in: noteText)
         )
