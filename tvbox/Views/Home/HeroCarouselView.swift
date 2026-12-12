@@ -56,11 +56,12 @@ struct HeroCarouselView: View {
     /// 上滑过渡进度（Rex 双主题，用户 2026-12-12 选定第 6/12 条）：
     /// 整页底色、文字色、海报淡出、dock tint 共用同一进度，连续无跳变。
     /// 停顶为 0（海报取色深色底 + 白字），圆点上移到屏高 1/12
-    /// 处为 1（浅色底渐变到白、文字变黑；深色底渐变到深灰、
-    /// 文字一直白色）。终点口径对齐 YMBox Android
-    /// backdropEndFraction（vc126：0.95×heroPx − 屏高/12，
-    /// YMBox 当时按 Rex 改的机制）：底色/海报淡出/文字共用
-    /// 同一 mix，羽化尾部与纯白底无硬边。smoothstep 缓入缓出。
+    /// 处为 1（浅色底渐变到近白、文字变黑；深色底渐变到深蓝黑、
+    /// 文字一直白色；终点色为 Yimi Music 原色）。终点位置口径
+    /// 对齐 YMBox Android backdropEndFraction（vc126：
+    /// 0.95×heroPx − 屏高/12，YMBox 当时按 Rex 改的机制）：
+    /// 底色/海报淡出/文字共用同一 mix，羽化尾部与终点底无
+    /// 硬边。smoothstep 缓入缓出。
     static func scrollTransitionProgress(scrollOffset: CGFloat,
                                          containerHeight: CGFloat) -> Double {
         let heroPx = min(560, max(360, containerHeight * 0.58)) + bottomBlockHeight
@@ -540,7 +541,7 @@ struct HeroCarouselView: View {
 
     /// 海报主色 → 整页底色（Rex 口径）：海报取色的深色版——保色相、
     /// 明度钳制 0.30–0.52、饱和上限 0.38。停顶时整页泡在这个深色
-    /// 调里（浅色主题亦然，Rex 视频实证），上滑再渐变到白/深灰；
+    /// 调里（浅色主题亦然，Rex 视频实证），上滑再渐变到近白/深蓝黑；
     /// 旧 Android 口径明度可达 0.80，亮海报整页成米色淡雾，与 Rex
     /// 差距大（用户 2026-12-12 选定第 6 条）。
     static func backdropTint(of color: Color) -> Color {

@@ -203,10 +203,11 @@ struct DetailView: View {
         GeometryReader { geometry in
             ZStack(alignment: .top) {
                 // 整页海报取色底 + 上滑双主题渐变（同首页 Rex 机制，
-                // 第 13 条）：浅色渐白、深色渐深灰，文字同步变色。
+                // 第 13 条）：浅色渐近白、深色渐深蓝黑（Yimi Music
+                // 原色），文字同步变色。
                 AnimatedMistBackground(heroColor: backdropTintColor,
                                        heroProgress: scrollProgress(size: geometry.size),
-                                       // 上滑后黑白背景上加 YMMusic 两团雾随进度淡入（同首页，用户 2026-12-12）。
+                                       // 上滑后终点背景上加 YMMusic 两团雾随进度淡入（同首页，用户 2026-12-12）。
                                        scrollMists: true)
                     .ignoresSafeArea()
 

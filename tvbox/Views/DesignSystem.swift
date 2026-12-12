@@ -20,8 +20,8 @@ import UIKit
 /// 三团叠加 alpha 0.34 起、半径按长边），深色整屏发红。
 ///
 /// - `heroColor` 非 nil（首页沉浸 Hero）：Rex 双主题机制——整页
-///   单层底色为海报取色深色版，随上滑连续渐变（浅色到白、
-///   深色到深灰 #1E1E20，纯黑深色到纯黑），文字同步变色
+///   单层底色为海报取色深色版，随上滑连续渐变（浅色到近白、
+///   深色到深蓝黑，即 Yimi Music 原色，纯黑深色到纯黑），文字同步变色
 ///   （浅色白→黑、深色一直白），进度由
 ///   `HeroCarouselView.scrollTransitionProgress` 统一驱动；
 ///   叠三团同色柔光（alpha 0.22/0.16/0.12，深色全量、
@@ -34,9 +34,8 @@ struct AnimatedMistBackground: View {
     var heroColor: Color? = nil
     /// 上滑进度 0→1：底色由海报取色插值到主题底色（Android vc120 单层机制）。
     var heroProgress: Double = 0
-    /// 首页专用（用户 2026-12-12）：上滑后的黑白终点背景上叠
+    /// 首页/详情（用户 2026-12-12）：上滑后的终点背景上叠
     /// YMMusic 红绿两团雾，随上滑进度淡入，停顶海报区不出现。
-    /// 详情页不传，保持原样。
     var scrollMists: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
@@ -69,7 +68,7 @@ struct AnimatedMistBackground: View {
 
                 mistLayer(size: geometry.size)
 
-                // 首页上滑后黑白背景上的两团雾：只在 Hero 取色
+                // 首页/详情上滑后终点背景上的两团雾：只在 Hero 取色
                 // 机制下随上滑进度淡入（进度已是 smoothstep），
                 // 停顶进度为 0 时不渲染，海报区不出现。
                 if scrollMists, heroColor != nil, heroProgress > 0.01 {
@@ -115,14 +114,16 @@ struct AnimatedMistBackground: View {
         return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
     }
 
-    /// Hero 上滑插值终点（Rex 双主题，用户 2026-12-12 口径）：
-    /// 浅色渐变到白，深色渐变到深灰（中性灰，非深灰蓝），
-    /// 纯黑深色为纯黑。HomeView 算 dock tint 时共用此终点。
+    /// Hero 上滑插值终点（用户 2026-12-12 拍板）：与流光壁纸
+    /// 同为 Yimi Music 原色——浅色渐变到近白、深色渐变到深蓝黑，
+    /// 共用 `FlowingLightBackground` 底色常量避免分叉；纯黑深色
+    /// 开关开启时仍为纯黑（独立档位）。HomeView 算 dock tint
+    /// 时共用此终点，详情页经本视图同路。
     static func heroEndpointColor(dark: Bool, pureBlackDark: Bool) -> Color {
         if dark {
-            return pureBlackDark ? .black : rgb(0x1E1E20)
+            return pureBlackDark ? .black : FlowingLightBackground.darkBaseColor
         }
-        return .white
+        return FlowingLightBackground.lightBaseColor
     }
 
     private var themeBaseColor: Color {
@@ -249,6 +250,13 @@ struct AnimatedMistBackground: View {
 struct FlowingLightBackground: View {
     @Environment(\.colorScheme) private var colorScheme
 
+    /// Yimi Music 原色底（共享常量，用户 2026-12-12 拍板）：
+    /// 浅色近白、深色深蓝黑。流光壁纸底色与首页/详情上滑
+    /// 终点（`AnimatedMistBackground.heroEndpointColor`）共用
+    /// 同一份定义，避免两处口径再分叉。
+    static let lightBaseColor = Color(red: 0.97, green: 0.97, blue: 0.99)
+    static let darkBaseColor = Color(red: 0.04, green: 0.05, blue: 0.09)
+
     var body: some View {
         ZStack {
             baseColor
@@ -259,21 +267,18 @@ struct FlowingLightBackground: View {
         .accessibilityHidden(true)
     }
 
-    /// 底色用 Yimi Music 原色（用户 2026-12-12 拍板「原底
-    /// 就按照 yimimusic 的颜色」）：浅色近白、深色深蓝黑，
-    /// 不接纯黑深色开关；与首页上滑终点（纯白/中性深灰）
-    /// 是两套口径，互不影响。设置/其它页与详情弹窗全屏档共用。
+    /// 底色用 Yimi Music 原色共享常量（见上），不接纯黑深色
+    /// 开关；首页/详情上滑终点同值。设置/其它页与详情弹窗
+    /// 全屏档共用。
     private var baseColor: Color {
-        colorScheme == .dark
-            ? Color(red: 0.04, green: 0.05, blue: 0.09)
-            : Color(red: 0.97, green: 0.97, blue: 0.99)
+        colorScheme == .dark ? Self.darkBaseColor : Self.lightBaseColor
     }
 }
 
 /// YMMusic 红绿两团雾本体（无底色）：直径 1.4×屏宽、blur 90，
 /// 全屏不规则游走互不重叠，30fps 驱动，Reduce Motion 静止。
-/// 其它页经 FlowingLightBackground 带底色用；首页上滑后黑白
-/// 背景上单独叠它并随进度淡入。
+/// 其它页经 FlowingLightBackground 带底色用；首页/详情上滑后
+/// 终点背景上单独叠它并随进度淡入。
 struct FlowingLightMists: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

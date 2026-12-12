@@ -46,7 +46,7 @@ struct HomeView: View {
                     AnimatedMistBackground(
                         heroColor: isImmersive ? heroColor : nil,
                         heroProgress: isImmersive ? heroBackdropProgress(containerHeight: geometry.size.height) : 0,
-                        // 上滑后黑白背景上加 YMMusic 两团雾随进度淡入。
+                        // 上滑后终点背景上加 YMMusic 两团雾随进度淡入。
                         scrollMists: isImmersive
                     )
                         .ignoresSafeArea()
@@ -197,8 +197,9 @@ struct HomeView: View {
     /// 下拉刷新阈值。
     private static let pullRefreshThreshold: CGFloat = 90
 
-    /// 当前整页实际底色（取色底按上滑进度插值到白/深灰终点），
-    /// 经 preference 上行给 dock 做玻璃 tint；无 Hero 时 nil。
+    /// 当前整页实际底色（取色底按上滑进度插值到 Yimi Music
+    /// 原色终点），经 preference 上行给 dock 做玻璃 tint；
+    /// 无 Hero 时 nil。
     private func heroTint(containerHeight: CGFloat) -> HomeHeroTint? {
         guard isImmersive, !viewModel.heroVideos.isEmpty, let heroColor else { return nil }
         let endpoint = AnimatedMistBackground.heroEndpointColor(
@@ -211,7 +212,7 @@ struct HomeView: View {
     }
 
     /// 分区主文字色（Rex 双主题）：浅色上滑白→黑（与底色渐变到
-    /// 白同步），深色一直白色不变。
+    /// 近白同步），深色一直白色不变。
     private func chromePrimaryColor(containerHeight: CGFloat) -> Color {
         guard isImmersive, !viewModel.heroVideos.isEmpty else { return .primary }
         guard colorScheme != .dark else { return .white }
