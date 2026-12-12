@@ -148,7 +148,7 @@ enum DanmakuService {
     /// （只带片名，候选为各集 comment 地址）；远程形态请求同一
     /// 搜索接口后按 data/list/results/url 解析候选。
     static func searchList(name: String, episode: String) async throws -> [DanmuSearchResult] {
-        let api = DanmakuLoader.resolvedAPIURL()
+        let api = await MainActor.run { DanmakuLoader.resolvedAPIURL() }
         guard !api.isEmpty else {
             throw SearchFailure(message: "弹幕搜索接口为空")
         }

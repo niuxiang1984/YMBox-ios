@@ -559,6 +559,20 @@ struct DetailView: View {
                 }
             }
         }) {
+            fullScreenCoverContent
+        }
+        #endif
+    }
+
+    private var topScrimAlpha: Double {
+        0.32 * (1 - min(max(scrollOffset, 0), 300) / 300)
+    }
+
+    #if os(iOS)
+    /// 全屏 cover 内容抽出独立计算属性，避免 body 修饰链过长
+    /// 触发编译器 type-check 超时。
+    @ViewBuilder
+    private var fullScreenCoverContent: some View {
           ZStack {
             if let url = viewModel.playUrl {
                 FullScreenPlayerView(
@@ -649,13 +663,8 @@ struct DetailView: View {
                 .zIndex(10)
             }
           }
-        }
-        #endif
     }
-
-    private var topScrimAlpha: Double {
-        0.32 * (1 - min(max(scrollOffset, 0), 300) / 300)
-    }
+    #endif
 
     // MARK: - 内容骨架
 
@@ -2027,8 +2036,6 @@ struct DetailView: View {
                 ?? URL.posterURL(from: displayPic),
             playerTitle: playerTitle,
             logoURL: tmdbMatch?.logoURL,
-            episodeMetaByIndex: tmdbEpisodeByIndex,
-            episodeMetaByNumber: episodeMetaByNumber,
             // 徽章候选（对齐 Android playerBadgeSources 的 vod 字段
             // + rawSource 集名/原始地址；iOS 无 en/lang/state 字段）。
             badgeSources: [
@@ -2044,6 +2051,8 @@ struct DetailView: View {
                     .filter { !$0.isEmpty }
                     .joined(separator: " "),
             ],
+            episodeMetaByIndex: tmdbEpisodeByIndex,
+            episodeMetaByNumber: episodeMetaByNumber,
             canPlayPrevious: canPlayPreviousEpisode,
             onPlayPrevious: playPreviousEpisode,
             onSelectFlag: { flag in

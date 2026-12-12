@@ -1158,7 +1158,7 @@ struct AVPlayerContentView: View {
             }
             facts.frameRate = Double(video.nominalFrameRate)
             facts.videoBitrate = Int(video.estimatedDataRate)
-            if let desc = video.formatDescriptions.first {
+            if let desc = video.formatDescriptions.first as? CMFormatDescription {
                 facts.videoCodecRaw = Self.fourCCString(
                     CMFormatDescriptionGetMediaSubType(desc))
                 let extensions = (CMFormatDescriptionGetExtensions(desc)
@@ -1180,7 +1180,7 @@ struct AVPlayerContentView: View {
             $0.assetTrack?.mediaType == .audio
         })?.assetTrack {
             facts.audioBitrate = Int(audio.estimatedDataRate)
-            if let desc = audio.formatDescriptions.first {
+            if let desc = audio.formatDescriptions.first as? CMFormatDescription {
                 facts.audioCodecRaw = Self.fourCCString(
                     CMFormatDescriptionGetMediaSubType(desc))
                 if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {

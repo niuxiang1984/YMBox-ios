@@ -206,7 +206,7 @@ struct PlayerGestureLayer: View {
         LongPressGesture(minimumDuration: 0.5)
             .sequenced(before: DragGesture(minimumDistance: 0))
             .onChanged { value in
-                guard case .second(true, let drag) = value,
+                guard case .second(true, let drag?) = value,
                       !isInChromeZone(drag.startLocation, in: geometry),
                       !longPressing, !isLocked, !dragMoved, gestureMode == .none
                 else { return }

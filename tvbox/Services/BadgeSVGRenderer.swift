@@ -43,7 +43,7 @@ final class BadgeSVGRenderer {
             return nil
         }
         let previous = chain
-        let task = Task { @MainActor [weak self] in
+        let task = Task<PlatformImage?, Never> { @MainActor [weak self] in
             _ = await previous?.value
             guard let self else { return nil }
             if let cached = self.memoryCache[key] { return cached }

@@ -107,7 +107,7 @@ final class PrebufferCacheService {
 
     // MARK: - HLS 缓存代理入口
 
-    static func isHLS(_ urlString: String) -> Bool {
+    nonisolated static func isHLS(_ urlString: String) -> Bool {
         let lower = urlString.lowercased()
         guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else {
             return false
