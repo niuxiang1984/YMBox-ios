@@ -11,8 +11,9 @@ import UIKit
 /// 主题背景：竖向渐变打底 + 一团羽化红雾缓慢游走（对齐 Android
 /// `ThemeGradientBackground.drawThemeFlow`，18 秒周期）。
 ///
-/// Android 真实配比（深色）：底是深酒红→近黑五档竖向渐变
-/// （#432B38→#171114），红雾只有**一团**、固定暗红 #8E2A3E
+/// 深色配比（用户真机口径 2026-12-12）：底是深灰带点深蓝的
+/// 五档竖向渐变（#2B3442→#10151D，非深酒红），红雾只有
+/// **一团**、固定暗红 #8E2A3E
 /// （不随种子色变）、峰值 alpha 0.26×呼吸且中心档再乘 0.85、
 /// 半径 0.78×短边、多档羽化。红雾是点缀，不是满屏红——
 /// 旧实现误把 Hero 的三团柔光放大铺到所有页（满饱和种子色、
@@ -20,7 +21,7 @@ import UIKit
 ///
 /// - `heroColor` 非 nil（首页沉浸 Hero）：改走 Android
 ///   `HomeHeroBackdrop` 机制——单层取色底随上滑插值到主题底
-///   （深 #211820 / 浅近白），叠三团同色柔光（alpha
+///   （深 #161C25 深灰蓝 / 浅近白），叠三团同色柔光（alpha
 ///   0.22/0.16/0.12，深色全量、浅色 0.55 倍，随上滑淡出，
 ///   90 秒线性漂移）。
 /// - 纯黑深色开启且处于深色模式时底为纯黑，红雾照常点缀。
@@ -76,10 +77,10 @@ struct AnimatedMistBackground: View {
               opacity: 1)
     }
 
-    /// 深色底：深酒红渐到近黑。
+    /// 深色底：深灰带点深蓝，渐到近黑蓝（用户真机口径）。
     private static let darkStops: [(Double, UInt32)] = [
-        (0.00, 0x432B38), (0.20, 0x362634), (0.46, 0x2C202B),
-        (0.72, 0x211820), (1.00, 0x171114),
+        (0.00, 0x2B3442), (0.20, 0x232B37), (0.46, 0x1C232E),
+        (0.72, 0x161C25), (1.00, 0x10151D),
     ]
 
     /// 浅色底：米白打底，顶上一层淡玫瑰。
@@ -99,11 +100,13 @@ struct AnimatedMistBackground: View {
         return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
     }
 
-    /// Hero 插值终点：首页壳层对齐 Rex pageBackground
-    /// （浅 #F2F2F7 / 深 #000000，资产实测）；非首页页仍走
-    /// 上方 Android 主题渐变，不受影响。
+    /// Hero 插值终点：浅色对齐 Rex pageBackground #F2F2F7；
+    /// 深色同步深灰蓝主题底中段 #161C25（用户真机口径，
+    /// 上滑完与下方分区同色无硬边），纯黑深色为纯黑。
     private var themeBaseColor: Color {
-        _ = pureBlackDark
+        if colorScheme == .dark {
+            return pureBlackDark ? .black : Self.rgb(0x161C25)
+        }
         return RexSurface.pageBackground(colorScheme)
     }
 
