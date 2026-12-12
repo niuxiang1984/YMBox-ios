@@ -21,7 +21,7 @@ enum PlayerDoubleTapZone {
 
 /// 播放器手势交互层（对齐 Android player/gesture/VideoGestureHandler）：
 /// - 单击显隐控制栏（等双击窗口 300ms 后确认，与 Android doubleTapTimeoutMs 一致）
-/// - 双击左/右区快退/快进、中间暂停；长按 500ms 起 2 倍速，松开恢复
+/// - 双击左/右区快退/快进、中间暂停；长按 500ms 起长按倍速（默认 3x），松开恢复
 /// - 横滑进度预览（松开落地）；左半竖滑真写 UIScreen.brightness，
 ///   右半竖滑真改系统音量（MPVolumeView 滑杆，见 PlayerSystemVolume）
 /// - 捏合缩放 1~3；锁定态只响应单击（闪现解锁钮）
@@ -128,6 +128,14 @@ struct PlayerGestureLayer: View {
                 .simultaneousGesture(pinchGesture)
                 .overlay { gestureIndicatorOverlay }
         }
+        .onDisappear {
+            // 按住倍速时切集/退页：手势层消失也要恢复倍速，
+            // 不能把 3 倍速带进下一集。
+            if longPressing {
+                longPressing = false
+                onLongPressEnd()
+            }
+        }
     }
 
     // MARK: - Tap Gestures
@@ -156,12 +164,22 @@ struct PlayerGestureLayer: View {
         return single.exclusively(before: double)
     }
 
-    // MARK: - Long Press（2 倍速）
+    // MARK: - Long Press（长按倍速）
 
+    /// 必须用 sequenced 串 DragGesture：LongPressGesture 单独的
+    /// onChanged 在手指刚落下时就回调（pressing=true），并非满
+    /// 0.5 秒才回调；旧写法单击即弹 3 倍速，且快速松手时手势
+    /// 失败、onEnded 永不回调，倍速永不恢复——3 倍速一路播到
+    /// 片尾跳下一集（或播完停播）。串联后 .second 阶段才是
+    /// 「已满 0.5 秒且手指仍按住」，松手走 onEnded 恢复倍速；
+    /// 未满 0.5 秒松手手势失败，倍速从未启动，单击只显隐控制层。
     private var longPressGesture: some Gesture {
         LongPressGesture(minimumDuration: 0.5)
-            .onChanged { pressing in
-                guard pressing, !isLocked, !dragMoved, gestureMode == .none else { return }
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                guard case .second(true, _) = value,
+                      !longPressing, !isLocked, !dragMoved, gestureMode == .none
+                else { return }
                 longPressing = true
                 HapticManager.shared.lightImpact()
                 onLongPressStart()
@@ -287,7 +305,7 @@ struct PlayerGestureLayer: View {
         case .adjustingBrightness:
             Image(systemName: "sun.max.fill")
                 .font(.title2)
-                .foregroundColor(.yellow)
+                .foregroundColor(AppTheme.primary)
         case .adjustingVolume:
             Image(systemName: PlayerSystemVolume.current <= 0
                   ? "speaker.slash.fill" : "speaker.wave.2.fill")

@@ -301,7 +301,7 @@ struct PlayerView: View {
                 VStack(spacing: 14) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 34))
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(AppTheme.primary)
                     Text("起播失败，请重试或换源/换线路")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(.white.opacity(0.92))
@@ -518,6 +518,7 @@ struct AVPlayerContentView: View {
             #endif
         }
         .onChange(of: urlString) { _, _ in
+            endBoost()
             syncRateFromSettings()
             setupPlayer()
             chrome.wake()
@@ -537,6 +538,7 @@ struct AVPlayerContentView: View {
             #endif
         }
         .onDisappear {
+            endBoost()
             #if os(macOS)
             PlaybackSleepPreventer.shared.end(owner: sleepPreventionOwner)
             #endif
@@ -623,7 +625,7 @@ struct AVPlayerContentView: View {
     }
 
     private func startBoost() {
-        guard let player, player.rate > 0 else { return }
+        guard let player, player.rate > 0, !isBoosting else { return }
         isBoosting = true
         // 长按倍速（播放设置，默认 3x）；不落盘、不覆盖默认倍速，松开恢复。
         let speed = Float(AppSettings.longPressSpeed)

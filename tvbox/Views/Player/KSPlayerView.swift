@@ -525,6 +525,7 @@ struct KSPlayerContentView: View {
             if interactive { beginNowPlaying() }
         }
         .onChange(of: urlString) { _, _ in
+            endBoost()
             startPlayback()
             chrome.wake()
             if interactive { beginNowPlaying() }
@@ -548,6 +549,7 @@ struct KSPlayerContentView: View {
             }
         }
         .onDisappear {
+            endBoost()
             PlayerIdleTimer.shared.end(owner: sleepPreventionOwner)
             PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
             #if os(iOS)
@@ -643,7 +645,7 @@ struct KSPlayerContentView: View {
     }
 
     private func startBoost() {
-        guard controller.isPlaying else { return }
+        guard controller.isPlaying, !isBoosting else { return }
         isBoosting = true
         let speed = Float(AppSettings.longPressSpeed)
         controller.setRateTransient(speed)
