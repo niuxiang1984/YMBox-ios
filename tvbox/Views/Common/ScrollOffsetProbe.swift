@@ -82,7 +82,6 @@ struct ScrollOffsetProbe: UIViewRepresentable {
     var onDragging: ((Bool) -> Void)? = nil
         private weak var scrollView: UIScrollView?
         private var observation: NSKeyValueObservation?
-        private var draggingObservation: NSKeyValueObservation?
         private var lastDragging = false
         private var lastReported: CGFloat = .nan
 
@@ -96,12 +95,13 @@ struct ScrollOffsetProbe: UIViewRepresentable {
             }
             guard let scroll = node as? UIScrollView else { return }
             scrollView = scroll
-            draggingObservation = scroll.observe(\.isDragging, options: [.new]) { [weak self] scrollView, _ in
-                guard let self, self.lastDragging != scrollView.isDragging else { return }
-                self.lastDragging = scrollView.isDragging
-                let dragging = scrollView.isDragging
-                DispatchQueue.main.async { self.onDragging?(dragging) }
-            }
+            // isDragging 不是 KVO 合规属性，observe 永不回调
+            // （真机实证：下拉阈值震动与松手刷新全失效）。
+            // 改挂滚动视图自带 pan 手势的 target-action 读状态：
+            // began/changed=按住，ended/cancelled/failed=松手，
+            // 松手回调在回弹前触发，此时下拉位移仍是松手值。
+            scroll.panGestureRecognizer.addTarget(
+                self, action: #selector(handlePan(_:)))
             observation = scroll.observe(\.contentOffset, options: [.initial, .new]) { [weak self] scrollView, _ in
                 guard let self else { return }
                 // 停顶为 0：contentOffset 含安全区内缩，减掉 adjustedContentInset。
@@ -114,11 +114,28 @@ struct ScrollOffsetProbe: UIViewRepresentable {
             }
         }
 
+        @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+            let dragging: Bool
+            switch gesture.state {
+            case .began, .changed:
+                dragging = true
+            case .ended, .cancelled, .failed:
+                dragging = false
+            default:
+                return
+            }
+            guard lastDragging != dragging else { return }
+            lastDragging = dragging
+            DispatchQueue.main.async { [weak self] in
+                self?.onDragging?(dragging)
+            }
+        }
+
         func detach() {
             observation?.invalidate()
             observation = nil
-            draggingObservation?.invalidate()
-            draggingObservation = nil
+            scrollView?.panGestureRecognizer.removeTarget(
+                self, action: #selector(handlePan(_:)))
             scrollView = nil
         }
     }

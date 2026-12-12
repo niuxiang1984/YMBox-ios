@@ -627,7 +627,12 @@ struct HomeView: View {
             .trackScrollOffset({ scrollOffset = $0 }, onDragging: { handleScrollDragging($0) })
         }
         .coordinateSpace(name: "homeScroll")
+        #if !os(iOS)
+        // iOS 偏移只认 UIKit KVO 探针：PreferenceKey 读数真机
+        // 不可靠且会与探针竞写同一状态，下拉位移被覆盖时
+        // 阈值判定与松手刷新都会失灵。macOS 无探针保留偏好读数。
         .onPreferenceChange(HomeScrollOffsetKey.self) { scrollOffset = $0 }
+        #endif
         .ignoresSafeArea(.container, edges: .top)
         #if os(iOS)
         // 悬浮底栏避让：最后一行货架可完整滚出底栏上方。
