@@ -343,11 +343,12 @@ private struct CloudDriveLoginWebView: PlatformViewRepresentable {
             switch provider {
             case .quark, .uc, .pan115, .baidu, .tianyi, .xunlei:
                 guard let domain = provider.cookieDomain else { return }
+                let sessionNames = provider.sessionCookieNames
                 webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
                     guard let credential = CloudDriveLoginCredentialExtractor.cookieHeader(
                         from: cookies,
                         domain: domain,
-                        sessionNames: provider.sessionCookieNames
+                        sessionNames: sessionNames
                     ) else {
                         return
                     }

@@ -384,16 +384,19 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             // 全屏宿主 ignoresSafeArea 时 GeometryReader 的
             // safeAreaInsets 为 0，顶栏会压状态栏（截图实证）；
             // 取 key window 安全区兜底，竖屏至少避开状态栏。
-            var insets = proxy.safeAreaInsets
-            #if os(iOS)
-            if insets.top == 0 {
-                let windowTop = UIApplication.shared.connectedScenes
-                    .compactMap { $0 as? UIWindowScene }
-                    .flatMap { $0.windows }
-                    .first { $0.isKeyWindow }?.safeAreaInsets.top ?? 0
-                insets.top = windowTop > 0 ? windowTop : (width < 560 ? 59 : 0)
-            }
-            #endif
+            let insets: EdgeInsets = {
+                var value = proxy.safeAreaInsets
+                #if os(iOS)
+                if value.top == 0 {
+                    let windowTop = UIApplication.shared.connectedScenes
+                        .compactMap { $0 as? UIWindowScene }
+                        .flatMap { $0.windows }
+                        .first { $0.isKeyWindow }?.safeAreaInsets.top ?? 0
+                    value.top = windowTop > 0 ? windowTop : (width < 560 ? 59 : 0)
+                }
+                #endif
+                return value
+            }()
             let portraitActions = isFullScreen && width < 560
             ZStack {
                 // 顶栏（内联无顶栏；竖屏动作行下移到底栏，对齐 Android portraitActions）

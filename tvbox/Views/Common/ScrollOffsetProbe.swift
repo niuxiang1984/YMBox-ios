@@ -55,6 +55,8 @@ struct ScrollOffsetProbe: UIViewRepresentable {
     var onDragging: ((Bool) -> Void)? = nil
         private weak var scrollView: UIScrollView?
         private var observation: NSKeyValueObservation?
+        private var draggingObservation: NSKeyValueObservation?
+        private var lastDragging = false
         private var lastReported: CGFloat = .nan
 
         init(onOffset: @escaping (CGFloat) -> Void) { self.onOffset = onOffset }

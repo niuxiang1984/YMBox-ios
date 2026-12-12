@@ -228,7 +228,7 @@ struct HomeRecommendationSectionView: View {
         VStack(alignment: .leading, spacing: 8) {
             HomeSectionHeader(
                 title: ConfigCenterLink.displayName(forCategory: section.title),
-                onAll: more, allRoute: allRoute, onTitleTap: onTitleTap)
+                onAll: more, onTitleTap: onTitleTap, allRoute: allRoute)
             if !section.videos.isEmpty {
                 HomeShelfRow(videos: section.videos, favoriteKeys: favoriteKeys,
                              onToggleFavorite: onToggleFavorite, onSearchSimilar: onSearchSimilar)
