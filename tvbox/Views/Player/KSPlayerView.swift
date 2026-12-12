@@ -35,6 +35,9 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     @Published var videoSize: CGSize = .zero
     /// 左下网速胶囊（缓冲段增长×轨道码率估算，约 1 秒刷新）。
     @Published var netSpeedText = "0B/s"
+    /// 徽章运行时候选（尺寸/码率/轨名 + KVC 守卫探到的编码等，
+    /// 变化才写，避免徽章行反复重匹配）。
+    @Published var badgeRuntimeSources: [String] = []
     /// 渲染面版本号：layer 新建/引擎切换（AVPlayer→FFmpeg 时
     /// player.view 换实例）/回前台时递增，驱动 Surface 重新挂载。
     /// 此前 layer 非 Published 且 Surface 不观察控制器，首帧前
@@ -118,9 +121,10 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         durationSeconds = 0
         audioTracks = []
         selectedAudioTrackID = nil
-        // 切集/换源先回 0 X 0，不残留上一集分辨率/网速。
+        // 切集/换源先回 0 X 0，不残留上一集分辨率/网速/徽章事实。
         videoSize = .zero
         netSpeedText = "0B/s"
+        badgeRuntimeSources = []
         lastSpeedSampleDate = nil
         lastPlayableTime = 0
         currentURLString = url.absoluteString
@@ -198,6 +202,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         stopLayer()
         videoSize = .zero
         netSpeedText = "0B/s"
+        badgeRuntimeSources = []
         currentURLString = nil
         currentHeaders = [:]
         isPlaying = false
@@ -312,6 +317,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
             durationSeconds = totalTime
         }
         refreshVideoSize(layer: layer)
+        refreshBadgeRuntimeSources(layer: layer)
         updateNetSpeed(layer: layer)
         onProgressChanged?(currentTimeSeconds, durationSeconds > 0 ? durationSeconds : nil)
     }
@@ -357,6 +363,97 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
                 return
             }
         }
+    }
+
+    /// 徽章运行时事实（KS 两引擎）：尺寸/轨道码率/轨名确定可取；
+    /// 编码/帧率/声道/采样率/位深 2.3.4 协议面未公开，走
+    /// responds 守卫的 KVC 探测，探到才填，探不到不造假。
+    private func refreshBadgeRuntimeSources(layer: KSPlayerLayer) {
+        var facts = BadgeRuntimeFacts()
+        facts.width = Int(videoSize.width.rounded())
+        facts.height = Int(videoSize.height.rounded())
+        let videoTracks = layer.player.tracks(mediaType: .video)
+        let audioTracks = layer.player.tracks(mediaType: .audio)
+        if let video = videoTracks.first(where: { $0.isEnabled })
+            ?? videoTracks.first {
+            facts.videoBitrate = Self.probeInt(video, keys: ["bitRate"])
+            facts.frameRate = Self.probeDouble(
+                video, keys: ["frameRate", "fps", "nominalFrameRate",
+                              "avgFrameRate", "rFrameRate"])
+            facts.bitDepth = Self.probeInt(
+                video, keys: ["bitDepth", "bitsPerComponent", "depth"])
+            facts.videoCodecRaw = Self.probeString(
+                video, keys: ["codecName", "codec", "codecs", "formatName",
+                              "codecId", "pixelFormat"])
+            facts.dynamicRangeRaw = Self.probeString(
+                video, keys: ["dynamicRange", "colorSpace", "colorTransfer",
+                              "transferFunction", "hdrType"])
+            if facts.videoCodecRaw.isEmpty {
+                facts.videoCodecRaw = video.name
+            }
+        }
+        if let audio = audioTracks.first(where: { $0.isEnabled })
+            ?? audioTracks.first {
+            facts.audioBitrate = Self.probeInt(audio, keys: ["bitRate"])
+            facts.sampleRate = Self.probeInt(
+                audio, keys: ["sampleRate", "samplingRate"])
+            facts.channels = Self.probeInt(
+                audio, keys: ["channels", "channelCount",
+                              "numberOfChannels", "channelLayout"])
+            let codec = Self.probeString(
+                audio, keys: ["codecName", "codec", "codecs", "formatName",
+                              "codecId"])
+            // 轨名常带编码/声道信息（如 TrueHD 7.1），一并参与。
+            facts.audioCodecRaw = [codec, audio.name]
+                .filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        let sources = BadgeRuntimeSources.candidates(
+            facts: facts, urlString: currentURLString ?? "")
+        if sources != badgeRuntimeSources {
+            badgeRuntimeSources = sources
+        }
+    }
+
+    private static func probeValue(_ track: Any, keys: [String]) -> Any? {
+        guard let object = (track as AnyObject) as? NSObject else {
+            return nil
+        }
+        for key in keys where object.responds(to: Selector(key)) {
+            if let value = object.value(forKey: key) {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func probeInt(_ track: Any, keys: [String]) -> Int {
+        if let number = probeValue(track, keys: keys) as? NSNumber {
+            return number.intValue
+        }
+        if let text = probeValue(track, keys: keys) as? String {
+            return Int(text) ?? 0
+        }
+        return 0
+    }
+
+    private static func probeDouble(_ track: Any, keys: [String]) -> Double {
+        if let number = probeValue(track, keys: keys) as? NSNumber {
+            return number.doubleValue
+        }
+        if let text = probeValue(track, keys: keys) as? String {
+            return Double(text) ?? 0
+        }
+        return 0
+    }
+
+    private static func probeString(_ track: Any, keys: [String]) -> String {
+        if let text = probeValue(track, keys: keys) as? String {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let number = probeValue(track, keys: keys) as? NSNumber {
+            return number.stringValue
+        }
+        return ""
     }
 
     /// 网速估算：KS 无公开实时速率，用缓冲段（playableTime）
@@ -493,6 +590,7 @@ final class KSPlayerSessionController: ObservableObject {
     @Published var selectedAudioTrackID: Int?
     @Published var videoSize: CGSize = .zero
     @Published var netSpeedText = "0B/s"
+    @Published var badgeRuntimeSources: [String] = []
     @Published private(set) var surfaceRevision = 0
     var isActuallyPlaying: Bool { false }
 
@@ -708,6 +806,15 @@ struct KSPlayerContentView: View {
         model.danmakuStatusText = danmakuSiteEnabled ? danmakuLoader.status.text : nil
         model.videoSizeLine = VideoSizeLine.format(controller.videoSize)
         model.netSpeedText = controller.netSpeedText
+        model.badgeRuntimeSources = controller.badgeRuntimeSources
+        model.badgeMediaURL = urlString
+        if controller.videoSize.width > 0, controller.videoSize.height > 0 {
+            model.badgeVideoSizeText =
+                "\(Int(controller.videoSize.width.rounded()))x\(Int(controller.videoSize.height.rounded()))"
+            model.badgeVideoQualityText = VideoSizeLine.qualityTag(
+                shortSide: Int(min(controller.videoSize.width,
+                                   controller.videoSize.height).rounded()))
+        }
         model.audioTracks = controller.audioTracks
         model.selectedAudioTrackID = controller.selectedAudioTrackID
         model.playScale = playScale

@@ -711,9 +711,11 @@ struct SettingsView: View {
                     )
                 }
 
+                BadgeSettingsSection()
+
                 SectionCard(title: "暂未支持") {
                     SettingsHelpRow(
-                        text: "以下 Android 偏好项在 iOS 版暂无对应实现，不提供开关：历史合并（iOS 历史已默认按剧合并）、隐藏状态栏、禁用导航动画、自动换线、M3U8 净化、缓冲时间（KSPlayer 内核内部调度）、搜索线程（搜索按优先策略截断站源并发，无线程池）、媒体徽章（徽章图标包/添加徽章）。"
+                        text: "以下 Android 偏好项在 iOS 版暂无对应实现，不提供开关：历史合并（iOS 历史已默认按剧合并）、隐藏状态栏、禁用导航动画、自动换线、M3U8 净化、缓冲时间（KSPlayer 内核内部调度）、搜索线程（搜索按优先策略截断站源并发，无线程池）。"
                     )
                 }
             }

@@ -447,6 +447,9 @@ struct AVPlayerContentView: View {
     @State private var videoSize: CGSize = .zero
     /// 左下网速胶囊（accessLog observedBitrate，约 1 秒刷新）。
     @State private var netSpeedText = "0B/s"
+    /// 徽章运行时候选（轨道 formatDescriptions，约 1 秒刷新，
+    /// 变化才写，避免徽章行反复重匹配）。
+    @State private var badgeRuntimeSources: [String] = []
     @State private var showDanmakuSettings = false
     @State private var playerObservers: [NSKeyValueObservation] = []
     @State private var ownedSubtitles = SystemSubtitleController()
@@ -644,6 +647,14 @@ struct AVPlayerContentView: View {
         model.danmakuStatusText = danmakuSiteEnabled ? danmakuLoader.status.text : nil
         model.videoSizeLine = VideoSizeLine.format(videoSize)
         model.netSpeedText = netSpeedText
+        model.badgeRuntimeSources = badgeRuntimeSources
+        model.badgeMediaURL = urlString
+        if videoSize.width > 0, videoSize.height > 0 {
+            model.badgeVideoSizeText =
+                "\(Int(videoSize.width.rounded()))x\(Int(videoSize.height.rounded()))"
+            model.badgeVideoQualityText = VideoSizeLine.qualityTag(
+                shortSide: Int(min(videoSize.width, videoSize.height).rounded()))
+        }
         model.audioTracks = audioOptions.enumerated().map {
             PlayerTrackChoice(id: $0.offset, name: $0.element.displayName)
         }
@@ -829,9 +840,10 @@ struct AVPlayerContentView: View {
             return
         }
 
-        // 切集/换源先回 0 X 0，不残留上一集分辨率/网速。
+        // 切集/换源先回 0 X 0，不残留上一集分辨率/网速/徽章事实。
         videoSize = .zero
         netSpeedText = "0B/s"
+        badgeRuntimeSources = []
         // 清理旧播放器
         cleanupPlayer()
 
@@ -1084,6 +1096,72 @@ struct AVPlayerContentView: View {
             parts.append("已缓冲 \(percent)%")
         }
         bufferingText = parts.isEmpty ? nil : parts.joined(separator: " · ")
+        refreshBadgeRuntimeSources(item: item)
+    }
+
+    /// 徽章运行时事实（系统内核）：启用音视频轨的
+    /// formatDescriptions——编码 fourcc、色彩 transfer、位深、
+    /// 帧率、码率、采样率、声道；尺寸用 presentationSize。
+    private func refreshBadgeRuntimeSources(item: AVPlayerItem) {
+        var facts = BadgeRuntimeFacts()
+        facts.width = Int(videoSize.width.rounded())
+        facts.height = Int(videoSize.height.rounded())
+        let enabled = item.tracks.filter { $0.isEnabled }
+        if let video = enabled.first(where: {
+            $0.assetTrack?.mediaType == .video
+        })?.assetTrack {
+            if facts.width <= 0 {
+                let size = video.naturalSize.applying(video.preferredTransform)
+                facts.width = Int(abs(size.width).rounded())
+                facts.height = Int(abs(size.height).rounded())
+            }
+            facts.frameRate = Double(video.nominalFrameRate)
+            facts.videoBitrate = Int(video.estimatedDataRate)
+            if let desc = video.formatDescriptions.first {
+                facts.videoCodecRaw = Self.fourCCString(
+                    CMFormatDescriptionGetMediaSubType(desc))
+                let extensions = (CMFormatDescriptionGetExtensions(desc)
+                    as? [String: Any]) ?? [:]
+                let transfer = extensions[
+                    kCMFormatDescriptionExtension_TransferFunction as String]
+                    as? String ?? ""
+                let primaries = extensions[
+                    kCMFormatDescriptionExtension_ColorPrimaries as String]
+                    as? String ?? ""
+                facts.dynamicRangeRaw = [transfer, primaries]
+                    .filter { !$0.isEmpty }.joined(separator: " ")
+                if let bits = extensions["BitsPerComponent"] as? NSNumber {
+                    facts.bitDepth = bits.intValue
+                }
+            }
+        }
+        if let audio = enabled.first(where: {
+            $0.assetTrack?.mediaType == .audio
+        })?.assetTrack {
+            facts.audioBitrate = Int(audio.estimatedDataRate)
+            if let desc = audio.formatDescriptions.first {
+                facts.audioCodecRaw = Self.fourCCString(
+                    CMFormatDescriptionGetMediaSubType(desc))
+                if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
+                    facts.sampleRate = Int(asbd.pointee.mSampleRate.rounded())
+                    facts.channels = Int(asbd.pointee.mChannelsPerFrame)
+                }
+            }
+        }
+        let sources = BadgeRuntimeSources.candidates(facts: facts,
+                                                     urlString: urlString)
+        if sources != badgeRuntimeSources {
+            badgeRuntimeSources = sources
+        }
+    }
+
+    private static func fourCCString(_ code: FourCharCode) -> String {
+        let bytes: [UInt8] = [
+            UInt8((code >> 24) & 0xff), UInt8((code >> 16) & 0xff),
+            UInt8((code >> 8) & 0xff), UInt8(code & 0xff),
+        ]
+        return String(bytes: bytes, encoding: .ascii)?
+            .trimmingCharacters(in: .whitespaces) ?? ""
     }
 
     private var seekStep: Double {

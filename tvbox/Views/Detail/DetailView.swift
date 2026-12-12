@@ -1940,6 +1940,21 @@ struct DetailView: View {
                 ?? URL.posterURL(from: displayPic),
             playerTitle: playerTitle,
             logoURL: tmdbMatch?.logoURL,
+            // 徽章候选（对齐 Android playerBadgeSources 的 vod 字段
+            // + rawSource 集名/原始地址；iOS 无 en/lang/state 字段）。
+            badgeSources: [
+                displayName,
+                info?.note ?? "",
+                info?.area ?? "",
+                info?.typeName ?? "",
+                sourceName,
+                effectiveVideo.sourceKey,
+                viewModel.selectedFlag,
+                [episodeName,
+                 viewModel.vodInfo?.currentEpisode?.url ?? ""]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " "),
+            ],
             canPlayPrevious: canPlayPreviousEpisode,
             onPlayPrevious: playPreviousEpisode,
             onSelectFlag: { flag in
@@ -2285,6 +2300,8 @@ struct FullScreenHostContext {
     var playerTitle: String = ""
     /// 左下 TMDB 片名 Logo（详情同源，语言口径一致）。
     var logoURL: URL? = nil
+    /// 徽章匹配片源元数据候选（见 PlayerChromeContext.badgeSources）。
+    var badgeSources: [String] = []
     var canPlayPrevious: Bool
     var onPlayPrevious: () -> Void
     var onSelectFlag: (String) -> Void
@@ -2308,6 +2325,8 @@ struct FullScreenPlayerView: View {
     var ksController: KSPlayerSessionController? = nil
     var onCloseRequested: (() -> Void)? = nil
     var hostContext: FullScreenHostContext? = nil
+    /// 无宿主（下载页）徽章候选标题；地址候选由内核模型补。
+    var fallbackBadgeTitle: String = ""
     /// 站点配置 danmaku=0 时关该站弹幕。
     var danmakuSiteEnabled: Bool = true
     /// 音频模式开关/返回语义（详情页持有；下载页默认关且无入口）。
@@ -2331,6 +2350,8 @@ struct FullScreenPlayerView: View {
         } ?? ""
         context.logoURL = hostContext?.logoURL
         context.showName = hostContext?.title ?? ""
+        context.badgeSources = hostContext?.badgeSources
+            ?? (fallbackBadgeTitle.isEmpty ? [] : [fallbackBadgeTitle])
         if let hostContext {
             context.subtitle = [hostContext.episodeName, hostContext.flagName]
                 .filter { !$0.isEmpty }

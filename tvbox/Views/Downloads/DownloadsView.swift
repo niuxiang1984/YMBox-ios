@@ -149,7 +149,8 @@ private struct OfflinePlaybackView: View {
                 dismiss()
             }) {
                 FullScreenPlayerView(urlString: url.absoluteString, systemController: system,
-                                     mpvController: mpv, ksController: ks)
+                                     mpvController: mpv, ksController: ks,
+                                     fallbackBadgeTitle: title)
             }
             #else
             .onDisappear {

@@ -39,6 +39,9 @@ struct PlayerChromeContext {
     /// 左下 Logo 行：TMDB 片名 Logo（详情同源）与文字兜底片名。
     var logoURL: URL? = nil
     var showName: String = ""
+    /// 徽章匹配的片源元数据候选（片名/备注/地区/类型/站名/
+    /// 线路/集名+原始地址，对齐 Android playerBadgeSources）。
+    var badgeSources: [String] = []
 }
 
 /// 分辨率第二行格式（对齐 YMBox VideoSizeGate/PlayerTopBar）。
@@ -313,6 +316,15 @@ struct PlayerChromeModel {
     var videoSizeLine: String = VideoSizeLine.unknown
     /// 左下网速胶囊文案（约 1 秒刷新）；nil 不显示。
     var netSpeedText: String? = nil
+    /// 徽章运行时候选串（分辨率/编码/动态范围/音频/容器，
+    /// 对齐 Android BadgeRuntimeSources）；空表示内核未取到。
+    var badgeRuntimeSources: [String] = []
+    /// 当前媒体地址（徽章候选的原始片源地址 + 容器扩展名）。
+    var badgeMediaURL: String = ""
+    /// 徽章候选的视频尺寸串「宽x高」/短边质量档（无运行时候选
+    /// 时质量档兜底参与匹配，对齐 Android playerBadgeSources）。
+    var badgeVideoSizeText: String = ""
+    var badgeVideoQualityText: String = ""
     var audioTracks: [PlayerTrackChoice] = []
     var selectedAudioTrackID: Int? = nil
     var videoTracks: [PlayerTrackChoice] = []
@@ -659,6 +671,25 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         }
     }
 
+    /// 徽章匹配候选（对齐 Android playerBadgeSources：片源元数据
+    /// + 标题 + 质量档（无运行时候选时兜底）+ 尺寸 + 原始地址
+    /// + 运行时事实，去空去重）。
+    private func badgeSources(context: PlayerChromeContext) -> [String] {
+        var out = context.badgeSources
+        out.append(context.title)
+        if model.badgeRuntimeSources.isEmpty {
+            out.append(model.badgeVideoQualityText)
+        }
+        out.append(model.badgeVideoSizeText)
+        out.append(model.badgeMediaURL)
+        out.append(contentsOf: model.badgeRuntimeSources)
+        var seen = Set<String>()
+        return out.filter {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && seen.insert(trimmed).inserted
+        }
+    }
+
     private func logoFallbackText(context: PlayerChromeContext,
                                   width: CGFloat) -> some View {
         Text(context.showName)
@@ -675,21 +706,26 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         let edge: CGFloat = width >= 600 ? 48 : 16
         let timeWidth: CGFloat = model.duration >= 3600 ? 66 : 48
         return VStack(spacing: 0) {
-            // 左下 Logo + 右侧网速胶囊（对齐 YMBox PlayerBottomBar，
-            // 徽章不做）；显隐跟控制栏同步（整底栏同隐）。
+            // 左下 Logo + 徽章行 + 右侧网速胶囊（对齐 YMBox
+            // PlayerBottomBar：Logo 下徽章行、网速胶囊同行右侧）；
+            // 显隐跟控制栏同步（整底栏同隐）。无宿主（下载页）时
+            // 只显徽章行（标题/地址候选在 context.badgeSources）。
             if isFullScreen, let context {
-                HStack(alignment: .bottom, spacing: 12) {
-                    logoView(context: context, width: width)
-                    Spacer(minLength: 0)
-                    if let netSpeedText = model.netSpeedText {
-                        Text(netSpeedText)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.black.opacity(0.2), in: Capsule())
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .bottom, spacing: 12) {
+                        logoView(context: context, width: width)
+                        Spacer(minLength: 0)
+                        if let netSpeedText = model.netSpeedText {
+                            Text(netSpeedText)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.black.opacity(0.2), in: Capsule())
+                        }
                     }
+                    BadgeRowView(sources: badgeSources(context: context))
                 }
                 .padding(.bottom, 6)
             }
