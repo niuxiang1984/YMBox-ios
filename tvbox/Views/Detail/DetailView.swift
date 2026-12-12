@@ -623,7 +623,11 @@ struct DetailView: View {
     }
 
     private var topScrimAlpha: Double {
-        0.32 * (1 - min(max(scrollOffset, 0), 300) / 300)
+        // 下拉时淡出：遮罩固定在屏顶、海报放大盖顶，若保持
+        // 满 alpha 会在海报上留一层静止灰带（同首页下拉灰带
+        // 问题）；下拉 80pt 内淡完，松手回弹恢复。
+        let pullFade = 1 - min(detailPullDistance, 80) / 80
+        return 0.32 * (1 - min(max(scrollOffset, 0), 300) / 300) * pullFade
     }
 
     #if os(iOS)

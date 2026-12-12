@@ -365,10 +365,19 @@ struct HeroCarouselView: View {
 
             // 顶栏可读性：仅顶部一层极淡暗渐变，不压海报主体。
             // 同长羽化缓动曲线（原单段线性尾端有拐点横线）。
+            // 必须与海报图层同变换（顶锚放大 + 上移抵消下拉）：
+            // 旧版遮罩静止随页下移，海报却上移盖顶，遮罩上边缘
+            // 在屏幕中上部形成灰带硬线横切海报（用户截图）。
+            // 同变换后遮罩顶始终贴屏幕顶，无静止硬边。
             Self.longFeatherMask(start: 0, color: .black,
                                  peakOpacity: 0.22, exponent: 1)
                 .frame(height: height / 2)
                 .frame(maxHeight: .infinity, alignment: .top)
+                .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 160) / 640,
+                             anchor: .top)
+                .offset(y: -pullDistance)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.25),
+                           value: pullDistance == 0)
                 .allowsHitTesting(false)
         }
         .frame(width: width, height: height)
