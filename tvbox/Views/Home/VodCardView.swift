@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreImage.CIFilterBuiltins
 
 // MARK: - VodCard Press Style (iOS only)
 
@@ -28,6 +29,13 @@ struct VodCardView: View {
     /// TMDB 海报组（启用且匹配成功时替换站点海报，失败保持原图）。
     @State private var tmdbPosterPaths: [String] = []
 
+    /// 接口「配置中心」扫码配置条目：海报位显示本机配置网址
+    /// 二维码（安卓/猫源原口径），不显示站点返回的黄「扫」图，
+    /// 也不做 TMDB 匹配。点击拦截在卡片链接层进配置页。
+    private var isConfigCenterItem: Bool {
+        ConfigCenterLink.isConfigCenterItem(name: video.name, remark: video.note)
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             poster
@@ -46,7 +54,7 @@ struct VodCardView: View {
         #endif
         .task(id: video.resourceID) {
             tmdbPosterPaths = []
-            guard TmdbSettings.isActive,
+            guard !isConfigCenterItem, TmdbSettings.isActive,
                   let match = await TmdbService.shared.match(name: video.name, year: video.year) else {
                 return
             }
@@ -79,22 +87,23 @@ struct VodCardView: View {
 
     private var poster: some View {
         GeometryReader { geometry in
-            // CachedAsyncImage 无失败回调：加载中与失败都走 placeholder，
-            // 因此占位即首字图，失败时自然停留在首字占位。
-            CachedAsyncImage(url: displayPosterURL, maxPixelSize: 540) { image in
-                image
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-            } placeholder: {
-                placeholderImage(width: geometry.size.width)
+            if isConfigCenterItem {
+                // 扫码配置卡：本机配置网址二维码，白底完整显示；
+                // 无局域网 IP/生成失败回退站点原图（黄「扫」图）。
+                ConfigCenterQRPoster {
+                    sitePoster(width: geometry.size.width)
+                }
+                .frame(width: geometry.size.width, height: geometry.size.height)
+            } else {
+                sitePoster(width: geometry.size.width)
+                    .frame(width: geometry.size.width, height: geometry.size.height)
             }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            .clipped()
         }
         .aspectRatio(2 / 3, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: AppTheme.cardRadius))
         .overlay(alignment: .topTrailing) {
-            if let note = displayNote {
+            // 扫码配置卡不显备注徽标（「点击打开配置…」会遮二维码）。
+            if !isConfigCenterItem, let note = displayNote {
                 Text(note)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.white)
@@ -108,6 +117,20 @@ struct VodCardView: View {
                     .padding(6)
             }
         }
+    }
+
+    /// 站点/TMDB 海报图（扫码配置卡无 IP 时的回退图同此）。
+    private func sitePoster(width: CGFloat) -> some View {
+        // CachedAsyncImage 无失败回调：加载中与失败都走 placeholder，
+        // 因此占位即首字图，失败时自然停留在首字占位。
+        CachedAsyncImage(url: displayPosterURL, maxPixelSize: 540) { image in
+            image
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+        } placeholder: {
+            placeholderImage(width: width)
+        }
+        .clipped()
     }
 
     // MARK: 备注解析
@@ -193,5 +216,67 @@ struct VodCardView: View {
                     .foregroundStyle(.white)
                     .lineLimit(1)
             )
+    }
+}
+
+/// 扫码配置卡海报位：本机配置网址二维码（白底黑码、完整显示
+/// 不裁切）。服务运行中用实际端口，未启动按 9988；局域网 IP
+/// 每 3 秒复查、服务状态变化即时刷新，IP/端口变了二维码随之
+/// 更新。无 IP 或生成失败回退站点原图。
+private struct ConfigCenterQRPoster<Fallback: View>: View {
+    @ObservedObject private var configCenter = ConfigCenterWebService.shared
+    @State private var urlString: String?
+    @ViewBuilder let fallback: () -> Fallback
+
+    init(@ViewBuilder fallback: @escaping () -> Fallback) {
+        // 首帧即取当前地址，避免先闪一帧站点黄图再换二维码。
+        _urlString = State(
+            initialValue: ConfigCenterWebService.shared.advertisedURLString)
+        self.fallback = fallback
+    }
+
+    var body: some View {
+        Group {
+            if let urlString, let qr = Self.qrImage(for: urlString) {
+                Color.white
+                    .overlay {
+                        qr
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .padding(10)
+                    }
+            } else {
+                fallback()
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                urlString = configCenter.advertisedURLString
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+        .onChange(of: configCenter.state) { _, _ in
+            urlString = configCenter.advertisedURLString
+        }
+        .accessibilityLabel("扫码配置二维码")
+    }
+
+    private static func qrImage(for text: String) -> Image? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(
+            by: CGAffineTransform(scaleX: 10, y: 10))
+        let context = CIContext()
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent)
+        else { return nil }
+        #if os(macOS)
+        return Image(nsImage: NSImage(cgImage: cgImage,
+                                      size: NSSize(width: 180, height: 180)))
+        #else
+        return Image(uiImage: UIImage(cgImage: cgImage))
+        #endif
     }
 }

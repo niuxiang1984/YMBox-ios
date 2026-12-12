@@ -59,7 +59,17 @@ struct HomeVideoCardLink: View {
         // contextMenu 挂卡内层而非链接/按钮本体：挂本体上会与
         // 长按/点击手势仲裁冲突，出现点按无反应。
         Group {
-            if tapToSearch {
+            if ConfigCenterLink.isConfigCenterItem(name: video.name,
+                                                    remark: video.note) {
+                // 扫码配置卡（货架/网格/分类列表）：点击进配置页，
+                // 经 onSearchSimilar 回调由首页拦截打开网盘设置，
+                // 不进详情/不按片名搜索。
+                Button {
+                    onSearchSimilar?(video)
+                } label: {
+                    card
+                }
+            } else if tapToSearch {
                 Button {
                     onSearchSimilar?(video)
                 } label: {
@@ -87,6 +97,9 @@ struct HomeVideoCardLink: View {
     private var card: some View {
         VodCardView(video: video)
             .contextMenu {
+                // 扫码配置卡无收藏/搜索相似菜单（长按不弹空菜单项）。
+                if !ConfigCenterLink.isConfigCenterItem(name: video.name,
+                                                         remark: video.note) {
                 Button {
                     onToggleFavorite?(video)
                 } label: {
@@ -97,6 +110,7 @@ struct HomeVideoCardLink: View {
                     onSearchSimilar?(video)
                 } label: {
                     Label("搜索相似内容", systemImage: "magnifyingglass")
+                }
                 }
             }
     }

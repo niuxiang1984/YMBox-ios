@@ -55,6 +55,14 @@ final class ConfigCenterWebService: ObservableObject {
         return "http://\(ip):\(port)/website"
     }
 
+    /// 卡片二维码展示地址：服务运行中用实际端口，未启动时按
+    /// 默认 9988 生成（点开配置页时服务随即启动）；无局域网
+    /// IP 时 nil，卡片回退站点原图。
+    var advertisedURLString: String? {
+        guard let ip = Self.lanIPv4Address() else { return nil }
+        return "http://\(ip):\(port ?? 9988)/website"
+    }
+
     func start(providers: [CloudDriveProvider]) {
         self.providers = providers
         guard listener == nil else { return }
