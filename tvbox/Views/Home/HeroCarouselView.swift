@@ -386,9 +386,13 @@ struct HeroCarouselView: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 110)
                 }
-                // 年份行（Rex 元信息，用户选定第 4 条只加年份，
-                // 不加引号标题）：无年份时留空占位，轮播时圆点不跳。
-                Text(Self.yearText(from: video.year))
+                // 年份行（Rex 元信息：Logo 下年份→评分→圆点）：
+                // 热门推荐（豆瓣目录源）条目 vod_year 常为空，
+                // 必须以 TMDB 上映日期兜底，否则年份行恒为空占位
+                // （真机 2026-12-12 报告评分上没年份）；两者都无
+                // 时留空占位，轮播时圆点不跳。
+                Text(Self.yearText(from: video.year,
+                                   tmdbReleaseDate: tmdbCache[video.resourceID]?.releaseDate))
                     .font(.system(size: 17, weight: .regular))
                     .foregroundStyle(captionColor)
                     .lineLimit(1)
@@ -437,11 +441,14 @@ struct HeroCarouselView: View {
         .frame(height: 13)
     }
 
-    /// 年份文案：取 vod_year 中首个四位年份，无则留空占位。
-    static func yearText(from year: String) -> String {
-        let trimmed = year.trimmingCharacters(in: .whitespaces)
-        if let range = trimmed.range(of: #"[12][0-9]{3}"#, options: .regularExpression) {
-            return String(trimmed[range])
+    /// 年份文案：优先 vod_year 首个四位年份，空时取 TMDB
+    /// 上映日期（yyyy-MM-dd）年份兜底，都无则留空占位。
+    static func yearText(from year: String, tmdbReleaseDate: String? = nil) -> String {
+        for candidate in [year, tmdbReleaseDate ?? ""] {
+            let trimmed = candidate.trimmingCharacters(in: .whitespaces)
+            if let range = trimmed.range(of: #"[12][0-9]{3}"#, options: .regularExpression) {
+                return String(trimmed[range])
+            }
         }
         return " "
     }
