@@ -210,8 +210,9 @@ struct ContentView: View {
     /// dock 整套搬 YMMusic `GlassTabBar`（用户 2026-12-12）：
     /// 56 内容高 + 4 内缩 = 64 总高，选中 pill 为槽宽-8 的淡色
     /// 胶囊（深白 0.10 / 浅黑 0.075），点击 spring 滑动、横拖
-    /// 跟指实时切换；选中图标/文字固定 YMMusic accent 红
-    /// #EC4949（不再种子主题色），未选中按用户口径浅色纯黑 /
+    /// 跟指实时切换；选中图标/文字为主题种子色（用户纠正
+    /// 2026-12-12：主题红则选中红，同 YMMusic accent 口径），
+    /// 未选中按用户口径浅色纯黑 /
     /// 深色纯白。五槽适配，直播隐藏时四槽。
     private var floatingTabBar: some View {
         YMMusicGlassTabBar(
@@ -676,8 +677,9 @@ final class DockVisibilityStore: ObservableObject {
 /// YMMusic `GlassTabBar` 整套搬运（用户 2026-12-12 直接搬过来）：
 /// 导航胶囊常展开，每槽等宽；选中 pill 淡色胶囊，点击以
 /// spring(response 0.35, damping 0.82) 滑动，横拖时 pill 跟指
-/// 并实时切换，松手落位。选中图标/文字固定 YMMusic accent
-/// #EC4949；未选中色由调用方按浅黑/深白口径传入（YMMusic
+/// 并实时切换，松手落位。选中图标/文字为主题种子色
+/// AppTheme.primary（同 YMMusic accent 角色）；未选中色由
+/// 调用方按浅黑/深白口径传入（YMMusic
 /// 原为 primary 0.8）。适配点：tab 为 Int 五槽；直播槽是全屏
 /// 动作页，拖动经过时不实时切入（dock 会消失打断手势），
 /// 松手落在直播槽才进入。
@@ -752,9 +754,7 @@ struct YMMusicGlassTabBar: View {
             Text(item.title)
                 .font(.system(size: 10, weight: .semibold))
         }
-        .foregroundStyle(isSelected
-                         ? Color(red: 0.925, green: 0.286, blue: 0.286) // YMMusic Theme.accent #EC4949
-                         : unselectedColor)
+        .foregroundStyle(isSelected ? AppTheme.primary : unselectedColor)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
     }
