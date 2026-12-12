@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - 音频模式歌词（移植 YMBox 安卓 player/lyrics 七源套件）
@@ -161,12 +162,16 @@ enum LyricsService {
     private static let userAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
 
-    private static func get(_ urlString: String, referer: String? = nil) async -> Data? {
+    private static func get(_ urlString: String, referer: String? = nil,
+                            headers: [String: String] = [:]) async -> Data? {
         guard let url = URL(string: urlString) else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 12)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let referer {
             request.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
         }
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false
@@ -174,8 +179,10 @@ enum LyricsService {
         return data
     }
 
-    private static func getJSON(_ urlString: String, referer: String? = nil) async -> [String: Any]? {
-        guard let data = await get(urlString, referer: referer) else { return nil }
+    private static func getJSON(_ urlString: String, referer: String? = nil,
+                                headers: [String: String] = [:]) async -> [String: Any]? {
+        guard let data = await get(urlString, referer: referer, headers: headers)
+        else { return nil }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
@@ -468,7 +475,26 @@ enum LyricsService {
                 ("pageSize", "8"), ("text", keyword), ("pageNo", "1"),
                 ("sort", "0"), ("sid", "USS")
             ])
-            guard let object = await getJSON(url, referer: "https://app.c.nf.migu.cn/"),
+            // 咪咕搜索需签名头（照安卓 MiguClient：md5(关键词+盐+
+            // deviceId+时间戳)），无签名返回空。
+            let deviceId = "963B7AA0D21511ED807EE5846EC87D20"
+            let timestamp = String(Int64(Date().timeIntervalSince1970 * 1000))
+            let signSource = keyword
+                + "6cdc72a439cef99a3418d2a78aa28c73"
+                + "yyapp2d16148780a1dcc7408e06336b98cfd50"
+                + deviceId + timestamp
+            let sign = Insecure.MD5.hash(data: Data(signSource.utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            guard let object = await getJSON(
+                    url, referer: "https://app.c.nf.migu.cn/",
+                    headers: [
+                        "User-Agent": "Mozilla/5.0 (Linux; U; Android 11.0.0; zh-cn; MI 11 Build/OPR1.170623.032) AppleWebKit/534.30 (KHTML, like Gecko) Version/4.0 Mobile Safari/534.30",
+                        "uiVersion": "A_music_3.6.1",
+                        "deviceId": deviceId,
+                        "timestamp": timestamp,
+                        "sign": sign,
+                        "channel": "0146921",
+                    ]),
                   string(object, "code") == "000000",
                   let data = object["songResultData"] as? [String: Any],
                   let list = data["resultList"] as? [Any] else { continue }
