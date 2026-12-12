@@ -59,6 +59,16 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     private var didRetryWithFFmpeg = false
     /// 当前 layer 是否已强制 FFmpeg 首选引擎。
     private var usingFFmpegFirst = false
+    /// 打开失败内部重试梯队已用次数（换 UA/换引擎，每地址重置）。
+    private var openRetryCount = 0
+    private var originalHeaders: [String: String] = [:]
+    /// 源站未给 UA 时的浏览器 UA：KSOptions 默认 UA 是
+    /// "KSPlayer"，不少 CDN 防盗链按 UA 拒（403 非媒体，
+    /// avformat can't open input），与安卓壳口径一致用浏览器 UA。
+    static let browserUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+        + "Version/17.0 Mobile/15E148 Safari/604.1"
     private var firstFrameWatchdog: Task<Void, Never>?
     private var playStartPosition: Double = 0
     private var sawProgressAdvance = false
@@ -103,6 +113,8 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         }
 
         didRetryWithFFmpeg = false
+        openRetryCount = 0
+        originalHeaders = headers
         // 非 HLS/MP4 容器（MKV/FLV/TS/AVI 等）AVPlayer 必然失败或
         // 有声无画，直接 FFmpeg 首选，不走失败切换丢渲染面。
         let ext = url.pathExtension.lowercased()
@@ -136,11 +148,39 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         usingFFmpegFirst = ffmpegFirst
 
         let options = KSOptions()
-        if !headers.isEmpty {
-            // 猫源/CMS 的 User-Agent、Referer、Cookie 等全部透传，
-            // 不只认三件套。
-            options.appendHeader(headers)
+        // 请求头规范化：UA/Referer 走 KSOptions 专用字段
+        // （formatContextOptions user_agent/referer），其余
+        // （Cookie 等）appendHeader 透传。此前全走 appendHeader
+        // 时 FFmpeg 同时带 user_agent=KSPlayer 与 headers 里的
+        // UA 两个 UA，部分 CDN 直接拒。源站没给 UA 时补浏览器
+        // UA，不再暴露 KSPlayer。
+        var restHeaders: [String: String] = [:]
+        var userAgent: String?
+        var referer: String?
+        for (key, value) in headers {
+            switch key.lowercased() {
+            case "user-agent": userAgent = value
+            case "referer", "referrer": referer = value
+            default: restHeaders[key] = value
+            }
         }
+        options.userAgent = (userAgent?.isEmpty == false)
+            ? userAgent : Self.browserUserAgent
+        if let referer, !referer.isEmpty {
+            options.referer = referer
+        }
+        if !restHeaders.isEmpty {
+            options.appendHeader(restHeaders)
+        }
+        // AVPlayer 引擎的请求头走 avOptions，UA/Referer 也补齐。
+        var avHeaders = restHeaders
+        avHeaders["User-Agent"] = options.userAgent
+        if let referer, !referer.isEmpty {
+            avHeaders["Referer"] = referer
+        }
+        // 只写 avOptions 不走 appendHeader，避免 FFmpeg 侧
+        // headers 里再出现一份 UA 与 user_agent 重复。
+        options.avOptions["AVURLAssetHTTPHeaderFieldsKey"] = avHeaders
         options.startPlayTime = max(startPosition, 0)
         options.startPlayRate = playbackRate
         // 预缓冲（对齐 Rex）：KS 2.3.4 的 options.cache 是死
@@ -149,9 +189,13 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         // 3s/30s）。AVPlayer 引擎经 KSOptions 同步到
         // preferredForwardBufferDuration，FFmpeg 引擎用
         // maxBufferDuration 控制读包水位。
-        let buffer = PrebufferCacheService.shared.bufferDurations()
-        options.preferredForwardBufferDuration = buffer.preferred
-        options.maxBufferDuration = buffer.max
+        // 预缓冲关时零影响：不写缓冲字段，保持 KSOptions 默认
+        // 3s/30s 与可用包完全一致；开时才按上限换算。
+        if AppSettings.prebufferToFile {
+            let buffer = PrebufferCacheService.shared.bufferDurations()
+            options.preferredForwardBufferDuration = buffer.preferred
+            options.maxBufferDuration = buffer.max
+        }
         // 直播/点播都允许后台播放（配合 UIBackgroundModes=audio）。
         options.registerRemoteControll = false
 
@@ -518,8 +562,35 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     }
 
     private func reportFailure(message: String) {
-        // 诊断可见性：失败文案带阶段+打码域名（截图定位，
-        // 不泄露完整 token 地址）。
+        // 打开失败内部重试梯队（上报换线前）：KS 内部已做
+        // AVPlayer→FFmpeg 切换，这里换请求形态再试——
+        // 1) FFmpeg 首选 + 浏览器 UA（去源站 UA/Referer，
+        //    防防盗链按头拒）；2) 系统引擎 + 原请求头。
+        // 每地址最多两轮，仍失败才上报自动换线。
+        if wantsPlay, openRetryCount < 2,
+           let urlString = currentURLString,
+           let url = URL(string: urlString),
+           !url.isFileURL {
+            openRetryCount += 1
+            if openRetryCount == 1 {
+                var headers = originalHeaders.filter {
+                    !["user-agent", "referer", "referrer"]
+                        .contains($0.key.lowercased())
+                }
+                headers["User-Agent"] = Self.browserUserAgent
+                startLayer(url: url,
+                           startPosition: playStartPosition,
+                           headers: headers, ffmpegFirst: true)
+            } else {
+                startLayer(url: url,
+                           startPosition: playStartPosition,
+                           headers: originalHeaders,
+                           ffmpegFirst: false)
+            }
+            return
+        }
+        // 诊断可见性：阶段+打码域名+引擎+后缀+请求头有无，
+        // 截图定位，不泄露完整 token 地址。
         let urlString = currentURLString ?? ""
         let stage = urlString.contains("127.0.0.1")
             ? "代理" : (urlString.hasPrefix("file://") ? "净化" : "直连")
@@ -529,10 +600,61 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
             : (host.count > 4
                 ? String(host.prefix(2)) + "***" + String(host.suffix(2))
                 : host)
-        playbackError = message + "\n[\(stage) · \(masked)]"
+        let engine = usingFFmpegFirst ? "FFmpeg" : "系统→FFmpeg"
+        let ext = URL(string: urlString)?.pathExtension.lowercased() ?? ""
+        let headerKeys = originalHeaders.keys
+            .map { $0.lowercased() }
+        let headerNote = "UA\(headerKeys.contains("user-agent") ? "有" : "无")"
+            + "/Ref\(headerKeys.contains("referer") ? "有" : "无")"
+            + "/Cookie\(headerKeys.contains("cookie") ? "有" : "无")"
+        playbackError = message
+            + "\n[\(stage) · \(masked) · \(engine)"
+            + " · .\(ext.isEmpty ? "无后缀" : ext) · \(headerNote)]"
+        probeHTTPStatus(urlString: urlString)
         guard !didReportFailure else { return }
         didReportFailure = true
         onPlaybackFailed?()
+    }
+
+    /// 失败后 HEAD 探活补诊断：HTTP 状态+Content-Type
+    /// 追加到失败文案（403=防盗链拒，200 非媒体=地址形态
+    /// 问题）。只在最终失败后探一次，不消费起播。
+    private func probeHTTPStatus(urlString: String) {
+        guard let url = URL(string: urlString),
+              url.scheme == "http" || url.scheme == "https"
+        else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 8
+        for (key, value) in originalHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        if request.value(forHTTPHeaderField: "User-Agent") == nil {
+            request.setValue(Self.browserUserAgent,
+                             forHTTPHeaderField: "User-Agent")
+        }
+        let baseError = playbackError ?? ""
+        Task { [weak self] in
+            let note: String
+            do {
+                let (_, response) = try await URLSession.shared
+                    .data(for: request)
+                if let http = response as? HTTPURLResponse {
+                    let type = http.value(
+                        forHTTPHeaderField: "Content-Type") ?? "?"
+                    note = "HTTP \(http.statusCode) · \(type)"
+                } else {
+                    note = "HTTP ?"
+                }
+            } catch {
+                note = "探活失败 \((error as NSError).code)"
+            }
+            await MainActor.run {
+                guard let self, self.playbackError == baseError
+                else { return }
+                self.playbackError = baseError + "\n[\(note)]"
+            }
+        }
     }
 
     private func refreshAudioTracks(layer: KSPlayerLayer) {
