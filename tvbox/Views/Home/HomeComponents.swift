@@ -18,38 +18,57 @@ enum HomeGrid {
     static let shelfSpacing: CGFloat = 12
 }
 
-// MARK: - 卡片（点击进详情，长按收藏/搜索相似）
+// MARK: - 卡片（首页点击进搜索按片名搜，同大海报；其它页点击进详情。
+// 长按收藏/搜索相似保留）
 
 struct HomeVideoCardLink: View {
     let video: Movie.Video
     var isFavorite = false
     var onToggleFavorite: ((Movie.Video) -> Void)? = nil
     var onSearchSimilar: ((Movie.Video) -> Void)? = nil
+    /// 首页分区/货架/普通网格为 true：点击打开全屏搜索页按片名
+    /// 自动搜索（用户 2026-12-12，同大海报口径），不直达详情。
+    /// 分类列表等其它页保持 false，点击进详情。
+    var tapToSearch = false
 
     var body: some View {
-        // contextMenu 挂卡内层而非 NavigationLink 本体：挂链接上会与
-        // 链接的长按/点击手势仲裁冲突，出现点按无反应。
-        NavigationLink(value: video) {
-            VodCardView(video: video)
-                .contextMenu {
-                    Button {
-                        onToggleFavorite?(video)
-                    } label: {
-                        Label(isFavorite ? "取消收藏" : "加入收藏",
-                              systemImage: isFavorite ? "heart.slash" : "heart")
-                    }
-                    Button {
-                        onSearchSimilar?(video)
-                    } label: {
-                        Label("搜索相似内容", systemImage: "magnifyingglass")
-                    }
+        // contextMenu 挂卡内层而非链接/按钮本体：挂本体上会与
+        // 长按/点击手势仲裁冲突，出现点按无反应。
+        Group {
+            if tapToSearch {
+                Button {
+                    onSearchSimilar?(video)
+                } label: {
+                    card
                 }
+            } else {
+                NavigationLink(value: video) {
+                    card
+                }
+            }
         }
         #if os(iOS)
         .buttonStyle(VodCardPressStyle())
         #else
         .buttonStyle(.plain)
         #endif
+    }
+
+    private var card: some View {
+        VodCardView(video: video)
+            .contextMenu {
+                Button {
+                    onToggleFavorite?(video)
+                } label: {
+                    Label(isFavorite ? "取消收藏" : "加入收藏",
+                          systemImage: isFavorite ? "heart.slash" : "heart")
+                }
+                Button {
+                    onSearchSimilar?(video)
+                } label: {
+                    Label("搜索相似内容", systemImage: "magnifyingglass")
+                }
+            }
     }
 }
 
@@ -115,7 +134,8 @@ struct HomeShelfRow: View {
                         video: video,
                         isFavorite: favoriteKeys.contains(HomeFavoriteKey.of(video)),
                         onToggleFavorite: onToggleFavorite,
-                        onSearchSimilar: onSearchSimilar
+                        onSearchSimilar: onSearchSimilar,
+                        tapToSearch: true
                     )
                     .frame(width: HomeGrid.shelfCardWidth)
                 }

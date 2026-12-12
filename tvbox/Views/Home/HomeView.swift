@@ -560,7 +560,8 @@ struct HomeView: View {
                                     video: video,
                                     isFavorite: favoriteKeys.contains(HomeFavoriteKey.of(video)),
                                     onToggleFavorite: toggleFavorite,
-                                    onSearchSimilar: searchSimilar
+                                    onSearchSimilar: searchSimilar,
+                                    tapToSearch: true
                                 )
                                 .onAppear {
                                     Task { await viewModel.loadMoreIfNeeded(currentItem: video) }
