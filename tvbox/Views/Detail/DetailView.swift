@@ -18,7 +18,7 @@ private struct DetailScrollOffsetKey: PreferenceKey {
 /// 骨架：单列滚动，依次 Hero（海报+标题+简介+评分行+播放/四键）、选集、
 /// 演职员、分类；无相关推荐、无分享、无线路区块（线路只在选集/下载弹窗），
 /// 顶栏在 Hero 内随滚走，系统导航栏隐藏。背景为固定全屏海报模糊层，
-/// Hero 海报取色生成整页 primary（无则种子红）。
+/// 整页背景海报取色；强调色（选框/文字/图标/按钮/选中态）统一种子色。
 /// 播放沿用现有内联/全屏路径：点播进全屏，退出后内联播放器在顶部续播。
 struct DetailView: View {
     let video: Movie.Video
@@ -53,7 +53,7 @@ struct DetailView: View {
     @State private var showSourceSwitch = false
     /// 换源后的当前影片；nil 表示仍是入参影片。
     @State private var switchedVideo: Movie.Video?
-    /// 海报取色（整页 primary）；取不到时回退种子色。
+    /// 海报取色（仅整页背景底）；强调色一律种子色，不随海报。
     @State private var posterColor: Color?
     @State private var synopsisExpanded = false
     @State private var scrollOffset: CGFloat = 0
@@ -99,11 +99,10 @@ struct DetailView: View {
 
     /// 当前影片（换源后为新源影片，收藏/追剧/历史均以它为键）。
     private var effectiveVideo: Movie.Video { switchedVideo ?? video }
-    /// 整页 primary：海报取色优先，无则种子红。
-    private var primary: Color {
-        _ = seedColorHex
-        return posterColor ?? AppTheme.primary
-    }
+    /// 强调色：统一种子色（收藏/追剧图标、弹窗选中态、错误按钮等
+    /// 选框/文字/图标/按钮/徽标全走种子色，不随海报取色；
+    /// 海报取色只保留整页背景底 backdropTintColor）。
+    private var primary: Color { seedColor }
     /// 种子色（正在播放线框/选集标题/日历笔刷，不随海报取色）。
     private var seedColor: Color {
         _ = seedColorHex
@@ -987,7 +986,7 @@ struct DetailView: View {
                 .frame(width: playWidth, height: 56)
                 .accessibilityLabel(hasProgress ? "继续播放" : "播放")
 
-                // 四键 Rex 同款玻璃胶囊（取色 tint）：音乐/换源/下载/追剧。
+                // 四键 Rex 同款玻璃胶囊（种子色 tint）：音乐/换源/下载/追剧。
                 HStack(spacing: 0) {
                     fourKeyButton(icon: "music.note", label: "音乐", tint: .white) {
                         showToast("暂不支持")
@@ -1011,7 +1010,7 @@ struct DetailView: View {
                     }
                 }
                 .frame(width: playWidth, height: 56)
-                .glassCapsule(interactive: true, tint: backdropTintColor.opacity(0.45))
+                .glassCapsule(interactive: true, tint: seedColor.opacity(0.45))
             }
         }
         .frame(height: 56)
@@ -1165,7 +1164,7 @@ struct DetailView: View {
             .padding(.horizontal, 16)
             .frame(height: 46)
             .trueGlass(in: RoundedRectangle(cornerRadius: 16),
-                       interactive: true, tint: backdropTintColor.opacity(0.35))
+                       interactive: true, tint: seedColor.opacity(0.35))
             .contentShape(RoundedRectangle(cornerRadius: 16))
         }
         .buttonStyle(.plain)
@@ -1215,7 +1214,7 @@ struct DetailView: View {
                 .foregroundStyle(pageTextColor)
                 .padding(.horizontal, 14)
                 .frame(height: 32)
-                .glassCapsule(interactive: true, tint: backdropTintColor.opacity(0.35))
+                .glassCapsule(interactive: true, tint: seedColor.opacity(0.35))
                 .contentShape(Capsule())
         }
     }
@@ -1667,7 +1666,7 @@ struct DetailView: View {
             description: synopsis.replacingOccurrences(of: "\n", with: " "),
             dateText: ticketDateText,
             posterURL: URL.posterURL(from: displayPic),
-            seedColor: posterColor,
+            seedColor: seedColor,
             tmdbRating: tmdbMatch?.ratingText,
             doubanRating: Self.doubanRating(in: noteText)
         )
@@ -2103,7 +2102,7 @@ struct DetailView: View {
         }
     }
 
-    /// 海报平均色作整页 primary；过亮时等比压暗，避免浅色底上图标/描边看不清。
+    /// 海报平均色作整页背景底；过亮时等比压暗。
     private static func averageColor(of image: PlatformImage) -> Color? {
         #if os(macOS)
         var rect = CGRect(x: 0, y: 0, width: image.size.width, height: image.size.height)

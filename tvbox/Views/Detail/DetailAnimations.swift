@@ -741,7 +741,7 @@ private func easeOutCubic(_ t: CGFloat) -> CGFloat {
     return 1 + x * x * x
 }
 
-/// 票根底色：取海报主色压暗保留色相（Android ticketTint 同公式）。
+/// 票根底色：种子色压暗保留色相（Android ticketTint 同公式，色源改种子色）。
 private func ticketTint(_ seed: Color?) -> Color {
     guard let seed, let rgb = seed.rgbComponents else {
         return Color(red: 0.42, green: 0.29, blue: 0.27)
