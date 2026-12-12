@@ -207,11 +207,16 @@ let yearInt = Int(year.prefix(4)) ?? 0
 let cacheKey = Self.normalize(query) + "|" + String(yearInt) + "|" + TmdbSettings.selectionSignature
 if let cached = memoryCache[cacheKey] {
 guard let cached else { return nil}
-return await revalidate(cached, cacheKey: cacheKey)
+// 缓存命中立即返回：旧版先 await revalidate 补拉 Logo/详情
+// 才返回，命中也要等一轮网络，Hero 换图/详情 Logo 全被拖慢。
+// 补拉改后台进行，结果回写缓存供下次使用。
+revalidateInBackground(cached, cacheKey: cacheKey)
+return cached
 }
 if let disk = Self.diskCache()[cacheKey] {
 memoryCache[cacheKey] = disk
-return await revalidate(disk, cacheKey: cacheKey)
+revalidateInBackground(disk, cacheKey: cacheKey)
+return disk
 }
 if let task = inFlight[cacheKey] { return await task.value}
 let task = Task<TmdbMatch?, Never> { [weak self] in
@@ -433,14 +438,21 @@ URLQueryItem(name: "include_image_language", value: "zh,en,null"),
 ]
 var match = hit
 var complete = false
-if let detailURL = detailComponents?.url, let detailData = await request(detailURL) {
+// 详情与 /images 并行：旧版三请求全串行（search→detail→images），
+// 首次匹配多等一轮往返。
+async let detailDataTask: Data? = {
+if let detailURL = detailComponents?.url { return await self.request(detailURL) }
+return nil
+}()
+async let imagesTask = fetchImages(mediaType: hit.mediaType, id: hit.id)
+if let detailData = await detailDataTask {
 match = Self.mergeDetail(hit, detailData)
 complete = true
 }
 // 详情 append 的 images 受 include_image_language 限制，海报/Logo
 // 语言重选（无字/原语言/指定海报语言）需要全语言候选：单独请求
 // /images 不带语言过滤，按当前选图设置重选海报组与 Logo。
-if let images = await fetchImages(mediaType: hit.mediaType, id: hit.id) {
+if let images = await imagesTask {
 match = Self.applyImageSelection(match, images)
 } else if match.logoPath == nil {
 complete = false
@@ -453,6 +465,21 @@ Self.storeDisk(cacheKey, match)
 // 否则一次超时就把无 Logo/无演职员的结果永久钉死，Logo 时有时无。
 return match
 }
+
+private var revalidating: Set<String> = []
+private func revalidateInBackground(_ match: TmdbMatch, cacheKey: String) {
+let needsDetail = match.releaseDate == nil && match.seasons == nil
+&& match.networks == nil && match.originalLanguage == nil
+let needsLogo = match.logoPath == nil && !logoRevalidated.contains(cacheKey)
+guard needsDetail || needsLogo, !revalidating.contains(cacheKey) else { return }
+revalidating.insert(cacheKey)
+Task { [weak self] in
+guard let self else { return }
+_ = await self.revalidate(match, cacheKey: cacheKey)
+await self.finishRevalidate(cacheKey)
+}
+}
+private func finishRevalidate(_ cacheKey: String) { revalidating.remove(cacheKey) }
 
 /// 旧缓存自愈：无 Logo 补拉 Logo；无元数据增项（日期/季/平台等，
 /// 增项批之前落盘的缓存）重拉详情合并回写，装新包不用清缓存。

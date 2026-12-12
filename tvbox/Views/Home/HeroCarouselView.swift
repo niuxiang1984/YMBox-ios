@@ -301,7 +301,9 @@ struct HeroCarouselView: View {
     /// 与详情同图口径的选图（selectedPosterPath），无 TMDB 回退站点图。
     private func heroImageURL(_ video: Movie.Video, width: CGFloat) -> URL? {
         let match = tmdbCache[video.resourceID]
-        let poster = match?.selectedPosterURL(name: video.name, size: "original")
+        // w1280 足够屏宽像素（约 1206），original 原图数 MB 是
+        // 大海报出图慢的主因之一；解码仍 1600 上限不糊。
+        let poster = match?.selectedPosterURL(name: video.name, size: "w1280")
         if width >= 700 || TmdbSettings.homeCoverStyle == 1 {
             return match?.backdropURL ?? poster ?? URL.posterURL(from: video.pic)
         }
@@ -312,7 +314,7 @@ struct HeroCarouselView: View {
         ZStack {
             // Android 口径：竖屏 Hero 用竖版海报 FULL(original)，横屏才用
             // backdrop w1280；旧版竖屏裁 backdrop 横图必然糊。解码 1600。
-            CachedAsyncImage(url: heroImageURL(video, width: width), maxPixelSize: 1600) { image in
+            CachedAsyncImage(url: heroImageURL(video, width: width), maxPixelSize: 1600, keepPreviousOnURLChange: true) { image in
                 image.resizable().aspectRatio(contentMode: .fill)
             } placeholder: {
                 Rectangle().fill(AppTheme.primary.opacity(0.35))
@@ -507,16 +509,33 @@ struct HeroCarouselView: View {
 
     // MARK: - TMDB 增强（当前页 + 下一页预取，失败静默回退）
 
+    /// 预取当前±2 页大海报到缓存：三页并排只渲染±1，
+    /// 滑到下一张时其后一页若未预取会闪占位。
+    private func prefetchNeighborImages() {
+        guard !videos.isEmpty else { return }
+        let width = containerWidth > 0 ? containerWidth : 402
+        var urls: [URL] = []
+        for offset in [-2, -1, 0, 1, 2] {
+            let index = (currentIndex + offset + videos.count) % videos.count
+            if let url = heroImageURL(videos[index], width: width) { urls.append(url) }
+        }
+        ImageLoader.shared.prefetch(urls: urls, maxPixelSize: 1600)
+    }
+
     private func loadTmdb() {
+        prefetchNeighborImages()
         guard TmdbSettings.isActive, !videos.isEmpty else { return }
         let indices = [currentIndex, (currentIndex + 1) % videos.count,
-                       (currentIndex - 1 + videos.count) % videos.count]
+                       (currentIndex - 1 + videos.count) % videos.count,
+                       (currentIndex + 2) % videos.count,
+                       (currentIndex - 2 + videos.count) % videos.count]
         for index in Set(indices) {
             let video = videos[index]
             guard tmdbCache[video.resourceID] == nil else { continue }
             Task { @MainActor in
                 if let match = await TmdbService.shared.match(name: video.name, year: video.year) {
                     tmdbCache[video.resourceID] = match
+                    prefetchNeighborImages()
                     if currentVideo?.resourceID == video.resourceID {
                         reportColor()
                     }

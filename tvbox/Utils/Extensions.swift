@@ -576,6 +576,9 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
     /// 解码长边上限（像素）：卡片 420 默认，Hero/详情大图须传大值，
     /// 否则 w1280/original 高清图也被降采样成 420px 糊图（真机反馈）。
     var maxPixelSize: CGFloat = 420
+    /// URL 切换时保留旧图直到新图就绪（Hero/详情 TMDB 换图不闪空白）；
+    /// 列表卡片默认关，避免复用时串图。
+    var keepPreviousOnURLChange: Bool = false
     @ViewBuilder let content: (Image) -> Content
     @ViewBuilder let placeholder: () -> Placeholder
     
@@ -584,13 +587,36 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
     init(
         url: URL?,
         maxPixelSize: CGFloat = 420,
+        keepPreviousOnURLChange: Bool = false,
         @ViewBuilder content: @escaping (Image) -> Content,
         @ViewBuilder placeholder: @escaping () -> Placeholder
     ) {
         self.url = url
         self.maxPixelSize = maxPixelSize
+        self.keepPreviousOnURLChange = keepPreviousOnURLChange
         self.content = content
         self.placeholder = placeholder
+        // 首帧同步命中内存缓存：旧版 loadedImage 恒 nil 起步、
+        // 靠 .task 异步回填，缓存命中也要闪一帧占位（进详情/
+        // 切 Hero 明显）。同 URL 低档位缓存（卡片 540）也先顶上，
+        // 高清图就绪再无闪烁替换。
+        _loadedImage = State(initialValue: Self.cachedImage(url: url, maxPixelSize: maxPixelSize))
+    }
+
+    static func cachedImage(url: URL?, maxPixelSize: CGFloat) -> PlatformImage? {
+        guard let url else { return nil }
+        let tiers: [CGFloat] = [1600, 1280, 1200, 800, 540, 420]
+        if let exact = ImageCache.shared.get(
+            forKey: url.absoluteString + "|" + String(Int(maxPixelSize))) {
+            return exact
+        }
+        for tier in tiers where tier != maxPixelSize {
+            if let hit = ImageCache.shared.get(
+                forKey: url.absoluteString + "|" + String(Int(tier))) {
+                return hit
+            }
+        }
+        return nil
     }
     
     var body: some View {
@@ -605,10 +631,7 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
                 placeholder()
             }
         }
-        .task(id: url) {
-            await loadImage()
-        }
-        .task(id: maxPixelSize) {
+        .task(id: (url?.absoluteString ?? "") + "|" + String(Int(maxPixelSize))) {
             await loadImage()
         }
         // 不在 onDisappear 清空 loadedImage：列表滚动复用时会闪回占位图。
@@ -620,7 +643,10 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
             loadedImage = nil
             return
         }
-        
+        if !keepPreviousOnURLChange,
+           Self.cachedImage(url: url, maxPixelSize: maxPixelSize) == nil {
+            loadedImage = nil
+        }
         let cacheKey = url.absoluteString + "|" + String(Int(maxPixelSize))
         if let cached = ImageCache.shared.get(forKey: cacheKey) {
             loadedImage = cached
@@ -634,7 +660,7 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
             loadedImage = image
         } catch {
             guard !Task.isCancelled else { return }
-            loadedImage = nil
+            if !keepPreviousOnURLChange { loadedImage = nil }
         }
     }
 }
@@ -654,12 +680,15 @@ typealias PlatformImage = UIImage
 final class ImageLoader {
     static let shared = ImageLoader()
 
-    private static let memoryCacheCapacity = 12 * 1024 * 1024
-    private static let diskCacheCapacity = 120 * 1024 * 1024
+    private static let memoryCacheCapacity = 32 * 1024 * 1024
+    private static let diskCacheCapacity = 300 * 1024 * 1024
     static let maximumImagePayloadBytes = 20 * 1024 * 1024
     
     private let session: URLSession
     private let urlCache: URLCache
+    /// 同 URL+档位在途请求合并：Hero 三页/取色/卡片/详情常同图
+    /// 并发，旧版各下各的抢连接。
+    private var inFlight: [String: Task<PlatformImage, Error>] = [:]
     private let thumbnailMaxPixelSize: CGFloat = 420
     
     init(configuration: URLSessionConfiguration = .default) {
@@ -749,6 +778,9 @@ final class ImageLoader {
             throw ImageLoadError.invalidURL
         }
         var request = URLRequest(url: prepared.url)
+        // 海报 URL 内容不变：强制走磁盘缓存。旧版 useProtocolCachePolicy
+        // 下无缓存头的站点图每次重启都重下，Hero/详情大图最明显。
+        request.cachePolicy = .returnCacheDataElseLoad
         request.httpMethod = "GET"
         request.setValue(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -767,7 +799,41 @@ final class ImageLoader {
     }
 
     func load(url: URL, maxPixelSize: CGFloat = 420) async throws -> PlatformImage {
-        let request = try Self.makeImageRequest(url: url)
+        let key = url.absoluteString + "|" + String(Int(maxPixelSize))
+        if let cached = ImageCache.shared.get(forKey: key) { return cached }
+        if let task = inFlight[key] {
+            let image = try await task.value
+            try Task.checkCancellation()
+            return image
+        }
+        let task = Task<PlatformImage, Error> { [weak self] in
+            guard let self else { throw ImageLoadError.invalidData }
+            let image = try await self.loadUncached(url: url, maxPixelSize: maxPixelSize)
+            ImageCache.shared.set(image, forKey: key)
+            return image
+        }
+        inFlight[key] = task
+        defer { inFlight[key] = nil }
+        let image = try await task.value
+        try Task.checkCancellation()
+        return image
+    }
+
+    /// 预取到内存+磁盘缓存（Hero 前后页/详情头图），失败静默。
+    func prefetch(urls: [URL], maxPixelSize: CGFloat) {
+        for url in urls {
+            let key = url.absoluteString + "|" + String(Int(maxPixelSize))
+            guard ImageCache.shared.get(forKey: key) == nil, inFlight[key] == nil else { continue }
+            Task(priority: .utility) { [weak self] in
+                _ = try? await self?.load(url: url, maxPixelSize: maxPixelSize)
+            }
+        }
+    }
+
+    private func loadUncached(url: URL, maxPixelSize: CGFloat = 420) async throws -> PlatformImage {
+        var request = try Self.makeImageRequest(url: url)
+        // 大图（Hero/详情）优先于分区小图抢连接。
+        if maxPixelSize >= 800 { request.networkServiceType = .responsiveData }
         var lastError: Error = ImageLoadError.invalidData
         let totalAttempts = Self.maxImageRetries + 1
         
@@ -859,7 +925,7 @@ final class ImageLoader {
         data: Data,
         maxPixelSize: CGFloat
     ) async throws -> PlatformImage? {
-        let decodeTask = Task.detached(priority: .utility) { () -> SendableCGImage? in
+        let decodeTask = Task.detached(priority: maxPixelSize >= 800 ? .userInitiated : .utility) { () -> SendableCGImage? in
             guard !Task.isCancelled,
                   let source = CGImageSourceCreateWithData(data as CFData, nil) else {
                 return nil
@@ -912,16 +978,16 @@ enum ImageLoadError: Error {
 
 // MARK: - Image Memory Cache
 
-/// 简单的内存缓存，避免重复下载
-@MainActor
-final class ImageCache {
+/// 简单的内存缓存，避免重复下载。NSCache 本身线程安全，
+/// 不隔离主 actor：CachedAsyncImage 首帧同步查缓存要用。
+final class ImageCache: @unchecked Sendable {
     static let shared = ImageCache()
     
     private let cache = NSCache<NSString, PlatformImage>()
     
     private init() {
-        cache.countLimit = 120
-        cache.totalCostLimit = 40 * 1024 * 1024
+        cache.countLimit = 200
+        cache.totalCostLimit = 80 * 1024 * 1024
     }
     
     func get(forKey key: String) -> PlatformImage? {

@@ -164,17 +164,17 @@ struct DetailView: View {
         // 海报档与首页同图（selectedPosterPath 口径），轮播档从同图起轮换。
         if width >= 700 || TmdbSettings.detailCoverStyle == 1 {
             return match.backdropURL
-                ?? match.selectedPosterURL(name: displayName, size: "original")
+                ?? match.selectedPosterURL(name: displayName, size: "w1280")
                 ?? URL.posterURL(from: displayPic)
         }
         if TmdbSettings.posterStyle == 2 {
             let base = match.posterPaths.firstIndex(
                 of: match.selectedPosterPath(name: displayName) ?? "") ?? 0
             let index = (base + detailPosterRollIndex) % match.posterPaths.count
-            return TmdbSettings.imageURL(path: match.posterPaths[index], size: "original")
+            return TmdbSettings.imageURL(path: match.posterPaths[index], size: "w1280")
                 ?? match.backdropURL ?? URL.posterURL(from: displayPic)
         }
-        return match.selectedPosterURL(name: displayName, size: "original")
+        return match.selectedPosterURL(name: displayName, size: "w1280")
             ?? match.backdropURL ?? URL.posterURL(from: displayPic)
     }
 
@@ -188,13 +188,23 @@ struct DetailView: View {
         let featherStart = min(max(1 - 300 / max(height, 1), 0.42), 0.58)
         return CachedAsyncImage(
             url: detailHeroPosterURL(width: width),
-            maxPixelSize: 1600
+            maxPixelSize: 1600,
+            keepPreviousOnURLChange: true
         ) { image in
             image.resizable().aspectRatio(contentMode: .fill)
         } placeholder: {
-            Rectangle().fill(backdropTintColor)
+            // 首帧先顶卡片小图缓存（540 档同步命中），大图就绪替换。
+            if let seed = CachedAsyncImage<AnyView, AnyView>.cachedImage(
+                url: URL.posterURL(from: effectiveVideo.pic), maxPixelSize: 540) {
+                #if os(macOS)
+                Image(nsImage: seed).resizable().aspectRatio(contentMode: .fill)
+                #else
+                Image(uiImage: seed).resizable().aspectRatio(contentMode: .fill)
+                #endif
+            } else {
+                Rectangle().fill(backdropTintColor)
+            }
         }
-        .id(detailHeroPosterURL(width: width)?.absoluteString ?? "")
         .transition(.opacity)
         .frame(width: width, height: height)
         .clipped()
@@ -710,16 +720,30 @@ struct DetailView: View {
 
     @ViewBuilder
     private func content(size: CGSize, topInset: CGFloat) -> some View {
-        if (viewModel.isLoading || isResolvingFallback) && info == nil {
+        // 首帧先行（对齐 Rex 快）：加载中也立即渲染已知种子
+        // （卡片海报/标题/年份/简介/评分，display* 已回退入参），
+        // 详情接口与 TMDB 并行异步补齐选集等区块；旧版整页
+        // 转圈等接口返回才出首帧。仅完全无种子才走转圈。
+        if (viewModel.isLoading || isResolvingFallback) && info == nil
+            && effectiveVideo.name.isEmpty && effectiveVideo.pic.isEmpty {
             loadingState(topInset: topInset)
-        } else if info == nil {
+        } else if info == nil && !viewModel.isLoading && !isResolvingFallback {
             emptyState(topInset: topInset)
         } else {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 0) {
                     hero(size: size, topInset: topInset)
 
-                    if !viewModel.currentEpisodes.isEmpty {
+                    if info == nil {
+                        HStack(spacing: 10) {
+                            YimiPetalLoadingView(size: 22)
+                            Text("正在加载…")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(pageSecondaryColor)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 28)
+                    } else if !viewModel.currentEpisodes.isEmpty {
                         episodeSection(pageWidth: size.width)
                             .padding(.top, 2)
                     } else if !viewModel.isLoading {
