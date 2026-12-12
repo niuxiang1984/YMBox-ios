@@ -1,51 +1,40 @@
 import Foundation
 
-/// 播放器引擎类型
+/// 播放器引擎类型。
+/// iOS 单内核 KSPlayer（内部 AVPlayer 硬解 + FFmpeg 双引擎，对齐 Rex，
+/// Rex 包内只有 KSPlayer、无 VLC）；macOS 保留系统/mpv 原状。
 enum PlayerEngine: Int, CaseIterable, Identifiable {
-    /// 系统 AVPlayer 内核。
+    /// 系统 AVPlayer 内核（仅 macOS 可选；iOS 旧存值迁移到 KSPlayer）。
     case system = 0
-    /// VLC 内核（需编译时可导入 VLCKitSPM）。
-    case vlc = 10
+    /// mpv 内核（仅 macOS）。
     case mpv = 20
-    /// KSPlayer 内核（AVPlayer + FFmpeg 双引擎，对齐 Rex；默认内核）。
+    /// KSPlayer 内核（AVPlayer + FFmpeg 双引擎；iOS 唯一内核）。
     case ksplayer = 30
-    
+
     var id: Int { rawValue }
-    
+
     /// UI 展示名。
     var title: String {
         switch self {
         case .system:
             return "系统播放器"
-        case .vlc:
-            return "VLC播放器"
         case .mpv:
             return "mpv播放器"
         case .ksplayer:
             return "KSPlayer内核"
         }
     }
-    
-    /// 当前构建产物是否包含 VLC 能力。
-    static var isVLCAvailable: Bool {
-        #if canImport(VLCKitSPM)
-        return true
-        #else
-        return false
-        #endif
-    }
-    
-    /// 实际可供用户选择的播放器列表。
-    /// 当 VLC 不可用时，仅暴露系统播放器，避免无效配置。
+
+    /// 实际可供用户选择的播放器列表：iOS 只剩 KSPlayer；
+    /// macOS 为系统 + mpv（mpv 链接时）。
     static var availableEngines: [PlayerEngine] {
-        var engines: [PlayerEngine] = []
-        if isKSAvailable { engines.append(.ksplayer) }
-        engines.append(.system)
-        if isVLCAvailable {
-            engines.append(.vlc)
-        }
+        #if os(iOS)
+        return isKSAvailable ? [.ksplayer] : [.system]
+        #else
+        var engines: [PlayerEngine] = [.system]
         if isMPVAvailable { engines.append(.mpv) }
         return engines
+        #endif
     }
 
     /// 当前构建产物是否包含 KSPlayer 能力。
@@ -57,21 +46,19 @@ enum PlayerEngine: Int, CaseIterable, Identifiable {
         #endif
     }
 
-    /// 默认内核：KSPlayer（对齐 Rex）；不可用时回退系统/VLC。
+    /// 默认内核：iOS 为 KSPlayer（对齐 Rex）；macOS 为系统播放器。
     static var defaultEngine: PlayerEngine {
-        if isKSAvailable { return .ksplayer }
-        return isVLCAvailable ? .vlc : .system
+        isKSAvailable ? .ksplayer : .system
     }
 
-    /// 自动回退链（每集每内核只试一次）：KSPlayer → VLC → 系统。
-    /// 旧链只有一跳且默认系统内核，MKV/FLV/TS 等格式 AVPlayer 起播
-    /// 失败或无限缓冲时兜不住，表现为「播不了」。
+    /// 自动回退链（每集每内核只试一次）。
+    /// KSPlayer 是 iOS 单内核，失败不再跳内核，停在可见错误层
+    /// 重试/换源；macOS 保留系统与 mpv 互为回退的原状。
     var fallbackChain: [PlayerEngine] {
         switch self {
-        case .ksplayer: return [.vlc, .system].filter { Self.availableEngines.contains($0) }
-        case .vlc: return [.ksplayer, .system].filter { Self.availableEngines.contains($0) }
-        case .system: return [.ksplayer, .vlc].filter { Self.availableEngines.contains($0) }
-        case .mpv: return [.ksplayer, .system].filter { Self.availableEngines.contains($0) }
+        case .ksplayer: return []
+        case .system: return [.mpv].filter { Self.availableEngines.contains($0) }
+        case .mpv: return [.system].filter { Self.availableEngines.contains($0) }
         }
     }
 
@@ -82,17 +69,15 @@ enum PlayerEngine: Int, CaseIterable, Identifiable {
         return false
         #endif
     }
-    
-    /// 从持久化值恢复播放器选项，并自动兜底到可用引擎。
-    static func fromStoredValue(_ rawValue: Int) -> PlayerEngine {
-        guard let engine = PlayerEngine(rawValue: rawValue) else {
-            return defaultEngine
-        }
 
-        if !availableEngines.contains(engine) {
+    /// 从持久化值恢复播放器选项，并自动兜底到可用引擎。
+    /// 旧值 system(0)/已移除的 VLC(10) 在 iOS 不在可用列表/已无此
+    /// case，统一迁移到 KSPlayer；macOS 的 system/mpv 存值不变。
+    static func fromStoredValue(_ rawValue: Int) -> PlayerEngine {
+        guard let engine = PlayerEngine(rawValue: rawValue),
+              availableEngines.contains(engine) else {
             return defaultEngine
         }
-        
         return engine
     }
 }
@@ -122,80 +107,9 @@ enum VideoDecodeMode: Int, CaseIterable, Identifiable {
     static func fromStoredValue(_ rawValue: Int) -> VideoDecodeMode {
         VideoDecodeMode(rawValue: rawValue) ?? .auto
     }
-    
-    /// VLC 媒体选项
-    /// 返回 `avcodec-hw` 对应的值。
-    var vlcHardwareDecodeOption: String? {
-        switch self {
-        case .auto:
-            // 自动模式默认硬解优先，异常时用户仍可手动切到软解。
-            return "any"
-        case .hardware:
-            return "any"
-        case .software:
-            return "none"
-        }
-    }
 
     /// Apple VideoToolbox 优先；不支持的编码由 mpv 回退，实际状态读取 hwdec-current。
     var mpvHardwareDecodeOption: String {
         self == .software ? "no" : "videotoolbox"
-    }
-}
-
-/// VLC 缓冲策略
-enum VLCBufferMode: Int, CaseIterable, Identifiable {
-    /// 低延迟优先，适合直播但容错较低。
-    case lowLatency = 0
-    /// 兼顾延迟与稳定性，作为默认策略。
-    case balanced = 1
-    /// 稳定流畅优先，允许更高缓冲。
-    case smooth = 2
-
-    var id: Int { rawValue }
-
-    var title: String {
-        switch self {
-        case .lowLatency:
-            return "低延迟"
-        case .balanced:
-            return "均衡"
-        case .smooth:
-            return "流畅优先"
-        }
-    }
-
-    static var defaultMode: VLCBufferMode { .balanced }
-
-    static func fromStoredValue(_ rawValue: Int) -> VLCBufferMode {
-        VLCBufferMode(rawValue: rawValue) ?? defaultMode
-    }
-
-    var enableFrameDrop: Bool {
-        self == .lowLatency
-    }
-
-    /// 根据直播/点播场景输出三类缓存值（单位毫秒）。
-    /// - Parameters:
-    ///   - isLive: 是否直播场景
-    /// - Returns: network/live/file 三类缓存配置
-    func cacheConfig(isLive: Bool) -> (network: Int, live: Int, file: Int) {
-        switch self {
-        case .lowLatency:
-            if isLive {
-                return (network: 1200, live: 1200, file: 1600)
-            }
-            return (network: 1800, live: 1600, file: 2400)
-        case .balanced:
-            if isLive {
-                return (network: 2600, live: 2600, file: 3200)
-            }
-            return (network: 6000, live: 5000, file: 6400)
-        case .smooth:
-            if isLive {
-                return (network: 4200, live: 4200, file: 5200)
-            }
-            return (network: 8000, live: 6800, file: 8400)
-        }
     }
 }

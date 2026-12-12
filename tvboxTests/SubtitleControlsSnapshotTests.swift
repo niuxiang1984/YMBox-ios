@@ -6,7 +6,7 @@ import XCTest
 
 @MainActor
 final class SubtitleControlsSnapshotTests: XCTestCase {
-    func testRenderSystemAndVLCSubtitleControls() async throws {
+    func testRenderSystemAndMPVSubtitleControls() async throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "subtitles", withExtension: "mp4"))
         try snapshot(AVPlayerContentView(urlString: url.absoluteString,
                                         onToggleFullScreen: {}, canPlayNext: true, onPlayNext: {}), name: "system")
@@ -27,10 +27,6 @@ final class SubtitleControlsSnapshotTests: XCTestCase {
             throw error
         }
         await controller.stopAndWaitForTesting()
-        #endif
-        #if canImport(VLCKitSPM)
-        try snapshot(VLCVodPlayerView(urlString: url.absoluteString,
-                                     onToggleFullScreen: {}, canPlayNext: true, onPlayNext: {}), name: "vlc")
         #endif
         #if canImport(Libmpv)
         XCTAssertEqual(MPVPlayerController.pendingShutdownsForTesting, 0,

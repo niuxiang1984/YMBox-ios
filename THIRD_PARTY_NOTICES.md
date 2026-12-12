@@ -2,13 +2,7 @@
 
 TVBox-Swift uses third-party components that keep their own licenses:
 
-- **VLCKitSPM / VLCKit** — GNU Lesser General Public License 2.1. The package
-  source and license are available from
-  <https://github.com/tylerjonesio/vlckit-spm> and the upstream VideoLAN
-  project. Distributors of an App/DMG/IPA are responsible for meeting the
-  LGPL requirements, including providing the applicable license and source or
-  relinking materials.
-- **KSPlayer / FFmpegKit** — KSPlayer 2.3.4 (GPL-3.0) is the default
+- **KSPlayer / FFmpegKit** — KSPlayer 2.3.4 (GPL-3.0) is the sole iOS
   playback kernel, matching the Rex reference app. Source and license:
   <https://github.com/kingslay/KSPlayer/tree/2.3.4>. Distributors of an
   App/IPA are responsible for meeting the GPL requirements. The 5.x free

@@ -41,7 +41,7 @@ struct PlayerQualityChoice: Identifiable, Equatable {
     let name: String
 }
 
-/// 音轨/视频轨选项（AV audible 组、VLC currentAudioTrackIndex 等统一成此形态）。
+/// 音轨/视频轨选项（AV audible 组、KSPlayer 轨道等统一成此形态）。
 struct PlayerTrackChoice: Identifiable, Equatable {
     let id: Int
     let name: String
@@ -170,7 +170,7 @@ struct PlayerChromeModel {
     var isPlaying = false
     var currentTime: Double = 0
     var duration: Double = 0
-    /// 已缓冲到的秒数（AV loadedTimeRanges；VLC 无可靠值时 nil，不画缓冲段）。
+    /// 已缓冲到的秒数（AV loadedTimeRanges；无可靠值时 nil，不画缓冲段）。
     var bufferedSeconds: Double? = nil
     var rate: Float = 1
     var rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
@@ -945,7 +945,7 @@ struct PlayerSeekBar: View {
 // MARK: - AirPlay 投屏按钮
 
 #if os(iOS)
-/// 系统 AirPlay 路由选择器（投屏）。AVPlayer 与 VLC 共用系统路由。
+/// 系统 AirPlay 路由选择器（投屏），走系统路由。
 struct PlayerRoutePickerView: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let view = AVRoutePickerView()

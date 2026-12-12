@@ -20,9 +20,6 @@ packages:
   MPVKit:
     url: https://github.com/mpvkit/MPVKit.git
     exactVersion: 1.0.0
-  VLCKitSPM:
-    url: https://github.com/tylerjonesio/vlckit-spm
-    from: 3.6.0
   # KSPlayer 内核（对齐 Rex）：2.3.4 是最后一个源码版，5.x 免费版为
   # 二进制包且无 iPhone 真机切片（仅模拟器/macOS/tvOS），真机编不过，
   # 故精确锁定 2.3.4，不要升级到 5.x。
@@ -38,8 +35,6 @@ targets:
     dependencies:
       - package: MobileNodeRuntime
         product: TVBoxNodeRuntime
-      - package: VLCKitSPM
-        product: VLCKitSPM
       - package: KSPlayer
         product: KSPlayer
     sources:
@@ -108,8 +103,6 @@ targets:
     dependencies:
       - package: MPVKit
         product: MPVKit
-      - package: VLCKitSPM
-        product: VLCKitSPM
       - package: KSPlayer
         product: KSPlayer
     sources:

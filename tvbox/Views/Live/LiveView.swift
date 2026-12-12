@@ -35,7 +35,6 @@ struct LiveView: View {
     @State private var itemStatusObserver: NSKeyValueObservation?
     @State private var playbackFailedObserver: NSObjectProtocol?
     @State private var playbackStalledObserver: NSObjectProtocol?
-    @State private var vlcInteractionToken = 0
     @State private var timeoutTask: Task<Void, Never>?
     @State private var playbackStarted = false
     @State private var nowText = ""
@@ -264,7 +263,6 @@ struct LiveView: View {
         .clipped()
         .simultaneousGesture(channelSwipeGesture)
         .onTapGesture {
-            vlcInteractionToken &+= 1
             // 非全屏单击进全屏；全屏单击切换 OSD（对齐 Android）。
             withAnimation(.easeInOut(duration: 0.2)) {
                 if isFullScreen {
@@ -307,22 +305,6 @@ struct LiveView: View {
                     interactive: false
                 )
                 .id("ks-live-\(url)-\(viewModel.currentChannel?.id ?? "")-\(reloadToken)")
-            }
-        } else if selectedEngine == .vlc {
-            if !url.isEmpty {
-                VLCLivePlayerView(
-                    urlString: url,
-                    activityToken: vlcInteractionToken,
-                    onPlaybackFailed: { handlePlaybackFailure() },
-                    onToggleFullScreen: {
-                        withAnimation(.easeInOut(duration: 0.2)) { isFullScreen.toggle() }
-                    },
-                    onPlaybackStarted: {
-                        playbackStarted = true
-                        autoSwitchCount = 0
-                    }
-                )
-                .id("vlc-live-\(url)-\(viewModel.currentChannel?.id ?? "")-\(reloadToken)")
             }
         } else if let player = avPlayer {
             PlatformVideoPlayer(player: player)
@@ -627,12 +609,12 @@ struct LiveView: View {
                         }
                     }
                 }
-                Section("播放解码") {
-                    settingRow(title: "硬解码", selected: selectedEngine == .system) {
-                        livePlayTypeRaw = PlayerEngine.system.rawValue
-                    }
-                    settingRow(title: "软解码", selected: selectedEngine == .vlc) {
-                        livePlayTypeRaw = PlayerEngine.vlc.rawValue
+                Section("播放内核") {
+                    // iOS 单内核 KSPlayer（只剩一行）；macOS 系统/mpv。
+                    ForEach(PlayerEngine.availableEngines) { engine in
+                        settingRow(title: engine.title, selected: selectedEngine == engine) {
+                            livePlayTypeRaw = engine.rawValue
+                        }
                     }
                 }
                 Section("超时换源") {

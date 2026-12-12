@@ -60,4 +60,4 @@ App 不执行 Java/DEX，也不保证兼容所有第三方规则、网页嗅探�
 
 ## 致谢与许可
 
-基于 [Jstrom2022/tvbox-Swift](https://github.com/Jstrom2022/tvbox-Swift) 继续开发，使用 [MIT License](LICENSE)。感谢 VLC、mpv、Node.js 等开源组件，相关许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+基于 [Jstrom2022/tvbox-Swift](https://github.com/Jstrom2022/tvbox-Swift) 继续开发，使用 [MIT License](LICENSE)。感谢 KSPlayer、mpv、Node.js 等开源组件，相关许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。

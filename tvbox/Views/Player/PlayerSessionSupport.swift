@@ -9,7 +9,7 @@ import UIKit
 // MARK: - 播放会话支持（iOS 专有能力，macOS 全部降级为空操作）
 //
 // - 后台播放：AVAudioSession .playback + Info.plist UIBackgroundModes=audio，
-//   AVPlayer 与 VLC 共用同一会话；NowPlaying + 远程命令供锁屏控制。
+//   各内核共用同一会话；NowPlaying + 远程命令供锁屏控制。
 // - 防息屏：UIApplication.isIdleTimerDisabled，owner 引用计数（内联/全屏短暂并存）。
 // - 方向：AppDelegate.supportedInterfaceOrientations 返回 PlayerOrientation.mask，
 //   旋转按钮改 mask 并 requestGeometryUpdate；退出全屏恢复 allButUpsideDown。

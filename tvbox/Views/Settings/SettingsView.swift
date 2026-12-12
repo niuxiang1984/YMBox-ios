@@ -82,7 +82,6 @@ struct SettingsView: View {
         case vodPlayer
         case livePlayer
         case decode
-        case vlcBuffer
         case playTimeStep
         case startPage
         case historyLimit
@@ -448,21 +447,18 @@ struct SettingsView: View {
                             showingPicker = .livePlayer
                         }
                     }
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsRow(icon: "cpu", title: "视频解码", value: viewModel.decodeMode.title) {
-                        showingPicker = .decode
-                    }
-                    if PlayerEngine.isVLCAvailable {
+                    // 视频解码仅 macOS mpv 消费；iOS 单内核 KSPlayer
+                    // 内部自动硬解/软解，不提供此行。
+                    if PlayerEngine.isMPVAvailable {
                         Divider().background(Color.primary.opacity(0.1))
-                        SettingsRow(icon: "externaldrive.badge.wifi", title: "VLC缓冲", value: viewModel.vlcBufferMode.title) {
-                            showingPicker = .vlcBuffer
+                        SettingsRow(icon: "cpu", title: "视频解码", value: viewModel.decodeMode.title) {
+                            showingPicker = .decode
                         }
                     }
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsRow(
                         icon: "rectangle.arrowtriangle.2.inward",
                         title: "画面缩放",
-                        subtitle: "仅系统内核，VLC 内核不生效",
                         value: playScale == 1 ? "填充" : "适应"
                     ) {
                         showingPicker = .playScale
@@ -627,7 +623,7 @@ struct SettingsView: View {
 
                 SectionCard(title: "暂未支持") {
                     SettingsHelpRow(
-                        text: "以下 Android 偏好项在 iOS 版暂无对应实现，不提供开关：历史合并（iOS 历史已默认按剧合并）、隐藏状态栏、禁用导航动画、自动换线、M3U8 净化、缓冲时间（VLC 缓冲策略见播放设置，系统内核由系统调度）、搜索线程（搜索按优先策略截断站源并发，无线程池）、媒体徽章（徽章图标包/添加徽章）。"
+                        text: "以下 Android 偏好项在 iOS 版暂无对应实现，不提供开关：历史合并（iOS 历史已默认按剧合并）、隐藏状态栏、禁用导航动画、自动换线、M3U8 净化、缓冲时间（KSPlayer 内核内部调度）、搜索线程（搜索按优先策略截断站源并发，无线程池）、媒体徽章（徽章图标包/添加徽章）。"
                     )
                 }
             }
@@ -736,19 +732,6 @@ struct SettingsView: View {
                 itemTitle: { $0.title },
                 onSelect: { mode in
                     viewModel.setDecodeMode(mode)
-                    showingPicker = .none
-                },
-                onCancel: { showingPicker = .none }
-            )
-        case .vlcBuffer:
-            SelectionModal(
-                title: "VLC 缓冲策略",
-                icon: "externaldrive.fill",
-                items: viewModel.vlcBufferModeOptions,
-                selectedItem: viewModel.vlcBufferMode,
-                itemTitle: { $0.title },
-                onSelect: { mode in
-                    viewModel.setVLCBufferMode(mode)
                     showingPicker = .none
                 },
                 onCancel: { showingPicker = .none }

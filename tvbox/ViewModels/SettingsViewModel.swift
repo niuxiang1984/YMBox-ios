@@ -51,13 +51,11 @@ class SettingsViewModel: ObservableObject {
     /// 最近一次配置协议与兼容性检测结果。
     @Published var configInspectionResult: VodConfigInspectionResult?
     /// 点播播放器内核选择。
-    @Published var vodPlayerEngine: PlayerEngine = .system
+    @Published var vodPlayerEngine: PlayerEngine = PlayerEngine.defaultEngine
     /// 直播播放器内核选择。
-    @Published var livePlayerEngine: PlayerEngine = .system
+    @Published var livePlayerEngine: PlayerEngine = PlayerEngine.defaultEngine
     /// 解码模式选择。
     @Published var decodeMode: VideoDecodeMode = .auto
-    /// VLC 缓冲策略。
-    @Published var vlcBufferMode: VLCBufferMode = .defaultMode
     /// 快进/快退步长（秒）。
     @Published var playTimeStep: Int = 10
     /// 缓存占用展示文本。
@@ -69,8 +67,6 @@ class SettingsViewModel: ObservableObject {
     let playerEngineOptions: [PlayerEngine] = PlayerEngine.availableEngines
     /// 解码模式候选。
     let decodeModeOptions: [VideoDecodeMode] = VideoDecodeMode.allCases
-    /// VLC 缓冲模式候选。
-    let vlcBufferModeOptions: [VLCBufferMode] = VLCBufferMode.allCases
     /// 随当前构建打包的候选配置；成功加载后也会加入用户的点播配置列表。
     let configPresets: [TVBoxConfigPreset] = TVBoxConfigPreset.all
     /// 多仓库选择前记录是否需要在最终加载后展示检测结果。
@@ -110,9 +106,9 @@ class SettingsViewModel: ObservableObject {
         // 默认内核 KSPlayer（对齐 Rex）：点播/直播同口径。
         let defaultVodRaw = PlayerEngine.defaultEngine.rawValue
         let defaultLiveRaw = PlayerEngine.defaultEngine.rawValue
-        // 一次性迁移：旧版把默认系统/VLC 写进了存储，与用户手动选择
-        // 无法区分；换内核要求下统一切 KSPlayer，之后用户在设置里
-        // 改回其它内核不再被覆盖（迁移标记只跑一次）。
+        // 一次性迁移：旧版把默认系统等内核写进了存储，与用户手动
+        // 选择无法区分；iOS 单内核下统一切 KSPlayer 并落盘，
+        // 之后 fromStoredValue 对旧值也恒迁移到 KSPlayer。
         if PlayerEngine.isKSAvailable,
            !defaults.bool(forKey: HawkConfig.PLAY_KS_DEFAULT_MIGRATED) {
             defaults.set(true, forKey: HawkConfig.PLAY_KS_DEFAULT_MIGRATED)
@@ -133,9 +129,6 @@ class SettingsViewModel: ObservableObject {
         )
         decodeMode = VideoDecodeMode.fromStoredValue(
             defaults.integer(forKey: HawkConfig.PLAY_DECODE_MODE)
-        )
-        vlcBufferMode = VLCBufferMode.fromStoredValue(
-            defaults.integer(forKey: HawkConfig.PLAY_VLC_BUFFER_MODE)
         )
         
         let savedStep = defaults.integer(forKey: HawkConfig.PLAY_TIME_STEP)
@@ -570,12 +563,6 @@ class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(mode.rawValue, forKey: HawkConfig.PLAY_DECODE_MODE)
     }
 
-    /// 设置 VLC 缓冲策略
-    func setVLCBufferMode(_ mode: VLCBufferMode) {
-        guard vlcBufferModeOptions.contains(mode) else { return }
-        vlcBufferMode = mode
-        UserDefaults.standard.set(mode.rawValue, forKey: HawkConfig.PLAY_VLC_BUFFER_MODE)
-    }
     
     /// 统计并刷新缓存占用展示（网络缓存 + 图片缓存磁盘占用）。
     private func refreshCacheSize() {

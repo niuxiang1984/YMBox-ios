@@ -13,7 +13,7 @@ struct HawkConfig {
     static let PLAY_TYPE = "play_type"
     static let PLAY_TYPE_VOD = "play_type_vod"
     static let PLAY_TYPE_LIVE = "play_type_live"
-    /// KSPlayer 默认内核一次性迁移标记（旧默认系统/VLC 自动切 KSPlayer）。
+    /// KSPlayer 单内核一次性迁移标记（旧存值自动切 KSPlayer）。
     static let PLAY_KS_DEFAULT_MIGRATED = "play_ks_default_migrated"
     static let DOH_URL = "doh_url"
     static let SEARCH_VIEW = "search_view"
@@ -25,7 +25,6 @@ struct HawkConfig {
     static let PLAY_SPEED = "play_speed"
     static let PLAY_VOLUME = "play_volume"
     static let PLAY_DECODE_MODE = "play_decode_mode"
-    static let PLAY_VLC_BUFFER_MODE = "play_vlc_buffer_mode"
     static let PLAY_TIME_STEP = "play_time_step"
     static let HOME_REC_STYLE = "home_rec_style"
     static let HISTORY_NUM = "history_num"

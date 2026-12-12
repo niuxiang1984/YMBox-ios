@@ -7,7 +7,7 @@
         <key>NSAllowsArbitraryLoads</key>
         <true/>
     </dict>
-    <!-- 后台播放：AVPlayer/VLC 共用 AVAudioSession .playback，锁屏/后台继续出声 -->
+    <!-- 后台播放：KSPlayer 共用 AVAudioSession .playback，锁屏/后台继续出声 -->
     <key>UIBackgroundModes</key>
     <array>
         <string>audio</string>

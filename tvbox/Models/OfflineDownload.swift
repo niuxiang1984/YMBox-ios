@@ -92,12 +92,11 @@ struct OfflineDownloadOutput {
 enum OfflinePlaybackPolicy {
     static func engine(for url: URL?, preferred: PlayerEngine) -> PlayerEngine {
         // AVPlayer expects its own HLS asset-download format and cannot read
-        // several of the other supported containers. Keep explicit mpv / VLC
-        // preferences and native MP4 playback unchanged.
+        // several of the other supported containers. Keep explicit mpv /
+        // KSPlayer preferences and native MP4 playback unchanged.
         guard let url, url.isFileURL, ["m3u8", "mkv", "webm", "flv", "ts"].contains(url.pathExtension.lowercased()),
               preferred == .system else { return preferred }
         if PlayerEngine.isMPVAvailable { return .mpv }
-        if PlayerEngine.isVLCAvailable { return .vlc }
         return preferred
     }
 }

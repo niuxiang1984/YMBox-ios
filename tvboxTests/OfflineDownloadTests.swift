@@ -35,14 +35,14 @@ final class OfflineDownloadTests: XCTestCase {
 
     func testLocalHLSEngineFallbackPreservesNetworkAndExplicitPreferences() {
         let local = URL(fileURLWithPath: "/tmp/offline.m3u8")
-        for preferred in [PlayerEngine.mpv, .vlc] {
+        for preferred in [PlayerEngine.mpv, .ksplayer] {
             XCTAssertEqual(OfflinePlaybackPolicy.engine(for: local, preferred: preferred), preferred)
         }
         for preferred in PlayerEngine.availableEngines {
             XCTAssertEqual(OfflinePlaybackPolicy.engine(for: base.appendingPathComponent("online.m3u8"), preferred: preferred), preferred)
             XCTAssertEqual(OfflinePlaybackPolicy.engine(for: URL(fileURLWithPath: "/tmp/movie.mp4"), preferred: preferred), preferred)
         }
-        let fallback: PlayerEngine = PlayerEngine.isMPVAvailable ? .mpv : (PlayerEngine.isVLCAvailable ? .vlc : .system)
+        let fallback: PlayerEngine = PlayerEngine.isMPVAvailable ? .mpv : .system
         XCTAssertEqual(OfflinePlaybackPolicy.engine(for: local, preferred: .system), fallback)
         for suffix in ["mkv", "webm", "flv", "ts"] {
             XCTAssertEqual(OfflinePlaybackPolicy.engine(for: URL(fileURLWithPath: "/tmp/movie.\(suffix)"), preferred: .system), fallback)

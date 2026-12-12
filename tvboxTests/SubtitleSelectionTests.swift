@@ -13,11 +13,11 @@ final class SubtitleSelectionTests: XCTestCase {
         XCTAssertEqual(SubtitleTrack.preferred(in: [.init(id: 1, title: "Chinese Forced", language: "zh", isForced: true), chinese]), 9)
     }
 
-    func testVLCUsesTrackIDsAndExcludesDisabledPseudoTrack() {
-        let tracks = SubtitleTrack.vlcTracks(names: ["Disable", "English", "中文", "duplicate"], indexes: [-1, 4, 9, 9])
+    func testIndexedTracksUseIDsAndExcludeDisabledPseudoTrack() {
+        let tracks = SubtitleTrack.indexedTracks(names: ["Disable", "English", "中文", "duplicate"], indexes: [-1, 4, 9, 9])
         XCTAssertEqual(tracks.map(\.id), [4, 9])
         XCTAssertEqual(tracks.map(\.title), ["English", "中文"])
-        XCTAssertEqual(SubtitleTrack.vlcTracks(names: [], indexes: [7]).first?.title, "字幕轨道 7")
+        XCTAssertEqual(SubtitleTrack.indexedTracks(names: [], indexes: [7]).first?.title, "字幕轨道 7")
     }
 
     func testOffAndManualChoicesSurviveLateTrackDiscoveryUntilNewMedia() {
@@ -91,32 +91,6 @@ final class SubtitleSelectionTests: XCTestCase {
         XCTAssertNil(controller.state.selectedTrackID)
     }
 
-    #if canImport(VLCKitSPM)
-    func testVLCDiscoversRealTracksSelectsAndDisablesWithoutLosingFullscreenChoice() async throws {
-        let controller = VLCPlayerController()
-        defer { controller.stop() }
-        let url = try fixtureURL()
-        controller.play(url: url, startPosition: 0, isLive: false,
-                        onProgressChanged: nil, onPlaybackEnded: nil, onPlaybackFailed: nil)
-        try await waitUntil { controller.subtitles.tracks.count == 2 }
-        let chineseID = try XCTUnwrap(controller.subtitles.tracks.first { $0.title.lowercased().contains("chinese") }?.id)
-        XCTAssertEqual(Int(controller.mediaPlayer.currentVideoSubTitleIndex), chineseID)
-        let englishID = try XCTUnwrap(controller.subtitles.tracks.first { $0.id != chineseID }?.id)
-        controller.selectSubtitle(.track(englishID))
-        XCTAssertEqual(Int(controller.mediaPlayer.currentVideoSubTitleIndex), englishID)
-        controller.play(url: url, startPosition: 0, isLive: false,
-                        onProgressChanged: nil, onPlaybackEnded: nil, onPlaybackFailed: nil)
-        XCTAssertEqual(controller.subtitles.selection, .track(englishID))
-        controller.selectSubtitle(.off)
-        XCTAssertEqual(controller.mediaPlayer.currentVideoSubTitleIndex, -1)
-        try await Task.sleep(nanoseconds: 600_000_000)
-        XCTAssertEqual(controller.mediaPlayer.currentVideoSubTitleIndex, -1)
-        controller.selectSubtitle(.automatic)
-        XCTAssertEqual(Int(controller.mediaPlayer.currentVideoSubTitleIndex), chineseID)
-        controller.stop()
-        XCTAssertTrue(controller.subtitles.tracks.isEmpty)
-    }
-    #endif
 
     private func fixtureURL() throws -> URL {
         try XCTUnwrap(Bundle(for: Self.self).url(forResource: "subtitles", withExtension: "mp4"))

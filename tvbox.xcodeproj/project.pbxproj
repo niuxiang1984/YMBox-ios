@@ -91,7 +91,6 @@
 		53B039337FFF66C4CE8C02C1 /* BrowseVisualSnapshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B6C57779422806E9E2075F5 /* BrowseVisualSnapshotTests.swift */; };
 		5409E67C023B8F0B2FA3CE25 /* MPVPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBD695B842F75080D861387A /* MPVPlayerView.swift */; };
 		5442EAA2C4ACE30E7B405832 /* DownloadsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15FE2BAE9C5CDC6C8FB5E5A /* DownloadsView.swift */; };
-		585E016E40F3F740A8D12439 /* VLCKitSPM in Frameworks */ = {isa = PBXBuildFile; productRef = A8E4ADD9D85C0FCB9811382F /* VLCKitSPM */; };
 		591AAFF96BF4978F29DE3571 /* SavedConfigSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10D89F26CF0187B2A6C531A3 /* SavedConfigSwitchTests.swift */; };
 		5931E2182CBA71FD467BC61B /* NetworkManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1006DD8209F63DC3AC3C718 /* NetworkManager.swift */; };
 		59DB9B1D12BAAA2F654579FE /* SearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AAD980DF9D6ABDD040AC805 /* SearchView.swift */; };
@@ -143,7 +142,6 @@
 		76C19D263D1A0F34C409A99A /* AppearanceSceneProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82B3B205390F987666472014 /* AppearanceSceneProbe.swift */; };
 		77119E36D4B06534025B9AED /* HomeCinemaLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D33017FFC90193301CF83CA /* HomeCinemaLayoutTests.swift */; };
 		7929088532D3E0747BC48E23 /* SavedVodConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64ECD1165C4D015CD902C362 /* SavedVodConfig.swift */; };
-		792D0A9F230EDE68C675C96D /* VLCKitSPM in Frameworks */ = {isa = PBXBuildFile; productRef = 1C6BDE11E85522F286D15861 /* VLCKitSPM */; };
 		797DC8B9850F3F5E9BCD45E8 /* HomeLoadBudgetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4614ADD55A9FF8995B61846D /* HomeLoadBudgetTests.swift */; };
 		79825AAD3B10CEC04E0011F9 /* RuntimeSafetyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 398C8B3127805B0DCC1401CA /* RuntimeSafetyTests.swift */; };
 		7A5D899D0DFEFFA9474D7460 /* SystemSubtitleController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A101114FFC5AB5DCA76C495E /* SystemSubtitleController.swift */; };
@@ -160,7 +158,6 @@
 		80EA1A754E55CFF7BDC104E5 /* MobilePlayerControlRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = D952DAAF771E6E842C8949FA /* MobilePlayerControlRow.swift */; };
 		83A7D5C99EF218624DBBCAA2 /* EmptyStateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E7FB1EF8D1D9B109BFE7981 /* EmptyStateView.swift */; };
 		842C419CA0271C0D504E3B88 /* ResourceKindFilter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5392D2FC935EF0C640F8F7 /* ResourceKindFilter.swift */; };
-		85094ADB7683C758B5F5F835 /* VLCPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEDBFF884A656042E3EF74AA /* VLCPlayerView.swift */; };
 		852127CF45CB1379CE3084EA /* HomeCinemaLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D33017FFC90193301CF83CA /* HomeCinemaLayoutTests.swift */; };
 		85215BCA16A10F398EA5DB16 /* BrowseVisualSnapshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B6C57779422806E9E2075F5 /* BrowseVisualSnapshotTests.swift */; };
 		85C458753D34E172816B8D36 /* MediaAvailabilityServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D440076F48132CD9E0B80C0 /* MediaAvailabilityServiceTests.swift */; };
@@ -200,7 +197,6 @@
 		AC3CD9D2A8928A65C2E772BB /* ConfigInspectionResultView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4414F51E9AA6398F0F38D70 /* ConfigInspectionResultView.swift */; };
 		AE94E56A436C162FCBC23266 /* SavedVodConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64ECD1165C4D015CD902C362 /* SavedVodConfig.swift */; };
 		B06E33645C9D8322D7474962 /* HistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE52456C613016065CF59F9C /* HistoryView.swift */; };
-		B271873FE89F02840EAC6975 /* VLCPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEDBFF884A656042E3EF74AA /* VLCPlayerView.swift */; };
 		B2AA0FD89679C71A3FB60D88 /* ResourceListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 091ECF424F63909A1CF92AF1 /* ResourceListView.swift */; };
 		B321CDEA356953E03DBEB5F8 /* RuntimeSafetyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 398C8B3127805B0DCC1401CA /* RuntimeSafetyTests.swift */; };
 		B42C3B637B6082ECD044DBFE /* ChannelOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74B2E6B616F6AE034C7CC242 /* ChannelOverlayView.swift */; };
@@ -420,7 +416,6 @@
 		DCF890642CAE5A8514EF76AD /* OfflineHLSPlaylist.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineHLSPlaylist.swift; sourceTree = "<group>"; };
 		DDB6B7E1747D5E2C29B54066 /* AppConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppConfig.swift; sourceTree = "<group>"; };
 		DE52456C613016065CF59F9C /* HistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryView.swift; sourceTree = "<group>"; };
-		DEDBFF884A656042E3EF74AA /* VLCPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VLCPlayerView.swift; sourceTree = "<group>"; };
 		DF6E22DC1F154B553BEFBAC2 /* CloudDriveWebLoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudDriveWebLoginView.swift; sourceTree = "<group>"; };
 		E0E338FD8D1A3162521501ED /* MobileSpiderGateway.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileSpiderGateway.swift; sourceTree = "<group>"; };
 		E5234A75D14EAE9141633FCA /* tvbox.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = tvbox.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -446,7 +441,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				211847D0D4F382678F5EDE96 /* MPVKit in Frameworks */,
-				585E016E40F3F740A8D12439 /* VLCKitSPM in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -455,7 +449,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				960791F95D922E104CD855F8 /* TVBoxNodeRuntime in Frameworks */,
-				792D0A9F230EDE68C675C96D /* VLCKitSPM in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -541,7 +534,6 @@
 				E7491D05031A04661718FF52 /* PlayerGestureLayer.swift */,
 				BB87D0D74C7CB27B06EBBC4A /* PlayerView.swift */,
 				38465140066828E6AB74A9F3 /* SubtitleMenu.swift */,
-				DEDBFF884A656042E3EF74AA /* VLCPlayerView.swift */,
 			);
 			path = Player;
 			sourceTree = "<group>";
@@ -865,7 +857,6 @@
 			name = tvbox;
 			packageProductDependencies = (
 				A815B5CA3A384DFE5B11689F /* TVBoxNodeRuntime */,
-				1C6BDE11E85522F286D15861 /* VLCKitSPM */,
 			);
 			productName = tvbox;
 			productReference = E5234A75D14EAE9141633FCA /* tvbox.app */;
@@ -926,7 +917,6 @@
 			name = "tvbox-macOS";
 			packageProductDependencies = (
 				DCA40224AD12D54B472D3B10 /* MPVKit */,
-				A8E4ADD9D85C0FCB9811382F /* VLCKitSPM */,
 			);
 			productName = "tvbox-macOS";
 			productReference = 7077934707CEA1AEB06F1EF7 /* tvbox-macOS.app */;
@@ -966,7 +956,6 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				3BAEF296B9B3D5605BE44412 /* XCRemoteSwiftPackageReference "MPVKit" */,
-				5D3D6EC1BAD806031C371C6E /* XCRemoteSwiftPackageReference "vlckit-spm" */,
 				A4F32580F97E0E263131CC01 /* XCLocalSwiftPackageReference "Vendor/MobileNodeRuntime" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -1240,7 +1229,6 @@
 				6B0EC2D108F81CA51304F309 /* SubtitleTrack.swift in Sources */,
 				7A5D899D0DFEFFA9474D7460 /* SystemSubtitleController.swift in Sources */,
 				C5E14579020E1D6AE5E46F06 /* TVBoxConfigPreset.swift in Sources */,
-				85094ADB7683C758B5F5F835 /* VLCPlayerView.swift in Sources */,
 				205509C747774AFBAB4F9645 /* VodCardView.swift in Sources */,
 				BB36351815C53AC6EACB475A /* VodInfo.swift in Sources */,
 				BD7E2108F8C884E1DD6EC1B9 /* tvboxApp.swift in Sources */,
@@ -1377,7 +1365,6 @@
 				9D6E7D0FF07EE350CBB4AEF3 /* SubtitleTrack.swift in Sources */,
 				C5D82F09D40ACA9325FDB7A5 /* SystemSubtitleController.swift in Sources */,
 				CC73DE4E8D2D46B906A199D9 /* TVBoxConfigPreset.swift in Sources */,
-				B271873FE89F02840EAC6975 /* VLCPlayerView.swift in Sources */,
 				217BB4F40B9348F439749C70 /* VodCardView.swift in Sources */,
 				74D54978A79B511FDE79524D /* VodInfo.swift in Sources */,
 				8D7E91A2E8E292367DD39216 /* ao_coreaudio.c in Sources */,
@@ -1785,30 +1772,12 @@
 				version = 1.0.0;
 			};
 		};
-		5D3D6EC1BAD806031C371C6E /* XCRemoteSwiftPackageReference "vlckit-spm" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/tylerjonesio/vlckit-spm";
-			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 3.6.0;
-			};
-		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		1C6BDE11E85522F286D15861 /* VLCKitSPM */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 5D3D6EC1BAD806031C371C6E /* XCRemoteSwiftPackageReference "vlckit-spm" */;
-			productName = VLCKitSPM;
-		};
 		A815B5CA3A384DFE5B11689F /* TVBoxNodeRuntime */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = TVBoxNodeRuntime;
-		};
-		A8E4ADD9D85C0FCB9811382F /* VLCKitSPM */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 5D3D6EC1BAD806031C371C6E /* XCRemoteSwiftPackageReference "vlckit-spm" */;
-			productName = VLCKitSPM;
 		};
 		DCA40224AD12D54B472D3B10 /* MPVKit */ = {
 			isa = XCSwiftPackageProductDependency;

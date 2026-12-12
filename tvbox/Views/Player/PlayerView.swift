@@ -119,8 +119,8 @@ final class SystemPlayerSessionController: ObservableObject {
 }
 
 /// 视频播放器组件 - 对应 Android 版 PlayFragment。
-/// 内核选择沿用设置；播放失败自动切另一内核重试一次（同一 URL 只自动切一次），
-/// 之后错误态提供重试/手动切内核/换线路。
+/// iOS 单内核 KSPlayer（对齐 Rex），失败不跳内核，停在可见错误层
+/// 重试/换源；macOS 保留系统/mpv 互回退。
 struct PlayerView: View {
     let urlString: String
     var headers: [String: String] = [:]
@@ -132,7 +132,6 @@ struct PlayerView: View {
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
     var systemController: SystemPlayerSessionController? = nil
-    var vlcController: VLCPlayerController? = nil
     var mpvController: MPVPlayerController? = nil
     var ksController: KSPlayerSessionController? = nil
     /// 全屏宿主上下文（标题/集名/线路/选集入口等）；nil 为内联紧凑形态。
@@ -145,7 +144,7 @@ struct PlayerView: View {
     @State private var triedEngines: Set<PlayerEngine> = []
     /// 起播看门狗：进度真正推进过才算起播成功。
     @State private var playbackStarted = false
-    /// 全部内核都起播失败（错误必须可见，不许黑屏转圈装死）。
+    /// 起播失败且无可回退内核（错误必须可见，不许黑屏转圈装死）。
     @State private var allEnginesFailed = false
     @State private var reloadToken = 0
     /// 最近播放位置：切内核/重试后从此处续播，而不是回到起始位置。
@@ -184,7 +183,7 @@ struct PlayerView: View {
             return max(lastKnownPosition, startPosition, Double(AppSettings.skipIntroSeconds))
         }
         // 跳过片头（播放设置）：起播点取续播进度与片头点较大者，
-        // 续播进度已过片头点时不回跳。系统/VLC/MPV 三内核共用此分发层。
+        // 续播进度已过片头点时不回跳。各内核共用此分发层。
         return max(startPosition, Double(AppSettings.skipIntroSeconds))
     }
 
@@ -221,8 +220,9 @@ struct PlayerView: View {
         selectedEngine.fallbackChain.first { !triedEngines.contains($0) }
     }
 
-    /// 内核报告播放失败/起播超时：沿回退链逐个试（KS→VLC→系统），
-    /// 全部失败才停在当前内核的可见错误态（带重试/换内核按钮）。
+    /// 内核报告播放失败/起播超时：有回退链时逐个试（仅 macOS
+    /// 系统↔mpv）；iOS 单内核 KSPlayer 直接停在可见错误态，
+    /// 错误层可重试/换源，不再跳内核。
     private func handleEngineFailure() {
         guard !playbackStarted else { return }
         triedEngines.insert(selectedEngine)
@@ -243,7 +243,6 @@ struct PlayerView: View {
     private func retryCurrentEngine() {
         // 先停共享会话，避免复用已失败的 item/media，再重建子视图。
         systemController?.stop()
-        vlcController?.stop()
         ksController?.stop()
         playbackStarted = false
         allEnginesFailed = false
@@ -295,22 +294,6 @@ struct PlayerView: View {
                     onSwitchEngine: alternateEngine == nil ? nil : switchEngineManually,
                     onRetry: retryCurrentEngine
                 )
-            case .vlc:
-                VLCVodPlayerView(
-                    urlString: urlString,
-                    headers: headers,
-                    startPosition: childStartPosition,
-                    onProgressChanged: handleProgress,
-                    onPlaybackEnded: onPlaybackEnded,
-                    onToggleFullScreen: onToggleFullScreen,
-                    canPlayNext: canPlayNext,
-                    onPlayNext: onPlayNext,
-                    sharedController: vlcController,
-                    chromeContext: chromeContext,
-                    onPlaybackFailed: handleEngineFailure,
-                    onSwitchEngine: alternateEngine == nil ? nil : switchEngineManually,
-                    onRetry: retryCurrentEngine
-                )
             }
         }
         .overlay {
@@ -319,7 +302,7 @@ struct PlayerView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 34))
                         .foregroundStyle(.yellow)
-                    Text("全部内核起播失败，请重试或换源/换线路")
+                    Text("起播失败，请重试或换源/换线路")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(.white.opacity(0.92))
                         .multilineTextAlignment(.center)
@@ -370,8 +353,8 @@ struct PlayerView: View {
             outroTriggeredURL = nil
         }
         .task(id: "\(selectedEngine.rawValue)-\(urlString)-\(reloadToken)") {
-            // 起播看门狗：25 秒进度没推进（无限缓冲/黑屏卡死，旧版
-            // AVPlayer waiting 状态永不报错）判定起播失败，换下一内核。
+            // 起播看门狗：25 秒进度没推进（无限缓冲/黑屏卡死）
+            // 判定起播失败，进可见错误态（iOS 不跳内核）。
             // 已起播后中途卡顿不触发，避免误切。
             try? await Task.sleep(nanoseconds: 25_000_000_000)
             guard !Task.isCancelled, !playbackStarted else { return }
@@ -384,9 +367,6 @@ struct PlayerView: View {
             systemController?.stop()
         }
         if selectedEngine != .mpv { mpvController?.stop() }
-        if selectedEngine != .vlc {
-            vlcController?.stop()
-        }
         if selectedEngine != .ksplayer {
             ksController?.stop()
         }

@@ -9,11 +9,20 @@ import CoreAudio
 @MainActor
 final class MPVPlayerTests: XCTestCase {
     func testEnginePreservesOldStoredValuesAndOnlyOffersLinkedMPV() {
-        XCTAssertEqual(PlayerEngine.fromStoredValue(0), .system)
-        XCTAssertEqual(PlayerEngine.fromStoredValue(10), PlayerEngine.isVLCAvailable ? .vlc : .system)
-        XCTAssertEqual(PlayerEngine.fromStoredValue(20), PlayerEngine.isMPVAvailable ? .mpv : .system)
+        // iOS 单内核 KSPlayer：旧存值 system(0)/VLC(10)/未知值统一
+        // 迁移到 KSPlayer，可用列表只剩它且无回退链。
+        // macOS 保留系统/mpv 原状。
+        XCTAssertEqual(PlayerEngine.fromStoredValue(0),
+                       PlayerEngine.isKSAvailable ? .ksplayer : .system)
+        XCTAssertEqual(PlayerEngine.fromStoredValue(10), PlayerEngine.defaultEngine)
+        XCTAssertEqual(PlayerEngine.fromStoredValue(20),
+                       PlayerEngine.isMPVAvailable ? .mpv : PlayerEngine.defaultEngine)
         XCTAssertEqual(PlayerEngine.availableEngines.contains(.mpv), PlayerEngine.isMPVAvailable)
-        XCTAssertEqual(PlayerEngine.fromStoredValue(999), .system)
+        XCTAssertEqual(PlayerEngine.fromStoredValue(999), PlayerEngine.defaultEngine)
+        if PlayerEngine.isKSAvailable {
+            XCTAssertEqual(PlayerEngine.availableEngines, [.ksplayer])
+            XCTAssertTrue(PlayerEngine.ksplayer.fallbackChain.isEmpty)
+        }
     }
 
     func testHardwareModesExplicitlyRequestVideoToolboxAndSoftwareDisablesIt() {

@@ -18,7 +18,7 @@ import AppKit
 #if canImport(KSPlayer)
 
 /// KSPlayer 会话控制器：内联与全屏复用同一 KSPlayerLayer，避免重复拉流
-/// （与 System/VLC 共享控制器同口径）。
+/// （与系统/mpv 共享控制器同口径）。
 @MainActor
 final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayerDelegate {
     static let supportedPlaybackRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
@@ -91,7 +91,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         let options = KSOptions()
         if !headers.isEmpty {
             // 猫源/CMS 的 User-Agent、Referer、Cookie 等全部透传，
-            // 不像 VLC 路径只认三件套。
+            // 不只认三件套。
             options.appendHeader(headers)
         }
         options.startPlayTime = max(startPosition, 0)
@@ -208,7 +208,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         case .error:
             isPlaying = false
             isPreparing = false
-            reportFailure(message: playbackError ?? "KSPlayer 播放失败，正在切换内核重试")
+            reportFailure(message: playbackError ?? "KSPlayer 播放失败，请重试或换源/换线路")
         }
         if state.isPlaying {
             isPlaying = true
@@ -336,7 +336,7 @@ final class KSPlayerSessionController: ObservableObject {
 
 #endif
 
-/// KSPlayer 点播视图：共享 Chrome/手势与 AV/VLC 同形态。
+/// KSPlayer 点播视图：共享 Chrome/手势与系统内核同形态。
 struct KSPlayerContentView: View {
     let urlString: String
     var headers: [String: String] = [:]
@@ -563,7 +563,7 @@ struct KSPlayerContentView: View {
             onPlaybackFailed?()
             return
         }
-        // 恢复保存倍速（与 AV/VLC 同键）。
+        // 恢复保存倍速（与系统内核同键）。
         let savedRate = UserDefaults.standard.object(forKey: HawkConfig.PLAY_SPEED)
             .map { _ in Float(UserDefaults.standard.double(forKey: HawkConfig.PLAY_SPEED)) } ?? 1.0
         if savedRate > 0 {

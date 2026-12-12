@@ -27,7 +27,6 @@ struct DetailView: View {
 
     @StateObject private var viewModel = DetailViewModel()
     @StateObject private var sharedSystemController = SystemPlayerSessionController()
-    @StateObject private var sharedVLCController = VLCPlayerController()
     @StateObject private var sharedMPVController = MPVPlayerController()
     @StateObject private var sharedKSController = KSPlayerSessionController()
     @ObservedObject private var followStore = FollowStore.shared
@@ -41,7 +40,7 @@ struct DetailView: View {
     @AppStorage(AppTheme.pureBlackStorageKey) private var pureBlackDark = false
 
     @State private var showFullScreen = false
-    /// VLC 全屏退出动画期间为 true，防止内联播放器与全屏播放器同时争抢 drawable
+    /// 全屏退出动画期间为 true，防止内联播放器与全屏播放器同时争抢 drawable
     @State private var isFullScreenDismissing = false
     #if os(macOS)
     @State private var pendingMacWindowFullScreen = false
@@ -232,7 +231,6 @@ struct DetailView: View {
             guard !showFullScreen, !showEpisodeSheet,
                   !showDownloadSelection, !showSourceSwitch else { return }
             sharedSystemController.stop()
-            sharedVLCController.stop()
             sharedMPVController.stop()
             sharedKSController.stop()
             #if os(macOS)
@@ -253,7 +251,6 @@ struct DetailView: View {
                     canPlayNext: canPlayNextEpisode,
                     onPlayNext: playNextEpisodeIfNeeded,
                     systemController: sharedSystemController,
-                    vlcController: sharedVLCController,
                     mpvController: sharedMPVController,
                     ksController: sharedKSController,
                     onCloseRequested: closeMacFullScreenOverlay,
@@ -301,7 +298,6 @@ struct DetailView: View {
                     canPlayNext: canPlayNextEpisode,
                     onPlayNext: playNextEpisodeIfNeeded,
                     systemController: sharedSystemController,
-                    vlcController: sharedVLCController,
                     mpvController: sharedMPVController,
                     ksController: sharedKSController,
                     onCloseRequested: { startDiscExit() },
@@ -468,7 +464,6 @@ struct DetailView: View {
             canPlayNext: canPlayNextEpisode,
             onPlayNext: playNextEpisodeIfNeeded,
             systemController: sharedSystemController,
-            vlcController: sharedVLCController,
             mpvController: sharedMPVController,
             ksController: sharedKSController
         )
@@ -1182,7 +1177,6 @@ struct DetailView: View {
         viewModel.commitPlaybackProgressSnapshot()
         persistHistoryIfNeeded(force: true)
         sharedSystemController.stop()
-        sharedVLCController.stop()
         sharedMPVController.stop()
         sharedKSController.stop()
         posterColor = nil
@@ -1308,7 +1302,7 @@ struct DetailView: View {
     }
 
     private func handlePlaybackProgress(_ seconds: Double, _ duration: Double?) {
-        viewModel.observePlaybackEvidence(seconds: seconds, playing: sharedSystemController.isActuallyPlaying || sharedVLCController.isActuallyPlaying || sharedMPVController.isActuallyPlaying || sharedKSController.isActuallyPlaying)
+        viewModel.observePlaybackEvidence(seconds: seconds, playing: sharedSystemController.isActuallyPlaying || sharedMPVController.isActuallyPlaying || sharedKSController.isActuallyPlaying)
         viewModel.updatePlaybackProgress(seconds: seconds, duration: duration)
         persistHistoryIfNeeded(force: false, currentProgress: seconds)
     }
@@ -1665,7 +1659,6 @@ struct FullScreenPlayerView: View {
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
     var systemController: SystemPlayerSessionController? = nil
-    var vlcController: VLCPlayerController? = nil
     var mpvController: MPVPlayerController? = nil
     var ksController: KSPlayerSessionController? = nil
     var onCloseRequested: (() -> Void)? = nil
@@ -1724,7 +1717,6 @@ struct FullScreenPlayerView: View {
                 canPlayNext: canPlayNext,
                 onPlayNext: onPlayNext,
                 systemController: systemController,
-                vlcController: vlcController,
                 mpvController: mpvController,
                 ksController: ksController,
                 chromeContext: chromeContext

@@ -24,8 +24,8 @@ struct SubtitleTrack: Identifiable, Equatable {
         return tracks.first(where: { $0.id == defaultID })?.id ?? tracks.first?.id
     }
 
-    /// VLC 的禁用项和真实轨道共用数组；选择时必须使用轨道 ID，不能使用数组下标。
-    static func vlcTracks(names: [String], indexes: [Int]) -> [SubtitleTrack] {
+    /// 禁用项和真实轨道共用数组时（如索引型轨道表）；选择必须用轨道 ID，不能用下标。
+    static func indexedTracks(names: [String], indexes: [Int]) -> [SubtitleTrack] {
         var seen = Set<Int>()
         return indexes.enumerated().compactMap { offset, id in
             guard id >= 0, seen.insert(id).inserted else { return nil }
