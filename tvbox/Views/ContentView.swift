@@ -22,9 +22,6 @@ struct ContentView: View {
     /// 子页面（详情等全屏页）经 preference 请求隐藏悬浮 dock。
     @State private var dockHiddenByPage = false
     @ObservedObject private var dockVisibility = DockVisibilityStore.shared
-    /// 首页当前整页底色（preference 上行）：dock 玻璃 tint 同步
-    /// 海报色（Rex 口径），仅首页 tab 生效。
-    @State private var homeHeroTint: HomeHeroTint?
     /// 真实主题（App 外观设置解析后）：dock 玻璃强制深色环境会把
     /// 内部 Color.primary 恒解析为白，未选中图标/文字须在根视图
     /// 按此单独算色（浅色纯黑、深色纯白，用户 2026-12-12）。
@@ -47,10 +44,6 @@ struct ContentView: View {
     @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
     /// 导航栏隐藏直播（偏好设置）：隐藏底栏/侧栏直播入口。
     @AppStorage(HawkConfig.PREF_HIDE_LIVE_TAB) private var hideLiveTab = false
-    #if os(iOS)
-    /// 底栏选中指示胶囊滑动动画命名空间。
-    @Namespace private var tabIndicatorNamespace
-    #endif
     
     var body: some View {
         // 读取种子色绑定，确保种子色变化时根视图重绘（tint/点缀随 AppTheme.primary 更新）。
@@ -199,14 +192,12 @@ struct ContentView: View {
         .onPreferenceChange(DockHiddenPreferenceKey.self) { hidden in
             dockHiddenByPage = hidden
         }
-        .onPreferenceChange(HomeHeroTintPreferenceKey.self) { tint in
-            homeHeroTint = tint
-        }
         .overlay(alignment: .bottom) {
             if selectedTab != 2 && !dockHiddenByPage && !dockVisibility.isHidden {
                 floatingTabBar
-                    .padding(.horizontal, 21)
-                    .padding(.bottom, 10)
+                    // YMMusic FloatingChrome 口径：左右边距 12、底距 6。
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -216,75 +207,31 @@ struct ContentView: View {
         }
     }
 
-    /// Rex dock：62 高悬浮玻璃胶囊、左右内缩 21，图标 24 + 标签 10
-    /// 全槽常显；选中 pill 高 54 填满槽宽、纯透明灰玻璃底衬滑动，
-    /// 选中主色字、未选浅色纯黑/深色纯白（用户 2026-12-12，
-    /// 不再 55% 透明度）。内容区底部预留 96。
+    /// dock 整套搬 YMMusic `GlassTabBar`（用户 2026-12-12）：
+    /// 56 内容高 + 4 内缩 = 64 总高，选中 pill 为槽宽-8 的淡色
+    /// 胶囊（深白 0.10 / 浅黑 0.075），点击 spring 滑动、横拖
+    /// 跟指实时切换；选中图标/文字固定 YMMusic accent 红
+    /// #EC4949（不再种子主题色），未选中按用户口径浅色纯黑 /
+    /// 深色纯白。五槽适配，直播隐藏时四槽。
     private var floatingTabBar: some View {
-        HStack(spacing: 4) {
-            tabSlot(tab: 0, title: "首页", icon: "house.fill")
-            tabSlot(tab: 1, title: "记录", icon: "clock.arrow.circlepath")
-            if !hideLiveTab {
-                tabSlot(tab: 2, title: "直播", icon: "tv.fill")
-            }
-            tabSlot(tab: 3, title: "追剧", icon: "calendar.badge.clock")
-            tabSlot(tab: 4, title: "我的", icon: "person.fill")
-        }
-        .padding(.horizontal, 4)
-        .frame(height: 62)
-        // 首页时 dock 玻璃 tint 跟着海报取色/上滑底色走（Rex
-        // 口径），低透明度只染氛围不压图标文字；其它 tab 无 tint。
-        .glassCapsule(interactive: true,
-                      tint: selectedTab == 0 ? homeHeroTint?.color.opacity(0.30) : nil)
-        .animation(.easeOut(duration: 0.3), value: homeHeroTint)
-        // Rex 同款：dock 整体进玻璃容器，选中 pill 与底栏玻璃液态融合。
-        .glassContainer(spacing: 4)
+        YMMusicGlassTabBar(
+            items: dockItems,
+            selection: $selectedTab,
+            unselectedColor: colorScheme == .dark ? .white : .black
+        )
     }
 
-    private func tabSlot(tab: Int, title: String, icon: String) -> some View {
-        let isSelected = selectedTab == tab
-        return Button {
-            // Rex 选中动画：弹性 spring 让 pill 滑动时液态拉伸、落位
-            // 轻微回弹（阻尼低于常规切换，形变感来自玻璃容器融合）。
-            withAnimation(.spring(response: 0.45, dampingFraction: 0.72)) {
-                selectedTab = tab
-            }
-        } label: {
-            VStack(spacing: 2) {
-                Image(systemName: icon)
-                    .font(.system(size: 22, weight: .semibold))
-                    .frame(height: 24)
-                    // 选中图标随 pill 同一弹性事务轻微放大回弹。
-                    .scaleEffect(isSelected ? 1.08 : 1.0)
-                Text(title)
-                    .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
-                    .lineLimit(1)
-            }
-            // 未选中按真实主题纯黑/纯白：dock 内部被玻璃强制深色
-            // 环境覆盖，Color.primary 恒为白，须用根视图 colorScheme
-            // 单独解析；选中态与透明灰 pill 不变。
-            .foregroundStyle(isSelected ? Color.primary : (colorScheme == .dark ? Color.white : Color.black))
-            .frame(maxWidth: .infinity)
-            .frame(height: 54)
-            .background {
-                if isSelected {
-                    // Rex 选中 pill：纯透明灰真玻璃（不带淡蓝，深/浅
-                    // 主题同档，例外于其余玻璃的深色固定），填满槽宽；
-                    // matchedGeometry 滑动 + glassEffectID 玻璃形变，
-                    // 在玻璃容器内液态拉伸融合、落位回弹。
-                    Capsule()
-                        .fill(Color.clear)
-                        .glassCapsule(interactive: true, tint: RexSurface.selectionPillTint)
-                        .glassMorph(id: "tabIndicator", in: tabIndicatorNamespace)
-                        .matchedGeometryEffect(id: "tabIndicator", in: tabIndicatorNamespace)
-                }
-            }
-            .contentShape(Capsule())
+    private var dockItems: [YMMusicGlassTabBar.Item] {
+        var items: [YMMusicGlassTabBar.Item] = [
+            .init(tab: 0, title: "首页", icon: "house"),
+            .init(tab: 1, title: "记录", icon: "clock.arrow.circlepath"),
+        ]
+        if !hideLiveTab {
+            items.append(.init(tab: 2, title: "直播", icon: "tv"))
         }
-        .buttonStyle(.plain)
-        .frame(maxWidth: .infinity)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        items.append(.init(tab: 3, title: "追剧", icon: "calendar.badge.clock"))
+        items.append(.init(tab: 4, title: "我的", icon: "person"))
+        return items
     }
     #endif
 
@@ -724,3 +671,124 @@ final class DockVisibilityStore: ObservableObject {
     func hide(_ token: UUID) { hiddenTokens.insert(token) }
     func show(_ token: UUID) { hiddenTokens.remove(token) }
 }
+
+#if os(iOS)
+/// YMMusic `GlassTabBar` 整套搬运（用户 2026-12-12 直接搬过来）：
+/// 导航胶囊常展开，每槽等宽；选中 pill 淡色胶囊，点击以
+/// spring(response 0.35, damping 0.82) 滑动，横拖时 pill 跟指
+/// 并实时切换，松手落位。选中图标/文字固定 YMMusic accent
+/// #EC4949；未选中色由调用方按浅黑/深白口径传入（YMMusic
+/// 原为 primary 0.8）。适配点：tab 为 Int 五槽；直播槽是全屏
+/// 动作页，拖动经过时不实时切入（dock 会消失打断手势），
+/// 松手落在直播槽才进入。
+struct YMMusicGlassTabBar: View {
+    struct Item: Identifiable {
+        let tab: Int
+        let title: String
+        let icon: String
+        var id: Int { tab }
+    }
+
+    let items: [Item]
+    @Binding var selection: Int
+    let unselectedColor: Color
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// Finger x (in content space) while actively dragging the pill; nil at rest.
+    @State private var dragX: CGFloat?
+    @State private var isDragging = false
+
+    private let innerInset: CGFloat = 4
+    private let contentHeight: CGFloat = 56
+    private var settle: Animation {
+        reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.35, dampingFraction: 0.82)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let count = max(items.count, 1)
+            let cellW = max(geo.size.width, 1) / CGFloat(count)
+            let selectedIndex = items.firstIndex { $0.tab == selection } ?? 0
+            let restX = cellW * (CGFloat(selectedIndex) + 0.5)
+            let pillX = isDragging
+                ? min(max(dragX ?? restX, cellW / 2), geo.size.width - cellW / 2)
+                : restX
+
+            ZStack(alignment: .leading) {
+                selectionPill
+                    .frame(width: cellW - 8, height: contentHeight)
+                    .position(x: pillX, y: geo.size.height / 2)
+
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                    Button {
+                        if selection != item.tab {
+                            withAnimation(settle) { selection = item.tab }
+                        }
+                    } label: {
+                        itemLabel(item)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selection == item.tab ? .isSelected : [])
+                    .frame(width: cellW, height: contentHeight)
+                    .position(x: cellW * (CGFloat(index) + 0.5), y: contentHeight / 2)
+                }
+            }
+            .contentShape(Rectangle())
+            .simultaneousGesture(dragGesture(cellW: cellW, count: count))
+        }
+        .frame(height: contentHeight)
+        .padding(innerInset)
+        .modifier(YMMusicDockSurface())
+    }
+
+    private func itemLabel(_ item: Item) -> some View {
+        let isSelected = selection == item.tab
+        return VStack(spacing: 3) {
+            Image(systemName: item.icon)
+                .font(.system(size: 23, weight: .semibold))
+                .symbolVariant(.fill)
+            Text(item.title)
+                .font(.system(size: 10, weight: .semibold))
+        }
+        .foregroundStyle(isSelected
+                         ? Color(red: 0.925, green: 0.286, blue: 0.286) // YMMusic Theme.accent #EC4949
+                         : unselectedColor)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+    }
+
+    /// The sliding indicator — a bar-height capsule with Telegram's faint tint.
+    private var selectionPill: some View {
+        Capsule(style: .continuous)
+            .fill(colorScheme == .dark
+                  ? Color.white.opacity(0.10)
+                  : Color.black.opacity(0.075))
+    }
+
+    private func index(for x: CGFloat, cellW: CGFloat, count: Int) -> Int {
+        min(max(Int(x / cellW), 0), count - 1)
+    }
+
+    private func dragGesture(cellW: CGFloat, count: Int) -> some Gesture {
+        DragGesture(minimumDistance: 8)
+            .onChanged { value in
+                // Wait for a clear horizontal intent before "lifting" the pill,
+                // so a plain tap slides rather than teleporting to the finger.
+                guard abs(value.translation.width) > abs(value.translation.height), !items.isEmpty else { return }
+                if !isDragging && abs(value.translation.width) < 8 { return }
+                isDragging = true
+                dragX = value.location.x
+                let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
+                // 直播是全屏动作页：拖动经过不实时切入，松手落位才进。
+                if tab != selection && tab != 2 { selection = tab }
+            }
+            .onEnded { value in
+                guard isDragging, !items.isEmpty else { return }
+                let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
+                withAnimation(settle) { selection = tab; dragX = nil; isDragging = false }
+            }
+    }
+}
+#endif

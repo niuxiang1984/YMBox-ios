@@ -375,6 +375,59 @@ extension View {
     }
 }
 
+// MARK: - YMMusic dock 玻璃表面（整套搬运，用户 2026-12-12）
+
+/// YMMusic `FloatingGlassSurface` + `LegacyGlassBackground` 配方原样
+/// 搬运：iOS 26 系统 Liquid Glass（regular，非 interactive），
+/// 低版本超薄材质 + 面色（浅 0.10 白 / 深 0.14 黑）+ 对角渐变
+/// + 方向高光描边；外加投影（深 0.22 / 浅 0.09，半径 12，
+/// y 4）。与 trueGlass 的区别：不强制深色环境，材质随真实
+/// 主题解析（YMMusic 口径），仅 dock 使用。
+struct YMMusicDockSurface: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content
+                .glassEffect(.regular, in: Capsule())
+                .clipShape(Capsule())
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.09),
+                        radius: 12, y: 4)
+        } else {
+            let dark = colorScheme == .dark
+            content
+                .background {
+                    Capsule().fill(.ultraThinMaterial)
+                        .overlay {
+                            Capsule().fill((dark ? Color.black : .white)
+                                .opacity(dark ? 0.14 : 0.10))
+                        }
+                        .overlay {
+                            Capsule().fill(LinearGradient(
+                                colors: [.white.opacity(dark ? 0.07 : 0.18),
+                                         .white.opacity(0.01),
+                                         .black.opacity(dark ? 0.06 : 0.02)],
+                                startPoint: .topLeading, endPoint: .bottomTrailing))
+                        }
+                        .overlay {
+                            Capsule().stroke(LinearGradient(
+                                colors: [.white.opacity(dark ? 0.28 : 0.58),
+                                         .white.opacity(dark ? 0.04 : 0.10),
+                                         .white.opacity(dark ? 0.14 : 0.30)],
+                                startPoint: .topLeading, endPoint: .bottomTrailing),
+                                lineWidth: 1)
+                                .clipShape(Capsule())
+                        }
+                        .allowsHitTesting(false)
+                }
+                .clipShape(Capsule())
+                .shadow(color: .black.opacity(dark ? 0.22 : 0.09),
+                        radius: 12, y: 4)
+        }
+    }
+}
+
 // MARK: - Hero 文字色环境（沉浸首页白→黑切换，Android vc118）
 
 private struct HomeHeroTextColorKey: EnvironmentKey {
