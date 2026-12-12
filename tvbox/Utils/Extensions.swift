@@ -15,7 +15,6 @@ struct HawkConfig {
     static let PLAY_TYPE_LIVE = "play_type_live"
     /// KSPlayer 单内核一次性迁移标记（旧存值自动切 KSPlayer）。
     static let PLAY_KS_DEFAULT_MIGRATED = "play_ks_default_migrated"
-    static let DOH_URL = "doh_url"
     static let SEARCH_VIEW = "search_view"
     static let LIVE_API_URL = "live_api_url"
     static let PARSE_WEBVIEW = "parse_webview"

@@ -2,7 +2,7 @@ import SwiftUI
 import SwiftData
 
 /// 设置页 - 对齐 Android 壳子「我的」主页结构：信息卡 + 配置管理/主题设置/
-/// 播放设置/偏好设置四跳转 + 默认启动页/历史上限/清除缓存/DOH + 关于弹层。
+/// 播放设置/偏好设置四跳转 + 默认启动页/历史上限/清除缓存 + 关于弹层。
 /// Android 有而 iOS 无对应实现的项不做假开关，统一进各子页「暂未支持」说明区。
 struct SettingsView: View {
     enum ApiInputType {
@@ -195,7 +195,7 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
-                    // 组2：启动页 / 历史上限 / 清除缓存 / DOH
+                    // 组2：启动页 / 历史上限 / 清除缓存
                     SectionCard(title: "") {
                         SettingsRow(
                             icon: "house",
@@ -216,19 +216,6 @@ struct SettingsView: View {
                         SettingsRow(icon: "trash", title: "清除缓存", value: viewModel.cacheSizeString) {
                             showClearCacheConfirm = true
                         }
-                        Divider().background(Color.primary.opacity(0.1))
-                        SettingsRow(
-                            icon: "network",
-                            title: "DOH",
-                            subtitle: "DNS over HTTPS",
-                            value: "暂未支持",
-                            showsChevron: false,
-                            action: nil
-                        )
-                        Divider().background(Color.primary.opacity(0.1))
-                        SettingsHelpRow(
-                            text: "iOS 版暂无 DOH 机制，域名解析跟随系统网络设置；Android 的关闭/腾讯/阿里/360 选项在此不提供。"
-                        )
                     }
 
                     // 组3：关于
