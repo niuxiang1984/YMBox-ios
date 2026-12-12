@@ -3,6 +3,17 @@ import Foundation
 struct OfflineDownloadWorker {
     let client: OfflineHTTPClient
 
+    /// 下载落盘前验媒体签名，防把网页/错误页当媒体存下。
+    private static func hasMediaSignature(_ data: Data) -> Bool {
+        let bytes = [UInt8](data.prefix(8 * 1024))
+        guard bytes.count >= 32 else { return false }
+        let box = String(decoding: bytes[4..<8], as: UTF8.self)
+        if ["ftyp", "styp", "moof"].contains(box) { return true }
+        if bytes.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) { return true } // Matroska / WebM
+        if bytes.starts(with: [0x46, 0x4c, 0x56]) { return true } // FLV
+        return bytes.count > 376 && bytes[0] == 0x47 && bytes[188] == 0x47 && bytes[376] == 0x47
+    }
+
     init(client: OfflineHTTPClient = OfflineHTTPClient()) { self.client = client }
 
     func run(result: SpiderPlaybackResult, directory: URL,
@@ -24,7 +35,7 @@ struct OfflineDownloadWorker {
             return try await downloadHLS(data: Data(contentsOf: partial), baseURL: response.url ?? url,
                                          origin: url, headers: result.headers, directory: directory, progress: progress)
         }
-        guard MediaAvailabilityService.hasMediaSignature(prefix) else { throw OfflineDownloadError.notMedia }
+        guard Self.hasMediaSignature(prefix) else { throw OfflineDownloadError.notMedia }
         let bytes = [UInt8](prefix.prefix(8))
         let suffix: String
         if bytes.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) { suffix = "mkv" }

@@ -4,7 +4,7 @@ import SwiftData
 /// 首页双布局：沉浸（默认，Hero 轮播 + 继续观看 + 源分类货架）/ 普通（分类 Tab + 网格）。
 /// 布局持久化键 home_layout_mode = immersive / normal。
 struct HomeView: View {
-    @StateObject private var viewModel = HomeViewModel(snapshotStore: .shared)
+    @StateObject private var viewModel = HomeViewModel()
     @StateObject private var apiConfig = ApiConfig.shared
     @EnvironmentObject var appState: AppState
     @Environment(\.modelContext) private var modelContext

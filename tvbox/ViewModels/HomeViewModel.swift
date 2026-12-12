@@ -111,7 +111,6 @@ class HomeViewModel: ObservableObject {
     private var homeBudget: HomeLoadBudget?
     private let homeBudgetSeconds: Double
     private let homeRequestSeconds: Double
-    private let snapshotStore: HomeSnapshotStore
     private var loadedSource: SourceBean?
     private var homeRequestID = UUID()
     private var recommendationRequestID = UUID()
@@ -135,14 +134,12 @@ class HomeViewModel: ObservableObject {
         // 放宽到单请求 15 秒、总预算 35 秒（与网关 20 秒调用超时对齐）。
         homeBudgetSeconds: Double = 35,
         homeRequestSeconds: Double = 15,
-        snapshotStore: HomeSnapshotStore? = nil,
         listLoader: @escaping ListLoader = { source, sort, page, filters in
             try await SourceService.shared.getList(sourceBean: source, sortData: sort, page: page, filters: filters)
         }
     ) {
         self.homeBudgetSeconds = homeBudgetSeconds
         self.homeRequestSeconds = homeRequestSeconds
-        self.snapshotStore = snapshotStore ?? HomeSnapshotStore()
         self.currentSource = currentSource
         self.fallbackSources = fallbackSources
         self.selectHomeSource = selectHomeSource
@@ -165,8 +162,6 @@ class HomeViewModel: ObservableObject {
         if budget.isExpired {
             homeLoadMessage = "本次加载等待过久，已停止自动尝试。可刷新重试或切换来源。"
             sourceRecoveryMessage = nil
-        } else if homeLoadMessage == "正在显示上次内容，后台更新中…" {
-            homeLoadMessage = nil
         }
         budget.cancel()
         homeBudget = nil
@@ -224,14 +219,6 @@ class HomeViewModel: ObservableObject {
             recommendationSections = []
             sorts = []
         }
-        if homeVideos.isEmpty, recommendationSections.isEmpty, let cached = snapshotStore.snapshot(for: source) {
-            sorts = cached.sorts
-            homeVideos = cached.videos
-            recommendationSections = cached.sections
-            loadedSource = source
-            selectedSort = .home()
-            homeLoadMessage = "正在显示上次内容，后台更新中…"
-        }
         if selectedSort == nil { selectedSort = .home() }
         isLoading = true
         defer { if homeRequestID == requestID, categoryLoadTask == nil { isLoading = false } }
@@ -250,7 +237,7 @@ class HomeViewModel: ObservableObject {
             guard homeRequestID == requestID, currentSource() == source, !Task.isCancelled else { return }
             if budget.isFinished { return }
             if !displayedVideos.isEmpty {
-                homeLoadMessage = "暂时无法更新，已保留上次内容，可稍后刷新"
+                homeLoadMessage = "暂时无法更新，可稍后刷新"
                 return
             }
             await recoverUnavailableSource(source, homeRequest: requestID, reason: error.localizedDescription, budget: budget)
@@ -306,7 +293,7 @@ class HomeViewModel: ObservableObject {
         return sorts.filter { !$0.isRecommendation && $0.id != recommendationSortID && seen.insert($0.id).inserted }
     }
 
-    /// 旧“其他”混合分区 ID，仅保留常量兼容历史快照解码，不再生成该分区。
+    /// 旧“其他”混合分区 ID，仅保留常量兼容，不再生成该分区。
     static let othersSectionID = "__tvbox_home_others__"
 
     /// 每次最多三路分类请求；小分页额外补一页，总量有界且不执行播放/网盘转存。
@@ -392,9 +379,6 @@ class HomeViewModel: ObservableObject {
         guard !Task.isCancelled, currentSource() == source else { return }
         if !homeVideos.isEmpty || recommendationSections.contains(where: { !$0.videos.isEmpty }) {
             lastSuccessfulSource = source
-            if recommendationFilters.isEmpty {
-                snapshotStore.save(source: source, sorts: sorts, videos: homeVideos, sections: recommendationSections)
-            }
         } else if selectedSort?.isRecommendation == true,
                   recommendationSections.allSatisfy({ $0.hasLoaded }) {
             // 还有懒加载分区未尝试时不判源失效，滚动到时再逐个加载。
@@ -457,7 +441,6 @@ class HomeViewModel: ObservableObject {
         recommendationSections[index] = section
         if !section.videos.isEmpty {
             lastSuccessfulSource = source
-            snapshotStore.save(source: source, sorts: sorts, videos: homeVideos, sections: recommendationSections)
         }
     }
 

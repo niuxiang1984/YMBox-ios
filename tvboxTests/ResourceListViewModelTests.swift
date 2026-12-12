@@ -3,195 +3,30 @@ import XCTest
 
 @MainActor
 final class ResourceListViewModelTests: XCTestCase {
-    func testSlowProbePublishesEpisodesImmediatelyAndDoesNotBlockOtherResources() async {
-        let probeStarted = expectation(description: "Slow probe started")
-        let finished = expectation(description: "Checks finished within their budget")
-        var continuation: CheckedContinuation<Void, Never>?
-        let slow = Movie.Video(id: "slow")
-        let fast = Movie.Video(id: "fast")
-        let model = ResourceListViewModel(resourceTimeout: 0.03, verifyPlayback: { info in
-            if info.id == slow.id {
-                await withCheckedContinuation {
-                    continuation = $0
-                    probeStarted.fulfill()
-                }
-            }
-            return .verified(flag: "直连", episode: "第1集")
-        }, loadDetail: { self.info(for: $0) })
-        let task = Task {
-            await model.check([slow, fast], verifyPlayback: true)
-            finished.fulfill()
-        }
-        await fulfillment(of: [probeStarted], timeout: 1)
-        XCTAssertNotNil(model.states[slow.resourceID]?.detail, "Media probing must not delay opening episodes")
-        await fulfillment(of: [finished], timeout: 0.5)
-        continuation?.resume()
-        await task.value
-        XCTAssertNotNil(model.states[slow.resourceID]?.detail)
-        if case .needsPlayback = model.states[slow.resourceID]?.playback {} else { XCTFail("Timeout is inconclusive, not a playable or expired resource") }
-        XCTAssertTrue(model.states[fast.resourceID]?.isPlayable == true)
-        XCTAssertFalse(model.isChecking)
-    }
-
-    func testCatVodResourceCheckResolvesOpaqueEpisodeAndSamplesMedia() async throws {
-        let source = SourceBean(key: "fixture", api: "/spider/fixture/3", type: 3, jar: "https://example.com/index.js.md5")
-        let video = Movie.Video(id: "film", sourceKey: source.key)
-        let info = VodInfo.from(video: video, playFrom: "在线", playUrl: "第1集$opaque-episode-id")
-        var resolutions = 0
-        var samples = 0
-        let media = MediaAvailabilityService { url in
-            samples += 1
-            XCTAssertEqual(url.absoluteString, "https://example.com/video.mp4")
-            let bytes = Data([0, 0, 0, 32] + Array("ftypisom".utf8) + Array(repeating: 0, count: 32))
-            return (bytes, HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: nil)!)
-        }
-        let result = try await ResourceListViewModel.verifyMedia(info, source: source, media: media) { flag, id in
-            resolutions += 1
-            XCTAssertEqual(flag, "在线")
-            XCTAssertEqual(id, "opaque-episode-id")
-            return SpiderPlaybackResult(url: "https://example.com/video.mp4", headers: [:], qualityOptions: [])
-        }
-        XCTAssertEqual(resolutions, 1, "CatVod episode IDs must be resolved before checking media")
-        XCTAssertEqual(samples, 1, "A directory alone must not count as a playable resource")
-        XCTAssertEqual(result, .verified(flag: "在线", episode: "第1集"))
-    }
-
-    func testExpiredVerificationLabelAgreesWithAvailableCount() async throws {
-        var date = Date()
-        let video = Movie.Video(id: "clock-regression")
-        let model = ResourceListViewModel(now: { date }, verifyPlayback: { _ in
-            .verified(flag: "direct", episode: "1")
-        }, loadDetail: { self.info(for: $0) })
-        await model.check([video], verifyPlayback: true)
-        date += 61
-        XCTAssertEqual(model.playableCount(in: [video], kind: .all, cloudSourceKeys: []), 0)
-        let state = try XCTUnwrap(model.states[video.resourceID])
-        XCTAssertEqual(state.label(at: date), "抽检结果已过时，请重新检查")
-        XCTAssertFalse(ResourceStatusFilter.playable.includes(state, at: date))
-        XCTAssertTrue(ResourceStatusFilter.pending.includes(state, at: date))
-        XCTAssertEqual(state.label(at: date.addingTimeInterval(-2)), "抽检可用 · direct · 1")
-    }
-
-    func testPlayableResourcesSortBeforePendingAndFailuresWithStableTies() async {
-        var date = Date(timeIntervalSince1970: 1000)
-        let videos = ["failed", "pending", "good", "empty", "good2", "unseen"].map { Movie.Video(id: $0) }
-        let model = ResourceListViewModel(now: { date }, verifyPlayback: { info in
-            if info.id == "failed" { return .failed("媒体已下线") }
-            if info.id == "pending" { return .needsPlayback("需登录") }
-            return .verified(flag: "直连", episode: "第1集")
-        }, loadDetail: { video in video.id == "empty" ? nil : self.info(for: video) })
-        await model.check(Array(videos.dropLast()), verifyPlayback: true)
-        XCTAssertEqual(model.sortedResources(videos).map(\.id), ["good", "good2", "pending", "unseen", "failed", "empty"])
-        date += 60
-        XCTAssertEqual(model.sortedResources(videos).map(\.id), ["pending", "good", "good2", "unseen", "failed", "empty"])
-    }
-
-    func testGroupOrderingOnlyUsesResourcesMatchingSelectedKind() async {
-        let cloud = Movie.Video(id: "cloud", sourceKey: "cloud")
-        let online = Movie.Video(id: "online", sourceKey: "online")
-        let unknown = Movie.Video(id: "unknown", sourceKey: "cloud")
-        let model = ResourceListViewModel(verifyPlayback: { info in
-            info.sourceKey == "online" ? .verified(flag: "直连", episode: "第1集") : .failed("已下线")
-        }, loadDetail: { self.info(for: $0) })
-        await model.check([cloud, online], verifyPlayback: true)
-        let groups = [SearchResultGroup(id: "unknown", title: "待确认", year: "", resources: [unknown]),
-                      SearchResultGroup(id: "mixed", title: "混合", year: "", resources: [cloud, online])]
-        XCTAssertEqual(model.sortedGroups(groups, kind: .all, cloudSourceKeys: ["cloud"]).map(\.id), ["mixed", "unknown"])
-        XCTAssertEqual(model.sortedGroups(groups.reversed(), kind: .cloud, cloudSourceKeys: ["cloud"]).map(\.id), ["unknown", "mixed"])
-    }
-
-    func testKindAndAvailabilityMustMatchTheSameResource() async {
-        let online = Movie.Video(id: "1", sourceKey: "online")
-        let cloud = Movie.Video(id: "2", sourceKey: "cloud")
-        let model = ResourceListViewModel(verifyPlayback: { info in
-            info.sourceKey == "online" ? .verified(flag: "直连", episode: "第1集") : .needsPlayback("需登录")
-        }, loadDetail: { self.info(for: $0) })
-        await model.check([online, cloud], verifyPlayback: true)
-        XCTAssertEqual(model.playableCount(in: [online, cloud], kind: .cloud, cloudSourceKeys: ["cloud"]), 0)
-        XCTAssertEqual(model.playableCount(in: [online, cloud], kind: .online, cloudSourceKeys: ["cloud"]), 1)
-    }
-
-    func testSuccessfulAlternateRouteBecomesDefaultAndOldSearchStatesArePruned() async {
-        let video = Movie.Video(id: "1")
-        let model = ResourceListViewModel(verifyPlayback: { _ in
-            .verified(flag: "备用", episode: "第1集")
-        }, loadDetail: { video in
-            VodInfo.from(video: video, playFrom: "默认$$$备用", playUrl: "第1集$https://example.com/one.mp4$$$第1集$https://example.com/two.mp4")
+    func testReadyResourcesSortBeforePendingAndFailuresWithStableTies() async {
+        let videos = ["failed", "good", "empty", "good2", "unseen"].map { Movie.Video(id: $0) }
+        let model = ResourceListViewModel(loadDetail: { video in
+            if video.id == "failed" { throw URLError(.timedOut) }
+            return video.id == "empty" ? nil : self.info(for: video)
         })
-        await model.check([video], verifyPlayback: true)
-        XCTAssertEqual(model.states[video.resourceID]?.detail?.playFlag, "备用")
-        model.retainResults([])
-        XCTAssertTrue(model.states.isEmpty)
+        await model.check(Array(videos.dropLast()))
+        XCTAssertEqual(model.sortedResources(videos).map(\.id), ["good", "good2", "unseen", "failed", "empty"])
     }
 
-    func testStoppedCheckCannotPublishLatePlaybackSuccess() async {
-        let started = expectation(description: "Playback probe started")
-        var finish: CheckedContinuation<Void, Never>?
-        let model = ResourceListViewModel(verifyPlayback: { _ in
-            await withCheckedContinuation { continuation in
-                finish = continuation
-                started.fulfill()
-            }
-            return .verified(flag: "直连", episode: "第1集")
-        }, loadDetail: { self.info(for: $0) })
-        let video = Movie.Video(id: "1")
-        let task = Task { await model.check([video], verifyPlayback: true) }
-        await fulfillment(of: [started], timeout: 2)
-        model.cancelChecking()
-        finish?.resume()
-        await task.value
-        XCTAssertTrue(model.states.isEmpty)
-        XCTAssertFalse(model.isChecking)
-    }
-
-    func testPlayableFilterRequiresFreshMediaVerification() {
-        let video = Movie.Video(id: "1")
-        let date = Date()
-        XCTAssertFalse(ResourceStatusFilter.playable.includes(.ready(info(for: video), checkedAt: date)))
-        let checked = ResourceCheckState.ready(info(for: video), checkedAt: date, playback: .verified(flag: "直连", episode: "第1集"))
-        XCTAssertTrue(ResourceStatusFilter.playable.includes(checked))
-        XCTAssertFalse(checked.isPlayable(at: date.addingTimeInterval(61)))
-        XCTAssertFalse(ResourceStatusFilter.pending.includes(.empty))
-        XCTAssertFalse(ResourceStatusFilter.pending.includes(.failed("超时")))
-    }
-
-    func testDirectoryCacheCanBeUpgradedButCannotRenewOldPlaybackProof() async {
-        var date = Date()
-        var loads = 0
-        var probes = 0
-        let video = Movie.Video(id: "1")
-        let model = ResourceListViewModel(now: { date }, verifyPlayback: { _ in
-            probes += 1
-            return .verified(flag: "直连", episode: "第1集")
-        }, loadDetail: { video in
-            loads += 1
-            return self.info(for: video)
-        })
-        await model.check([video])
-        await model.check([video], verifyPlayback: true)
-        XCTAssertEqual(loads, 1)
-        XCTAssertEqual(probes, 1)
-        XCTAssertTrue(model.states[video.resourceID]?.playback.isVerified == true)
-        date += 61
-        await model.check([video])
-        XCTAssertEqual(loads, 2)
-        XCTAssertEqual(model.states[video.resourceID]?.playback, .notChecked)
-    }
-
-    func testDuplicateSearchHitsAreCheckedOnceAndFailureDoesNotHideDirectory() async {
+    func testDuplicateSearchHitsAreCheckedOnce() async {
         let video = Movie.Video(id: "1")
         var calls = 0
-        let model = ResourceListViewModel(verifyPlayback: { _ in
+        let model = ResourceListViewModel(loadDetail: { video in
             calls += 1
-            return .failed("媒体下线")
-        }, loadDetail: { self.info(for: $0) })
-        await model.check([video, video], verifyPlayback: true)
+            return self.info(for: video)
+        })
+        await model.check([video, video])
         XCTAssertEqual(calls, 1)
         XCTAssertEqual(model.totalCount, 1)
         XCTAssertEqual(model.completedCount, 1)
         XCTAssertNotNil(model.states[video.resourceID]?.detail)
-        XCTAssertTrue(ResourceStatusFilter.issues.includes(model.states[video.resourceID]))
-        XCTAssertFalse(ResourceStatusFilter.playable.includes(model.states[video.resourceID]))
+        model.retainResults([])
+        XCTAssertTrue(model.states.isEmpty)
     }
 
     func testStatusAndProviderFiltersDoNotClassifyPendingAsFailed() {

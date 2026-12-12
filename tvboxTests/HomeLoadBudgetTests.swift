@@ -67,33 +67,4 @@ final class HomeLoadBudgetTests: XCTestCase {
         XCTAssertTrue(model.homeLoadMessage?.contains("等待过久") == true)
     }
 
-    func testCachedHomepageIsVisibleWhileRefreshingAndSurvivesTimeout() async {
-        let store = HomeSnapshotStore()
-        store.save(source: source, sorts: [.home()], videos: [Movie.Video(id: "cached")], sections: [])
-        let started = expectation(description: "Refresh started")
-        let model = HomeViewModel(currentSource: { self.source }, fallbackSources: { [] },
-            sortLoader: { _ in
-                started.fulfill()
-                try await Task.sleep(for: .seconds(1))
-                return ([], [])
-            }, homeBudgetSeconds: 0.04, snapshotStore: store, listLoader: { _, _, _, _ in [] })
-        let task = Task { await model.refresh() }
-        await fulfillment(of: [started], timeout: 1)
-        XCTAssertEqual(model.displayedVideos.map(\.id), ["cached"])
-        XCTAssertTrue(model.isLoadingHome)
-        await task.value
-        XCTAssertEqual(model.displayedVideos.map(\.id), ["cached"])
-        XCTAssertFalse(model.isLoadingHome)
-    }
-
-    func testSnapshotPersistsButNeverMatchesChangedEndpoint() throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let file = folder.appendingPathComponent("home.json")
-        HomeSnapshotStore(fileURL: file).save(source: source, sorts: [.home()], videos: [Movie.Video(id: "cached")], sections: [])
-        let restored = HomeSnapshotStore(fileURL: file)
-        XCTAssertEqual(restored.snapshot(for: source)?.videos.first?.id, "cached")
-        let other = SourceBean(key: source.key, api: "https://other.example/api", type: 1)
-        XCTAssertNil(restored.snapshot(for: other))
-    }
 }

@@ -4,12 +4,11 @@ import SwiftData
 /// 搜索页 - 对齐 Android SearchScreen：
 /// 玻璃返回钮 + 胶囊搜索框（尾部 ⋮ 切卡片/列表视图）；空闲态为搜索历史卡 +
 /// 热搜榜/搜索建议卡；结果按站源组织（卡片视图=站源筛选胶囊+每站横滑货架，
-/// 列表视图=左侧站源栏+右侧横版行）。iOS 独有的同剧聚合、资源抽检与
+/// 列表视图=左侧站源栏+右侧横版行）。iOS 独有的同剧聚合与
 /// 在线/网盘分类保留在结果区上方；网盘聚合源始终参与搜索。
 struct SearchView: View {
     @StateObject private var viewModel: SearchViewModel
     @StateObject private var resourceChecks = ResourceListViewModel()
-    @State private var onlyPlayable = false
     /// 精准搜索开关（首页搜索设置弹层写入）：开启时只保留片名与关键词完全一致的结果。
     @AppStorage("search_precise") private var preciseSearch = false
     /// 选定站源 key（逗号分隔，首页弹层写入）；非空时只搜这些站源（网盘聚合源除外，始终保留）。
@@ -84,7 +83,6 @@ struct SearchView: View {
         }
         .onChange(of: viewModel.isSearching) { _, searching in
             if searching { resourceChecks.cancelChecking() }
-            else if onlyPlayable { resourceChecks.startChecking(viewModel.results) }
         }
         .onChange(of: viewModel.results.map(\.resourceID)) { _, _ in
             resourceChecks.retainResults(viewModel.results)
@@ -180,7 +178,6 @@ struct SearchView: View {
                 $0.resources.contains { $0.resourceID == selected.resources.first?.resourceID }
             } ?? selected
             ResourceListView(group: current, viewModel: resourceChecks,
-                             initialStatus: onlyPlayable ? .playable : .all,
                              initialKind: viewModel.resourceKind)
         }
     }
@@ -498,18 +495,11 @@ struct SearchView: View {
     }
 
     private var searchResults: some View {
-        TimelineView(.periodic(from: .now, by: 5)) { context in
-            resultsContent(at: context.date)
-        }
+        resultsContent
     }
 
-    private func resultsContent(at date: Date) -> some View {
-        let cloudKeys = Set(ApiConfig.shared.sourceBeanList.filter(\.isSearchOnly).map(\.key))
-        let groups = resourceChecks.sortedGroups(viewModel.filteredGroups, kind: viewModel.resourceKind,
-            cloudSourceKeys: cloudKeys, at: date).filter { group in
-            (!onlyPlayable || playableCount(in: group, at: date) > 0)
-                && matchesPreciseSetting(group)
-        }
+    private var resultsContent: some View {
+        let groups = viewModel.filteredGroups.filter { matchesPreciseSetting($0) }
         let sections = sourceSections(groups: groups)
         return VStack(spacing: 0) {
             if viewModel.isSearching {
@@ -535,29 +525,22 @@ struct SearchView: View {
             if groups.isEmpty {
                 emptyText(preciseSearch
                     ? "未找到与「\(submittedKeyword)」完全一致的结果"
-                    : (onlyPlayable ? "尚无抽检通过的资源" : "当前没有这类资源"))
+                    : "当前没有这类资源")
             } else if isCardLayout {
-                cardResults(sections: sections, at: date)
+                cardResults(sections: sections)
             } else {
-                listResults(sections: sections, groups: groups, at: date)
+                listResults(sections: sections, groups: groups)
             }
         }
     }
 
-    /// iOS 独有控件行：资源计数、在线/网盘分类、抽检开关（紧凑一行起）。
+    /// 控件行：资源计数、在线/网盘分类。
     private func resultControls(groups: [SearchResultGroup]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text("\(groups.count) 部影视 · \(groups.reduce(0) { $0 + $1.resources.count }) 个资源")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
-                Toggle("只看抽检可用", isOn: $onlyPlayable)
-                    .font(.system(size: 13))
-                    .tint(AppTheme.primary)
-                    .fixedSize()
-                    .onChange(of: onlyPlayable) { _, enabled in
-                        if enabled && !viewModel.isSearching { resourceChecks.startChecking(viewModel.results) }
-                    }
             }
             HStack(spacing: 8) {
                 ForEach(ResourceKindFilter.allCases) { kind in
@@ -568,17 +551,6 @@ struct SearchView: View {
                     .buttonStyle(.plain)
                 }
                 Spacer()
-                if resourceChecks.isChecking {
-                    ProgressView().controlSize(.small)
-                    Text("\(resourceChecks.completedCount)/\(resourceChecks.totalCount)")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("停止") { resourceChecks.cancelChecking() }
-                        .font(.system(size: 13))
-                } else {
-                    Button("检查资源") { resourceChecks.startChecking(viewModel.results, refresh: true) }
-                        .font(.system(size: 13))
-                        .disabled(viewModel.isSearching)
-                }
             }
         }
         .padding(.horizontal, 16)
@@ -588,7 +560,7 @@ struct SearchView: View {
 
     // MARK: 卡片视图（站源筛选胶囊 + 每站横滑货架）
 
-    private func cardResults(sections: [SourceSection], at date: Date) -> some View {
+    private func cardResults(sections: [SourceSection]) -> some View {
         let shown = selectedSource == nil ? sections : sections.filter { $0.key == selectedSource }
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 24) {
@@ -613,7 +585,7 @@ struct SearchView: View {
                             if section.isCloud { cloudBadge }
                             Spacer()
                             NavigationLink {
-                                sourceAllView(section: section, at: date)
+                                sourceAllView(section: section)
                             } label: {
                                 HStack(spacing: 2) {
                                     Text("全部").font(.system(size: 14))
@@ -630,7 +602,7 @@ struct SearchView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(alignment: .top, spacing: 12) {
                                 ForEach(section.groups) { group in
-                                    groupCard(group, at: date)
+                                    groupCard(group)
                                         .frame(width: 110)
                                 }
                             }
@@ -671,15 +643,14 @@ struct SearchView: View {
             .background(AppTheme.primary, in: Capsule())
     }
 
-    private func groupCard(_ group: SearchResultGroup, at date: Date) -> some View {
+    private func groupCard(_ group: SearchResultGroup) -> some View {
         // contextMenu 挂卡内层，不挂 NavigationLink 本体，避免手势仲裁吞点按。
         NavigationLink(value: group) {
             VStack(alignment: .leading, spacing: 4) {
                 VodCardView(video: group.poster)
-                let count = playableCount(in: group, at: date)
-                Text(count > 0 ? "\(count) 个抽检可用" : "待确认播放")
+                Text("\(group.resources.count) 个资源")
                     .font(.caption)
-                    .foregroundStyle(count > 0 ? Color.green : Color.secondary)
+                    .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
             }
             .contextMenu { groupMenu(group) }
@@ -703,11 +674,11 @@ struct SearchView: View {
         }
     }
 
-    private func sourceAllView(section: SourceSection, at date: Date) -> some View {
+    private func sourceAllView(section: SourceSection) -> some View {
         ScrollView {
             LazyVGrid(columns: HomeGrid.columns, spacing: HomeGrid.rowSpacing) {
                 ForEach(section.groups) { group in
-                    groupCard(group, at: date)
+                    groupCard(group)
                 }
             }
             .padding(.horizontal, HomeGrid.horizontalPadding)
@@ -722,7 +693,7 @@ struct SearchView: View {
 
     // MARK: 列表视图（左侧站源栏 + 右侧横版行）
 
-    private func listResults(sections: [SourceSection], groups: [SearchResultGroup], at date: Date) -> some View {
+    private func listResults(sections: [SourceSection], groups: [SearchResultGroup]) -> some View {
         let visibleSites = siteQuery.trimmingCharacters(in: .whitespaces).isEmpty
             ? sections
             : sections.filter { $0.name.localizedCaseInsensitiveContains(siteQuery) }
@@ -760,7 +731,7 @@ struct SearchView: View {
                             .padding(.vertical, 32)
                     }
                     ForEach(rows) { group in
-                        groupRow(group, sections: sections, at: date)
+                        groupRow(group, sections: sections)
                     }
                 }
                 .padding(.leading, 10)
@@ -824,7 +795,7 @@ struct SearchView: View {
         .buttonStyle(.plain)
     }
 
-    private func groupRow(_ group: SearchResultGroup, sections: [SourceSection], at date: Date) -> some View {
+    private func groupRow(_ group: SearchResultGroup, sections: [SourceSection]) -> some View {
         let video = group.poster
         let meta = [group.year, video.area, video.type]
             .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -865,10 +836,9 @@ struct SearchView: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 0)
-                        let count = playableCount(in: group, at: date)
-                        Text(count > 0 ? "\(count) 个抽检可用" : "待确认播放")
+                        Text("\(group.resources.count) 个资源")
                             .font(.system(size: 11))
-                            .foregroundStyle(count > 0 ? Color.green : Color.secondary)
+                            .foregroundStyle(.secondary)
                     }
                     if selectedSource == nil, !siteNames.isEmpty {
                         Text(siteNames.joined(separator: " / "))
@@ -893,10 +863,6 @@ struct SearchView: View {
         .buttonStyle(.plain)
     }
 
-    private func playableCount(in group: SearchResultGroup, at date: Date) -> Int {
-        resourceChecks.playableCount(in: group.resources, kind: viewModel.resourceKind,
-                                     cloudSourceKeys: Set(ApiConfig.shared.sourceBeanList.filter(\.isSearchOnly).map(\.key)), at: date)
-    }
 }
 
 /// 流式布局（历史/建议词芯片换行）。

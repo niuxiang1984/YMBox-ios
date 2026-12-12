@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 优先展示抽检可用资源，同一状态内保留搜索顺序。
+/// 资源列表：已找到剧集的排前面，同一状态内保留搜索顺序。
 struct ResourceListView: View {
     let group: SearchResultGroup
     @ObservedObject var viewModel: ResourceListViewModel
@@ -21,25 +21,23 @@ struct ResourceListView: View {
         group.resources.filter { viewModel.states[$0.resourceID]?.isComplete == true }.count
     }
 
-    private func visibleResources(at date: Date) -> [Movie.Video] {
+    private var visibleResources: [Movie.Video] {
         let cloudKeys = Set(ApiConfig.shared.sourceBeanList.filter(\.isSearchOnly).map(\.key))
         return viewModel.sortedResources(group.resources.filter {
-            kind.includes($0, cloudSourceKeys: cloudKeys) && status.includes(viewModel.states[$0.resourceID], at: date)
-        }, at: date)
+            kind.includes($0, cloudSourceKeys: cloudKeys) && status.includes(viewModel.states[$0.resourceID])
+        })
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 5)) { context in
-            content(at: context.date)
-        }
+        content
     }
 
-    private func content(at date: Date) -> some View {
+    private var content: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
-                summary(at: date)
-                filters(at: date)
-                if visibleResources(at: date).isEmpty {
+                summary
+                filters
+                if visibleResources.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "line.3.horizontal.decrease.circle").font(.largeTitle)
                         Text(viewModel.isChecking ? "正在检查，暂时没有符合条件的资源" : "没有符合条件的资源")
@@ -53,8 +51,8 @@ struct ResourceListView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 32)
                 }
-                ForEach(visibleResources(at: date), id: \.resourceID) { video in
-                    resourceRow(video, at: date)
+                ForEach(visibleResources, id: \.resourceID) { video in
+                    resourceRow(video)
                 }
             }
             .padding(20)
@@ -81,7 +79,7 @@ struct ResourceListView: View {
         .onDisappear { viewModel.cancelChecking() }
     }
 
-    private func summary(at date: Date) -> some View {
+    private var summary: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("\(group.resources.count) 个资源", systemImage: "square.stack.3d.up")
@@ -90,7 +88,7 @@ struct ResourceListView: View {
                 if !group.year.isEmpty { Text(group.year).foregroundStyle(.secondary) }
             }
             HStack {
-                Text("\(group.resources.filter { viewModel.states[$0.resourceID]?.isPlayable(at: date) == true }.count) 个抽检可用")
+                Text("\(group.resources.filter { viewModel.states[$0.resourceID]?.detail != nil }.count) 个已找到剧集")
                     .foregroundStyle(.green)
                 Spacer()
                 Text("已检查 \(checkedCount)/\(group.resources.count)").foregroundStyle(.secondary)
@@ -99,7 +97,7 @@ struct ResourceListView: View {
             ProgressView(value: Double(checkedCount), total: Double(max(1, group.resources.count)))
                 .tint(.orange)
                 .accessibilityLabel("资源检查进度")
-            Text("每个在线资源最多抽检三条线路的首集，支持 Spider 地址解析。网盘及网页解析来源仍需播放确认。")
+            Text("打开资源时检查剧集目录，点任意资源进入详情播放。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -107,13 +105,8 @@ struct ResourceListView: View {
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 18))
     }
 
-    private func filters(at date: Date) -> some View {
+    private var filters: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle("只看抽检可用", isOn: Binding(
-                get: { status == .playable },
-                set: { status = $0 ? .playable : .all }
-            ))
-            .tint(.orange)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(ResourceKindFilter.allCases) { option in
@@ -124,7 +117,7 @@ struct ResourceListView: View {
                 }
             }
             HStack {
-                Text("显示 \(visibleResources(at: date).count) 个").font(.caption).foregroundStyle(.secondary)
+                Text("显示 \(visibleResources.count) 个").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Picker("检查状态", selection: $status) {
                     ForEach(ResourceStatusFilter.allCases) { Text($0.rawValue).tag($0) }
@@ -136,18 +129,17 @@ struct ResourceListView: View {
     }
 
     @ViewBuilder
-    private func resourceRow(_ video: Movie.Video, at date: Date) -> some View {
+    private func resourceRow(_ video: Movie.Video) -> some View {
         let state = viewModel.states[video.resourceID]
         if let info = state?.detail {
             NavigationLink {
-                DetailView(video: video, initialInfo: info, initialInfoCheckedAt: state?.checkedAt,
-                           preferredPlaybackFlag: state?.isPlayable(at: date) == true ? info.playFlag : nil)
+                DetailView(video: video, initialInfo: info, initialInfoCheckedAt: state?.checkedAt)
             } label: {
-                ResourceRowView(video: video, sourceName: sourceName(video), state: state, date: date)
+                ResourceRowView(video: video, sourceName: sourceName(video), state: state)
             }.buttonStyle(.plain)
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                ResourceRowView(video: video, sourceName: sourceName(video), state: state, date: date)
+                ResourceRowView(video: video, sourceName: sourceName(video), state: state)
                 if state?.isComplete == true {
                     NavigationLink("打开详情并重试") { DetailView(video: video) }
                         .font(.callout)
@@ -167,18 +159,16 @@ struct ResourceRowView: View {
     let video: Movie.Video
     let sourceName: String
     let state: ResourceCheckState?
-    var date: Date = Date()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var statusColor: Color {
-        if state?.isPlayable(at: date) == true { return .green }
-        if state?.detail != nil, state?.playback.isFailure != true { return .secondary }
+        if state?.detail != nil { return .green }
         return state?.isComplete == true ? .orange : .secondary
     }
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: state?.isPlayable(at: date) == true ? "checkmark.circle.fill" : "play.rectangle")
+            Image(systemName: state?.detail != nil ? "checkmark.circle.fill" : "play.rectangle")
                 .font(.title3)
                 .foregroundStyle(statusColor)
                 .frame(width: 32, height: 32)
@@ -189,12 +179,12 @@ struct ResourceRowView: View {
                 if ["夸克网盘", "阿里云盘", "123网盘"].contains(video.note) {
                     Text(video.note).font(.caption).foregroundStyle(.orange)
                 }
-                Text(state?.label(at: date) ?? "等待检查…")
+                Text(state?.label ?? "等待检查…")
                     .font(.caption)
                     .foregroundStyle(statusColor)
                     .fixedSize(horizontal: false, vertical: true)
                     .contentTransition(.opacity)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: state?.label(at: date))
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: state?.label)
             }
             Spacer(minLength: 0)
             if state?.detail != nil {
