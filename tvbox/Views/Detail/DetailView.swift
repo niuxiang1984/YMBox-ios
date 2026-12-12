@@ -287,6 +287,16 @@ struct DetailView: View {
         .sheet(isPresented: $showCalendar) {
             DetailCalendarSheet(
                 title: displayName,
+                posterURL: tmdbMatch?.selectedPosterURL(name: displayName, size: "w500")
+                    ?? URL.posterURL(from: displayPic),
+                seasonNumber: currentSeasonNumber,
+                totalEpisodes: tmdbMatch?.episodeCountTotal ?? calendarEpisodes.count,
+                synopsis: synopsis,
+                doubanRating: Self.doubanRating(in: noteText),
+                tmdbRating: tmdbMatch?.ratingText,
+                networkName: tmdbMatch?.networks?.first?.name,
+                networkLogoURL: tmdbMatch?.networks?.first?.logoURL,
+                brushColor: backdropTintColor,
                 episodes: calendarEpisodes,
                 primary: primary,
                 playableIndex: { siteIndex(season: $0.seasonNumber, episode: $0.episodeNumber) },
@@ -461,7 +471,7 @@ struct DetailView: View {
                         VStack(spacing: 16) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 36))
-                                .foregroundStyle(.yellow)
+                                .foregroundStyle(AppTheme.primary)
                             Text(message)
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.9))
@@ -695,7 +705,10 @@ struct DetailView: View {
             .frame(height: posterHeight)
 
             VStack(spacing: 0) {
-                playRow
+                // 顺序（用户 2026-12-12）：双评分行 → 简介两行 →
+                // 播放/四键行 → 来源行。
+                dualRatingRow
+                    .padding(.top, 12)
                 if !synopsis.isEmpty {
                     Text(synopsis)
                         .font(.system(size: 14, weight: .medium))
@@ -703,7 +716,7 @@ struct DetailView: View {
                         .foregroundStyle(pageTextColor.opacity(0.88))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .lineLimit(synopsisExpanded ? nil : 2)
-                        .padding(.top, 14)
+                        .padding(.top, 12)
                         .contentShape(Rectangle())
                         .onTapGesture {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
@@ -711,15 +724,23 @@ struct DetailView: View {
                             }
                         }
                 }
-                sourceRatingRow
-                    .padding(.top, 10)
+                playRow
+                    .padding(.top, 14)
+                if !sourceName.isEmpty {
+                    Text("来源：\(sourceName)")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(pageTextColor)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 16)
+                }
             }
             .padding(.horizontal, 16)
         }
         .frame(maxWidth: .infinity)
     }
 
-    /// Logo 下一行：评分 · 日期 · 地区 · 集数（第 2 条）。
+    /// Logo 下一行：日期 · 地区 · 集数（评分走双评分行）。
     @ViewBuilder
     private var metaLine: some View {
         let parts = metaParts
@@ -750,7 +771,6 @@ struct DetailView: View {
 
     private var metaParts: [String] {
         var parts: [String] = []
-        if let ratingText { parts.append("★" + ratingText) }
         if let dateText = releaseDateText { parts.append(dateText) }
         let region = tmdbMatch?.region
             ?? (info?.area ?? effectiveVideo.area).trimmingCharacters(in: .whitespaces)
@@ -773,37 +793,39 @@ struct DetailView: View {
         return year.isEmpty ? nil : "\(year)年"
     }
 
-    /// 简介下行：来源在左（第 5 条），评分徽标在右。
-    private var sourceRatingRow: some View {
-        HStack(spacing: 8) {
-            if !sourceName.isEmpty {
-                Text("来源：\(sourceName)")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(pageSecondaryColor)
-                    .lineLimit(1)
+    /// 双评分行（豆瓣 + TMDB，首页同款图标）：有分显数字，
+    /// 无分只显图标（用户 2026-12-12）。
+    private var dualRatingRow: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                Text("豆")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 13, height: 13)
+                    .background(RoundedRectangle(cornerRadius: 3)
+                        .fill(Color(.sRGB, red: 0, green: 0.71, blue: 0.11, opacity: 1)))
+                if let douban = Self.doubanRating(in: noteText) {
+                    Text(douban)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(pageTextColor)
+                }
             }
-            Spacer()
-            if let tmdbRating = tmdbMatch?.ratingText {
-                ratingBadge(text: "TMDB", color: Color(hex: "01B4E4"), value: tmdbRating)
-            }
-            if let douban = Self.doubanRating(in: noteText) {
-                ratingBadge(text: "豆", color: Color(hex: "00B51D"), value: douban)
+            HStack(spacing: 4) {
+                Text("TMDB")
+                    .font(.system(size: 8, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 3)
+                    .frame(height: 13)
+                    .background(RoundedRectangle(cornerRadius: 3)
+                        .fill(Color(.sRGB, red: 0.05, green: 0.72, blue: 0.65, opacity: 1)))
+                if let tmdbRating = tmdbMatch?.ratingText {
+                    Text(tmdbRating)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(pageTextColor)
+                }
             }
         }
-    }
-
-    private func ratingBadge(text: String, color: Color, value: String) -> some View {
-        HStack(spacing: 4) {
-            Text(text)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 5)
-                .frame(height: 16)
-                .background(color, in: RoundedRectangle(cornerRadius: 3))
-            Text(value)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(pageTextColor)
-        }
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 
     /// 固定顶栏：返回/收藏，首页同款真玻璃圆钮 44，文字图标按
@@ -891,12 +913,11 @@ struct DetailView: View {
     }
 
     /// 播放行对齐 Rex 截图：白底两行胶囊（继续播放/第1季·1集 4:48，
-    /// 带进度填充）+ 四键真玻璃胶囊；高度 56（旧 40 太窄），四键
-    /// 加长、播放胶囊同比缩短让位（约 46:54）。
+    /// 带进度填充）+ 四键真玻璃胶囊；高度 56，两胶囊等长均分一行。
     private var playRow: some View {
         GeometryReader { proxy in
             let spacing: CGFloat = 10
-            let playWidth = (proxy.size.width - spacing) * 0.46
+            let playWidth = (proxy.size.width - spacing) / 2
             HStack(spacing: spacing) {
                 Button { playTapped() } label: {
                     ZStack(alignment: .leading) {
@@ -955,8 +976,7 @@ struct DetailView: View {
                         toggleFollow()
                     }
                 }
-                .frame(maxWidth: .infinity)
-                .frame(height: 56)
+                .frame(width: playWidth, height: 56)
                 .glassCapsule(interactive: true, tint: backdropTintColor.opacity(0.45))
             }
         }
@@ -1052,6 +1072,14 @@ struct DetailView: View {
                     .foregroundStyle(pageTextColor)
                     .frame(minHeight: 34)
                     .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Button { showEpisodeSheet = true } label: {
+                    Text("全部")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(pageTextColor)
+                        .frame(minHeight: 34)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -2414,10 +2442,19 @@ private struct StillIndexBox: Identifiable {
     var id: Int { index }
 }
 
-// MARK: - 播出日历弹窗（Rex 弹窗形式，TMDB 单集播出日期驱动）
+// MARK: - 播出日历弹窗（Rex 排版，TMDB 单集 air_date 驱动）
 
 private struct DetailCalendarSheet: View {
     let title: String
+    let posterURL: URL?
+    let seasonNumber: Int
+    let totalEpisodes: Int
+    let synopsis: String
+    let doubanRating: String?
+    let tmdbRating: String?
+    let networkName: String?
+    let networkLogoURL: URL?
+    let brushColor: Color
     let episodes: [TmdbEpisodeInfo]
     let primary: Color
     let playableIndex: (TmdbEpisodeInfo) -> Int?
@@ -2425,63 +2462,256 @@ private struct DetailCalendarSheet: View {
 
     @Environment(\.dismiss) private var dismiss
 
+    /// 按播出日期分组：yyyy-MM-dd -> 当日集（按季集排序）。
+    private var episodesByDate: [String: [TmdbEpisodeInfo]] {
+        Dictionary(grouping: episodes.filter { $0.airDate.count >= 10 },
+                   by: { String($0.airDate.prefix(10)) })
+    }
+
+    /// 涉及月份（yyyy-MM）升序。
+    private var months: [String] {
+        Array(Set(episodesByDate.keys.map { String($0.prefix(7)) })).sorted()
+    }
+
     var body: some View {
-        NavigationStack {
-            List(episodes) { episode in
-                let aired = !episode.airDate.isEmpty
-                    && episode.airDate <= DetailView.todayText()
-                let siteIndex = playableIndex(episode)
-                Button {
-                    if let siteIndex { onPlay(siteIndex) }
-                } label: {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(episode.airDate.isEmpty ? "日期待定" : episode.airDate)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(aired ? primary : .secondary)
-                            Text("第\(episode.seasonNumber)季 · 第\(episode.episodeNumber)集"
-                                 + (episode.runtimeMinutes.map { " · \($0)分钟" } ?? ""))
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(episode.name.isEmpty
-                                 ? "第\(episode.episodeNumber)集" : episode.name)
-                                .font(.system(size: 15, weight: .medium))
-                                .lineLimit(1)
-                            if !episode.overview.isEmpty {
-                                Text(episode.overview)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        Spacer()
-                        Text(aired ? (siteIndex == nil ? "已播出" : "播放") : "未播出")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(aired && siteIndex != nil ? primary : .secondary)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    header
+                    ForEach(months, id: \.self) { month in
+                        monthSection(month)
                     }
-                    .contentShape(Rectangle())
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 20)
+                .padding(.bottom, 12)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button { dismiss() } label: {
+                    Text("完成")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 26)
+                        .frame(height: 48)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(siteIndex == nil)
             }
-            .navigationTitle("\(title) 播出日历")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        #if os(iOS)
+        .presentationDetents([.fraction(0.88), .large])
+        .presentationDragIndicator(.visible)
+        #else
+        .frame(minWidth: 520, idealWidth: 620, minHeight: 560, idealHeight: 720)
+        #endif
+    }
+
+    /// 顶部：海报 + 片名/季集/简介/双评分，右上平台 Logo（Rex）。
+    private var header: some View {
+        HStack(alignment: .top, spacing: 16) {
+            CachedAsyncImage(url: posterURL, maxPixelSize: 420) { image in
+                image.resizable().aspectRatio(contentMode: .fill)
+            } placeholder: {
+                Rectangle().fill(Color.primary.opacity(0.08))
+                    .overlay(Image(systemName: "film.fill").foregroundStyle(.secondary))
+            }
+            .frame(width: 92, height: 138)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(title)
+                        .font(.system(size: 24, weight: .bold))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if let networkLogoURL {
+                        CachedAsyncImage(url: networkLogoURL, maxPixelSize: 370) { image in
+                            image.resizable().aspectRatio(contentMode: .fit)
+                        } placeholder: {
+                            Text(networkName ?? "")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(height: 22)
+                    } else if let networkName {
+                        Text(networkName)
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Text("第\(seasonNumber)季 · 共\(totalEpisodes)集")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.secondary)
+                if !synopsis.isEmpty {
+                    Text(synopsis)
+                        .font(.system(size: 14))
+                        .lineSpacing(3)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                HStack(spacing: 10) {
+                    HStack(spacing: 4) {
+                        Text("豆")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 13, height: 13)
+                            .background(RoundedRectangle(cornerRadius: 3)
+                                .fill(Color(.sRGB, red: 0, green: 0.71, blue: 0.11, opacity: 1)))
+                        if let doubanRating {
+                            Text(doubanRating)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    HStack(spacing: 4) {
+                        Text("TMDB")
+                            .font(.system(size: 8, weight: .heavy))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 3)
+                            .frame(height: 13)
+                            .background(RoundedRectangle(cornerRadius: 3)
+                                .fill(Color(.sRGB, red: 0.05, green: 0.72, blue: 0.65, opacity: 1)))
+                        if let tmdbRating {
+                            Text(tmdbRating)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
         }
-        #if os(iOS)
-        .presentationDetents([.fraction(0.72), .large])
-        .presentationDragIndicator(.visible)
-        #else
-        .frame(minWidth: 520, idealWidth: 620, minHeight: 440, idealHeight: 600)
-        #endif
+    }
+
+    /// 单月：月份标题（两侧横线）+ 星期行 + 日期网格。
+    private func monthSection(_ month: String) -> some View {
+        let year = Int(month.prefix(4)) ?? 0
+        let monthNumber = Int(month.suffix(2)) ?? 0
+        return VStack(spacing: 14) {
+            HStack(spacing: 14) {
+                Rectangle().fill(Color.primary.opacity(0.15)).frame(height: 1)
+                Text("\(year)年\(monthNumber)月")
+                    .font(.system(size: 22, weight: .bold))
+                    .fixedSize()
+                Rectangle().fill(Color.primary.opacity(0.15)).frame(height: 1)
+            }
+            .padding(.top, 26)
+
+            HStack(spacing: 0) {
+                ForEach(["周日", "周一", "周二", "周三", "周四", "周五", "周六"], id: \.self) { day in
+                    Text(day)
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+
+            VStack(spacing: 10) {
+                ForEach(weeks(year: year, month: monthNumber), id: \.self) { week in
+                    HStack(spacing: 0) {
+                        ForEach(week, id: \.self) { day in
+                            dayCell(year: year, month: monthNumber, day: day, week: week)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 月历周行：每行 7 格，0 为空位（周日起始）。
+    private func weeks(year: Int, month: Int) -> [[Int]] {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.firstWeekday = 1
+        guard let first = calendar.date(from: DateComponents(year: year, month: month, day: 1)),
+              let range = calendar.range(of: .day, in: .month, for: first) else { return [] }
+        let lead = calendar.component(.weekday, from: first) - 1
+        var cells = Array(repeating: 0, count: lead) + Array(range)
+        while cells.count % 7 != 0 { cells.append(0) }
+        return stride(from: 0, to: cells.count, by: 7).map {
+            Array(cells[$0..<min($0 + 7, cells.count)])
+        }
+    }
+
+    private func dateText(year: Int, month: Int, day: Int) -> String {
+        String(format: "%04d-%02d-%02d", year, month, day)
+    }
+
+    /// 日期格：播出日深色笔刷连段（同周连续播出日连成一段），
+    /// 日期下集数范围，今天绿点；点已播出日播当日首集。
+    private func dayCell(year: Int, month: Int, day: Int, week: [Int]) -> some View {
+        let text = day > 0 ? dateText(year: year, month: month, day: day) : ""
+        let dayEpisodes = episodesByDate[text] ?? []
+        let isAiring = !dayEpisodes.isEmpty
+        let isToday = text == DetailView.todayText()
+        let aired = isAiring && text <= DetailView.todayText()
+        // 笔刷连段端点：同周相邻日也播出则连通。
+        let column = week.firstIndex(of: day) ?? 0
+        let prevAiring = column > 0 && week[column - 1] > 0
+            && episodesByDate[dateText(year: year, month: month, day: week[column - 1])] != nil
+        let nextAiring = column < 6 && week[column + 1] > 0
+            && episodesByDate[dateText(year: year, month: month, day: week[column + 1])] != nil
+        let playable = aired
+            ? dayEpisodes.compactMap { playableIndex($0) }.first : nil
+
+        return Button {
+            if let playable { onPlay(playable) }
+        } label: {
+            VStack(spacing: 3) {
+                ZStack(alignment: .topTrailing) {
+                    Text(day > 0 ? "\(day)" : " ")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(isAiring ? Color.white : Color.primary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                    if isToday {
+                        Circle().fill(AppTheme.primary)
+                            .frame(width: 7, height: 7)
+                            .offset(x: -4, y: 2)
+                    }
+                }
+                Text(episodeRangeText(dayEpisodes))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(height: 15)
+            }
+            .frame(maxWidth: .infinity)
+            .background(alignment: .top) {
+                if isAiring {
+                    // 笔刷段：深色横扫，段首/段尾圆角外扩，微倾斜。
+                    UnevenRoundedRectangle(
+                        cornerRadii: .init(
+                            topLeading: prevAiring ? 0 : 9,
+                            bottomLeading: prevAiring ? 0 : 9,
+                            bottomTrailing: nextAiring ? 0 : 9,
+                            topTrailing: nextAiring ? 0 : 9))
+                        .fill(brushColor)
+                        .frame(height: 34)
+                        .padding(.leading, prevAiring ? 0 : -3)
+                        .padding(.trailing, nextAiring ? 0 : -3)
+                        .rotationEffect(.degrees(-0.6))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(playable == nil)
+        .accessibilityLabel(day > 0
+            ? "\(month)月\(day)日\(isAiring ? "，播出\(episodeRangeText(dayEpisodes))集" : "")"
+            : "")
+    }
+
+    /// 当日集数范围「1-5」/ 单集「24」/ 无播出空占位。
+    private func episodeRangeText(_ dayEpisodes: [TmdbEpisodeInfo]) -> String {
+        let numbers = dayEpisodes.map(\.episodeNumber).sorted()
+        guard let first = numbers.first, let last = numbers.last else { return " " }
+        return first == last ? "\(first)" : "\(first)-\(last)"
     }
 }
 

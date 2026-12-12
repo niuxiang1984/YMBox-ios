@@ -33,6 +33,12 @@ private enum TicketTimeline {
     static let pFade: CGFloat = 0.95
 }
 
+#if os(iOS)
+private final class TiltFilterBox {
+    var value: CGFloat = 0
+}
+#endif
+
 struct FollowTicketOverlay: View {
     let data: FollowTicketData
     let playToken: Int
@@ -43,6 +49,10 @@ struct FollowTicketOverlay: View {
     @State private var tilt: CGFloat = 0
     #if os(iOS)
     @State private var motionManager = CMMotionManager()
+    /// 滤波值引用盒：逃逸闭包捕获 @State 读到的是旧值快照，
+    /// 低通滤波永不累积（tilt 恒为原始值 12%），票根几乎不跟
+    /// 重力——滤波状态必须放引用类型里跨回调累积。
+    @State private var tiltBox = TiltFilterBox()
     #endif
 
     var body: some View {
@@ -56,6 +66,10 @@ struct FollowTicketOverlay: View {
         .allowsHitTesting(false)
         .task(id: playToken) {
             startDate = Date()
+            #if os(iOS)
+            tiltBox.value = 0
+            tilt = 0
+            #endif
             startTilt()
             hapticPulse()
             // 出机整段持续麻感：15ms 脉冲、46ms 间隔（Android 同口径的近似）。
@@ -175,8 +189,9 @@ struct FollowTicketOverlay: View {
             // rotation/drift 使票根肉眼抖。低通滤波（α=0.12）+
             // 死区平滑，只保留缓慢倾斜趋势（Android 传感器同有滤波）。
             let raw = min(max(CGFloat(-x / 0.4), -1), 1)
-            let filtered = tilt + (raw - tilt) * 0.12
-            tilt = abs(filtered) < 0.02 ? 0 : filtered
+            let filtered = tiltBox.value + (raw - tiltBox.value) * 0.12
+            tiltBox.value = abs(filtered) < 0.02 ? 0 : filtered
+            tilt = tiltBox.value
         }
         #endif
     }
@@ -393,6 +408,10 @@ struct FollowRemovedToast: View {
         .allowsHitTesting(false)
         .task(id: playToken) {
             startDate = Date()
+            #if os(iOS)
+            tiltBox.value = 0
+            tilt = 0
+            #endif
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             onFinished()
         }
