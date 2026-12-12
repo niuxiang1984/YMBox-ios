@@ -73,6 +73,9 @@ struct DetailView: View {
     @State private var discRevealScale: CGFloat = 1
     /// TMDB 匹配（背景/Logo/评分/演职员头像增强，失败回退站点数据）。
     @State private var tmdbMatch: TmdbMatch?
+    /// 详情头图轮播下标（海报样式=轮播时 4 秒轮换 TMDB 海报组，
+    /// 仅详情页生效；小卡片固定单张、首页 Hero 推荐轮播不受影响）。
+    @State private var detailPosterRollIndex = 0
     /// dock 隐藏登记 token（preference 穿不过 NavigationStack，走共享状态）。
     @State private var dockToken = UUID()
     /// 站点集索引 → TMDB 单集（剧照卡/日历映射，映射失败为空回退集名卡）。
@@ -118,18 +121,43 @@ struct DetailView: View {
         ApiConfig.shared.getSource(key: effectiveVideo.sourceKey)?.name ?? ""
     }
 
+    /// 头图当前海报 URL：按海报展示样式取 TMDB 海报组——固定取首张、
+    /// 随机按片名稳定取一张、轮播按 4 秒轮换下标取（仅详情页）；
+    /// 无 TMDB 海报组回退背景图/站点海报。
+    private var detailHeroPosterURL: URL? {
+        guard let match = tmdbMatch, !match.posterPaths.isEmpty else {
+            return tmdbMatch?.backdropURL ?? URL.posterURL(from: displayPic)
+        }
+        let index: Int
+        switch TmdbSettings.posterStyle {
+        case 1:
+            var hash: UInt64 = 5381
+            for scalar in displayName.unicodeScalars {
+                hash = hash &* 33 &+ UInt64(scalar.value)
+            }
+            index = Int(hash % UInt64(match.posterPaths.count))
+        case 2:
+            index = detailPosterRollIndex % match.posterPaths.count
+        default:
+            index = 0
+        }
+        return TmdbSettings.imageURL(path: match.posterPaths[index], size: "original")
+            ?? match.backdropURL ?? URL.posterURL(from: displayPic)
+    }
+
     /// 头图海报：TMDB 竖版原图优先，无则背景图/站点海报；
-    /// 底部羽化渐隐融入整页取色底，无硬边。
+    /// 底部羽化渐隐融入整页取色底，无硬边。轮播档切图交叉淡入淡出。
     private func heroPoster(width: CGFloat, height: CGFloat) -> some View {
         CachedAsyncImage(
-            url: tmdbMatch?.fullPosterURL ?? tmdbMatch?.backdropURL
-                ?? URL.posterURL(from: displayPic),
+            url: detailHeroPosterURL,
             maxPixelSize: 1600
         ) { image in
             image.resizable().aspectRatio(contentMode: .fill)
         } placeholder: {
             Rectangle().fill(backdropTintColor)
         }
+        .id(detailHeroPosterURL?.absoluteString ?? "")
+        .transition(.opacity)
         .frame(width: width, height: height)
         .clipped()
         .mask(
@@ -308,6 +336,20 @@ struct DetailView: View {
         .task(id: displayName + "|" + displayYear) {
             guard TmdbSettings.isActive else { tmdbMatch = nil; return }
             tmdbMatch = await TmdbService.shared.match(name: displayName, year: displayYear)
+        }
+        // 海报样式=轮播：仅详情头图 4 秒轮换 TMDB 海报组（交叉淡入淡出）；
+        // 固定/随机档不启动。Reduce Motion 不自动轮换。
+        .task(id: "posterRoll|\(tmdbMatch?.id ?? 0)|\(TmdbSettings.posterStyle)") {
+            detailPosterRollIndex = 0
+            guard TmdbSettings.posterStyle == 2, !reduceMotion,
+                  let count = tmdbMatch?.posterPaths.count, count > 1 else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.6)) {
+                    detailPosterRollIndex = (detailPosterRollIndex + 1) % count
+                }
+            }
         }
         .task(id: "\(tmdbMatch?.id ?? 0)|\(viewModel.currentEpisodes.count)") {
             await loadTmdbMetadata()
