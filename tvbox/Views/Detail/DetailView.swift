@@ -234,17 +234,22 @@ struct DetailView: View {
 
     private var detailRoot: some View {
         GeometryReader { geometry in
+            // 海报头几何按原生化前口径（同首页 legacyContainerSize）：
+            // 原生 toolbar 占掉的安全区不算进容器高折减，否则
+            // 海报头按比例算矮、羽化与 Logo 起整页内容上移，
+            // 选集卡片离屏底太远（用户 2026-12-12 纠正）。
+            let containerSize = geometry.legacyContainerSize
             ZStack(alignment: .top) {
                 // 整页海报取色底 + 上滑双主题渐变（同首页 Rex 机制，
                 // 第 13 条）：浅色渐近白、深色渐深蓝黑（Yimi Music
                 // 原色），文字同步变色。
                 AnimatedMistBackground(heroColor: backdropTintColor,
-                                       heroProgress: scrollProgress(size: geometry.size),
+                                       heroProgress: scrollProgress(size: containerSize),
                                        // 上滑后终点背景上加 YMMusic 两团雾随进度淡入（同首页，用户 2026-12-12）。
                                        scrollMists: true)
                     .ignoresSafeArea()
 
-                content(size: geometry.size, topInset: geometry.safeAreaInsets.top)
+                content(size: containerSize, topInset: geometry.safeAreaInsets.top)
                     .scaleEffect(discEntering ? 1.25 : discRevealScale)
                     .animation(discEntering ? .timingCurve(0, 0, 0.2, 1, duration: 0.48) : nil,
                                value: discEntering)
@@ -748,9 +753,7 @@ struct DetailView: View {
                         .padding(.top, 28)
                     } else if !viewModel.currentEpisodes.isEmpty {
                         episodeSection(pageWidth: size.width)
-                            // 来源行删除后播放行与选集标题行距 14
-                            // （原来源行占位时等效间距约 40，整页
-                            // 下移后收至此，选集卡片底距屏底约 26）。
+                            // 来源行删除后播放行与选集标题行距 14。
                             .padding(.top, 14)
                     } else if !viewModel.isLoading {
                         Text("暂无片源,可尝试换源或搜索")
@@ -800,13 +803,16 @@ struct DetailView: View {
 
     // MARK: - Hero
 
-    /// 海报头高：0.68×容器高（原 0.62，用户 2026-12-12 对比
-    /// 首页羽化位置太靠上：来源行删除+胶囊改窄空出的空间
-    /// 全部用于整页下移，海报头加高使羽化带整体下移约 52
-    /// 与首页羽化起点基本对齐；选集卡片底净下移约 10，
-    /// 首屏距屏底约 38）。上下限防小屏溢出/大屏空太多。
+    /// 海报头高：0.71×还原容器高（用户 2026-12-12：详情页
+    /// 也下移、Logo 起内容一起下移，选集小卡片图片底部贴
+    /// 屏幕底部，日期/集数/简介标题落到首屏外）。几何估算
+    /// （iPhone 16 Pro Max 屏高 956）：原生 toolbar 压短的
+    /// 容器约 809、旧头高 0.68×809≈550，截图选集卡图底
+    /// 约 893、距屏底约 63；还原容器约 863 后 0.71×863
+    /// ≈613，整页净下移约 63，卡图底约贴屏底 956。
+    /// 上下限防小屏溢出/大屏空太多（iPad 仍钳 700）。
     private func detailPosterHeight(size: CGSize) -> CGFloat {
-        min(700, max(460, size.height * 0.68))
+        min(700, max(460, size.height * 0.71))
     }
 
     /// 上滑过渡进度（同首页 Rex 双主题）：底色/文字/海报淡出共用。
@@ -836,7 +842,7 @@ struct DetailView: View {
     private var pageSecondaryColor: Color { pageTextColor.opacity(0.72) }
 
     private func hero(size: CGSize, topInset: CGFloat) -> some View {
-        // 头图对齐 Rex（同首页）：全幅竖版海报约 68% 容器高，
+        // 头图对齐 Rex（同首页）：全幅竖版海报约 71% 还原容器高，
         // 底部羽化渐变到取色底，Logo/元信息叠在羽化区，播放行
         // 与简介紧随其下，信息与海报一体无分段。Logo 起整页
         // 随海报头加高下移（来源行已删，见选集标题行）。

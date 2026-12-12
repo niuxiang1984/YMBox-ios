@@ -1,6 +1,33 @@
 import SwiftUI
 #if os(iOS)
 import UIKit
+#endif
+
+extension GeometryProxy {
+    /// 原生化前容器高口径（首页/详情共用）：当时导航栏/tab bar
+    /// 均隐藏、自绘顶栏与 dock 悬浮，GeometryReader 只扣状态栏
+    /// 与 Home 指示条；iOS 26 原生 toolbar/tab bar 各占一截
+    /// 安全区，容器高被压短，按比例算的 Hero/海报头随之变矮、
+    /// 羽化与以下内容整体上移（用户 2026-12-12 两次纠正）。
+    /// 把超出设备安全区的部分加回，恢复原几何；低版本/无
+    /// 原生栏时差值为 0 不变。
+    var legacyContainerSize: CGSize {
+        #if os(iOS)
+        let windowInsets = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }?.safeAreaInsets ?? .zero
+        let extraTop = max(0, safeAreaInsets.top - windowInsets.top)
+        let extraBottom = max(0, safeAreaInsets.bottom - windowInsets.bottom)
+        return CGSize(width: size.width,
+                      height: size.height + extraTop + extraBottom)
+        #else
+        return size
+        #endif
+    }
+}
+
+#if os(iOS)
 
 /// 滚动偏移探针（首页/详情上滑变色驱动，用户真机 2026-12-12
 /// 报告：浅色文字不白转黑、羽化纯白底上滑不出现）。

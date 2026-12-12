@@ -56,7 +56,7 @@ struct HomeView: View {
                 // Hero 几何按上一包口径：原生 toolbar/tab bar 占掉的
                 // 安全区不算进容器高折减（见 legacyContainerSize），
                 // 否则 Hero 按 0.58 算矮约 60、羽化终点上移。
-                let containerSize = legacyContainerSize(geometry)
+                let containerSize = geometry.legacyContainerSize
                 ZStack(alignment: .top) {
                     AnimatedMistBackground(
                         heroColor: isImmersive ? heroColor : nil,
@@ -414,28 +414,6 @@ struct HomeView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
-    }
-
-    /// 上一包（原生化前）容器高口径：当时导航栏/tab bar 均隐藏、
-    /// 自绘顶栏与 dock 悬浮，GeometryReader 只扣状态栏与 Home
-    /// 指示条；iOS 26 原生 toolbar + 原生 tab bar 各占一截安全区，
-    /// 容器高少约 100，Hero 高（容器×0.58）随之矮约 60，
-    /// 羽化终点/Logo/圆点整体上移（用户 2026-12-12 纠正：
-    /// 上版本羽化比这版本更低）。把超出设备安全区的部分加回，
-    /// 恢复上一包 Hero 几何；低版本/无原生栏时差值为 0 不变。
-    private func legacyContainerSize(_ geometry: GeometryProxy) -> CGSize {
-        #if os(iOS)
-        let windowInsets = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }?.safeAreaInsets ?? .zero
-        let extraTop = max(0, geometry.safeAreaInsets.top - windowInsets.top)
-        let extraBottom = max(0, geometry.safeAreaInsets.bottom - windowInsets.bottom)
-        return CGSize(width: geometry.size.width,
-                      height: geometry.size.height + extraTop + extraBottom)
-        #else
-        return geometry.size
-        #endif
     }
 
     /// iOS 26 原生顶栏开关（同 dock 分流：新编译器 + iOS 26）。
