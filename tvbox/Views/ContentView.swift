@@ -21,6 +21,10 @@ struct ContentView: View {
     @State private var selectedTab = ContentView.initialTab()
     /// 子页面（详情等全屏页）经 preference 请求隐藏悬浮 dock。
     @State private var dockHiddenByPage = false
+    /// 真实主题（App 外观设置解析后）：dock 玻璃强制深色环境会把
+    /// 内部 Color.primary 恒解析为白，未选中图标/文字须在根视图
+    /// 按此单独算色（浅色纯黑、深色纯白，用户 2026-12-12）。
+    @Environment(\.colorScheme) private var colorScheme
 
     private static func initialTab() -> Int {
         // 导航栏隐藏直播时，默认启动页为直播也回退首页，避免落到无入口的页面。
@@ -207,8 +211,8 @@ struct ContentView: View {
 
     /// Rex dock：62 高悬浮玻璃胶囊、左右内缩 21，图标 24 + 标签 10
     /// 全槽常显；选中 pill 高 54 填满槽宽、纯透明灰玻璃底衬滑动，
-    /// 选中主色字、未选主色 55%（Rex DockThemeState 口径，
-    /// 无品牌强调色）。内容区底部预留 96。
+    /// 选中主色字、未选浅色纯黑/深色纯白（用户 2026-12-12，
+    /// 不再 55% 透明度）。内容区底部预留 96。
     private var floatingTabBar: some View {
         HStack(spacing: 4) {
             tabSlot(tab: 0, title: "首页", icon: "house.fill")
@@ -245,7 +249,10 @@ struct ContentView: View {
                     .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.55))
+            // 未选中按真实主题纯黑/纯白：dock 内部被玻璃强制深色
+            // 环境覆盖，Color.primary 恒为白，须用根视图 colorScheme
+            // 单独解析；选中态与透明灰 pill 不变。
+            .foregroundStyle(isSelected ? Color.primary : (colorScheme == .dark ? Color.white : Color.black))
             .frame(maxWidth: .infinity)
             .frame(height: 54)
             .background {
