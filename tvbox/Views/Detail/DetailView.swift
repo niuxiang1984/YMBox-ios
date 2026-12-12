@@ -37,9 +37,8 @@ struct DetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    // 绑定种子色/纯黑键，设置变化即时重绘（AppTheme.primary 本身非响应式）。
+    // 绑定种子色键，设置变化即时重绘（AppTheme.primary 本身非响应式）。
     @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
-    @AppStorage(AppTheme.pureBlackStorageKey) private var pureBlackDark = false
 
     @State private var showFullScreen = false
     /// 音频模式（唱片页）开关：详情音乐键置 true 打开，
@@ -49,6 +48,9 @@ struct DetailView: View {
     /// 音频页返回是否回详情停播（详情音乐键进入）；
     /// 播放器内切入则返回视频继续播。
     @State private var audioReturnToDetail = false
+    /// 已自动打开音频模式的地址（同一地址只自动进一次，
+    /// 用户手动返回后不再强拉；切集/换线新地址重新判定）。
+    @State private var autoAudioOpenedURL: String?
     /// 全屏退出动画期间为 true（光碟出场交棒用）。
     @State private var isFullScreenDismissing = false
     #if os(macOS)
@@ -436,6 +438,27 @@ struct DetailView: View {
         .onChange(of: viewModel.playbackNotice?.message) { _, message in
             if let message, !message.isEmpty {
                 showToast(message)
+            }
+        }
+        .onChange(of: viewModel.purifyNotice) { _, message in
+            if let message, !message.isEmpty {
+                showToast(message)
+            }
+        }
+        .onChange(of: viewModel.playbackResolveFailedCount) { _, _ in
+            // 解析失败自动换线（常开）：全屏播放中才换，
+            // 换不了保留原错误态（重试/关闭）。
+            guard showFullScreen else { return }
+            if viewModel.autoSwitchLine() {
+                showToast("线路切换至\(viewModel.selectedFlag)")
+            }
+        }
+        .onChange(of: viewModel.playUrl) { _, url in
+            maybeAutoOpenAudioMode(url: url)
+        }
+        .onChange(of: sharedKSController.isAudioOnly) { _, audioOnly in
+            if audioOnly {
+                maybeAutoOpenAudioMode(url: viewModel.playUrl)
             }
         }
         .onDisappear {
@@ -2015,6 +2038,13 @@ struct DetailView: View {
                 viewModel.selectQuality(option)
                 if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
             },
+            onAutoSwitchLine: {
+                let switched = viewModel.autoSwitchLine()
+                if switched {
+                    showToast("线路切换至\(viewModel.selectedFlag)")
+                }
+                return switched
+            },
             onSelectEpisode: { index in
                 guard index != viewModel.selectedEpisodeIndex else { return }
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
@@ -2023,6 +2053,24 @@ struct DetailView: View {
                 saveHistoryForCurrentEpisode()
             }
         )
+    }
+
+    /// 音乐播放页自动打开（对齐 YMBox，开关默认开）：纯音频
+    /// 内容起播自动进音频模式。判定：地址音频后缀（起播前）或
+    /// KS 轨道判定（音频轨非空且无视频轨）；同一地址只进一次，
+    /// 手动入口不受影响，开关关不自动进。
+    private func maybeAutoOpenAudioMode(url: String?) {
+        guard AppSettings.musicAutoOpenPage, showFullScreen,
+              !audioMode, let url, !url.isEmpty,
+              autoAudioOpenedURL != url else { return }
+        let ext = URL(string: url)?.pathExtension.lowercased() ?? ""
+        let audioExtensions = ["mp3", "m4a", "aac", "flac", "wav",
+                               "ogg", "oga", "opus", "wma"]
+        guard audioExtensions.contains(ext)
+                || sharedKSController.isAudioOnly else { return }
+        autoAudioOpenedURL = url
+        audioReturnToDetail = true
+        audioMode = true
     }
 
     private func saveHistoryForCurrentEpisode(progressOverride: Double? = nil) {
@@ -2359,6 +2407,7 @@ struct FullScreenHostContext {
     var onPlayPrevious: () -> Void
     var onSelectFlag: (String) -> Void
     var onSelectQuality: (PlaybackQualityOption) -> Void
+    var onAutoSwitchLine: () -> Bool = { false }
     var onSelectEpisode: (Int) -> Void
 }
 
@@ -2475,7 +2524,8 @@ struct FullScreenPlayerView: View {
                 onShowAudioMode: {
                     audioReturnToDetail.wrappedValue = false
                     audioMode.wrappedValue = true
-                }
+                },
+                onAutoSwitchLine: hostContext?.onAutoSwitchLine
             )
                 .ignoresSafeArea()
 

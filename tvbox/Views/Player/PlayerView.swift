@@ -150,6 +150,9 @@ struct PlayerView: View {
     var audioMode: Binding<Bool>? = nil
     var audioInfo: AudioModeInfo? = nil
     var onShowAudioMode: (() -> Void)? = nil
+    /// 播放失败自动换线请求（宿主按线路顺序试下一条同集，
+    /// 返回是否已换线；全部线路失败返回 false 显错误态）。
+    var onAutoSwitchLine: (() -> Bool)? = nil
     @AppStorage(HawkConfig.PLAY_TYPE_VOD) private var vodPlayTypeRaw = -1
     @AppStorage(HawkConfig.PLAY_TYPE) private var legacyPlayTypeRaw = PlayerEngine.system.rawValue
 
@@ -165,6 +168,8 @@ struct PlayerView: View {
     @State private var lastKnownPosition: Double = 0
     /// 已触发跳过片尾的地址（每集只触发一次；换集后由 urlString 变化重置）。
     @State private var outroTriggeredURL: String?
+    /// 已请求自动换线的地址（播放中断每地址只请求一次）。
+    @State private var autoLineRequestedURL: String?
 
     private var preferredEngine: PlayerEngine {
         let defaults = UserDefaults.standard
@@ -238,10 +243,22 @@ struct PlayerView: View {
     /// 系统↔mpv）；iOS 单内核 KSPlayer 直接停在可见错误态，
     /// 错误层可重试/换源，不再跳内核。
     private func handleEngineFailure() {
-        guard !playbackStarted else { return }
+        // 播放中断报错（已起播）：直接请求宿主自动换线，
+        // 同一地址只请求一次防循环；无可换线路显错误态。
+        if playbackStarted {
+            guard autoLineRequestedURL != urlString else { return }
+            autoLineRequestedURL = urlString
+            if onAutoSwitchLine?() != true {
+                allEnginesFailed = true
+            }
+            return
+        }
         triedEngines.insert(selectedEngine)
         guard let next = nextUntriedEngine else {
-            allEnginesFailed = true
+            // 起播失败且无回退内核：先自动换线，换不了才错误态。
+            if onAutoSwitchLine?() != true {
+                allEnginesFailed = true
+            }
             return
         }
         overrideEngine = next
@@ -377,6 +394,7 @@ struct PlayerView: View {
             reloadToken = 0
             lastKnownPosition = 0
             outroTriggeredURL = nil
+            autoLineRequestedURL = nil
         }
         .task(id: "\(selectedEngine.rawValue)-\(urlString)-\(reloadToken)") {
             // 起播看门狗：25 秒进度没推进（无限缓冲/黑屏卡死）

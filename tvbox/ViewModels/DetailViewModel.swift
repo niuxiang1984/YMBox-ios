@@ -30,6 +30,13 @@ class DetailViewModel: ObservableObject {
     /// 错误提示。
     @Published var errorMessage: String?
     @Published var playbackNotice: SpiderPlaybackNotice?
+    /// M3U8 净化提示（已移除广告条数，详情页 Toast）。
+    @Published var purifyNotice: String?
+    /// 播放地址解析失败计数（自动换线触发信号）。
+    @Published var playbackResolveFailedCount = 0
+    /// 本集自动换线已试线路（每线只试一次防循环；
+    /// 切集/手动换线/重新起播时重置）。
+    private var autoSwitchTriedFlags: Set<String> = []
     /// 当前选中线路。
     @Published var selectedFlag: String = ""
     /// 当前选中剧集索引。
@@ -68,6 +75,9 @@ class DetailViewModel: ObservableObject {
     /// Spider 播放地址解析任务。
     private var playbackResolveTask: Task<Void, Never>?
     private var playbackResolveToken = UUID()
+    /// M3U8 净化任务/令牌（切集换线取消旧净化防串地址）。
+    private var purifyTask: Task<Void, Never>?
+    private var purifyToken = UUID()
     /// 解析令牌，防止异步结果回写到过期状态。
     private var qualityResolveToken = UUID()
     
@@ -90,6 +100,7 @@ class DetailViewModel: ObservableObject {
         playUrl = nil
         playbackHeaders = [:]
         sourceSubtitles = []
+        autoSwitchTriedFlags = []
         resumeSeconds = 0
         realtimeProgressSeconds = 0
         lastKnownDurationSeconds = 0
@@ -129,15 +140,20 @@ class DetailViewModel: ObservableObject {
         
     }
     
-    /// 选择线路
-    func selectFlag(_ flag: String) {
+    /// 选择线路（手动换线重置自动换线已试集；
+    /// 自动换线走 autoSwitchLine 保留进度）。
+    func selectFlag(_ flag: String, resumeSeconds newResume: Double = 0,
+                    isAutoSwitch: Bool = false) {
         guard selectedFlag != flag else { return }
         let currentIndex = selectedEpisodeIndex
-        
+        if !isAutoSwitch {
+            autoSwitchTriedFlags = []
+        }
+
         selectedFlag = flag
         vodInfo?.playFlag = flag
-        resumeSeconds = 0
-        realtimeProgressSeconds = 0
+        resumeSeconds = max(newResume, 0)
+        realtimeProgressSeconds = max(newResume, 0)
         
         let episodes = vodInfo?.playUrlMap[flag] ?? []
         guard !episodes.isEmpty else {
@@ -162,6 +178,7 @@ class DetailViewModel: ObservableObject {
     /// 选择剧集并播放
     func selectEpisode(index: Int) {
         guard selectedEpisodeIndex != index || !isPlaying else { return }
+        autoSwitchTriedFlags = []
         selectedEpisodeIndex = index
         vodInfo?.playIndex = index
         resumeSeconds = 0
@@ -215,21 +232,73 @@ class DetailViewModel: ObservableObject {
     func playCurrent() -> Bool {
         guard let episode = vodInfo?.currentEpisode else { return false }
         guard !isPlaying else { return true }
+        autoSwitchTriedFlags = []
         isPlaying = true
         beginPlayback(episodeID: episode.url, flag: selectedFlag)
         return true
     }
     
     /// 退出全屏播放：停在详情页不再小窗续播（用户 2026-12-12
-    /// 播放只有全屏）。保留选集/线路/续播进度，playUrl 保留
-    /// 供「继续播放」文案与进度填充；再点播放走 playCurrent
-    /// 重新解析地址（旧地址可能已过期）。
+    /// 发布播放地址：m3u8 且去广告开时先净化（短超时，
+    /// 失败回退原地址），其余直连零开销。净化期间 playUrl
+    /// 保持 nil 全屏占位，最长约 3 秒不阻塞更久。
+    private func publishPlayUrl(_ url: String) {
+        purifyTask?.cancel()
+        let token = UUID()
+        purifyToken = token
+        guard M3u8Purifier.shouldPurify(url) else {
+            playUrl = url
+            return
+        }
+        playUrl = nil
+        let headers = playbackHeaders
+        purifyTask = Task { [weak self] in
+            let result = await M3u8Purifier.purify(urlString: url, headers: headers)
+            guard let self, !Task.isCancelled, self.purifyToken == token else { return }
+            if result.removed > 0 {
+                self.purifyNotice = "已移除视频广告 \(result.removed) 条"
+            }
+            self.playUrl = result.url
+        }
+    }
+
+    /// 停止播放（返回详情停播，播放只有全屏）。保留选集/线路/
+    /// 续播进度，playUrl 保留供「继续播放」文案与进度填充；
+    /// 再点播放走 playCurrent 重新解析地址（旧地址可能已过期）。
     func stopPlayback() {
         commitPlaybackProgressSnapshot()
+        purifyTask?.cancel()
+        purifyToken = UUID()
         playbackResolveTask?.cancel()
         playbackResolveTask = nil
         playbackResolveToken = UUID()
         isPlaying = false
+    }
+
+    /// 自动换线（常开无开关，对齐 YMBox）：播放失败时按线路
+    /// 展示顺序从当前线往后找第一条未试过且有集的线路，
+    /// 同集保留进度切换；全部试完返回 false 显错误态。
+    /// 每集每轮各线只试一次，不回绕。
+    @discardableResult
+    func autoSwitchLine() -> Bool {
+        guard isPlaying || playUrl != nil || playbackResolveFailedCount > 0,
+              let info = vodInfo else { return false }
+        autoSwitchTriedFlags.insert(selectedFlag)
+        let orderedFlags = info.playFlags
+        guard let currentPosition = orderedFlags.firstIndex(of: selectedFlag)
+        else { return false }
+        let progress = max(currentPlaybackSeconds(), 0)
+        for flag in orderedFlags[(currentPosition + 1)...] {
+            guard !autoSwitchTriedFlags.contains(flag),
+                  let episodes = info.playUrlMap[flag],
+                  !episodes.isEmpty else { continue }
+            autoSwitchTriedFlags.insert(flag)
+            // 失败后 isPlaying 可能已被解析失败清掉，换线重新起播。
+            isPlaying = true
+            selectFlag(flag, resumeSeconds: progress, isAutoSwitch: true)
+            return true
+        }
+        return false
     }
 
     /// 选择清晰度
@@ -245,7 +314,7 @@ class DetailViewModel: ObservableObject {
         let progress = max(currentPlaybackSeconds(), 0)
         resumeSeconds = progress
         realtimeProgressSeconds = progress
-        playUrl = targetURL
+        publishPlayUrl(targetURL)
     }
     
     /// 播放器时间回调
@@ -334,13 +403,13 @@ class DetailViewModel: ObservableObject {
         guard let sourceKey = vodInfo?.sourceKey,
               let source = ApiConfig.shared.getSource(key: sourceKey) else {
             playbackHeaders = [:]
-            playUrl = selectedPlayableURL(fallback: episodeID)
+            publishPlayUrl(selectedPlayableURL(fallback: episodeID))
             return
         }
 
         if source.type != 3 {
             playbackHeaders = [:]
-            playUrl = selectedPlayableURL(fallback: episodeID)
+            publishPlayUrl(selectedPlayableURL(fallback: episodeID))
             return
         }
 
@@ -384,13 +453,14 @@ class DetailViewModel: ObservableObject {
                 } else {
                     updateQualityOptions(for: result.url, resetSelection: true)
                 }
-                playUrl = result.url
+                publishPlayUrl(result.url)
             } catch {
                 guard !Task.isCancelled, playbackResolveToken == token else { return }
                 playbackHeaders = [:]
                 playUrl = nil
                 isPlaying = false
                 errorMessage = error.localizedDescription
+                playbackResolveFailedCount += 1
             }
         }
     }

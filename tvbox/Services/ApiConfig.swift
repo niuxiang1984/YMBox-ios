@@ -665,6 +665,8 @@ class ApiConfig: ObservableObject {
             self.wallpaper = config.wallpaper ?? ""
             // 弹幕 API（配置顶层 danmaku 字段）
             self.danmakuApi = config.danmaku ?? ""
+            // M3U8 净化广告规则（rules hosts+regex，对齐 ConfigApplier）。
+            M3u8Purifier.updateRules(config.rules)
         }
         
         if includeLive {

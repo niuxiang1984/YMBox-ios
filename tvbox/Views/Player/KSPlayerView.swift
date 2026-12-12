@@ -30,6 +30,9 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     @Published var playbackRate: Float = 1.0
     @Published var playbackError: String?
     @Published var audioTracks: [PlayerTrackChoice] = []
+    /// 纯音频内容（音频轨非空且无视频轨，ready 时判定；
+    /// 音乐播放页自动打开用，对齐 Android 轨道判定）。
+    @Published var isAudioOnly = false
     @Published var selectedAudioTrackID: Int?
     /// 实际视频尺寸（标题第二行分辨率）；切集/换源先回 0 X 0。
     @Published var videoSize: CGSize = .zero
@@ -121,6 +124,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         durationSeconds = 0
         audioTracks = []
         selectedAudioTrackID = nil
+        isAudioOnly = false
         // 切集/换源先回 0 X 0，不残留上一集分辨率/网速/徽章事实。
         videoSize = .zero
         netSpeedText = "0B/s"
@@ -174,6 +178,12 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         guard wantsPlay, let layer, !didRetryWithFFmpeg, !usingFFmpegFirst,
               let urlString = currentURLString, let url = URL(string: urlString)
         else { return }
+        // 纯音频文件无视频轨是正常形态，不切 FFmpeg 自愈。
+        let audioExtensions = ["mp3", "m4a", "aac", "flac", "wav",
+                               "ogg", "oga", "opus", "wma"]
+        if audioExtensions.contains(url.pathExtension.lowercased()) {
+            return
+        }
         let hasVideoTrack = !layer.player.tracks(mediaType: .video).isEmpty
         let noFirstFrame = (!hasVideoTrack && (isPlaying || !isPreparing))
             || (!sawProgressAdvance && !isPreparing)
@@ -205,6 +215,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         badgeRuntimeSources = []
         currentURLString = nil
         currentHeaders = [:]
+        isAudioOnly = false
         isPlaying = false
         isPreparing = false
     }
@@ -275,6 +286,8 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
             playbackError = nil
             durationSeconds = max(layer.player.duration, 0)
             refreshAudioTracks(layer: layer)
+            isAudioOnly = !layer.player.tracks(mediaType: .audio).isEmpty
+                && layer.player.tracks(mediaType: .video).isEmpty
             refreshVideoSize(layer: layer)
             layer.player.playbackRate = playbackRate
             // 引擎内部切换后 player.view 已换实例，必须重挂渲染面。
@@ -587,6 +600,7 @@ final class KSPlayerSessionController: ObservableObject {
     @Published var playbackRate: Float = 1.0
     @Published var playbackError: String? = "当前构建不含 KSPlayer 内核"
     @Published var audioTracks: [PlayerTrackChoice] = []
+    @Published var isAudioOnly = false
     @Published var selectedAudioTrackID: Int?
     @Published var videoSize: CGSize = .zero
     @Published var netSpeedText = "0B/s"
