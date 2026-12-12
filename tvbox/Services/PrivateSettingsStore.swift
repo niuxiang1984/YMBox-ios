@@ -7,9 +7,8 @@ enum PrivateSettingsStore {
         case vodURL = "vod-url"
         case liveURL = "live-url"
         case savedVodConfigs = "saved-vod-configs"
+        case savedLiveConfigs = "saved-live-configs"
         case sourceVerification = "source-verification"
-        case spiderGatewayURL = "spider-gateway-url"
-        case spiderGatewayToken = "spider-gateway-token"
     }
 
     private static let lock = NSLock()

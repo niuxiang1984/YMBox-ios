@@ -17,6 +17,10 @@ struct HawkConfig {
     static let PLAY_KS_DEFAULT_MIGRATED = "play_ks_default_migrated"
     static let SEARCH_VIEW = "search_view"
     static let LIVE_API_URL = "live_api_url"
+    /// 直播跟随点播源开关（默认开，对齐 Android 跟随点播源卡）：
+    /// 开=直播用点播配置里的直播地址，关=用单独直播订阅。
+    /// 旧数据无此键时按直播地址是否为空迁移（空=跟随）。
+    static let LIVE_FOLLOW_VOD = "live_follow_vod"
     static let PARSE_WEBVIEW = "parse_webview"
     static let IJK_CODEC = "ijk_codec"
     static let RENDER_TYPE = "render_type"
@@ -31,8 +35,6 @@ struct HawkConfig {
     static let HOME_REC_STYLE = "home_rec_style"
     static let HISTORY_NUM = "history_num"
     static let SEARCH_HISTORY = "search_history"
-    static let SPIDER_GATEWAY_URL = "spider_gateway_url"
-    static let SPIDER_GATEWAY_TOKEN = "spider_gateway_token"
     /// 默认启动页：0 点播（首页）/ 1 直播，对齐 Android 默认启动页。
     static let DEFAULT_START_PAGE = "default_start_page"
     /// 跳过片头秒数（0 关闭，0...300）。
@@ -41,6 +43,11 @@ struct HawkConfig {
     static let PLAY_SKIP_OUTRO = "play_skip_outro_seconds"
     /// 自动连播开关（默认开）：关则播完停住，手动下一集不受影响。
     static let PLAY_AUTO_NEXT = "play_auto_next"
+    /// 音乐播放页自动打开（默认开，对齐 Android music_auto_open_page）：
+    /// 纯音频内容起播自动进音频模式。
+    static let MUSIC_AUTO_OPEN_PAGE = "music_auto_open_page"
+    /// M3U8 净化去广告（默认开，用户口径；安卓默认关）。
+    static let M3U8_PURIFY = "m3u8_purify"
     /// 长按倍速（2...4，默认 3；倍速档位对齐 Rex 最高 4 倍。
     /// KS 2.3.4 代码层不钳倍速：FFmpeg 引擎 timePitch 上限 32，
     /// AVPlayer 引擎直写 player.rate，>2 倍取决于流的
@@ -118,6 +125,31 @@ enum AppSettings {
         return defaults.object(forKey: HawkConfig.PLAY_AUTO_NEXT) == nil
             ? true
             : defaults.bool(forKey: HawkConfig.PLAY_AUTO_NEXT)
+    }
+
+    /// 直播跟随点播源：无存值时由调用方按直播地址空否迁移，
+    /// 这里只读已落盘的开关（默认开）。
+    static var liveFollowVod: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: HawkConfig.LIVE_FOLLOW_VOD) == nil
+            ? true
+            : defaults.bool(forKey: HawkConfig.LIVE_FOLLOW_VOD)
+    }
+
+    /// 音乐播放页自动打开（默认开）。
+    static var musicAutoOpenPage: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: HawkConfig.MUSIC_AUTO_OPEN_PAGE) == nil
+            ? true
+            : defaults.bool(forKey: HawkConfig.MUSIC_AUTO_OPEN_PAGE)
+    }
+
+    /// M3U8 净化去广告（默认开）。
+    static var m3u8Purify: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: HawkConfig.M3U8_PURIFY) == nil
+            ? true
+            : defaults.bool(forKey: HawkConfig.M3U8_PURIFY)
     }
 
     /// 无痕模式（默认关）。
@@ -273,8 +305,6 @@ extension Double {
 struct AppTheme {
     /// 种子色在 UserDefaults 中的键（值为 6 位十六进制 RGB，如 "D02020"）。
     static let seedColorStorageKey = "ym_seed_color_hex"
-    /// 纯黑深色开关在 UserDefaults 中的键。
-    static let pureBlackStorageKey = "ym_pure_black_dark"
     /// 默认种子色：种子红 #D02020。
     static let defaultSeedColorHex = "D02020"
 

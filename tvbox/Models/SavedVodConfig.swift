@@ -28,6 +28,11 @@ struct SavedVodConfig: Identifiable, Codable, Hashable {
     var totalSourceCount: Int
     var protocolCheckedAt: Date?
     var lastUsedAt: Date
+    /// 已禁用标记（对齐 Android 已禁用源标签；旧数据无此字段
+    /// 解码为 nil 按未禁用处理）。
+    var disabled: Bool?
+
+    var isDisabled: Bool { disabled == true }
 
     init(
         id: UUID = UUID(),
@@ -39,7 +44,8 @@ struct SavedVodConfig: Identifiable, Codable, Hashable {
         supportedSourceCount: Int = 0,
         totalSourceCount: Int = 0,
         protocolCheckedAt: Date? = nil,
-        lastUsedAt: Date = Date()
+        lastUsedAt: Date = Date(),
+        disabled: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -51,6 +57,7 @@ struct SavedVodConfig: Identifiable, Codable, Hashable {
         self.totalSourceCount = totalSourceCount
         self.protocolCheckedAt = protocolCheckedAt
         self.lastUsedAt = lastUsedAt
+        self.disabled = disabled
     }
 
     static func displayName(for urlString: String) -> String {
@@ -95,5 +102,49 @@ struct VodConfigInspectionResult: Identifiable, Equatable {
             ? "未发现点播源协议"
             : sourceProtocols.joined(separator: "、")
         return "配置协议：\(configurationProtocol)\n站点协议：\(sourceProtocolText)\n协议支持：\(supportedSourceCount) / \(totalSourceCount) 个站点（\(compatibility.title)）\n协议检测时间：\(checkedAt.formatted(date: .numeric, time: .shortened))\n\n本次仅检查协议。首页实测：未执行；播放实测：未执行。\n协议支持不代表站点可访问或影片可播放。可在“我的点播配置”中检测首页，播放结果将在实际播放后记录。\n\n该接口已加入“我的点播配置”。"
+    }
+}
+
+/// 用户保存的直播订阅（名称 + 地址，对齐 Android live_subscribe_list）。
+struct SavedLiveConfig: Identifiable, Codable, Hashable {
+    let id: UUID
+    var name: String
+    var url: String
+    var disabled: Bool?
+    var lastUsedAt: Date
+
+    var isDisabled: Bool { disabled == true }
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        url: String,
+        disabled: Bool? = nil,
+        lastUsedAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.disabled = disabled
+        self.lastUsedAt = lastUsedAt
+    }
+
+    static func decode(from string: String) -> [SavedLiveConfig] {
+        guard let data = string.data(using: .utf8) else { return [] }
+        return (try? JSONDecoder().decode([SavedLiveConfig].self, from: data)) ?? []
+    }
+
+    static func encode(_ configs: [SavedLiveConfig]) throws -> String {
+        let data = try JSONEncoder().encode(configs)
+        guard let value = String(data: data, encoding: .utf8) else {
+            throw EncodingError.invalidValue(
+                configs,
+                EncodingError.Context(
+                    codingPath: [],
+                    debugDescription: "无法编码直播订阅列表"
+                )
+            )
+        }
+        return value
     }
 }

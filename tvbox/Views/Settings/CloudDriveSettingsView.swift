@@ -1,4 +1,3 @@
-#if os(macOS)
 import SwiftUI
 
 struct CloudDriveSettingsView: View {
@@ -27,14 +26,14 @@ struct CloudDriveSettingsView: View {
                     )
                 }
 
-                Text("123 网盘无需登录凭据。夸克 Cookie 和阿里 Token 只保存在本机 Application Support 私有目录，不会触发钥匙串认证，也不会随项目上传到 GitHub。")
+                Text("123 网盘无需登录凭据。夸克 Cookie 和阿里 Token 只保存在本机私有目录，网盘源请求时自动使用。")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
                 if !message.isEmpty {
                     Text(message)
                         .font(.subheadline)
-                        .foregroundColor(isError ? .red : .green)
+                        .foregroundColor(isError ? AppTheme.primary : AppTheme.primary)
                 }
 
                 Button(action: save) {
@@ -98,9 +97,12 @@ struct CloudDriveSettingsView: View {
                 aliToken = credential
                 try CloudDriveCredentialStore.save(credential, for: .aliToken)
             }
+            #if os(macOS)
             EmbeddedSpiderGateway.shared.stop()
+            #endif
+            // iOS 内置引擎每次请求都带最新 cloudConfig，无需停机。
             isError = false
-            message = "\(provider.title)扫码登录成功，凭据已保存到本机私有目录"
+            message = "\(provider.title)扫码登录成功，凭据已保存"
             loginProvider = nil
         } catch {
             isError = true
@@ -112,7 +114,10 @@ struct CloudDriveSettingsView: View {
         do {
             try CloudDriveCredentialStore.save(quarkCookie, for: .quarkCookie)
             try CloudDriveCredentialStore.save(aliToken, for: .aliToken)
+            #if os(macOS)
             EmbeddedSpiderGateway.shared.stop()
+            #endif
+            // iOS 内置引擎每次请求都带最新 cloudConfig，无需停机。
             isError = false
             message = "已安全保存；下次网盘请求会自动使用新凭据"
         } catch {
@@ -121,4 +126,3 @@ struct CloudDriveSettingsView: View {
         }
     }
 }
-#endif

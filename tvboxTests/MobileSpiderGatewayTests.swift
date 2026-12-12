@@ -5,8 +5,6 @@ import XCTest
 @MainActor
 final class MobileSpiderGatewayTests: XCTestCase {
     func testCatVodFirstImportAndPlaybackResolveWithoutSavedGateway() async throws {
-        let previousURL = SpiderGatewaySettings.savedBaseURL
-        let previousToken = SpiderGatewaySettings.savedToken
         let config = ApiConfig.shared
         let previousSources = config.sourceBeanList
         let previousHome = config.homeSourceBean
@@ -20,8 +18,6 @@ final class MobileSpiderGatewayTests: XCTestCase {
         let previousHomeKey = defaults.object(forKey: HawkConfig.HOME_API)
         defer {
             SpiderGatewaySettings.useEmbeddedGateway(at: nil)
-            try? SpiderGatewaySettings.save(previousURL)
-            try? SpiderGatewaySettings.saveToken(previousToken)
             config.sourceBeanList = previousSources
             config.homeSourceBean = previousHome
             config.isLoaded = previousLoaded
@@ -33,8 +29,6 @@ final class MobileSpiderGatewayTests: XCTestCase {
             defaults.set(previousHistory, forKey: "api_history")
             defaults.set(previousHomeKey, forKey: HawkConfig.HOME_API)
         }
-        try SpiderGatewaySettings.save("")
-        try SpiderGatewaySettings.saveToken("")
         SpiderGatewaySettings.useEmbeddedGateway(at: nil)
         XCTAssertFalse(SpiderGatewaySettings.isConfigured)
 
@@ -76,7 +70,7 @@ final class MobileSpiderGatewayTests: XCTestCase {
         let source = try XCTUnwrap(config.sourceBeanList.first { $0.key == "mobile-fixture" })
         XCTAssertTrue(source.isSupportedInSwift)
         XCTAssertEqual(source.jar, reference)
-        XCTAssertTrue(SpiderGatewaySettings.savedBaseURL.isEmpty)
+        XCTAssertFalse(SpiderGatewaySettings.baseURL.isEmpty)
 
         let service = SpiderGatewayService.shared
         let home = try await service.home(source: source)

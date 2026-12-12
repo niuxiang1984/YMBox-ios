@@ -3,11 +3,17 @@ import SwiftUI
 /// TMDB 设置子页（对齐 Android ConfigTmdbPage）：启用开关、海报展示样式、
 /// API Key（永久掩码，留空用内置公共 Key）、测试接口/图片、代理地址高级项。
 struct TmdbSettingsView: View {
+    /// 配置管理 TMDB 页签内嵌形态：不自带滚动与标题。
+    var embedded: Bool = false
     @AppStorage(TmdbSettings.enableKey) private var enabled = true
     @AppStorage(TmdbSettings.posterStyleKey) private var posterStyle = 0
     @AppStorage(TmdbSettings.apiKeyKey) private var apiKey = ""
-    @AppStorage(TmdbSettings.apiBaseKey) private var apiBase = ""
-    @AppStorage(TmdbSettings.imageBaseKey) private var imageBase = ""
+    @AppStorage(TmdbSettings.apiBaseKey) private var storedApiBase = ""
+    @AppStorage(TmdbSettings.imageBaseKey) private var storedImageBase = ""
+    /// 代理地址草稿：非法地址只留在输入框并红字提示，不落盘；
+    /// 合法/清空才写入存储（失焦与离开页面时提交）。
+    @State private var apiBaseDraft = ""
+    @State private var imageBaseDraft = ""
     @AppStorage(TmdbSettings.homeCoverStyleKey) private var homeCoverStyle = 0
     @AppStorage(TmdbSettings.detailCoverStyleKey) private var detailCoverStyle = 0
     @AppStorage(TmdbSettings.preferTextlessPosterKey) private var preferTextlessPoster = true
@@ -23,7 +29,23 @@ struct TmdbSettingsView: View {
     private let posterStyleTitles = ["固定", "随机", "轮播"]
 
     var body: some View {
-        ScrollView {
+        if embedded {
+            content
+        } else {
+            ScrollView {
+                content
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 24)
+            }
+            .themedPageBackground()
+            .navigationTitle("TMDB")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+        }
+    }
+
+    private var content: some View {
             VStack(spacing: 24) {
                 SectionCard(title: "") {
                     SettingsToggleRow(
@@ -194,26 +216,38 @@ struct TmdbSettingsView: View {
                         Divider().background(Color.primary.opacity(0.1))
                         endpointField(
                             label: "API 代理地址",
-                            text: $apiBase,
-                            invalid: !apiBase.isEmpty && !TmdbSettings.isValidBase(apiBase)
+                            text: $apiBaseDraft,
+                            invalid: !apiBaseDraft.isEmpty && !TmdbSettings.isValidBase(apiBaseDraft)
                         )
                         Divider().background(Color.primary.opacity(0.1))
                         endpointField(
                             label: "图片代理地址",
-                            text: $imageBase,
-                            invalid: !imageBase.isEmpty && !TmdbSettings.isValidBase(imageBase)
+                            text: $imageBaseDraft,
+                            invalid: !imageBaseDraft.isEmpty && !TmdbSettings.isValidBase(imageBaseDraft)
                         )
                     }
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 24)
+        .onAppear {
+            apiBaseDraft = storedApiBase
+            imageBaseDraft = storedImageBase
         }
-        .themedPageBackground()
-        .navigationTitle("TMDB")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
+        .onDisappear {
+            commitEndpointDrafts()
+        }
+    }
+
+    /// 提交代理草稿：空或合法才落盘，非法保留旧存储值
+    /// （请求侧另有回退官方的兜底）。
+    private func commitEndpointDrafts() {
+        let api = TmdbSettings.normalizeBase(apiBaseDraft)
+        if api.isEmpty || TmdbSettings.isValidBase(api) {
+            storedApiBase = api
+        }
+        let image = TmdbSettings.normalizeBase(imageBaseDraft)
+        if image.isEmpty || TmdbSettings.isValidBase(image) {
+            storedImageBase = image
+        }
     }
 
     private func pickerRow(icon: String, title: String, titles: [String],
@@ -268,6 +302,7 @@ struct TmdbSettingsView: View {
                 .foregroundColor(.secondary)
             TextField("选填，未填则使用默认", text: text)
                 .textFieldStyle(.plain)
+                .onSubmit { commitEndpointDrafts() }
                 .autocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.never)

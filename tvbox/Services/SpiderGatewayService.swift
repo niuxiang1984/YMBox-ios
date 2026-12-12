@@ -1,6 +1,7 @@
 import Foundation
 
-/// Spider Gateway 的持久化配置。
+/// Spider Gateway 运行时连接（仅内置引擎；外部 Gateway
+/// 设置入口已删除，用户 2026-12-12）。
 enum SpiderGatewaySettings {
     private struct RuntimeGateway {
         let baseURL: String
@@ -17,18 +18,11 @@ enum SpiderGatewaySettings {
         if let embeddedGateway {
             return (embeddedGateway.baseURL, embeddedGateway.token)
         }
-        return (savedBaseURL, savedToken)
+        return ("", "")
     }
 
     static var baseURL: String {
         connection.baseURL
-    }
-
-    static var savedBaseURL: String {
-        PrivateSettingsStore.value(
-            for: .spiderGatewayURL,
-            migratingLegacyKey: HawkConfig.SPIDER_GATEWAY_URL
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static var isConfigured: Bool {
@@ -38,56 +32,6 @@ enum SpiderGatewaySettings {
 
     static var token: String {
         connection.token
-    }
-
-    static var savedToken: String {
-        PrivateSettingsStore.value(
-            for: .spiderGatewayToken,
-            migratingLegacyKey: HawkConfig.SPIDER_GATEWAY_TOKEN
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    static func save(_ value: String) throws {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            try PrivateSettingsStore.save(
-                "",
-                for: .spiderGatewayURL,
-                legacyKey: HawkConfig.SPIDER_GATEWAY_URL
-            )
-            return
-        }
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              ["http", "https"].contains(scheme),
-              let host = url.host,
-              !host.isEmpty else {
-            throw SpiderGatewayError.invalidGatewayURL
-        }
-        if scheme == "http", !Self.isLoopbackHost(host) {
-            throw SpiderGatewayError.insecureGatewayURL
-        }
-        try PrivateSettingsStore.save(
-            trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
-            for: .spiderGatewayURL,
-            legacyKey: HawkConfig.SPIDER_GATEWAY_URL
-        )
-    }
-
-    static func saveToken(_ value: String) throws {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        try PrivateSettingsStore.save(
-            trimmed,
-            for: .spiderGatewayToken,
-            legacyKey: HawkConfig.SPIDER_GATEWAY_TOKEN
-        )
-    }
-
-    private static func isLoopbackHost(_ host: String) -> Bool {
-        let normalized = host.lowercased()
-        if normalized == "localhost" || normalized == "::1" { return true }
-        let components = normalized.split(separator: ".")
-        return components.count == 4 && components.first == "127"
     }
 
     static func useEmbeddedGateway(at value: String?, token: String? = nil) {
@@ -295,10 +239,8 @@ final class SpiderGatewayService {
 #if os(iOS)
         let connection: (baseURL: String, token: String)
         if source.api.hasPrefix("csp_") {
-            guard !SpiderGatewaySettings.savedBaseURL.isEmpty else {
-                throw SpiderGatewayError.androidJarOnMobile
-            }
-            connection = (SpiderGatewaySettings.savedBaseURL, SpiderGatewaySettings.savedToken)
+            // Android JAR 无内置运行环境，外部 Gateway 入口已删。
+            throw SpiderGatewayError.androidJarOnMobile
         } else {
             try await prepareGatewayIfNeeded(bundleURL: jar)
             connection = SpiderGatewaySettings.connection
@@ -352,15 +294,10 @@ final class SpiderGatewayService {
         replacingBundleAllowlist: Bool = false
     ) async throws {
 #if os(macOS)
-        do {
-            _ = try await EmbeddedSpiderGateway.shared.ensureStarted(
-                allowedBundleURL: bundleURL,
-                replacingAllowlist: replacingBundleAllowlist
-            )
-        } catch {
-            // 开发或迁移场景仍可使用此前保存的外部 Gateway。
-            guard !SpiderGatewaySettings.savedBaseURL.isEmpty else { throw error }
-        }
+        _ = try await EmbeddedSpiderGateway.shared.ensureStarted(
+            allowedBundleURL: bundleURL,
+            replacingAllowlist: replacingBundleAllowlist
+        )
 #elseif os(iOS)
         _ = try await MobileSpiderGateway.shared.ensureStarted(
             allowedBundleURL: bundleURL,

@@ -3,26 +3,23 @@ import SwiftData
 
 /// 设置页 - 对齐 Android 壳子「我的」主页结构：信息卡 + 配置管理/主题设置/
 /// 播放设置/偏好设置四跳转 + 默认启动页/历史上限/清除缓存 + 关于弹层。
-/// Android 有而 iOS 无对应实现的项不做假开关，统一进各子页「暂未支持」说明区。
+/// Android 有而 iOS 无对应实现的项不做假开关，也不留说明行。
 struct SettingsView: View {
     enum ApiInputType {
         case vod
         case live
-        case spiderGateway
         
         var title: String {
             switch self {
-            case .vod: return "自定义点播接口"
-            case .live: return "直播接口地址"
-            case .spiderGateway: return "Spider Gateway 地址"
+            case .vod: return "添加订阅"
+            case .live: return "添加直播源"
             }
         }
         
         var placeholder: String {
             switch self {
             case .vod: return "请输入点播接口地址"
-            case .live: return "请输入直播接口地址（可留空跟随点播）"
-            case .spiderGateway: return "例如：https://gateway.example.com"
+            case .live: return "请输入直播接口地址"
             }
         }
     }
@@ -42,10 +39,21 @@ struct SettingsView: View {
     @State private var apiInputHost: ApiInputHost = .config
     @State private var editingApiType: ApiInputType = .vod
     @State private var originalApiValue = ""
-    @State private var originalSpiderGatewayToken = ""
     @State private var showAbout = false
     @State private var sourceSearchText = ""
     @State private var configSwitchMessage: String?
+    /// 配置管理页签：0 点播 / 1 TMDB / 2 直播（对齐 YMBox）。
+    @State private var configTab = 0
+    /// 订阅长按多选模式与选中集（点播/直播各一份）。
+    @State private var selectingConfigs = false
+    @State private var selectedVodConfigIDs: Set<UUID> = []
+    @State private var selectedLiveConfigIDs: Set<UUID> = []
+    /// 编辑中的订阅（表单保存走更新而非新增加载）。
+    @State private var editingVodConfig: SavedVodConfig?
+    @State private var editingLiveConfig: SavedLiveConfig?
+    /// 已禁用源启用确认。
+    @State private var disabledVodConfirm: SavedVodConfig?
+    @State private var disabledLiveConfirm: SavedLiveConfig?
     @State private var showingPicker: PickerType = .none
     @State private var showClearCacheConfirm = false
     /// 默认倍速（绑 play_speed，播放器内选倍速写同一键）。
@@ -56,6 +64,8 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.PLAY_ASPECT_RATIO) private var playAspectRatio = 0
     /// 自动连播（默认开）。
     @AppStorage(HawkConfig.PLAY_AUTO_NEXT) private var autoPlayNext = true
+    /// 音乐播放页自动打开（默认开，对齐 Android music_auto_open_page）。
+    @AppStorage(HawkConfig.MUSIC_AUTO_OPEN_PAGE) private var musicAutoOpenPage = true
     @AppStorage(HawkConfig.PLAY_SKIP_INTRO) private var skipIntroSeconds = 0
     @AppStorage(HawkConfig.PLAY_SKIP_OUTRO) private var skipOutroSeconds = 0
     /// 长按倍速（默认 3，最高 4 倍对齐 Rex）。
@@ -73,29 +83,16 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
     /// 弹幕 API 地址（手填优先，空则用配置顶层 danmaku/内置）。
     @AppStorage(HawkConfig.DANMAKU_API) private var danmakuAPI = ""
-    @AppStorage(HawkConfig.DANMAKU_ALPHA) private var danmakuAlpha = 1.0
-    @AppStorage(HawkConfig.DANMAKU_SIZE) private var danmakuSize = 0.8
-    @AppStorage(HawkConfig.DANMAKU_SPEED) private var danmakuSpeed = 1.5
-    @AppStorage(HawkConfig.DANMAKU_MAX_LINE) private var danmakuMaxLine = 3
-    /// 弹幕随机颜色（默认关）/花式弹幕（默认开）/弹幕图标（默认开），
-    /// 与播放器弹幕设置弹窗同键同步，对齐 Android。
-    @AppStorage(HawkConfig.DANMAKU_RANDOM_COLOR) private var danmakuRandomColor = false
-    @AppStorage(HawkConfig.DANMAKU_FANCY) private var danmakuFancy = true
-    @AppStorage(HawkConfig.DANMAKU_ICON) private var danmakuIcon = true
+    /// M3U8 净化去广告（默认开）。
+    @AppStorage(HawkConfig.M3U8_PURIFY) private var m3u8Purify = true
     /// TMDB 启用状态（配置管理入口行显示，子页同键）。
     @AppStorage(TmdbSettings.enableKey) private var tmdbEnabled = true
     @State private var skipIntroDraft: Double = 0
     @State private var skipOutroDraft: Double = 0
     @State private var longPressSpeedDraft: Double = 3
-    @State private var danmakuAlphaDraft: Double = 1
-    @State private var danmakuSizeDraft: Double = 0.8
-    @State private var danmakuSpeedDraft: Double = 1.5
-    @State private var danmakuMaxLineDraft: Double = 3
 
     enum PickerType {
         case none
-        case vodPlayer
-        case livePlayer
         case decode
         case playTimeStep
         case startPage
@@ -172,8 +169,8 @@ struct SettingsView: View {
                             SettingsRow(
                                 icon: "play.rectangle",
                                 title: "播放设置",
-                                subtitle: "播放核心和解码方式",
-                                value: viewModel.vodPlayerEngine.title,
+                                subtitle: "画面、倍速与播放行为",
+                                value: "",
                                 action: nil
                             )
                         }
@@ -300,99 +297,19 @@ struct SettingsView: View {
         .glassCard(cornerRadius: 16)
     }
 
-    // MARK: - 配置管理子页（原数据源分组整体移入，功能不丢）
+    // MARK: - 配置管理子页（点播/TMDB/直播三页签，对齐 YMBox）
 
     private var configSettingsView: some View {
         ScrollView {
             VStack(spacing: 24) {
-                SectionCard(title: "数据源") {
-                    SettingsRow(
-                        icon: "plus.circle",
-                        title: "添加点播接口",
-                        value: viewModel.currentVodConfigLabel
-                    ) {
-                        beginEditingApi(.vod, host: .config)
-                    }
-                    Divider().background(Color.primary.opacity(0.1))
-                    NavigationLink {
-                        configPresetPickerView
-                    } label: {
-                        SettingsRow(
-                            icon: "list.bullet.rectangle.portrait",
-                            title: "我的点播配置",
-                            value: "\(viewModel.savedVodConfigs.count) 个",
-                            action: nil
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsRow(
-                        icon: "tv",
-                        title: "直播接口地址",
-                        value: viewModel.liveApiUrl.isEmpty
-                            ? "跟随点播接口"
-                            : SensitiveURLRedactor.redact(viewModel.liveApiUrl)
-                    ) {
-                        beginEditingApi(.live, host: .config)
-                    }
-#if !os(macOS)
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsRow(
-                        icon: "shippingbox",
-                        title: "外部 Spider Gateway（可选）",
-                        value: viewModel.spiderGatewayUrl.isEmpty
-                            ? "CatVod 使用手机内置引擎"
-                            : SensitiveURLRedactor.redact(viewModel.spiderGatewayUrl)
-                    ) {
-                        beginEditingApi(.spiderGateway, host: .config)
-                    }
-#endif
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsHelpRow(
-                        text: "添加接口后会自动识别配置协议、站点协议和适配情况；加载成功的接口会保存到“我的点播配置”，以后可以直接切换或删除。"
-                    )
-                    Divider().background(Color.primary.opacity(0.1))
-                    if !apiConfig.sourceBeanList.isEmpty {
-                        NavigationLink {
-                            sourcePickerView
-                        } label: {
-                            SettingsRow(icon: "server.rack", title: "主页数据源", value: apiConfig.homeSourceBean?.name ?? "", action: nil)
-                        }
-                        .buttonStyle(.plain)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    Divider().background(Color.primary.opacity(0.1))
-                    NavigationLink {
-                        TmdbSettingsView()
-                    } label: {
-                        SettingsRow(
-                            icon: "sparkles.tv",
-                            title: "TMDB",
-                            subtitle: "海报、评分、Logo 与演职员增强",
-                            value: tmdbEnabled ? "已启用" : "已关闭",
-                            action: nil
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-#if os(macOS)
-                    Divider().background(Color.primary.opacity(0.1))
-                    NavigationLink {
-                        CloudDriveSettingsView()
-                    } label: {
-                        SettingsRow(
-                            icon: "externaldrive.badge.icloud",
-                            title: "网盘设置",
-                            value: CloudDriveCredentialStore.configuredCount == 0
-                                ? "123 无需凭据"
-                                : "已配置 \(CloudDriveCredentialStore.configuredCount) 项",
-                            action: nil
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-#endif
+                configTabBar
+                switch configTab {
+                case 1:
+                    TmdbSettingsView(embedded: true)
+                case 2:
+                    liveConfigTab
+                default:
+                    vodConfigTab
                 }
             }
             .padding(.horizontal, 20)
@@ -403,10 +320,620 @@ struct SettingsView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .toolbar {
+            if selectingConfigs {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button("编辑") { beginEditingSelectedConfig() }
+                        .disabled(selectedConfigCount != 1)
+                    Button("删除", role: .destructive) { deleteSelectedConfigs() }
+                        .disabled(selectedConfigCount == 0)
+                    Button("完成") { exitConfigSelection() }
+                }
+            } else if configTab != 1 {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if configTab == 0 {
+                        Button {
+                            Task { await viewModel.requestWarehouseSelection() }
+                        } label: {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                        .accessibilityLabel("换仓")
+                    }
+                    Button {
+                        beginEditingApi(configTab == 2 ? .live : .vod, host: .config)
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel(configTab == 2 ? "添加直播源" : "添加订阅")
+                }
+            }
+        }
         .sheet(isPresented: apiInputPresentation(for: .config), onDismiss: {
             if apiInputHost == .config { viewModel.dismissConfigInspection() }
         }) {
             apiInputSheet
+        }
+        .overlay(multiRepoSelectionOverlay)
+        .confirmationDialog(
+            "该源已被自动停用",
+            isPresented: Binding(
+                get: { disabledVodConfirm != nil },
+                set: { if !$0 { disabledVodConfirm = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("仍要启用") {
+                if let config = disabledVodConfirm {
+                    viewModel.enableSavedVodConfig(config)
+                    switchToVodConfig(config)
+                }
+                disabledVodConfirm = nil
+            }
+            Button("取消", role: .cancel) { disabledVodConfirm = nil }
+        } message: {
+            Text("「\(disabledVodConfirm?.name ?? "")」此前导致应用崩溃，已被自动停用。")
+        }
+        .confirmationDialog(
+            "该源已被自动停用",
+            isPresented: Binding(
+                get: { disabledLiveConfirm != nil },
+                set: { if !$0 { disabledLiveConfirm = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("仍要启用") {
+                if let config = disabledLiveConfirm {
+                    viewModel.enableSavedLiveConfig(config)
+                    switchToLiveConfig(config)
+                }
+                disabledLiveConfirm = nil
+            }
+            Button("取消", role: .cancel) { disabledLiveConfirm = nil }
+        } message: {
+            Text("「\(disabledLiveConfirm?.name ?? "")」此前导致应用崩溃，已被自动停用。")
+        }
+    }
+
+    private var selectedConfigCount: Int {
+        configTab == 2 ? selectedLiveConfigIDs.count : selectedVodConfigIDs.count
+    }
+
+    private func exitConfigSelection() {
+        selectingConfigs = false
+        selectedVodConfigIDs = []
+        selectedLiveConfigIDs = []
+    }
+
+    private func beginEditingSelectedConfig() {
+        if configTab == 2 {
+            guard let id = selectedLiveConfigIDs.first,
+                  let config = viewModel.savedLiveConfigs.first(where: { $0.id == id })
+            else { return }
+            exitConfigSelection()
+            beginEditingSavedLive(config)
+        } else {
+            guard let id = selectedVodConfigIDs.first,
+                  let config = viewModel.savedVodConfigs.first(where: { $0.id == id })
+            else { return }
+            exitConfigSelection()
+            beginEditingSavedVod(config)
+        }
+    }
+
+    private func deleteSelectedConfigs() {
+        let skipped: Int
+        if configTab == 2 {
+            skipped = viewModel.removeSavedLiveConfigs(ids: selectedLiveConfigIDs)
+        } else {
+            skipped = viewModel.removeSavedVodConfigs(ids: selectedVodConfigIDs)
+        }
+        exitConfigSelection()
+        configSwitchMessage = skipped > 0 ? "正在使用的源不能删除" : nil
+    }
+
+    /// 胶囊分段页签：点播 / TMDB / 直播（切换退出多选）。
+    private var configTabBar: some View {
+        HStack(spacing: 4) {
+            configTabButton(index: 0, title: "点播", icon: "play.circle")
+            configTabButton(index: 1, title: "TMDB", icon: "sparkles.tv")
+            configTabButton(index: 2, title: "直播", icon: "tv")
+        }
+        .padding(4)
+        .glassCapsule()
+    }
+
+    private func configTabButton(index: Int, title: String, icon: String) -> some View {
+        let isSelected = configTab == index
+        return Button {
+            exitConfigSelection()
+            withAnimation(.easeInOut(duration: 0.2)) {
+                configTab = index
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.55))
+            .frame(maxWidth: .infinity)
+            .frame(height: 40)
+            .background {
+                if isSelected {
+                    Capsule().fill(AppTheme.primary)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    // MARK: 点播页签
+
+    /// 当前使用中的订阅排最前（对齐 YMBox）。
+    private var sortedVodConfigs: [SavedVodConfig] {
+        viewModel.savedVodConfigs.sorted { lhs, rhs in
+            let lhsCurrent = isCurrentVodConfig(lhs)
+            let rhsCurrent = isCurrentVodConfig(rhs)
+            if lhsCurrent != rhsCurrent { return lhsCurrent }
+            return lhs.lastUsedAt > rhs.lastUsedAt
+        }
+    }
+
+    private func isCurrentVodConfig(_ config: SavedVodConfig) -> Bool {
+        ApiConfig.normalizeConfigUrl(viewModel.vodApiUrl)
+            == ApiConfig.normalizeConfigUrl(config.url)
+    }
+
+    private var vodConfigTab: some View {
+        LazyVStack(spacing: 12) {
+            if viewModel.isLoadingConfig {
+                YimiPetalLoadingView(size: 40, label: "正在切换配置…")
+                    .tint(AppTheme.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let error = viewModel.configError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundColor(AppTheme.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let message = configSwitchMessage {
+                Label(message, systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundColor(AppTheme.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if !showApiInput, let result = viewModel.configInspectionResult {
+                ConfigInspectionResultView(result: result, buttonTitle: "完成") {
+                    viewModel.dismissConfigInspection()
+                }
+                .padding(16)
+                .glassCard(cornerRadius: 16)
+            }
+
+            if sortedVodConfigs.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "tray")
+                        .font(.system(size: 28))
+                        .foregroundColor(AppTheme.primary.opacity(0.8))
+                    Text("暂无订阅")
+                        .font(.headline)
+                        .foregroundColor(.primary)
+                    Text("点击右上角添加接口地址。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 32)
+                .glassCard(cornerRadius: 16)
+            }
+
+            ForEach(sortedVodConfigs) { config in
+                vodConfigCard(config)
+            }
+
+            let unusedPresets = viewModel.configPresets.filter {
+                SettingsViewModel.matchingSavedConfig(for: $0.url, in: viewModel.savedVodConfigs) == nil
+            }
+            if !unusedPresets.isEmpty {
+                Text("可添加配置")
+                    .font(.subheadline.bold())
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 8)
+
+                ForEach(unusedPresets) { preset in
+                    Button {
+                        Task {
+                            await viewModel.loadPreset(preset)
+                            if viewModel.configSuccess {
+                                appState.applyLoadedConfigState()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "shippingbox")
+                                .foregroundColor(AppTheme.primary)
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(preset.name)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(.primary)
+                                Text("\(SettingsViewModel.inferredConfigurationProtocol(for: preset.url)) · \(preset.compatibility.rawValue)")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Text(SensitiveURLRedactor.redact(preset.url))
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                        }
+                        .padding(16)
+                        .glassCard(cornerRadius: 16)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!preset.compatibility.isSelectable || viewModel.isLoadingConfig)
+                }
+            }
+
+            SectionCard(title: "") {
+                if !apiConfig.sourceBeanList.isEmpty {
+                    NavigationLink {
+                        sourcePickerView
+                    } label: {
+                        SettingsRow(icon: "server.rack", title: "主页数据源", value: apiConfig.homeSourceBean?.name ?? "", action: nil)
+                    }
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Divider().background(Color.primary.opacity(0.1))
+                }
+                NavigationLink {
+                    CloudDriveSettingsView()
+                } label: {
+                    SettingsRow(
+                        icon: "externaldrive.badge.icloud",
+                        title: "网盘设置",
+                        value: CloudDriveCredentialStore.configuredCount == 0
+                            ? "123 无需凭据"
+                            : "已配置 \(CloudDriveCredentialStore.configuredCount) 项",
+                        action: nil
+                    )
+                }
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Divider().background(Color.primary.opacity(0.1))
+                SettingsHelpRow(
+                    text: "添加接口后会自动识别配置协议、站点协议和适配情况；长按订阅可多选编辑或删除，右上角可换仓。"
+                )
+            }
+            .padding(.top, 8)
+        }
+        .onDisappear { if verificationProbe.checkingConfigID != nil { verificationProbe.stop() } }
+        .onChange(of: apiConfig.configUrl) { _, _ in
+            if verificationProbe.checkingConfigID != nil { verificationProbe.stop() }
+        }
+    }
+
+    private func vodConfigCard(_ config: SavedVodConfig) -> some View {
+        let isCurrent = isCurrentVodConfig(config)
+        let isSelected = selectedVodConfigIDs.contains(config.id)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 14) {
+                Image(systemName: config.compatibility == .incompatible
+                    ? "exclamationmark.triangle" : "server.rack")
+                    .foregroundColor(AppTheme.primary)
+                    .frame(width: 22)
+
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 8) {
+                        Text(config.name)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                        if config.isDisabled {
+                            Text("已禁用")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(AppTheme.primary))
+                        }
+                        Text(compatibilityLabel(for: config))
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(AppTheme.primary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    }
+                    Text(config.configurationProtocol + protocolSuffix(for: config.sourceProtocols))
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                    Text(SensitiveURLRedactor.redact(config.url))
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                if selectingConfigs {
+                    Image(systemName: isSelected
+                        ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 22))
+                        .foregroundColor(isSelected ? AppTheme.primary : .secondary)
+                } else if isCurrent && viewModel.isLoadingConfig {
+                    YimiPetalLoadingView(size: 20)
+                } else {
+                    Toggle("", isOn: Binding(
+                        get: { isCurrent },
+                        set: { on in
+                            // 点播关开关无动作（不能关掉当前源）。
+                            if on { requestSwitchVod(config) }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(AppTheme.primary)
+                    .accessibilityLabel("使用 \(config.name)")
+                }
+            }
+            .padding(16)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if selectingConfigs {
+                    toggleVodSelection(config)
+                } else if !isCurrent {
+                    requestSwitchVod(config)
+                }
+            }
+            .onLongPressGesture {
+                if !selectingConfigs {
+                    selectingConfigs = true
+                    selectedVodConfigIDs = [config.id]
+                }
+            }
+            .accessibilityIdentifier("savedConfig.\(config.id)")
+
+            verificationSummary(for: config)
+                .padding(.horizontal, 16).padding(.bottom, 16)
+        }
+        .glassCard(cornerRadius: 16)
+        .disabled(viewModel.isLoadingConfig && !selectingConfigs)
+    }
+
+    private func toggleVodSelection(_ config: SavedVodConfig) {
+        if selectedVodConfigIDs.contains(config.id) {
+            selectedVodConfigIDs.remove(config.id)
+        } else {
+            selectedVodConfigIDs.insert(config.id)
+        }
+        if selectedVodConfigIDs.isEmpty {
+            selectingConfigs = false
+        }
+    }
+
+    private func requestSwitchVod(_ config: SavedVodConfig) {
+        if config.isDisabled {
+            disabledVodConfirm = config
+            return
+        }
+        switchToVodConfig(config)
+    }
+
+    private func switchToVodConfig(_ config: SavedVodConfig) {
+        configSwitchMessage = nil
+        Task {
+            await viewModel.loadSavedVodConfig(config)
+            if viewModel.configSuccess {
+                appState.applyLoadedConfigState()
+                configSwitchMessage = "已切换配置，返回首页即可浏览新的内容。"
+            }
+        }
+    }
+
+    // MARK: 直播页签
+
+    private var sortedLiveConfigs: [SavedLiveConfig] {
+        viewModel.savedLiveConfigs.sorted { lhs, rhs in
+            let lhsCurrent = isCurrentLiveConfig(lhs)
+            let rhsCurrent = isCurrentLiveConfig(rhs)
+            if lhsCurrent != rhsCurrent { return lhsCurrent }
+            return lhs.lastUsedAt > rhs.lastUsedAt
+        }
+    }
+
+    private func isCurrentLiveConfig(_ config: SavedLiveConfig) -> Bool {
+        !viewModel.liveFollowVod
+            && ApiConfig.normalizeConfigUrl(viewModel.liveApiUrl)
+                == ApiConfig.normalizeConfigUrl(config.url)
+    }
+
+    private var liveConfigTab: some View {
+        LazyVStack(spacing: 12) {
+            // 跟随点播源开关卡（对齐 YMBox，空列表时也显示）。
+            HStack(spacing: 14) {
+                Image(systemName: "tv")
+                    .foregroundColor(AppTheme.primary)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("跟随点播源")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.primary)
+                    Text(viewModel.vodApiUrl.isEmpty
+                        ? "未配置点播源"
+                        : "当前点播源：\(viewModel.currentVodConfigLabel)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { viewModel.liveFollowVod },
+                    set: { on in
+                        // 只有打开才生效；关跟随要选一个直播订阅。
+                        if on {
+                            Task {
+                                await viewModel.followVodForLive()
+                                if viewModel.configSuccess {
+                                    appState.applyLoadedConfigState()
+                                    configSwitchMessage = "直播已跟随点播源"
+                                }
+                            }
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .tint(AppTheme.primary)
+                .accessibilityLabel("跟随点播源")
+            }
+            .padding(16)
+            .glassCard(cornerRadius: 16)
+
+            if let error = viewModel.configError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundColor(AppTheme.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let message = configSwitchMessage {
+                Label(message, systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundColor(AppTheme.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if sortedLiveConfigs.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "tray")
+                        .font(.system(size: 28))
+                        .foregroundColor(AppTheme.primary.opacity(0.8))
+                    Text("暂无直播源")
+                        .font(.headline)
+                        .foregroundColor(.primary)
+                    Text("点击右上角添加直播接口地址。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 32)
+                .glassCard(cornerRadius: 16)
+            }
+
+            ForEach(sortedLiveConfigs) { config in
+                liveConfigCard(config)
+            }
+
+            SettingsHelpRow(
+                text: "支持配置 JSON / m3u / txt 直播源；长按订阅可多选编辑或删除，关掉当前直播订阅将回到跟随点播源。"
+            )
+            .glassCard(cornerRadius: 16)
+        }
+    }
+
+    private func liveConfigCard(_ config: SavedLiveConfig) -> some View {
+        let isCurrent = isCurrentLiveConfig(config)
+        let isSelected = selectedLiveConfigIDs.contains(config.id)
+        return HStack(alignment: .center, spacing: 14) {
+            Image(systemName: "tv")
+                .foregroundColor(AppTheme.primary)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    Text(config.name)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    if config.isDisabled {
+                        Text("已禁用")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(AppTheme.primary))
+                    }
+                }
+                Text(SensitiveURLRedactor.redact(config.url))
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if selectingConfigs {
+                Image(systemName: isSelected
+                    ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 22))
+                    .foregroundColor(isSelected ? AppTheme.primary : .secondary)
+            } else {
+                Toggle("", isOn: Binding(
+                    get: { isCurrent },
+                    set: { on in
+                        if on {
+                            requestSwitchLive(config)
+                        } else if isCurrent {
+                            // 直播关开关 = 回到跟随点播源。
+                            Task {
+                                await viewModel.followVodForLive()
+                                if viewModel.configSuccess {
+                                    appState.applyLoadedConfigState()
+                                    configSwitchMessage = "直播已跟随点播源"
+                                }
+                            }
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .tint(AppTheme.primary)
+                .accessibilityLabel("使用 \(config.name)")
+            }
+        }
+        .padding(16)
+        .contentShape(Rectangle())
+        .glassCard(cornerRadius: 16)
+        .onTapGesture {
+            if selectingConfigs {
+                toggleLiveSelection(config)
+            } else if !isCurrent {
+                requestSwitchLive(config)
+            }
+        }
+        .onLongPressGesture {
+            if !selectingConfigs {
+                selectingConfigs = true
+                selectedLiveConfigIDs = [config.id]
+            }
+        }
+        .disabled(viewModel.isLoadingConfig && !selectingConfigs)
+    }
+
+    private func toggleLiveSelection(_ config: SavedLiveConfig) {
+        if selectedLiveConfigIDs.contains(config.id) {
+            selectedLiveConfigIDs.remove(config.id)
+        } else {
+            selectedLiveConfigIDs.insert(config.id)
+        }
+        if selectedLiveConfigIDs.isEmpty {
+            selectingConfigs = false
+        }
+    }
+
+    private func requestSwitchLive(_ config: SavedLiveConfig) {
+        if config.isDisabled {
+            disabledLiveConfirm = config
+            return
+        }
+        switchToLiveConfig(config)
+    }
+
+    private func switchToLiveConfig(_ config: SavedLiveConfig) {
+        configSwitchMessage = nil
+        Task {
+            await viewModel.loadSavedLiveConfig(config)
+            if viewModel.configSuccess {
+                appState.applyLoadedConfigState()
+                configSwitchMessage = "已切换直播源"
+            }
         }
     }
 
@@ -420,7 +947,7 @@ struct SettingsView: View {
                 }
                 SectionCard(title: "应用效果") {
                     SettingsHelpRow(
-                        text: "液态玻璃：iOS 版玻璃效果常开，底部导航与应用控件的玻璃材质跟随系统渲染，无单独开关；Android 的底部导航/应用控件开关在此不提供。"
+                        text: "液态玻璃只适配 iOS 26 及以上。"
                     )
                 }
             }
@@ -434,32 +961,20 @@ struct SettingsView: View {
         #endif
     }
 
-    // MARK: - 播放设置子页（内核与画面 / 播放行为 / 暂未支持说明区）
+    // MARK: - 播放设置子页（画面 / 播放行为）
 
     private var playbackSettingsView: some View {
         ScrollView {
             VStack(spacing: 24) {
-                SectionCard(title: "内核与画面") {
-                    SettingsRow(icon: "play.rectangle", title: "点播播放器", value: viewModel.vodPlayerEngine.title) {
-                        if viewModel.playerEngineOptions.count > 1 {
-                            showingPicker = .vodPlayer
-                        }
-                    }
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsRow(icon: "dot.radiowaves.left.and.right", title: "直播播放器", value: viewModel.livePlayerEngine.title) {
-                        if viewModel.playerEngineOptions.count > 1 {
-                            showingPicker = .livePlayer
-                        }
-                    }
-                    // 视频解码仅 macOS mpv 消费；iOS 单内核 KSPlayer
-                    // 内部自动硬解/软解，不提供此行。
+                // 单内核不展示内核行（用户 2026-12-12）；视频解码
+                // 仅 macOS mpv 消费时保留。
+                SectionCard(title: "画面") {
                     if PlayerEngine.isMPVAvailable {
-                        Divider().background(Color.primary.opacity(0.1))
                         SettingsRow(icon: "cpu", title: "视频解码", value: viewModel.decodeMode.title) {
                             showingPicker = .decode
                         }
+                        Divider().background(Color.primary.opacity(0.1))
                     }
-                    Divider().background(Color.primary.opacity(0.1))
                     SettingsRow(
                         icon: "rectangle.arrowtriangle.2.inward",
                         title: "画面适配方式",
@@ -491,6 +1006,13 @@ struct SettingsView: View {
                         title: "自动连播",
                         subtitle: "播完自动播放下一集，关闭则停住",
                         isOn: $autoPlayNext
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsToggleRow(
+                        icon: "music.note",
+                        title: "音乐播放页",
+                        subtitle: "识别为纯音频时自动打开",
+                        isOn: $musicAutoOpenPage
                     )
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsSliderRow(
@@ -531,11 +1053,6 @@ struct SettingsView: View {
                     )
                 }
 
-                SectionCard(title: "暂未支持") {
-                    SettingsHelpRow(
-                        text: "以下 Android 播放项在 iOS 版暂无对应实现，不提供开关：画面渲染、Anime4K 档位、内核预热、隧道模式、AAC 优先、音乐播放页、下一集预载与预载时长、边播边缓存、关闭播放器时清空视频缓存、缓存容量。缓存清理见设置主页「清除缓存」。"
-                    )
-                }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
@@ -546,10 +1063,6 @@ struct SettingsView: View {
             skipIntroDraft = Double(skipIntroSeconds)
             skipOutroDraft = Double(skipOutroSeconds)
             longPressSpeedDraft = min(max(longPressSpeed, 2), 4)
-            danmakuAlphaDraft = min(max(danmakuAlpha, 0.1), 1)
-            danmakuSizeDraft = min(max(danmakuSize, 0.6), 2)
-            danmakuSpeedDraft = min(max(danmakuSpeed, 0.5), 3)
-            danmakuMaxLineDraft = Double(min(max(danmakuMaxLine, 1), 15))
             longPressSpeed = longPressSpeedDraft
         }
         #if os(iOS)
@@ -557,7 +1070,7 @@ struct SettingsView: View {
         #endif
     }
 
-    // MARK: - 偏好设置子页（语言与布局 / 隐私与交互 / 播放与搜索 / 暂未支持）
+    // MARK: - 偏好设置子页（语言与布局 / 隐私与交互 / 播放与搜索 / 徽章）
 
     private var preferenceSettingsView: some View {
         ScrollView {
@@ -607,30 +1120,6 @@ struct SettingsView: View {
                         isOn: $danmakuOn
                     )
                     Divider().background(Color.primary.opacity(0.1))
-                    SettingsToggleRow(
-                        icon: "paintpalette",
-                        title: "弹幕随机颜色",
-                        subtitle: "关为弹幕自带颜色，开为随机取色",
-                        isOn: $danmakuRandomColor
-                    )
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsToggleRow(
-                        icon: "sparkles",
-                        title: "花式弹幕",
-                        subtitle: "气泡/波浪/闪电/果冻彩虹等装饰样式",
-                        isOn: $danmakuFancy
-                    )
-                    Divider().background(Color.primary.opacity(0.1))
-                    // 花式关时图标行置灰不可选（存值保留，对齐 Android）。
-                    SettingsToggleRow(
-                        icon: "face.smiling",
-                        title: "弹幕图标",
-                        subtitle: "花式弹幕左侧带图标",
-                        isOn: $danmakuIcon
-                    )
-                    .opacity(danmakuFancy ? 1 : 0.4)
-                    .allowsHitTesting(danmakuFancy)
-                    Divider().background(Color.primary.opacity(0.1))
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 16) {
                             Image(systemName: "link")
@@ -657,66 +1146,26 @@ struct SettingsView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 14)
                     Divider().background(Color.primary.opacity(0.1))
-                    SettingsSliderRow(
-                        icon: "circle.lefthalf.filled",
-                        title: "弹幕透明度",
-                        valueText: "\(Int(danmakuAlphaDraft * 100))%",
-                        draft: $danmakuAlphaDraft,
-                        range: 0.1...1,
-                        step: 0.05
-                    ) { danmakuAlpha = danmakuAlphaDraft }
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsSliderRow(
-                        icon: "textformat.size",
-                        title: "弹幕字号",
-                        valueText: String(format: "%.1fx", danmakuSizeDraft),
-                        draft: $danmakuSizeDraft,
-                        range: 0.6...2,
-                        step: 0.1
-                    ) { danmakuSize = danmakuSizeDraft }
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsSliderRow(
-                        icon: "gauge.with.needle",
-                        title: "弹幕速度",
-                        valueText: String(format: "%.1fx", danmakuSpeedDraft),
-                        draft: $danmakuSpeedDraft,
-                        range: 0.5...3,
-                        step: 0.1
-                    ) { danmakuSpeed = danmakuSpeedDraft }
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsSliderRow(
-                        icon: "list.bullet",
-                        title: "弹幕行数",
-                        valueText: "\(Int(danmakuMaxLineDraft)) 行",
-                        draft: $danmakuMaxLineDraft,
-                        range: 1...15,
-                        step: 1
-                    ) { danmakuMaxLine = Int(danmakuMaxLineDraft) }
+                    SettingsToggleRow(
+                        icon: "shield.lefthalf.filled",
+                        title: "去广告",
+                        subtitle: "M3U8 净化：播放前剔除广告分片，失败自动直连原地址",
+                        isOn: $m3u8Purify
+                    )
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsHelpRow(
-                        text: "弹幕按片名与集数自动匹配。API 优先级：此处手填 > 配置接口顶层 danmaku 字段 > 内置默认；站点配置 danmaku=0 时该站不显示弹幕。"
+                        text: "弹幕按片名与集数自动匹配。颜色/花式/图标/透明/字号/速度/行数在播放器内长按弹幕键调整。API 优先级：此处手填 > 配置接口顶层 danmaku 字段 > 内置默认；站点配置 danmaku=0 时该站不显示弹幕。"
                     )
                 }
 
                 BadgeSettingsSection()
 
-                SectionCard(title: "暂未支持") {
-                    SettingsHelpRow(
-                        text: "以下 Android 偏好项在 iOS 版暂无对应实现，不提供开关：历史合并（iOS 历史已默认按剧合并）、隐藏状态栏、禁用导航动画、自动换线、M3U8 净化、缓冲时间（KSPlayer 内核内部调度）、搜索线程（搜索按优先策略截断站源并发，无线程池）。"
-                    )
-                }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
         }
         .themedPageBackground()
         .navigationTitle("偏好设置")
-        .onAppear {
-            danmakuAlphaDraft = min(max(danmakuAlpha, 0.1), 1)
-            danmakuSizeDraft = min(max(danmakuSize, 0.6), 2)
-            danmakuSpeedDraft = min(max(danmakuSpeed, 0.5), 3)
-            danmakuMaxLineDraft = Double(min(max(danmakuMaxLine, 1), 15))
-        }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -743,20 +1192,6 @@ struct SettingsView: View {
                             text: "本应用仅为媒体播放工具，不提供、不存储任何影视内容；所有内容均来自用户自行配置的第三方接口，版权归原权利人所有。如有侵权，请联系内容提供方删除。本应用仅供学习交流，请勿用于商业用途，使用者需自行承担使用第三方接口的责任。"
                         )
                     }
-                    SectionCard(title: "上游项目") {
-                        if let url = URL(string: "https://github.com/shareu007/tvbox-Swift-macOS") {
-                            Link(destination: url) {
-                                SettingsRow(
-                                    icon: "link",
-                                    title: "tvbox-Swift",
-                                    subtitle: "上游开源项目（shareu007）",
-                                    value: "",
-                                    action: nil
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 24)
@@ -782,32 +1217,6 @@ struct SettingsView: View {
     @ViewBuilder
     private var pickerOverlay: some View {
         switch showingPicker {
-        case .vodPlayer:
-            SelectionModal(
-                title: "选择点播播放器",
-                icon: "play.rectangle.fill",
-                items: viewModel.playerEngineOptions,
-                selectedItem: viewModel.vodPlayerEngine,
-                itemTitle: { $0.title },
-                onSelect: { engine in
-                    viewModel.setVodPlayerEngine(engine)
-                    showingPicker = .none
-                },
-                onCancel: { showingPicker = .none }
-            )
-        case .livePlayer:
-            SelectionModal(
-                title: "选择直播播放器",
-                icon: "dot.radiowaves.left.and.right",
-                items: viewModel.playerEngineOptions,
-                selectedItem: viewModel.livePlayerEngine,
-                itemTitle: { $0.title },
-                onSelect: { engine in
-                    viewModel.setLivePlayerEngine(engine)
-                    showingPicker = .none
-                },
-                onCancel: { showingPicker = .none }
-            )
         case .decode:
             SelectionModal(
                 title: "视频解码模式",
@@ -942,38 +1351,53 @@ struct SettingsView: View {
 
     private var apiInputForm: some View {
         VStack(spacing: 16) {
+            if editingApiType == .live {
+                Text("支持配置 JSON / m3u / txt 直播源。保存后将使用该直播源，不再跟随点播源。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if editingApiType == .vod {
-                Text("系统会识别配置协议、站点协议和适配情况，并把可用接口加入“我的点播配置”。接口地址只保存在本机。")
+                Text("系统会识别配置协议、站点协议和适配情况，并把可用接口加入订阅列表。接口地址只保存在本机。")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            HStack {
-                Image(systemName: "link")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("接口名称")
+                    .font(.caption)
                     .foregroundColor(.secondary)
-                TextField(editingApiType.placeholder, text: currentApiBinding)
-                    .textFieldStyle(.plain)
-                    #if os(iOS)
-                    .autocapitalization(.none)
-                    .keyboardType(.URL)
-                    #endif
-            }
-            .padding()
-            .background(Color.secondary.opacity(0.1))
-            .cornerRadius(10)
-
-            if editingApiType == .spiderGateway {
                 HStack {
-                    Image(systemName: "key")
+                    Image(systemName: "tag")
                         .foregroundColor(.secondary)
-                    SecureField("Bearer Token（本机无鉴权可留空）", text: $viewModel.spiderGatewayToken)
+                    TextField("选填，留空按地址显示", text: $viewModel.configNameInput)
                         .textFieldStyle(.plain)
                 }
                 .padding()
                 .background(Color.secondary.opacity(0.1))
                 .cornerRadius(10)
             }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("链接")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                HStack {
+                    Image(systemName: "link")
+                        .foregroundColor(.secondary)
+                    TextField(editingApiType.placeholder, text: currentApiBinding)
+                    .textFieldStyle(.plain)
+                    #if os(iOS)
+                    .autocapitalization(.none)
+                        .keyboardType(.URL)
+                        #endif
+                }
+                .padding()
+                .background(Color.secondary.opacity(0.1))
+                .cornerRadius(10)
+            }
+
 
             // 粘贴按钮
             HStack {
@@ -990,7 +1414,7 @@ struct SettingsView: View {
             }
 
             // 历史记录
-            if editingApiType != .spiderGateway, !viewModel.apiHistory.isEmpty {
+            if !viewModel.apiHistory.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("最近使用（仅保存在本机）")
                         .font(.caption)
@@ -1034,7 +1458,7 @@ struct SettingsView: View {
             Spacer()
         }
         .padding()
-        .navigationTitle(editingApiType.title)
+        .navigationTitle(apiFormTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -1044,35 +1468,22 @@ struct SettingsView: View {
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button {
-                    if editingApiType == .spiderGateway {
-                        if viewModel.saveSpiderGateway() {
-                            appState.currentSourceKey = ApiConfig.shared.homeSourceBean?.key ?? ""
-                            showApiInput = false
-                        }
-                    } else {
-                        Task {
-                            await viewModel.loadConfig(
-                                presentInspection: editingApiType == .vod
-                            )
-                            if viewModel.configSuccess {
-                                appState.applyLoadedConfigState()
-                                if editingApiType != .vod {
-                                    showApiInput = false
-                                }
-                            }
-                        }
-                    }
+                    saveApiInput()
                 } label: {
                     if viewModel.isLoadingConfig {
                         YimiPetalLoadingView(size: 32)
                     } else {
-                        Text("加载并使用")
+                        Text(editingVodConfig != nil || editingLiveConfig != nil
+                            ? "保存" : "加载并使用")
                     }
                 }
                 .disabled(
                     viewModel.isLoadingConfig
-                    || (editingApiType != .spiderGateway
-                        && viewModel.vodApiUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    || currentApiBinding.wrappedValue
+                        .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || (editingApiType == .vod
+                        && viewModel.vodApiUrl
+                            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 )
             }
         }
@@ -1112,8 +1523,6 @@ struct SettingsView: View {
             return $viewModel.vodApiUrl
         case .live:
             return $viewModel.liveApiUrl
-        case .spiderGateway:
-            return $viewModel.spiderGatewayUrl
         }
     }
 
@@ -1134,13 +1543,105 @@ struct SettingsView: View {
         )
     }
 
+    private var apiFormTitle: String {
+        if editingVodConfig != nil { return "编辑订阅" }
+        if editingLiveConfig != nil { return "编辑直播源" }
+        return editingApiType.title
+    }
+
+    private func saveApiInput() {
+        Task {
+            if let config = editingVodConfig {
+                await viewModel.updateSavedVodConfig(
+                    config,
+                    name: viewModel.configNameInput,
+                    url: viewModel.vodApiUrl
+                )
+                if viewModel.configError == nil {
+                    appState.applyLoadedConfigState()
+                    editingVodConfig = nil
+                    showApiInput = false
+                }
+                return
+            }
+            if let config = editingLiveConfig {
+                await viewModel.updateSavedLiveConfig(
+                    config,
+                    name: viewModel.configNameInput,
+                    url: viewModel.liveApiUrl
+                )
+                if viewModel.configError == nil {
+                    appState.applyLoadedConfigState()
+                    editingLiveConfig = nil
+                    showApiInput = false
+                }
+                return
+            }
+            if editingApiType == .live {
+                // 新增直播源保存即启用：关跟随，失败恢复。
+                let previousFollow = viewModel.liveFollowVod
+                viewModel.liveFollowVod = false
+                await viewModel.loadConfig()
+                if viewModel.configSuccess {
+                    appState.applyLoadedConfigState()
+                    showApiInput = false
+                } else if viewModel.pendingMultiRepoSelection == nil {
+                    viewModel.liveFollowVod = previousFollow
+                }
+                return
+            }
+            await viewModel.loadConfig(presentInspection: true)
+            if viewModel.configSuccess {
+                appState.applyLoadedConfigState()
+            }
+        }
+    }
+
     private func beginEditingApi(_ type: ApiInputType, host: ApiInputHost = .config) {
         viewModel.dismissConfigInspection()
         configSwitchMessage = nil
         apiInputHost = host
         editingApiType = type
+        editingVodConfig = nil
+        editingLiveConfig = nil
         originalApiValue = currentApiBinding.wrappedValue
-        originalSpiderGatewayToken = viewModel.spiderGatewayToken
+        // 名称回填：当前地址已有订阅则带出其名称，否则留空。
+        switch type {
+        case .vod:
+            viewModel.configNameInput =
+                viewModel.selectedSavedVodConfig?.name ?? ""
+        case .live:
+            viewModel.configNameInput =
+                viewModel.selectedSavedLiveConfig?.name ?? ""
+        }
+        viewModel.configError = nil
+        showApiInput = true
+    }
+
+    private func beginEditingSavedVod(_ config: SavedVodConfig) {
+        viewModel.dismissConfigInspection()
+        configSwitchMessage = nil
+        apiInputHost = .config
+        editingApiType = .vod
+        editingVodConfig = config
+        editingLiveConfig = nil
+        originalApiValue = viewModel.vodApiUrl
+        viewModel.vodApiUrl = config.url
+        viewModel.configNameInput = config.name
+        viewModel.configError = nil
+        showApiInput = true
+    }
+
+    private func beginEditingSavedLive(_ config: SavedLiveConfig) {
+        viewModel.dismissConfigInspection()
+        configSwitchMessage = nil
+        apiInputHost = .config
+        editingApiType = .live
+        editingLiveConfig = config
+        editingVodConfig = nil
+        originalApiValue = viewModel.liveApiUrl
+        viewModel.liveApiUrl = config.url
+        viewModel.configNameInput = config.name
         viewModel.configError = nil
         showApiInput = true
     }
@@ -1149,222 +1650,13 @@ struct SettingsView: View {
         viewModel.dismissConfigInspection()
         viewModel.cancelPendingMultiRepoSelection()
         currentApiBinding.wrappedValue = originalApiValue
-        if editingApiType == .spiderGateway {
-            viewModel.spiderGatewayToken = originalSpiderGatewayToken
-        }
+        editingVodConfig = nil
+        editingLiveConfig = nil
         viewModel.configError = nil
         showApiInput = false
     }
 
     // MARK: - 源选择
-
-    private var configPresetPickerView: some View {
-        ScrollView {
-            LazyVStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("这里保存用户成功加载过的点播接口。", systemImage: "info.circle")
-                    Text("协议支持、首页实测和播放实测分别记录。首页检测仅抽查部分分类；播放成功样本不代表全部影片可播放，记录仅反映当时结果。点击配置可切换。")
-                }
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
-                .glassCard(cornerRadius: 16)
-
-                Text("我的配置")
-                    .font(.subheadline.bold())
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                if viewModel.isLoadingConfig {
-                    YimiPetalLoadingView(size: 40, label: "正在切换配置…")
-                        .tint(AppTheme.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else if let error = viewModel.configError {
-                    Label(error, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundColor(AppTheme.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else if let message = configSwitchMessage {
-                    Label(message, systemImage: "checkmark.circle.fill")
-                        .font(.caption)
-                        .foregroundColor(AppTheme.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                if !showApiInput, let result = viewModel.configInspectionResult {
-                    ConfigInspectionResultView(result: result, buttonTitle: "完成") {
-                        viewModel.dismissConfigInspection()
-                    }
-                    .padding(16)
-                    .glassCard(cornerRadius: 16)
-                }
-
-                if viewModel.savedVodConfigs.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "tray")
-                            .font(.system(size: 28))
-                            .foregroundColor(AppTheme.primary.opacity(0.8))
-                        Text("还没有保存的点播配置")
-                            .font(.headline)
-                            .foregroundColor(.primary)
-                        Text("点击右上角“添加”输入接口地址。")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 32)
-                    .glassCard(cornerRadius: 16)
-                }
-
-                ForEach(viewModel.savedVodConfigs) { config in
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack(alignment: .center, spacing: 0) {
-                            Button {
-                                configSwitchMessage = nil
-                                Task {
-                                    await viewModel.loadSavedVodConfig(config)
-                                    if viewModel.configSuccess {
-                                        appState.applyLoadedConfigState()
-                                        configSwitchMessage = "已切换配置，返回首页即可浏览新的内容。"
-                                    }
-                                }
-                            } label: {
-                                HStack(alignment: .top, spacing: 14) {
-                                    Image(systemName: config.compatibility == .incompatible ? "exclamationmark.triangle" : "server.rack")
-                                        .foregroundColor(config.compatibility == .incompatible ? AppTheme.primary : AppTheme.primary)
-                                    .frame(width: 22)
-
-                                    VStack(alignment: .leading, spacing: 7) {
-                                        HStack(spacing: 8) {
-                                            Text(config.name)
-                                                .font(.system(size: 16, weight: .semibold))
-                                                .foregroundColor(.primary)
-                                            Group {
-                                                Text(compatibilityLabel(for: config))
-                                                    .font(.system(size: 10, weight: .bold))
-                                                    .foregroundColor(config.compatibility == .compatible ? AppTheme.primary : AppTheme.primary)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 3)
-                                                    .background(Capsule().fill(Color.primary.opacity(0.08)))
-                                            }
-                                        }
-                                        Text(config.configurationProtocol + protocolSuffix(for: config.sourceProtocols))
-                                            .font(.system(size: 12))
-                                            .foregroundColor(.secondary)
-                                        Text(SensitiveURLRedactor.redact(config.url))
-                                            .font(.system(size: 11))
-                                            .foregroundColor(.secondary)
-                                            .lineLimit(1)
-                                    }
-
-                                    Spacer()
-
-                                    if ApiConfig.normalizeConfigUrl(viewModel.vodApiUrl)
-                                        == ApiConfig.normalizeConfigUrl(config.url) {
-                                        if viewModel.isLoadingConfig {
-                                            YimiPetalLoadingView(size: 20)
-                                            Text("切换中…").font(.caption).foregroundColor(AppTheme.primary)
-                                        } else {
-                                            Label("当前使用", systemImage: "checkmark.circle.fill")
-                                                .font(.caption)
-                                                .foregroundColor(AppTheme.primary)
-                                        }
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(16)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("savedConfig.\(config.id)")
-
-                            Button {
-                                viewModel.removeSavedVodConfig(config)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .foregroundColor(.secondary)
-                                    .padding(8)
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.trailing, 8)
-                        }
-                        verificationSummary(for: config)
-                            .padding(.horizontal, 16).padding(.bottom, 16)
-                    }
-                    .glassCard(cornerRadius: 16)
-                    .disabled(viewModel.isLoadingConfig)
-                }
-
-                let unusedPresets = viewModel.configPresets.filter {
-                    SettingsViewModel.matchingSavedConfig(for: $0.url, in: viewModel.savedVodConfigs) == nil
-                }
-                if !unusedPresets.isEmpty {
-                    Text("可添加配置")
-                        .font(.subheadline.bold())
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 8)
-
-                    ForEach(unusedPresets) { preset in
-                        Button {
-                            Task {
-                                await viewModel.loadPreset(preset)
-                                if viewModel.configSuccess {
-                                    appState.applyLoadedConfigState()
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 14) {
-                                Image(systemName: "shippingbox")
-                                    .foregroundColor(AppTheme.primary)
-                                    .frame(width: 22)
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(preset.name)
-                                        .font(.system(size: 16, weight: .semibold))
-                                        .foregroundColor(.primary)
-                                    Text("\(SettingsViewModel.inferredConfigurationProtocol(for: preset.url)) · \(preset.compatibility.rawValue)")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                    Text(SensitiveURLRedactor.redact(preset.url))
-                                        .font(.system(size: 11))
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                            }
-                            .padding(16)
-                            .glassCard(cornerRadius: 16)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!preset.compatibility.isSelectable || viewModel.isLoadingConfig)
-                    }
-                }
-
-            }
-            .padding(20)
-        }
-        .themedPageBackground()
-        .navigationTitle("我的点播配置")
-        .onDisappear { if verificationProbe.checkingConfigID != nil { verificationProbe.stop() } }
-        .onChange(of: apiConfig.configUrl) { _, _ in
-            if verificationProbe.checkingConfigID != nil { verificationProbe.stop() }
-        }
-        .overlay(multiRepoSelectionOverlay)
-        .sheet(isPresented: apiInputPresentation(for: .savedConfigs), onDismiss: {
-            if apiInputHost == .savedConfigs { viewModel.dismissConfigInspection() }
-        }) {
-            apiInputSheet
-        }
-        .toolbar {
-            Button("添加") {
-                beginEditingApi(.vod, host: .savedConfigs)
-            }
-        }
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-    }
 
     private func verificationSummary(for config: SavedVodConfig) -> some View {
         let report = sourceVerification.report(for: config.url)

@@ -1,4 +1,3 @@
-#if os(macOS)
 import Foundation
 import SwiftUI
 import WebKit
@@ -145,11 +144,19 @@ struct CloudDriveWebLoginView: View {
             .padding(.horizontal, 16)
             .frame(height: 42)
         }
+        #if os(macOS)
         .frame(minWidth: 900, minHeight: 680)
+        #endif
     }
 }
 
-private struct CloudDriveLoginWebView: NSViewRepresentable {
+#if os(macOS)
+private typealias PlatformViewRepresentable = NSViewRepresentable
+#else
+private typealias PlatformViewRepresentable = UIViewRepresentable
+#endif
+
+private struct CloudDriveLoginWebView: PlatformViewRepresentable {
     let provider: CloudDriveLoginProvider
     @Binding var status: String
     let onCredential: (String) -> Void
@@ -158,7 +165,21 @@ private struct CloudDriveLoginWebView: NSViewRepresentable {
         Coordinator(provider: provider, status: $status, onCredential: onCredential)
     }
 
-    func makeNSView(context: Context) -> WKWebView {
+    #if os(macOS)
+    func makeNSView(context: Context) -> WKWebView { makeWebView(context: context) }
+    func updateNSView(_ webView: WKWebView, context: Context) {}
+    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        dismantle(webView, coordinator: coordinator)
+    }
+    #else
+    func makeUIView(context: Context) -> WKWebView { makeWebView(context: context) }
+    func updateUIView(_ webView: WKWebView, context: Context) {}
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        dismantle(webView, coordinator: coordinator)
+    }
+    #endif
+
+    private func makeWebView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -170,9 +191,7 @@ private struct CloudDriveLoginWebView: NSViewRepresentable {
         return webView
     }
 
-    func updateNSView(_ webView: WKWebView, context: Context) {}
-
-    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+    private static func dismantle(_ webView: WKWebView, coordinator: Coordinator) {
         coordinator.stop()
         webView.navigationDelegate = nil
         webView.stopLoading()
@@ -279,4 +298,3 @@ private struct CloudDriveLoginWebView: NSViewRepresentable {
         """
     }
 }
-#endif

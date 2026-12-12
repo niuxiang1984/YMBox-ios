@@ -11,6 +11,30 @@ import UIKit
 /// 仅承载播放页方向锁：supportedInterfaceOrientations 返回 PlayerOrientation.mask，
 /// 其余生命周期仍由 SwiftUI 管理。
 final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
+    /// UIKit 侧默认色统一种子色：系统弹窗、文本光标、UIKit 控件不再露系统蓝/动态色；
+    /// 种子色在设置里变更时经 UserDefaults 通知同步刷新全部窗口。
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        applySeedTint()
+        NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.applySeedTint() }
+        }
+        return true
+    }
+
+    @MainActor
+    private func applySeedTint() {
+        let tint = UIColor(AppTheme.primary)
+        UIView.appearance().tintColor = tint
+        for scene in UIApplication.shared.connectedScenes {
+            (scene as? UIWindowScene)?.windows.forEach { $0.tintColor = tint }
+        }
+    }
+
     func application(
         _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
@@ -108,10 +132,19 @@ class AppState: ObservableObject {
             PrivateSettingsStore.value(for: .vodURL, migratingLegacyKey: HawkConfig.API_URL),
             PrivateSettingsStore.value(for: .liveURL, migratingLegacyKey: HawkConfig.LIVE_API_URL)
         )
-        self.savedConfiguration = (
-            saved.0.trimmingCharacters(in: .whitespacesAndNewlines),
-            saved.1.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
+        let trimmedVod = saved.0.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmedLive = saved.1.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 直播跟随点播源（默认开）：开时直播用点播配置，单独
+        // 保存的直播地址不参与启动加载。旧数据无开关存值时按
+        // 直播地址空否迁移（空=跟随）。
+        let defaults = UserDefaults.standard
+        let followVod = defaults.object(forKey: HawkConfig.LIVE_FOLLOW_VOD) == nil
+            ? trimmedLive.isEmpty
+            : defaults.bool(forKey: HawkConfig.LIVE_FOLLOW_VOD)
+        if followVod {
+            trimmedLive = ""
+        }
+        self.savedConfiguration = (trimmedVod, trimmedLive)
         self.configLoader = configLoader
         setupNetworkRestoredAutoRetry()
     }

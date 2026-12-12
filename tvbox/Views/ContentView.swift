@@ -380,6 +380,22 @@ struct ContentView: View {
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(.primary)
 
+            Text("接口名称")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+
+            TextField("选填，留空按地址显示", text: $settingsVM.configNameInput)
+                .textFieldStyle(.plain)
+                .font(.system(size: 16))
+                .foregroundStyle(.primary)
+                .submitLabel(.done)
+                .padding(.horizontal, 14)
+                .frame(height: 56)
+                .background(
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(AppTheme.primary.opacity(0.55), lineWidth: 1.5)
+                )
+
             Text("链接")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
@@ -436,6 +452,9 @@ struct ContentView: View {
                 Spacer()
                 Button {
                     Task {
+                        // 填了单独直播地址则不跟随，留空跟随点播源。
+                        settingsVM.liveFollowVod = settingsVM.liveApiUrl
+                            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         await settingsVM.loadConfig()
                         if settingsVM.configSuccess {
                             appState.applyLoadedConfigState()

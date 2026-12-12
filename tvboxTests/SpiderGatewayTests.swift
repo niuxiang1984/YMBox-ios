@@ -27,36 +27,12 @@ final class SpiderGatewayTests: XCTestCase {
         )
     }
 
-    func testTypeThreeAvailabilityRequiresConfiguredGateway() throws {
-        let previous = SpiderGatewaySettings.baseURL
-        let previousToken = SpiderGatewaySettings.token
-        defer {
-            try? SpiderGatewaySettings.save(previous)
-            try? SpiderGatewaySettings.saveToken(previousToken)
-        }
-
-        let source = SourceBean(api: "csp_Demo", type: 3, jar: "https://example.com/spider.jar")
-        try SpiderGatewaySettings.save("")
-        XCTAssertFalse(source.isSupportedInSwift)
-
-        try SpiderGatewaySettings.save("https://gateway.example.com/")
-        XCTAssertTrue(source.isSupportedInSwift)
-        XCTAssertEqual(SpiderGatewaySettings.baseURL, "https://gateway.example.com")
-
-        let missingJar = SourceBean(api: "csp_Demo", type: 3)
-        XCTAssertFalse(missingJar.isSupportedInSwift)
-    }
-
-    func testGatewayTokenIsTrimmedAndCanBeCleared() throws {
-        let previous = SpiderGatewaySettings.savedToken
-        defer { try? SpiderGatewaySettings.saveToken(previous) }
-
-        try SpiderGatewaySettings.saveToken("  secret-token  ")
-        XCTAssertEqual(SpiderGatewaySettings.token, "secret-token")
-        XCTAssertEqual(SpiderGatewaySettings.savedToken, "secret-token")
-
-        try SpiderGatewaySettings.saveToken("  ")
-        XCTAssertTrue(SpiderGatewaySettings.token.isEmpty)
+    func testTypeThreeAvailabilityRequiresNodeSource() {
+        // 外部 Gateway 入口已删：csp_ JAR 源不支持，Node 源走内置引擎。
+        let jarSource = SourceBean(api: "csp_Demo", type: 3, jar: "https://example.com/spider.jar")
+        XCTAssertFalse(jarSource.isSupportedInSwift)
+        let nodeSource = SourceBean(api: "/spider/demo/3", type: 3, jar: "https://example.com/index.js.md5")
+        XCTAssertTrue(nodeSource.isSupportedInSwift)
     }
 
     func testCatVodBundleURLRecognition() {
@@ -146,33 +122,27 @@ final class SpiderGatewayTests: XCTestCase {
 
 #if os(macOS)
     func testEmbeddedGatewayCanStartAndStop() async throws {
-        let previousURL = SpiderGatewaySettings.savedBaseURL
-        let previousToken = SpiderGatewaySettings.savedToken
         defer {
             EmbeddedSpiderGateway.shared.stop()
-            try? SpiderGatewaySettings.save(previousURL)
-            try? SpiderGatewaySettings.saveToken(previousToken)
         }
-        try SpiderGatewaySettings.save("https://external-gateway.example")
-        try SpiderGatewaySettings.saveToken("external-token")
+        SpiderGatewaySettings.useEmbeddedGateway(at: nil)
+        XCTAssertEqual(SpiderGatewaySettings.baseURL, "")
 
         let url = try await EmbeddedSpiderGateway.shared.ensureStarted()
         XCTAssertTrue(url.hasPrefix("http://127.0.0.1:"))
         XCTAssertEqual(SpiderGatewaySettings.baseURL, url)
         XCTAssertEqual(SpiderGatewaySettings.token.count, 64)
-        XCTAssertNotEqual(SpiderGatewaySettings.token, "external-token")
-        XCTAssertEqual(SpiderGatewaySettings.savedToken, "external-token")
 
         SpiderGatewaySettings.useEmbeddedGateway(at: nil)
-        XCTAssertEqual(SpiderGatewaySettings.baseURL, "https://external-gateway.example")
+        XCTAssertEqual(SpiderGatewaySettings.baseURL, "")
         let reusedURL = try await EmbeddedSpiderGateway.shared.ensureStarted()
         XCTAssertEqual(reusedURL, url)
         XCTAssertEqual(SpiderGatewaySettings.baseURL, url)
         XCTAssertEqual(SpiderGatewaySettings.token.count, 64)
 
         EmbeddedSpiderGateway.shared.stop()
-        XCTAssertEqual(SpiderGatewaySettings.baseURL, "https://external-gateway.example")
-        XCTAssertEqual(SpiderGatewaySettings.token, "external-token")
+        XCTAssertEqual(SpiderGatewaySettings.baseURL, "")
+        XCTAssertEqual(SpiderGatewaySettings.token, "")
     }
 
     func testEmbeddedGatewayAuthenticationTokensAreUnique() throws {

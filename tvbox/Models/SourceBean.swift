@@ -240,8 +240,8 @@ struct SourceBean: Codable, Identifiable, Hashable {
         if type == 0 || type == 1 || type == 4 { return true }
         guard isSpiderGatewayCompatible else { return false }
 #if os(macOS) || os(iOS)
-        if api.hasPrefix("/spider/") { return true }
-        return !SpiderGatewaySettings.savedBaseURL.isEmpty
+        // Node 源走内置引擎；Android JAR（csp_）无运行环境。
+        return api.hasPrefix("/spider/")
 #else
         return SpiderGatewaySettings.isConfigured
 #endif

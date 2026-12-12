@@ -85,13 +85,14 @@ return URL(string: normalized)?.host != nil
 
 static var apiBase: String {
 let configured = normalizeBase(UserDefaults.standard.string(forKey: apiBaseKey) ?? "")
-return configured.isEmpty ? defaultApiBase : configured
+// 非法代理地址（旧版本落盘的存量值）请求时回退官方线路。
+return configured.isEmpty || !isValidBase(configured) ? defaultApiBase : configured
 }
 
 /// 图片地址必须带 /t/p，用户只填域名时自动补（同 Android）。
 static var imageBase: String {
 var base = normalizeBase(UserDefaults.standard.string(forKey: imageBaseKey) ?? "")
-if base.isEmpty { return defaultImageBase}
+if base.isEmpty || !isValidBase(base) { return defaultImageBase}
 if !base.hasSuffix("/t/p") { base += "/t/p"}
 return base
 }

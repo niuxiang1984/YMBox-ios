@@ -32,10 +32,6 @@ class SettingsViewModel: ObservableObject {
     @Published var vodApiUrl: String = ""
     /// 直播配置地址。
     @Published var liveApiUrl: String = ""
-    /// type=3 JAR/Spider 的远程执行服务地址。
-    @Published var spiderGatewayUrl: String = ""
-    /// Spider Gateway 的可选 Bearer Token。
-    @Published var spiderGatewayToken: String = ""
     /// 配置加载中状态。
     @Published var isLoadingConfig = false
     /// 配置错误提示。
@@ -48,6 +44,16 @@ class SettingsViewModel: ObservableObject {
     @Published var apiHistory: [String] = []
     /// 用户成功加载过的点播配置列表，保存在本机私有设置文件中。
     @Published var savedVodConfigs: [SavedVodConfig] = []
+    /// 用户保存的直播订阅列表（名称 + 地址）。
+    @Published var savedLiveConfigs: [SavedLiveConfig] = []
+    /// 直播跟随点播源开关（默认开；旧数据按直播地址空否迁移）。
+    @Published var liveFollowVod: Bool = true {
+        didSet {
+            UserDefaults.standard.set(liveFollowVod, forKey: HawkConfig.LIVE_FOLLOW_VOD)
+        }
+    }
+    /// 新增/编辑接口表单的名称草稿（点播/直播共用，打开表单时回填）。
+    @Published var configNameInput: String = ""
     /// 最近一次配置协议与兼容性检测结果。
     @Published var configInspectionResult: VodConfigInspectionResult?
     /// 点播播放器内核选择。
@@ -93,13 +99,20 @@ class SettingsViewModel: ObservableObject {
             migratingLegacyKey: HawkConfig.API_URL
         )
         vodApiUrl = savedVod
-        spiderGatewayUrl = SpiderGatewaySettings.savedBaseURL
-        spiderGatewayToken = SpiderGatewaySettings.savedToken
         liveApiUrl = PrivateSettingsStore.value(
             for: .liveURL,
             migratingLegacyKey: HawkConfig.LIVE_API_URL
         )
+        // 跟随开关迁移：无存值时直播地址为空=跟随、有地址=不跟随。
+        if defaults.object(forKey: HawkConfig.LIVE_FOLLOW_VOD) == nil {
+            liveFollowVod = liveApiUrl.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+        } else {
+            liveFollowVod = defaults.bool(forKey: HawkConfig.LIVE_FOLLOW_VOD)
+        }
+        defaults.set(liveFollowVod, forKey: HawkConfig.LIVE_FOLLOW_VOD)
         loadSavedVodConfigs(migratingCurrentURL: savedVod)
+        loadSavedLiveConfigs(migratingCurrentURL: liveApiUrl)
         loadApiHistory()
         let hasLegacyPlayer = defaults.object(forKey: HawkConfig.PLAY_TYPE) != nil
         let legacyPlayerRaw = defaults.integer(forKey: HawkConfig.PLAY_TYPE)
@@ -143,27 +156,6 @@ class SettingsViewModel: ObservableObject {
         closeInput()
     }
 
-    /// 保存 Spider Gateway 地址；空值表示关闭 type=3 支持。
-    @discardableResult
-    func saveSpiderGateway() -> Bool {
-        do {
-            try SpiderGatewaySettings.save(spiderGatewayUrl)
-            try SpiderGatewaySettings.saveToken(spiderGatewayToken)
-            spiderGatewayUrl = SpiderGatewaySettings.savedBaseURL
-            spiderGatewayToken = SpiderGatewaySettings.savedToken
-            if !SpiderGatewaySettings.isConfigured,
-               ApiConfig.shared.homeSourceBean?.type == 3,
-               let fallback = ApiConfig.shared.sourceBeanList.first(where: { $0.isSupportedInSwift }) {
-                ApiConfig.shared.setHomeSource(fallback)
-            }
-            configError = nil
-            return true
-        } catch {
-            configError = error.localizedDescription
-            return false
-        }
-    }
-    
     /// 加载配置
     func loadConfig(presentInspection: Bool = false) async {
         guard !isLoadingConfig else { return }
@@ -181,7 +173,9 @@ class SettingsViewModel: ObservableObject {
         pendingMultiRepoSelection = nil
         
         do {
-            let resolvedLive = trimmedLive.isEmpty ? trimmedVod : trimmedLive
+            // 跟随开关开：直播用点播配置；关且填了直播地址才用单独地址。
+            let resolvedLive = (liveFollowVod || trimmedLive.isEmpty)
+                ? trimmedVod : trimmedLive
             
             // 若探测到多仓库入口，先中断加载并弹出候选，让用户显式选定目标仓库。
             if let pending = try await detectPendingMultiRepoSelection(
@@ -215,7 +209,12 @@ class SettingsViewModel: ObservableObject {
                 sources: ApiConfig.shared.sourceBeanList
             )
             do {
-                try saveLoadedVodConfig(url: trimmedVod, inspection: inspection)
+                try saveLoadedVodConfig(
+                    url: trimmedVod,
+                    inspection: inspection,
+                    nameOverride: configNameInput
+                )
+                try saveLoadedLiveConfigIfNeeded(resolvedLive: resolvedLive)
                 if presentInspection {
                     configInspectionResult = inspection
                 }
@@ -237,7 +236,7 @@ class SettingsViewModel: ObservableObject {
         let previousVodUrl = vodApiUrl
         let previousLiveUrl = liveApiUrl
         vodApiUrl = preset.url
-        liveApiUrl = ""
+        configNameInput = preset.name
         await loadConfig(presentInspection: true)
         if !configSuccess, pendingMultiRepoSelection == nil {
             vodApiUrl = previousVodUrl
@@ -251,7 +250,7 @@ class SettingsViewModel: ObservableObject {
         let previousVodUrl = vodApiUrl
         let previousLiveUrl = liveApiUrl
         vodApiUrl = config.url
-        liveApiUrl = ""
+        configNameInput = config.name
         // 列表已展示检测报告；切换只更新行状态，避免向隐藏的设置页发送 Alert。
         await loadConfig(presentInspection: false)
         if !configSuccess, pendingMultiRepoSelection == nil {
@@ -366,6 +365,7 @@ class SettingsViewModel: ObservableObject {
             let shouldSyncLive = !liveApiUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && normalizedLive == normalizedSource
             vodApiUrl = option.url
+            configNameInput = option.name
             if shouldSyncLive {
                 liveApiUrl = option.url
             }
@@ -466,12 +466,17 @@ class SettingsViewModel: ObservableObject {
     /// 新增或更新配置检测信息，并将最近使用项放到列表首位。
     private func saveLoadedVodConfig(
         url: String,
-        inspection: VodConfigInspectionResult
+        inspection: VodConfigInspectionResult,
+        nameOverride: String = ""
     ) throws {
         let existing = Self.matchingSavedConfig(for: url, in: savedVodConfigs)
+        let trimmedName = nameOverride.trimmingCharacters(
+            in: .whitespacesAndNewlines)
         let item = SavedVodConfig(
             id: existing?.id ?? UUID(),
-            name: existing?.name ?? SavedVodConfig.displayName(for: url),
+            name: trimmedName.isEmpty
+                ? (existing?.name ?? SavedVodConfig.displayName(for: url))
+                : trimmedName,
             url: url,
             configurationProtocol: inspection.configurationProtocol,
             sourceProtocols: inspection.sourceProtocols,
@@ -479,7 +484,8 @@ class SettingsViewModel: ObservableObject {
             supportedSourceCount: inspection.supportedSourceCount,
             totalSourceCount: inspection.totalSourceCount,
             protocolCheckedAt: inspection.checkedAt,
-            lastUsedAt: Date()
+            lastUsedAt: Date(),
+            disabled: existing?.disabled
         )
         savedVodConfigs.removeAll {
             ApiConfig.normalizeConfigUrl($0.url) == ApiConfig.normalizeConfigUrl(url)
@@ -490,6 +496,251 @@ class SettingsViewModel: ObservableObject {
         }
         try persistSavedVodConfigs()
         SourceVerificationStore.shared.register(configURL: url, sources: ApiConfig.shared.sourceBeanList)
+    }
+
+    // MARK: - 直播订阅与订阅编辑
+
+    private func loadSavedLiveConfigs(migratingCurrentURL currentURL: String) {
+        let stored = PrivateSettingsStore.value(for: .savedLiveConfigs)
+        savedLiveConfigs = SavedLiveConfig.decode(from: stored)
+            .sorted { $0.lastUsedAt > $1.lastUsedAt }
+        let trimmed = currentURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !savedLiveConfigs.contains(where: {
+                  ApiConfig.normalizeConfigUrl($0.url)
+                      == ApiConfig.normalizeConfigUrl(trimmed)
+              }) else { return }
+        savedLiveConfigs.insert(
+            SavedLiveConfig(
+                name: SavedVodConfig.displayName(for: trimmed),
+                url: trimmed
+            ),
+            at: 0
+        )
+        try? persistSavedLiveConfigs()
+    }
+
+    /// 直播地址单独填写且加载成功时加入直播订阅列表（名称取表单草稿）。
+    private func saveLoadedLiveConfigIfNeeded(resolvedLive: String) throws {
+        let trimmedLive = liveApiUrl.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !liveFollowVod, !trimmedLive.isEmpty else { return }
+        let existing = savedLiveConfigs.first {
+            ApiConfig.normalizeConfigUrl($0.url)
+                == ApiConfig.normalizeConfigUrl(trimmedLive)
+        }
+        let trimmedName = configNameInput.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let item = SavedLiveConfig(
+            id: existing?.id ?? UUID(),
+            name: trimmedName.isEmpty
+                ? (existing?.name ?? SavedVodConfig.displayName(for: trimmedLive))
+                : trimmedName,
+            url: trimmedLive,
+            disabled: existing?.disabled,
+            lastUsedAt: Date()
+        )
+        savedLiveConfigs.removeAll {
+            ApiConfig.normalizeConfigUrl($0.url)
+                == ApiConfig.normalizeConfigUrl(trimmedLive)
+        }
+        savedLiveConfigs.insert(item, at: 0)
+        if savedLiveConfigs.count > 30 {
+            savedLiveConfigs = Array(savedLiveConfigs.prefix(30))
+        }
+        try persistSavedLiveConfigs()
+    }
+
+    private func persistSavedLiveConfigs() throws {
+        let encoded = try SavedLiveConfig.encode(savedLiveConfigs)
+        try PrivateSettingsStore.save(encoded, for: .savedLiveConfigs)
+    }
+
+    /// 当前直播订阅（非跟随态且地址命中列表）。
+    var selectedSavedLiveConfig: SavedLiveConfig? {
+        guard !liveFollowVod else { return nil }
+        return savedLiveConfigs.first {
+            ApiConfig.normalizeConfigUrl($0.url)
+                == ApiConfig.normalizeConfigUrl(liveApiUrl)
+        }
+    }
+
+    /// 切换直播订阅：关跟随、用该地址重载配置。
+    func loadSavedLiveConfig(_ config: SavedLiveConfig) async {
+        guard !isLoadingConfig else { return }
+        let previousLive = liveApiUrl
+        let previousFollow = liveFollowVod
+        liveApiUrl = config.url
+        liveFollowVod = false
+        configNameInput = config.name
+        await loadConfig()
+        if !configSuccess, pendingMultiRepoSelection == nil {
+            liveApiUrl = previousLive
+            liveFollowVod = previousFollow
+        }
+    }
+
+    /// 直播回到跟随点播源并重载。
+    func followVodForLive() async {
+        guard !liveFollowVod else { return }
+        liveFollowVod = true
+        await loadConfig()
+    }
+
+    /// 编辑点播订阅名称/地址；改了当前源地址自动切到新地址。
+    func updateSavedVodConfig(
+        _ config: SavedVodConfig, name: String, url: String
+    ) async {
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty,
+              let index = savedVodConfigs.firstIndex(where: { $0.id == config.id })
+        else { return }
+        let isCurrent = ApiConfig.normalizeConfigUrl(vodApiUrl)
+            == ApiConfig.normalizeConfigUrl(config.url)
+        var updated = savedVodConfigs[index]
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.name = trimmedName.isEmpty
+            ? SavedVodConfig.displayName(for: trimmedURL) : trimmedName
+        updated.url = trimmedURL
+        savedVodConfigs[index] = updated
+        do {
+            try persistSavedVodConfigs()
+            configError = nil
+        } catch {
+            configError = error.localizedDescription
+            return
+        }
+        if isCurrent {
+            vodApiUrl = trimmedURL
+            configNameInput = updated.name
+            await loadConfig()
+        }
+    }
+
+    /// 编辑直播订阅名称/地址；改了当前直播地址自动重载。
+    func updateSavedLiveConfig(
+        _ config: SavedLiveConfig, name: String, url: String
+    ) async {
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty,
+              let index = savedLiveConfigs.firstIndex(where: { $0.id == config.id })
+        else { return }
+        let isCurrent = !liveFollowVod
+            && ApiConfig.normalizeConfigUrl(liveApiUrl)
+                == ApiConfig.normalizeConfigUrl(config.url)
+        var updated = savedLiveConfigs[index]
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.name = trimmedName.isEmpty
+            ? SavedVodConfig.displayName(for: trimmedURL) : trimmedName
+        updated.url = trimmedURL
+        savedLiveConfigs[index] = updated
+        do {
+            try persistSavedLiveConfigs()
+            configError = nil
+        } catch {
+            configError = error.localizedDescription
+            return
+        }
+        if isCurrent {
+            liveApiUrl = trimmedURL
+            configNameInput = updated.name
+            await loadConfig()
+        }
+    }
+
+    /// 批量删除点播订阅：正在使用的源跳过，返回跳过数量。
+    @discardableResult
+    func removeSavedVodConfigs(ids: Set<UUID>) -> Int {
+        var skipped = 0
+        let removable = savedVodConfigs.filter { config in
+            guard ids.contains(config.id) else { return false }
+            if ApiConfig.normalizeConfigUrl(vodApiUrl)
+                == ApiConfig.normalizeConfigUrl(config.url) {
+                skipped += 1
+                return false
+            }
+            return true
+        }
+        let removableIDs = Set(removable.map(\.id))
+        savedVodConfigs.removeAll { removableIDs.contains($0.id) }
+        do {
+            try persistSavedVodConfigs()
+            for config in removable {
+                SourceVerificationStore.shared.remove(configURL: config.url)
+            }
+            configError = nil
+        } catch {
+            configError = error.localizedDescription
+        }
+        return skipped
+    }
+
+    /// 批量删除直播订阅：正在使用的跳过；删空自动转跟随。
+    @discardableResult
+    func removeSavedLiveConfigs(ids: Set<UUID>) -> Int {
+        var skipped = 0
+        savedLiveConfigs.removeAll { config in
+            guard ids.contains(config.id) else { return false }
+            if !liveFollowVod,
+               ApiConfig.normalizeConfigUrl(liveApiUrl)
+                == ApiConfig.normalizeConfigUrl(config.url) {
+                skipped += 1
+                return false
+            }
+            return true
+        }
+        do {
+            try persistSavedLiveConfigs()
+            configError = nil
+        } catch {
+            configError = error.localizedDescription
+        }
+        if savedLiveConfigs.isEmpty {
+            liveFollowVod = true
+        }
+        return skipped
+    }
+
+    /// 解除已禁用标记（确认启用后调用）。
+    func enableSavedVodConfig(_ config: SavedVodConfig) {
+        guard let index = savedVodConfigs.firstIndex(
+            where: { $0.id == config.id }) else { return }
+        savedVodConfigs[index].disabled = nil
+        try? persistSavedVodConfigs()
+    }
+
+    func enableSavedLiveConfig(_ config: SavedLiveConfig) {
+        guard let index = savedLiveConfigs.firstIndex(
+            where: { $0.id == config.id }) else { return }
+        savedLiveConfigs[index].disabled = nil
+        try? persistSavedLiveConfigs()
+    }
+
+    /// 换仓：拉当前点播订阅的多仓选项，有则弹选择窗。
+    func requestWarehouseSelection() async {
+        guard !isLoadingConfig else { return }
+        let current = vodApiUrl.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !current.isEmpty else {
+            configError = "尚未配置点播订阅"
+            return
+        }
+        isLoadingConfig = true
+        defer { isLoadingConfig = false }
+        do {
+            if let options = try await ApiConfig.shared
+                .fetchMultiRepoOptions(from: current), !options.isEmpty {
+                presentsInspectionAfterPendingSelection = false
+                pendingMultiRepoSelection = PendingMultiRepoSelection(
+                    target: .vod, sourceUrl: current, options: options
+                )
+                configError = nil
+            } else {
+                configError = "当前订阅不是多仓配置"
+            }
+        } catch {
+            configError = error.localizedDescription
+        }
     }
 
     private func persistSavedVodConfigs() throws {
