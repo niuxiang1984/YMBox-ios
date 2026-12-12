@@ -627,7 +627,7 @@ struct AVPlayerContentView: View {
     private func startBoost() {
         guard let player, player.rate > 0, !isBoosting else { return }
         isBoosting = true
-        // 长按倍速（播放设置，默认 3x）；不落盘、不覆盖默认倍速，松开恢复。
+        // 长按倍速（播放设置，默认 2x，上限 2 倍）；不落盘、不覆盖默认倍速，松开恢复。
         let speed = Float(AppSettings.longPressSpeed)
         player.rate = speed
         chrome.showOSD(icon: "forward.fill", text: String(format: "%.1fx", speed), persistent: true)

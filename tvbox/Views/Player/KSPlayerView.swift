@@ -229,8 +229,10 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     }
 
     /// 长按倍速：只改底层 rate 不落盘，松开恢复。
+    /// KS 官方长按/倍速菜单上限 2 倍，AVPlayer 引擎多数流
+    /// 不支持 >2 倍（canPlayFastForward 为 false），封顶 2。
     func setRateTransient(_ rate: Float) {
-        layer?.player.playbackRate = rate
+        layer?.player.playbackRate = min(max(rate, 0.5), 2.0)
     }
 
     func restorePlaybackRate() {
