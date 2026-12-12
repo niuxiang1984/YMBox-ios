@@ -468,7 +468,7 @@ struct SettingsView: View {
                     SettingsRow(
                         icon: "rectangle.arrowtriangle.2.inward",
                         title: "画面缩放",
-                        value: playScale == 1 ? "填充" : "适应"
+                        value: PlayScaleMode.from(raw: playScale).title
                     ) {
                         showingPicker = .playScale
                     }
@@ -850,9 +850,9 @@ struct SettingsView: View {
             SelectionModal(
                 title: "画面缩放",
                 icon: "rectangle.arrowtriangle.2.inward",
-                items: [0, 1],
-                selectedItem: playScale,
-                itemTitle: { $0 == 1 ? "填充" : "适应" },
+                items: PlayScaleMode.allCases.map(\.rawValue),
+                selectedItem: PlayScaleMode.from(raw: playScale).rawValue,
+                itemTitle: { PlayScaleMode.from(raw: $0).title },
                 onSelect: { scale in
                     playScale = scale
                     showingPicker = .none

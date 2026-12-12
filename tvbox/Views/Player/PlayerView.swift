@@ -47,7 +47,16 @@ private struct MacOSPlayerView: NSViewRepresentable {
 /// iOS AVPlayerLayer 渲染层：替代 SwiftUI VideoPlayer（其自带控制层与自绘 Chrome 冲突）。
 struct AVPlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
-    var aspectFill: Bool = false
+    var playScale: PlayScaleMode = .fit
+
+    private var videoGravity: AVLayerVideoGravity {
+        switch playScale {
+        case .fit: return .resizeAspect
+        case .fill: return .resizeAspectFill
+        // 拉伸与强制比例盒子内都铺满（比例由外层盒子决定）。
+        case .stretch, .ratio16x9, .ratio4x3: return .resize
+        }
+    }
 
     final class LayerView: UIView {
         override static var layerClass: AnyClass { AVPlayerLayer.self }
@@ -58,7 +67,7 @@ struct AVPlayerLayerView: UIViewRepresentable {
         let view = LayerView()
         view.backgroundColor = .black
         view.playerLayer.player = player
-        view.playerLayer.videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
+        view.playerLayer.videoGravity = videoGravity
         return view
     }
 
@@ -66,7 +75,7 @@ struct AVPlayerLayerView: UIViewRepresentable {
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
         }
-        let gravity: AVLayerVideoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
+        let gravity = videoGravity
         if uiView.playerLayer.videoGravity != gravity {
             uiView.playerLayer.videoGravity = gravity
         }
@@ -426,10 +435,10 @@ struct AVPlayerContentView: View {
     private var subtitles: SystemSubtitleController { sharedController?.subtitles ?? ownedSubtitles }
     @State private var sleepPreventionOwner = UUID()
     @State private var videoZoomScale: CGFloat = 1.0
-    /// 画面缩放（播放设置 PLAY_SCALE）：0 适应 / 1 填充，仅系统内核；
+    /// 画面比例（播放设置 PLAY_SCALE）：适应/填充/拉伸/16:9/4:3；
     /// 播放器内切换与设置页共用同一键，跨集保留。
     @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
-    private var aspectFill: Bool { playScaleRaw == 1 }
+    private var playScale: PlayScaleMode { PlayScaleMode.from(raw: playScaleRaw) }
     // 音轨（audible 组）
     @State private var audioGroup: AVMediaSelectionGroup?
     @State private var audioOptions: [AVMediaSelectionOption] = []
@@ -442,7 +451,8 @@ struct AVPlayerContentView: View {
             Color.black
             if let player = player {
                 #if os(iOS)
-                AVPlayerLayerView(player: player, aspectFill: aspectFill)
+                AVPlayerLayerView(player: player, playScale: playScale)
+                .playScaleFrame(playScale)
                 .scaleEffect(videoZoomScale)
                 #else
                 PlatformVideoPlayer(player: player)
@@ -591,7 +601,7 @@ struct AVPlayerContentView: View {
             PlayerTrackChoice(id: $0.offset, name: $0.element.displayName)
         }
         model.selectedAudioTrackID = selectedAudioTrackID
-        model.aspectFill = aspectFill
+        model.playScale = playScale
         #if os(iOS)
         model.screenshotAvailable = isFullScreen
         #endif
@@ -619,9 +629,9 @@ struct AVPlayerContentView: View {
                                : "弹幕已关闭")
         }
         actions.onSelectAudioTrack = { selectAudioTrack(id: $0) }
-        actions.onToggleAspect = {
-            playScaleRaw = aspectFill ? 0 : 1
-            chrome.showOSD(text: aspectFill ? "画面填充" : "画面适应")
+        actions.onSelectPlayScale = { mode in
+            playScaleRaw = mode.rawValue
+            chrome.showOSD(text: "画面：\(mode.title)")
         }
         #if os(iOS)
         actions.onScreenshot = { takeScreenshot() }

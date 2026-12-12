@@ -47,6 +47,64 @@ struct PlayerTrackChoice: Identifiable, Equatable {
     let name: String
 }
 
+/// 画面比例档位（PLAY_SCALE 持久化，播放器菜单与设置页共用同一键，
+/// 跨集/重启记忆）。0 适应 / 1 填充为旧值口径不变，后加三档。
+enum PlayScaleMode: Int, CaseIterable {
+    case fit = 0
+    case fill = 1
+    case stretch = 2
+    case ratio16x9 = 3
+    case ratio4x3 = 4
+
+    var title: String {
+        switch self {
+        case .fit: return "适应"
+        case .fill: return "填充"
+        case .stretch: return "拉伸"
+        case .ratio16x9: return "16:9"
+        case .ratio4x3: return "4:3"
+        }
+    }
+
+    /// 强制显示比例（画面拉伸进该比例盒子居中，黑边留白）；nil 不限。
+    var forcedAspectRatio: CGFloat? {
+        switch self {
+        case .ratio16x9: return 16.0 / 9.0
+        case .ratio4x3: return 4.0 / 3.0
+        default: return nil
+        }
+    }
+
+    static func from(raw: Int) -> PlayScaleMode {
+        PlayScaleMode(rawValue: raw) ?? .fit
+    }
+}
+
+/// 16:9 / 4:3 档把渲染面收进对应比例盒子居中（配合拉伸 gravity/
+/// contentMode 强制成该比例）；其余档全幅。
+struct PlayScaleFrameModifier: ViewModifier {
+    let mode: PlayScaleMode
+
+    func body(content: Content) -> some View {
+        if let ratio = mode.forcedAspectRatio {
+            GeometryReader { proxy in
+                let width = min(proxy.size.width, proxy.size.height * ratio)
+                content
+                    .frame(width: width, height: width / ratio)
+                    .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func playScaleFrame(_ mode: PlayScaleMode) -> some View {
+        modifier(PlayScaleFrameModifier(mode: mode))
+    }
+}
+
 /// 双内核共用的控制栏状态：显隐/锁定/OSD 与各自计时，避免两份复制。
 @MainActor
 final class PlayerChromeState: ObservableObject {
@@ -185,8 +243,8 @@ struct PlayerChromeModel {
     var selectedAudioTrackID: Int? = nil
     var videoTracks: [PlayerTrackChoice] = []
     var selectedVideoTrackID: Int? = nil
-    /// 画面填充（AV videoGravity resizeAspectFill）；nil 表示该内核不支持切换。
-    var aspectFill: Bool? = nil
+    /// 当前画面比例档位；nil 表示该内核不支持切换。
+    var playScale: PlayScaleMode? = nil
     var screenshotAvailable = false
 }
 
@@ -202,7 +260,7 @@ struct PlayerChromeActions {
     var onToggleDanmaku: (() -> Void)? = nil
     var onSelectAudioTrack: ((Int) -> Void)? = nil
     var onSelectVideoTrack: ((Int) -> Void)? = nil
-    var onToggleAspect: (() -> Void)? = nil
+    var onSelectPlayScale: ((PlayScaleMode) -> Void)? = nil
     var onScreenshot: (() -> Void)? = nil
     var onRotate: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
@@ -405,17 +463,23 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
 
     @ViewBuilder
     private var videoTrackMenu: some View {
-        if actions.onSelectVideoTrack != nil || actions.onToggleAspect != nil
+        if actions.onSelectVideoTrack != nil || actions.onSelectPlayScale != nil
             || (context?.qualityOptions.count ?? 0) > 1 {
             Menu {
-                if let aspectFill = model.aspectFill, let onToggleAspect = actions.onToggleAspect {
-                    Button {
-                        actions.onInteract()
-                        onToggleAspect()
-                    } label: {
-                        Label(aspectFill ? "画面：填充（点按切适应）" : "画面：适应（点按切填充）",
-                              systemImage: aspectFill ? "rectangle.fill" : "rectangle")
+                if let playScale = model.playScale, let onSelectPlayScale = actions.onSelectPlayScale {
+                    ForEach(PlayScaleMode.allCases, id: \.rawValue) { mode in
+                        Button {
+                            actions.onInteract()
+                            onSelectPlayScale(mode)
+                        } label: {
+                            if mode == playScale {
+                                Label("画面：\(mode.title)", systemImage: "checkmark")
+                            } else {
+                                Text("画面：\(mode.title)")
+                            }
+                        }
                     }
+                    Divider()
                 }
                 if let onSelect = actions.onSelectVideoTrack {
                     if model.videoTracks.isEmpty {

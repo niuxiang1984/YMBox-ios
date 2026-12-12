@@ -343,12 +343,27 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     }
 }
 
+#if os(iOS)
+extension PlayScaleMode {
+    /// KSPlayer 两引擎（AVPlayer/FFmpeg）共用 contentMode：
+    /// 适应/填充保比例，拉伸与强制比例盒子内铺满。
+    var uiContentMode: UIView.ContentMode {
+        switch self {
+        case .fit: return .scaleAspectFit
+        case .fill: return .scaleAspectFill
+        case .stretch, .ratio16x9, .ratio4x3: return .scaleToFill
+        }
+    }
+}
+#endif
+
 /// KSPlayer 渲染面：把 layer.player.view 挂进 SwiftUI 容器。
 /// 必须 @ObservedObject 观察控制器：layer 在 onAppear 后才创建、
 /// 引擎切换时 player.view 换实例，不观察则 updateUIView 不再
 /// 被调用，容器停留在黑底（有声无画的间歇黑屏主因）。
 private struct KSPlayerSurfaceView: UIViewRepresentable {
     @ObservedObject var controller: KSPlayerSessionController
+    var playScale: PlayScaleMode = .fit
 
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
@@ -363,6 +378,10 @@ private struct KSPlayerSurfaceView: UIViewRepresentable {
     }
 
     private func attach(to container: UIView) {
+        // 画面比例随挂载应用：引擎切换换 player 实例后也不丢档位。
+        #if canImport(KSPlayer)
+        controller.layer?.player.contentMode = playScale.uiContentMode
+        #endif
         guard let playerView = controller.layer?.player.view else { return }
         // 清掉旧引擎残留的渲染视图，避免叠在新画面上呈黑。
         for subview in container.subviews where subview !== playerView {
@@ -457,13 +476,14 @@ struct KSPlayerContentView: View {
     }
 
     private var isFullScreen: Bool { chromeContext?.isFullScreen == true }
-    private var aspectFill: Bool { playScaleRaw == 1 }
+    private var playScale: PlayScaleMode { PlayScaleMode.from(raw: playScaleRaw) }
 
     var body: some View {
         ZStack {
             Color.black
             #if canImport(KSPlayer) && os(iOS)
-            KSPlayerSurfaceView(controller: controller)
+            KSPlayerSurfaceView(controller: controller, playScale: playScale)
+                .playScaleFrame(playScale)
                 .scaleEffect(videoZoomScale)
             #else
             Text(controller.playbackError ?? "KSPlayer 内核不可用")
@@ -580,7 +600,7 @@ struct KSPlayerContentView: View {
         model.danmakuStatusText = danmakuSiteEnabled ? danmakuLoader.status.text : nil
         model.audioTracks = controller.audioTracks
         model.selectedAudioTrackID = controller.selectedAudioTrackID
-        model.aspectFill = aspectFill
+        model.playScale = playScale
         #if os(iOS)
         model.screenshotAvailable = false
         #endif
@@ -613,10 +633,10 @@ struct KSPlayerContentView: View {
                 chrome.showOSD(icon: "waveform", text: name)
             }
         }
-        actions.onToggleAspect = {
-            playScaleRaw = aspectFill ? 0 : 1
-            applyAspectFill()
-            chrome.showOSD(text: aspectFill ? "画面填充" : "画面适应")
+        actions.onSelectPlayScale = { mode in
+            playScaleRaw = mode.rawValue
+            applyPlayScale()
+            chrome.showOSD(text: "画面：\(mode.title)")
         }
         #if os(iOS)
         actions.onRotate = { PlayerOrientation.rotate() }
@@ -632,9 +652,9 @@ struct KSPlayerContentView: View {
                            enabled: interactive && danmakuSiteEnabled)
     }
 
-    private func applyAspectFill() {
+    private func applyPlayScale() {
         #if canImport(KSPlayer)
-        controller.layer?.player.contentMode = aspectFill ? .scaleAspectFill : .scaleAspectFit
+        controller.layer?.player.contentMode = playScale.uiContentMode
         #endif
     }
 
@@ -693,7 +713,7 @@ struct KSPlayerContentView: View {
             onPlaybackEnded: onPlaybackEnded,
             onPlaybackFailed: onPlaybackFailed
         )
-        applyAspectFill()
+        applyPlayScale()
     }
 
     private func beginNowPlaying() {
