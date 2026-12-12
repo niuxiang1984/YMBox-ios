@@ -278,221 +278,281 @@ struct ContentView: View {
     // MARK: - 首次配置页面
     
     /// 首次启动或未加载配置时的引导页面。
+    ///
+    /// 形态对齐 Android 壳子：无独立欢迎页，首页空态（64 图标 +「尚未配置订阅接口」+
+    /// 「添加订阅」）进入「配置管理」页——顶栏标题 24 粗体、胶囊分段（点播/直播）、
+    /// 圆角 28 玻璃卡、描边输入框、保存按钮；背景为红雾（AnimatedMistBackground），
+    /// 不再整屏种子红。Android 的点播/直播是分开添加的两个订阅，这里合并为同一页
+    /// 分段切换输入目标，加载逻辑不变：点播必填、直播可空（跟随点播源）。
     private var setupView: some View {
         ZStack {
-            // 背景装饰
-            AppTheme.primaryGradient
+            AnimatedMistBackground()
                 .ignoresSafeArea()
-            
-            // 装饰性光晕
-            VStack {
-                HStack {
-                    Circle()
-                        .fill(AppTheme.primary.opacity(0.15))
-                        .frame(width: 300, height: 300)
-                        .blur(radius: 80)
-                        .offset(x: -100, y: -100)
-                    Spacer()
-                }
-                Spacer()
-                HStack {
-                    Spacer()
-                    Circle()
-                        .fill(Color.red.opacity(0.15))
-                        .frame(width: 300, height: 300)
-                        .blur(radius: 80)
-                        .offset(x: 100, y: 100)
-                }
-            }
-            .ignoresSafeArea()
-            
+
             ScrollView {
-                VStack(spacing: 32) {
-                    if appState.shouldShowMainInterface {
-                        Button("返回首页") { showSetup = false }
-                            .buttonStyle(.plain).foregroundStyle(AppTheme.primary)
-                            .padding(.top, 20)
+                VStack(alignment: .leading, spacing: 0) {
+                    setupTopBar
+                    setupSegmentedControl
+                        .padding(.top, 8)
+                    if !appState.shouldShowMainInterface {
+                        setupEmptyState
                     }
-                    // Logo 区域
-                    VStack(spacing: 20) {
-                        ZStack {
-                            Circle()
-                                .fill(AppTheme.accentGradient)
-                                .frame(width: 100, height: 100)
-                                .blur(radius: 20)
-                                .opacity(0.5)
-                            
-                            Image(systemName: "play.tv.fill")
-                                .font(.system(size: 80))
-                                .foregroundStyle(
-                                    AppTheme.accentGradient
-                                )
-                                .shadow(color: .red.opacity(0.3), radius: 15, x: 0, y: 10)
-                        }
-                        
-                        VStack(spacing: 8) {
-                            Text("TVBox")
-                                .font(.system(size: 48, weight: .heavy, design: .rounded))
-                                .foregroundColor(.primary)
-                                .tracking(2)
-                            
-                            Text("极致视听 · 简洁至上")
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                                .tracking(4)
-                        }
-                    }
-                    .padding(.top, 60)
-                    
-                    // 输入表单
-                    VStack(spacing: 24) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("接口配置")
-                                .font(.headline)
-                                .foregroundColor(.primary)
-                                .padding(.leading, 4)
-                            
-                            HStack {
-                                Image(systemName: "link")
-                                    .foregroundColor(AppTheme.primary)
-                                TextField("请输入点播接口地址 (URL)", text: $settingsVM.vodApiUrl)
-                                    .textFieldStyle(.plain)
-                                    .foregroundColor(.primary)
-                                    .onTapGesture {
-                                        setupInputTarget = .vod
-                                    }
-                                    #if os(iOS)
-                                    .autocapitalization(.none)
-                                    .keyboardType(.URL)
-                                    #endif
-                                
-                                Button {
-                                    if let text = readPasteboardText() {
-                                        settingsVM.vodApiUrl = text
-                                    }
-                                } label: {
-                                    Image(systemName: "doc.on.clipboard")
-                                        .foregroundColor(AppTheme.primary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding()
-                            .glassCard(cornerRadius: 15)
-                            
-                            HStack {
-                                Image(systemName: "tv")
-                                    .foregroundColor(AppTheme.primary)
-                                TextField("请输入直播接口地址 (URL，可留空跟随点播)", text: $settingsVM.liveApiUrl)
-                                    .textFieldStyle(.plain)
-                                    .foregroundColor(.primary)
-                                    .onTapGesture {
-                                        setupInputTarget = .live
-                                    }
-                                    #if os(iOS)
-                                    .autocapitalization(.none)
-                                    .keyboardType(.URL)
-                                    #endif
-                                
-                                Button {
-                                    if let text = readPasteboardText() {
-                                        settingsVM.liveApiUrl = text
-                                    }
-                                } label: {
-                                    Image(systemName: "doc.on.clipboard")
-                                        .foregroundColor(AppTheme.primary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding()
-                            .glassCard(cornerRadius: 15)
-                        }
-                        
-                        // 确认按钮
-                        Button {
-                            Task {
-                                await settingsVM.loadConfig()
-                                if settingsVM.configSuccess {
-                                    appState.applyLoadedConfigState()
-                                    showSetup = false
-                                }
-                            }
-                        } label: {
-                            HStack {
-                                if settingsVM.isLoadingConfig {
-                                    ProgressView()
-                                        .tint(.white)
-                                        .padding(.trailing, 8)
-                                }
-                                Text(settingsVM.isLoadingConfig ? "正在解析配置..." : "开启影音之旅")
-                                    .fontWeight(.bold)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 16)
-                            .background(AppTheme.accentGradient)
-                            .foregroundColor(.white)
-                            .clipShape(Capsule())
-                            .shadow(color: .red.opacity(0.4), radius: 12, x: 0, y: 6)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(
-                            settingsVM.isLoadingConfig
-                            || settingsVM.vodApiUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        )
-                        
-                        // 历史记录
-                        if !settingsVM.apiHistory.isEmpty {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("最近使用")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                    .padding(.horizontal, 4)
-                                
-                                ForEach(settingsVM.apiHistory.prefix(3), id: \.self) { url in
-                                    Button {
-                                        switch setupInputTarget {
-                                        case .vod:
-                                            settingsVM.vodApiUrl = url
-                                        case .live:
-                                            settingsVM.liveApiUrl = url
-                                        }
-                                    } label: {
-                                        HStack {
-                                            Image(systemName: "clock.arrow.2.circlepath")
-                                                .font(.caption)
-                                            Text(SensitiveURLRedactor.redact(url))
-                                                .font(.caption)
-                                                .lineLimit(1)
-                                            Spacer()
-                                            Image(systemName: "chevron.right")
-                                                .font(.system(size: 8))
-                                        }
-                                        .padding(.vertical, 10)
-                                        .padding(.horizontal, 16)
-                                        .foregroundColor(.secondary)
-                                        .glassCard(cornerRadius: 10)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 30)
-                    
-                    // 错误提示
+                    setupFormCard
+                        .padding(.top, 24)
                     if let error = settingsVM.configError {
-                        HStack {
-                            Image(systemName: "exclamationmark.circle.fill")
-                            Text(error)
-                        }
-                        .font(.caption)
-                        .foregroundColor(.red)
-                        .padding()
-                        .glassCard(cornerRadius: 10)
-                        .padding(.horizontal, 30)
+                        setupErrorBanner(error)
+                            .padding(.top, 12)
                     }
-                    
+                    if !settingsVM.apiHistory.isEmpty {
+                        setupHistory
+                            .padding(.top, 24)
+                    }
                     Spacer(minLength: 50)
                 }
+                .padding(.horizontal, 16)
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: setupInputTarget)
+    }
+
+    /// 顶栏：已配置用户从「修改接口」进入时左侧 40 玻璃圆返回键（Android TopBarActionBox），
+    /// 标题「配置管理」24 粗体（Android headlineSmall）。
+    private var setupTopBar: some View {
+        HStack(spacing: 12) {
+            if appState.shouldShowMainInterface {
+                Button {
+                    showSetup = false
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 40, height: 40)
+                        .glassCapsule()
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回")
+            }
+            Text("配置管理")
+                .font(.system(size: 24, weight: .bold))
+                .foregroundStyle(.primary)
+            Spacer()
+        }
+        .padding(.top, 12)
+        .frame(minHeight: 40)
+    }
+
+    /// 胶囊分段：点播 / 直播（Android 配置管理页 CapsuleSegmentedButton，
+    /// 此处不含 TMDB 段——首次配置只收点播与直播接口）。切换即切换输入目标，
+    /// 历史记录回填也随之指向当前段。
+    private var setupSegmentedControl: some View {
+        HStack(spacing: 4) {
+            setupSegment(target: .vod, title: "点播", icon: "play.circle")
+            setupSegment(target: .live, title: "直播", icon: "tv")
+        }
+        .padding(4)
+        .glassCapsule()
+    }
+
+    private func setupSegment(target: ApiInputTarget, title: String, icon: String) -> some View {
+        let isSelected = setupInputTarget == target
+        return Button {
+            setupInputTarget = target
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            .foregroundStyle(isSelected ? Color.white : Color.secondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 40)
+            .background {
+                if isSelected {
+                    Capsule().fill(AppTheme.primary)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    /// 首次进入的空态：64 图标 +「尚未配置订阅接口」14 次级色，间距 12
+    /// （Android 首页空态 / 配置管理空态 LoadStateBox 同规格）。
+    private var setupEmptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "doc.text")
+                .font(.system(size: 64, weight: .light))
+                .foregroundStyle(.secondary)
+            Text("尚未配置订阅接口")
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 36)
+    }
+
+    /// 添加订阅卡：圆角 28 玻璃卡（Android SubscribeCard 同规格），
+    /// 内含「添加订阅 / 添加直播源」标题、描边链接输入框、说明与保存按钮
+    /// （Android AddSubscribeDialog 的标题、链接字段与保存文案）。
+    private var setupFormCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(setupInputTarget == .vod ? "添加订阅" : "添加直播源")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.primary)
+
+            Text("链接")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 10) {
+                TextField(
+                    setupInputTarget == .vod ? "请输入点播接口地址" : "请输入直播接口地址（可留空）",
+                    text: setupInputTarget == .vod ? $settingsVM.vodApiUrl : $settingsVM.liveApiUrl
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 16))
+                .foregroundStyle(.primary)
+                #if os(iOS)
+                .autocapitalization(.none)
+                .keyboardType(.URL)
+                #endif
+                .submitLabel(.done)
+
+                Button {
+                    if let text = readPasteboardText() {
+                        switch setupInputTarget {
+                        case .vod:
+                            settingsVM.vodApiUrl = text
+                        case .live:
+                            settingsVM.liveApiUrl = text
+                        }
+                    }
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 17))
+                        .foregroundStyle(AppTheme.primary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("粘贴")
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 56)
+            .background(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(AppTheme.primary.opacity(0.55), lineWidth: 1.5)
+            )
+
+            Text(
+                setupInputTarget == .vod
+                    ? "保存后自动解析配置；直播源可在「直播」段填写，也可留空跟随点播源"
+                    : "支持配置 JSON / m3u / txt 直播源；留空跟随点播源"
+            )
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+
+            HStack {
+                Spacer()
+                Button {
+                    Task {
+                        await settingsVM.loadConfig()
+                        if settingsVM.configSuccess {
+                            appState.applyLoadedConfigState()
+                            showSetup = false
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        if settingsVM.isLoadingConfig {
+                            ProgressView()
+                                .tint(.white)
+                        }
+                        Text(settingsVM.isLoadingConfig ? "正在解析配置..." : "保存")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 28)
+                    .frame(height: 44)
+                    .background(AppTheme.primary, in: Capsule())
+                    .opacity(
+                        settingsVM.isLoadingConfig
+                            || settingsVM.vodApiUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? 0.45 : 1
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(
+                    settingsVM.isLoadingConfig
+                    || settingsVM.vodApiUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .glassCard(cornerRadius: 28)
+    }
+
+    /// 错误提示：保留原有 configError 文案，改玻璃卡形态与页面一致。
+    private func setupErrorBanner(_ error: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill")
+            Text(error)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(.red)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .glassCard(cornerRadius: 16)
+    }
+
+    /// 最近使用：点击回填到当前分段的输入框（原有逻辑不变），
+    /// 行形态对齐 Android 订阅卡（圆角 28、左右 16 / 上下 14、14 次级色链接）。
+    private var setupHistory: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("最近使用")
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+
+            ForEach(settingsVM.apiHistory.prefix(3), id: \.self) { url in
+                Button {
+                    switch setupInputTarget {
+                    case .vod:
+                        settingsVM.vodApiUrl = url
+                    case .live:
+                        settingsVM.liveApiUrl = url
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "clock.arrow.2.circlepath")
+                            .font(.system(size: 17))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 40, height: 40)
+                            .glassCapsule()
+                        Text(SensitiveURLRedactor.redact(url))
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    .glassCard(cornerRadius: 28)
+                    .contentShape(RoundedRectangle(cornerRadius: 28))
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -607,6 +667,6 @@ struct ConfigRestoreView: View {
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AppTheme.primaryGradient)
+        .background(AnimatedMistBackground().ignoresSafeArea())
     }
 }
