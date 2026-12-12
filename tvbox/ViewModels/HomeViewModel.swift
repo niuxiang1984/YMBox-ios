@@ -107,7 +107,6 @@ class HomeViewModel: ObservableObject {
     private let fallbackSources: @MainActor () -> [SourceBean]
     private let selectHomeSource: @MainActor (SourceBean) -> Void
     @Published private(set) var isLoadingHome = false
-    @Published private(set) var homeLoadMessage: String?
     private var homeBudget: HomeLoadBudget?
     private let homeBudgetSeconds: Double
     private let homeRequestSeconds: Double
@@ -153,14 +152,12 @@ class HomeViewModel: ObservableObject {
         let budget = HomeLoadBudget(seconds: homeBudgetSeconds, requestSeconds: homeRequestSeconds)
         homeBudget = budget
         isLoadingHome = true
-        homeLoadMessage = nil
         return budget
     }
 
     private func finishHomeLoad(_ budget: HomeLoadBudget) {
         guard homeBudget === budget else { return }
         if budget.isExpired {
-            homeLoadMessage = "本次加载等待过久，已停止自动尝试。可刷新重试或切换来源。"
             sourceRecoveryMessage = nil
         }
         budget.cancel()
@@ -181,7 +178,6 @@ class HomeViewModel: ObservableObject {
         if categoryLoadTask == nil { isLoading = false }
         for index in recommendationSections.indices { recommendationSections[index].isLoading = false }
         sourceRecoveryMessage = nil
-        homeLoadMessage = "已停止加载，已加载的内容仍可浏览"
     }
 
     /// 保留普通页面返回时的选择；设置页更换来源后必须重新加载分类。
@@ -237,7 +233,7 @@ class HomeViewModel: ObservableObject {
             guard homeRequestID == requestID, currentSource() == source, !Task.isCancelled else { return }
             if budget.isFinished { return }
             if !displayedVideos.isEmpty {
-                homeLoadMessage = "暂时无法更新，可稍后刷新"
+                // 已有内容时更新失败静默保留，不再弹提示。
                 return
             }
             await recoverUnavailableSource(source, homeRequest: requestID, reason: error.localizedDescription, budget: budget)

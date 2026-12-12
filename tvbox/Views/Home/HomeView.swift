@@ -273,28 +273,11 @@ struct HomeView: View {
         .accessibilityLabel(label)
     }
 
-    // MARK: - 状态条（加载提示 / 源失效恢复）
+    // MARK: - 状态条（仅源失效恢复；加载/更新不再弹提示，骨架屏承接）
 
     @ViewBuilder
     private var statusBanner: some View {
-        if viewModel.isLoadingHome || viewModel.homeLoadMessage != nil {
-            HStack(spacing: 8) {
-                if viewModel.isLoadingHome { HomeLoadingDots() }
-                Text(viewModel.homeLoadMessage ?? "正在更新首页…")
-                    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-                Spacer(minLength: 0)
-                if viewModel.isLoadingHome {
-                    Button("停止加载") { viewModel.stopHomeLoading() }
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(AppTheme.primary)
-                        .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 36)
-            .glassCapsule()
-            .padding(.horizontal, 16)
-        } else if let message = viewModel.sourceRecoveryMessage {
+        if let message = viewModel.sourceRecoveryMessage {
             HStack(spacing: 8) {
                 Text(message).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
                 Spacer(minLength: 0)
