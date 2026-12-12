@@ -66,6 +66,10 @@ struct DetailView: View {
     /// 海报取色（仅整页背景底）；强调色一律种子色，不随海报。
     @State private var posterColor: Color?
     @State private var synopsisExpanded = false
+    /// 原生顶栏收藏长按简介弹窗（iOS 26 路径）。
+    @State private var showSynopsisSheet = false
+    /// 收藏长按触发时刻：松手时 Button 动作随之触发，靠它吞掉误触收藏。
+    @State private var favoriteLongPressAt: Date?
     @State private var scrollOffset: CGFloat = 0
     /// 历史续播状态（恢复线路/集/进度与「继续播放」填充百分比用）。
     @State private var restoredState: VodPlaybackState?
@@ -228,10 +232,15 @@ struct DetailView: View {
                 // 状态栏高度（用户 2026-12-12 报告位置未调整）。现行
                 // 高 52 容纳命中区，顶距 4、横距 12，视觉圆（44）的
                 // 上/左边缘与首页站点行（顶 8、横 16）完全对齐。
-                topBar
-                    .padding(.horizontal, 12)
-                    .padding(.top, 4)
-                    .zIndex(2)
+                // iOS 26 原生 toolbar 承接返回/收藏（见
+                // nativeTopBarContent），overlay 只在低版本/macOS
+                // 显示自绘圆钮。
+                if !usesNativeTopBar {
+                    topBar
+                        .padding(.horizontal, 12)
+                        .padding(.top, 4)
+                        .zIndex(2)
+                }
 
                 // 顶部固定黑渐变遮罩：高 = 状态栏 + 24，alpha .32 随滚动
                 // 300 内淡出。同长羽化缓动曲线，尾端无拐点横线。
@@ -274,7 +283,11 @@ struct DetailView: View {
     private func detailSheets<V: View>(_ content: V) -> some View {
         content
         #if os(iOS)
-        .toolbar(.hidden, for: .navigationBar)
+        // iOS 26：原生 toolbar 液态玻璃返回/收藏（同首页顶栏口径，
+        // 透明度跟随系统清透/着色/降低透明度），导航栏背景隐藏、
+        // 海报仍延伸到栏下；低版本隐藏系统导航栏走自绘圆钮。
+        // dock 两条路径都隐藏。
+        .detailTopBar(native: usesNativeTopBar) { nativeTopBarContent }
         .toolbar(.hidden, for: .tabBar)
         // 详情全屏：通知根视图隐藏悬浮 dock（旧版 dock 浮层一直盖在
         // 详情底部，看起来不是全屏）。
@@ -380,6 +393,9 @@ struct DetailView: View {
         }
         .sheet(item: $selectedCast) { member in
             DetailCastSheet(member: member, primary: primary)
+        }
+        .sheet(isPresented: $showSynopsisSheet) {
+            synopsisSheet
         }
         .sheet(isPresented: $showTrailer) {
             if let trailerKey {
@@ -951,6 +967,79 @@ struct DetailView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    /// iOS 26 原生顶栏开关（同首页/dock 分流：新编译器 + iOS 26）。
+    private var usesNativeTopBar: Bool {
+        #if os(iOS) && compiler(>=6.2)
+        if #available(iOS 26.0, *) { return true }
+        return false
+        #else
+        return false
+        #endif
+    }
+
+    /// iOS 26 原生 toolbar 内容：左返回、右收藏，玻璃与透明度全由
+    /// 系统液态玻璃决定，跟随清透/着色/降低透明度。返回用自绘
+    /// chevron 钮而非系统返回钮：详情有 sheet/cover 等非 push
+    /// 入口，dismiss() 两路都通，系统返回钮在无导航栈时不出现；
+    /// 滑动返回由 enableSwipeBack 探针保障，不受影响。收藏态
+    /// 种子色、未收藏浅纯黑/深纯白（显式染色盖过根种子 tint）；
+    /// 长按开简介弹窗，松手误触收藏靠时间戳吞掉。
+    #if os(iOS)
+    @ToolbarContentBuilder
+    private var nativeTopBarContent: some ToolbarContent {
+        let chrome = colorScheme == .dark ? Color.white : Color.black
+        ToolbarItem(placement: .topBarLeading) {
+            Button { dismiss() } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(chrome)
+            }
+            .accessibilityLabel("返回")
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                // 长按已开简介弹窗，紧随的松手动作不算收藏点击。
+                if let at = favoriteLongPressAt,
+                   Date().timeIntervalSince(at) < 0.8 {
+                    favoriteLongPressAt = nil
+                    return
+                }
+                toggleCollect()
+            } label: {
+                Image(systemName: isCollected ? "heart.fill" : "heart")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(isCollected ? primary : chrome)
+            }
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.45)
+                    .onEnded { _ in
+                        favoriteLongPressAt = Date()
+                        showSynopsisSheet = true
+                    }
+            )
+            .accessibilityLabel(isCollected ? "已收藏，长按查看简介" : "收藏，长按查看简介")
+        }
+    }
+    #endif
+
+    /// 收藏长按简介弹窗：半屏玻璃→上滑全屏流光壁纸（同详情
+    /// 其他弹窗口径），无简介如实显示暂无简介。
+    private var synopsisSheet: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(displayName)
+                    .font(.system(size: 20, weight: .bold))
+                Text(synopsis.isEmpty ? "暂无简介" : synopsis)
+                    .font(.system(size: 15))
+                    .lineSpacing(4)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+        }
+        .detailSheetStyle(detents: [.fraction(0.60), .large])
     }
 
     /// 固定顶栏：返回/收藏，首页同款真玻璃圆钮 44，文字图标按
@@ -3220,3 +3309,25 @@ private struct DetailStillViewer: View {
         .onAppear { selection = initialIndex }
     }
 }
+
+#if os(iOS)
+extension View {
+    /// 详情顶栏分流：iOS 26 原生 toolbar（背景隐藏，海报延伸到
+    /// 栏下保持沉浸，滚动边缘效果由系统处理；隐藏系统返回钮，
+    /// 用自绘 chevron 钮统一 push/sheet 入口）/ 低版本隐藏系统
+    /// 导航栏走自绘圆钮。
+    @ViewBuilder
+    func detailTopBar<Content: ToolbarContent>(
+        native: Bool,
+        @ToolbarContentBuilder content: () -> Content
+    ) -> some View {
+        if native {
+            self.toolbar(content: content)
+                .toolbarBackground(.hidden, for: .navigationBar)
+                .navigationBarBackButtonHidden(true)
+        } else {
+            self.toolbar(.hidden, for: .navigationBar)
+        }
+    }
+}
+#endif
