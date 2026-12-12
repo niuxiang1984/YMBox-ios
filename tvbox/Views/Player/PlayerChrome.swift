@@ -296,7 +296,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 30, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 48, height: 48)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -332,11 +332,11 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         HStack(spacing: 8) {
             #if os(iOS)
             PlayerRoutePickerView()
-                .frame(width: 42, height: 42)
+                .frame(width: 48, height: 48)
                 .accessibilityLabel("投屏")
             #endif
             subtitleMenu()
-                .frame(width: 42, height: 42)
+                .frame(width: 48, height: 48)
             if let onToggleDanmaku = actions.onToggleDanmaku {
                 topActionButton(
                     icon: model.danmakuOn ? "text.bubble.fill" : "text.bubble",
@@ -358,7 +358,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             Image(systemName: icon)
                 .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(tinted ? AppTheme.primary : .white)
-                .frame(width: 42, height: 42)
+                .frame(width: 48, height: 48)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -389,7 +389,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 Image(systemName: "waveform")
                     .font(.system(size: 22, weight: .medium))
                     .foregroundStyle(.white)
-                    .frame(width: 42, height: 42)
+                    .frame(width: 48, height: 48)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -449,7 +449,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 Image(systemName: "film")
                     .font(.system(size: 22, weight: .medium))
                     .foregroundStyle(.white)
-                    .frame(width: 42, height: 42)
+                    .frame(width: 48, height: 48)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -581,7 +581,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             Image(systemName: icon)
                 .font(.system(size: size, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
+                .frame(width: 48, height: 48)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -639,7 +639,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                       : "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 48, height: 48)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -694,8 +694,8 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             .font(.system(size: 14, weight: .medium))
             .foregroundStyle(.white)
             .lineLimit(1)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
     }
 
@@ -735,9 +735,10 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             Image(systemName: icon)
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
+                .frame(width: 48, height: 48)
                 .background(Color.black.opacity(0.35), in: Circle())
-                .contentShape(Circle())
+                .frame(width: 52, height: 52)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
@@ -910,7 +911,7 @@ struct PlayerSeekBar: View {
                         .fixedSize()
                 }
             }
-            .frame(height: 30)
+            .frame(height: 44)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -929,7 +930,7 @@ struct PlayerSeekBar: View {
             )
             .opacity(duration > 0 ? 1 : 0.5)
         }
-        .frame(height: 30)
+        .frame(height: 44)
         .accessibilityLabel("播放进度")
         .accessibilityValue("\(displaySeconds.durationString) / \(duration.durationString)")
     }

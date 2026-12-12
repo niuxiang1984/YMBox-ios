@@ -37,6 +37,11 @@ struct PlayerGestureLayer: View {
     var onLongPressStart: () -> Void = {}
     var onLongPressEnd: () -> Void = {}
     var isLocked: Bool = false
+    /// 控制栏可见时手势层避开顶/底/侧按钮区：simultaneous 手势
+    /// 在按钮上方也会抢（点图标同时触发单击显隐/拖动取消按钮），
+    /// 表现为图标要点好几次。控制栏隐藏时全屏可点唤出。
+    var controlsVisible: Bool = false
+    var isFullScreen: Bool = false
 
     // MARK: - Properties
     let currentTime: Double
@@ -124,7 +129,7 @@ struct PlayerGestureLayer: View {
                 .contentShape(Rectangle())
                 .gesture(tapGestures(in: geometry))
                 .simultaneousGesture(dragGesture(in: geometry))
-                .simultaneousGesture(longPressGesture)
+                .simultaneousGesture(longPressGesture(in: geometry))
                 .simultaneousGesture(pinchGesture)
                 .overlay { gestureIndicatorOverlay }
         }
@@ -138,13 +143,32 @@ struct PlayerGestureLayer: View {
         }
     }
 
+    /// 控制栏按钮区判定（顶栏/底栏/侧边旋转锁钮），区内手势让给按钮。
+    private func isInChromeZone(_ location: CGPoint, in geometry: GeometryProxy) -> Bool {
+        guard controlsVisible, !isLocked else { return false }
+        let size = geometry.size
+        if isFullScreen {
+            let portrait = size.width < size.height
+            if location.y < (portrait ? 96 : 84) { return true }
+            if location.y > size.height - (portrait ? 220 : 156) { return true }
+            // 侧边按钮：左右边缘、垂直居中。
+            if (location.x < 88 || location.x > size.width - 88),
+               abs(location.y - size.height / 2) < 44 { return true }
+            return false
+        }
+        // 内联形态只有底栏。
+        return location.y > size.height - 116
+    }
+
     // MARK: - Tap Gestures
 
     private func tapGestures(in geometry: GeometryProxy) -> some Gesture {
-        let single = SpatialTapGesture(count: 1).onEnded { _ in
+        let single = SpatialTapGesture(count: 1).onEnded { value in
+            guard !isInChromeZone(value.location, in: geometry) else { return }
             onToggleControls()
         }
         let double = SpatialTapGesture(count: 2).onEnded { value in
+            guard !isInChromeZone(value.location, in: geometry) else { return }
             guard !isLocked else {
                 onToggleControls()
                 return
@@ -173,11 +197,12 @@ struct PlayerGestureLayer: View {
     /// 片尾跳下一集（或播完停播）。串联后 .second 阶段才是
     /// 「已满 0.5 秒且手指仍按住」，松手走 onEnded 恢复倍速；
     /// 未满 0.5 秒松手手势失败，倍速从未启动，单击只显隐控制层。
-    private var longPressGesture: some Gesture {
+    private func longPressGesture(in geometry: GeometryProxy) -> some Gesture {
         LongPressGesture(minimumDuration: 0.5)
             .sequenced(before: DragGesture(minimumDistance: 0))
             .onChanged { value in
-                guard case .second(true, _) = value,
+                guard case .second(true, let drag) = value,
+                      !isInChromeZone(drag.startLocation, in: geometry),
                       !longPressing, !isLocked, !dragMoved, gestureMode == .none
                 else { return }
                 longPressing = true
@@ -196,7 +221,8 @@ struct PlayerGestureLayer: View {
     private func dragGesture(in geometry: GeometryProxy) -> some Gesture {
         DragGesture(minimumDistance: 12)
             .onChanged { value in
-                guard !isLocked, !longPressing else { return }
+                guard !isLocked, !longPressing,
+                      !isInChromeZone(value.startLocation, in: geometry) else { return }
                 if !dragMoved {
                     dragMoved = true
                     dragStartX = value.startLocation.x

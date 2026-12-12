@@ -28,14 +28,15 @@ struct SubtitleMenu: View {
                 Image(systemName: "captions.bubble")
                     .font(.system(size: 22, weight: .medium))
                     .foregroundStyle(.white)
-                    .frame(width: 42, height: 42)
+                    .frame(width: 48, height: 48)
                     .contentShape(Rectangle())
             } else {
                 Label("字幕", systemImage: "captions.bubble")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                     .background(Color.white.opacity(0.12))
                     .clipShape(Capsule())
             }

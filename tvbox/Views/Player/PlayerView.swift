@@ -466,6 +466,8 @@ struct AVPlayerContentView: View {
                 onLongPressStart: startBoost,
                 onLongPressEnd: endBoost,
                 isLocked: chrome.locked,
+                controlsVisible: chrome.showControls,
+                isFullScreen: isFullScreen,
                 currentTime: currentTime,
                 duration: duration
             )

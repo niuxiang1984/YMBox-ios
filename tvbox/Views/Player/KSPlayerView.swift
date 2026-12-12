@@ -497,6 +497,8 @@ struct KSPlayerContentView: View {
                     onLongPressStart: startBoost,
                     onLongPressEnd: endBoost,
                     isLocked: chrome.locked,
+                    controlsVisible: chrome.showControls,
+                    isFullScreen: isFullScreen,
                     currentTime: controller.currentTimeSeconds,
                     duration: controller.durationSeconds
                 )
