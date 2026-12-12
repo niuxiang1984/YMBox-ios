@@ -15,6 +15,7 @@ struct DownloadSelectionView: View {
     @State private var chosenFlag: String = ""
     @State private var selected: Set<Int> = []
     @State private var notice: String?
+    @State private var added = false
 
     init(info: VodInfo, flag: String, selectedIndex: Int,
          manager: OfflineDownloadManager, primary: Color = AppTheme.primary) {
@@ -182,10 +183,10 @@ struct DownloadSelectionView: View {
                 selected = [selectedIndex]
             }
         }
-        .alert("无法添加下载", isPresented: Binding(
-            get: { notice != nil }, set: { if !$0 { notice = nil } }
+        .alert(added ? "已加入下载管理" : "无法添加下载", isPresented: Binding(
+            get: { notice != nil }, set: { if !$0 { notice = nil; if added { dismiss() } } }
         )) {
-            Button("好") { notice = nil }
+            Button("好") { notice = nil; if added { dismiss() } }
         } message: { Text(notice ?? "") }
     }
 
@@ -197,7 +198,8 @@ struct DownloadSelectionView: View {
         do {
             let requested = selected.sorted().filter { episodes.indices.contains($0) }.map { episodes[$0] }
             try manager.enqueue(info: info, episodes: requested, flag: chosenFlag, source: source, configURL: ApiConfig.shared.configUrl)
-            dismiss()
+            added = true
+            notice = "可在下载管理中查看进度、暂停或继续，已完成的内容可直接离线播放。"
         } catch { notice = OfflineDownloadError.message(for: error) }
     }
 }
