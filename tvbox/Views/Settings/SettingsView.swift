@@ -77,6 +77,11 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.DANMAKU_SIZE) private var danmakuSize = 0.8
     @AppStorage(HawkConfig.DANMAKU_SPEED) private var danmakuSpeed = 1.5
     @AppStorage(HawkConfig.DANMAKU_MAX_LINE) private var danmakuMaxLine = 3
+    /// 弹幕随机颜色（默认关）/花式弹幕（默认开）/弹幕图标（默认开），
+    /// 与播放器弹幕设置弹窗同键同步，对齐 Android。
+    @AppStorage(HawkConfig.DANMAKU_RANDOM_COLOR) private var danmakuRandomColor = false
+    @AppStorage(HawkConfig.DANMAKU_FANCY) private var danmakuFancy = true
+    @AppStorage(HawkConfig.DANMAKU_ICON) private var danmakuIcon = true
     /// TMDB 启用状态（配置管理入口行显示，子页同键）。
     @AppStorage(TmdbSettings.enableKey) private var tmdbEnabled = true
     @State private var skipIntroDraft: Double = 0
@@ -614,6 +619,30 @@ struct SettingsView: View {
                         subtitle: "与播放器内弹幕开关同步",
                         isOn: $danmakuOn
                     )
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsToggleRow(
+                        icon: "paintpalette",
+                        title: "弹幕随机颜色",
+                        subtitle: "关为弹幕自带颜色，开为随机取色",
+                        isOn: $danmakuRandomColor
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsToggleRow(
+                        icon: "sparkles",
+                        title: "花式弹幕",
+                        subtitle: "气泡/波浪/闪电/果冻彩虹等装饰样式",
+                        isOn: $danmakuFancy
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    // 花式关时图标行置灰不可选（存值保留，对齐 Android）。
+                    SettingsToggleRow(
+                        icon: "face.smiling",
+                        title: "弹幕图标",
+                        subtitle: "花式弹幕左侧带图标",
+                        isOn: $danmakuIcon
+                    )
+                    .opacity(danmakuFancy ? 1 : 0.4)
+                    .allowsHitTesting(danmakuFancy)
                     Divider().background(Color.primary.opacity(0.1))
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 16) {

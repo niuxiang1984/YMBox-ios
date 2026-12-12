@@ -20,8 +20,10 @@ import UIKit
 
 /// 宿主（详情页）传给播放器的上下文。nil 表示内联紧凑形态（无顶栏）。
 struct PlayerChromeContext {
+    /// 左上标题（对齐 YMBox：片名 第X集 - TMDB 剧情标题）。
     var title: String = ""
-    /// 集名 · 线路名，显示在标题下方（白 72%）。
+    /// 集名 · 线路名（仅供锁屏 NowPlaying 副标题，不再显示在
+    /// 标题下方；第二行改分辨率，见 PlayerChromeModel.videoSizeLine）。
     var subtitle: String = ""
     var isFullScreen: Bool = false
     var onClose: (() -> Void)? = nil
@@ -34,6 +36,49 @@ struct PlayerChromeContext {
     var onSelectQuality: ((String) -> Void)? = nil
     var canPlayPrevious: Bool = false
     var onPlayPrevious: (() -> Void)? = nil
+    /// 左下 Logo 行：TMDB 片名 Logo（详情同源）与文字兜底片名。
+    var logoURL: URL? = nil
+    var showName: String = ""
+}
+
+/// 分辨率第二行格式（对齐 YMBox VideoSizeGate/PlayerTopBar）。
+enum VideoSizeLine {
+    static let unknown = "0 X 0"
+
+    static func format(_ size: CGSize) -> String {
+        let width = Int(size.width.rounded())
+        let height = Int(size.height.rounded())
+        guard width > 0, height > 0 else { return unknown }
+        return "\(width) X \(height) · \(qualityTag(shortSide: min(width, height)))"
+    }
+
+    static func qualityTag(shortSide: Int) -> String {
+        switch shortSide {
+        case 2160...: return "2160P"
+        case 1440...: return "1440P"
+        case 1080...: return "1080P"
+        case 720...: return "720P"
+        case 480...: return "480P"
+        case 360...: return "360P"
+        case 240...: return "240P"
+        default: return "144P"
+        }
+    }
+}
+
+/// 网速文案（对齐 YMBox PlayerTextFormat.displaySpeed）。
+enum NetSpeedFormat {
+    static func display(bytesPerSecond: Double) -> String {
+        let speed = Int64(max(bytesPerSecond, 0))
+        if speed > 1048576 {
+            return String(format: "%.2fMB/s", Double(speed) / 1048576.0)
+        } else if speed > 1024 {
+            return "\(speed / 1024)KB/s"
+        } else if speed > 0 {
+            return "\(speed)B/s"
+        }
+        return "0B/s"
+    }
 }
 
 struct PlayerQualityChoice: Identifiable, Equatable {
@@ -263,6 +308,11 @@ struct PlayerChromeModel {
     var danmakuOn = false
     /// 弹幕加载状态文案（加载中/已加载 N 条/暂无弹幕/加载失败），nil 不显示。
     var danmakuStatusText: String? = nil
+    /// 标题第二行分辨率（对齐 YMBox PlayerTopBar sizeLine：
+    /// 「宽 X 高 · 质量档」，未知「0 X 0」不拼质量档）。
+    var videoSizeLine: String = VideoSizeLine.unknown
+    /// 左下网速胶囊文案（约 1 秒刷新）；nil 不显示。
+    var netSpeedText: String? = nil
     var audioTracks: [PlayerTrackChoice] = []
     var selectedAudioTrackID: Int? = nil
     var videoTracks: [PlayerTrackChoice] = []
@@ -284,6 +334,8 @@ struct PlayerChromeActions {
     var onSelectRate: (Float) -> Void = { _ in }
     var onToggleFullScreen: (() -> Void)? = nil
     var onToggleDanmaku: (() -> Void)? = nil
+    /// 长按弹幕键打开弹幕设置弹窗（点按仍开关）。
+    var onShowDanmakuSettings: (() -> Void)? = nil
     var onSelectAudioTrack: ((Int) -> Void)? = nil
     var onSelectVideoTrack: ((Int) -> Void)? = nil
     var onSelectPlayScale: ((PlayScaleMode) -> Void)? = nil
@@ -399,18 +451,22 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    if !context.subtitle.isEmpty {
-                        Text(context.subtitle)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.72))
-                            .lineLimit(1)
-                    }
+                    // 第二行分辨率（对齐 YMBox，不再重复集名/线路名）。
+                    Text(model.videoSizeLine)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(1)
                 }
                 .padding(.leading, 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                if showActions {
-                    actionIconsRow
+                // 右上（对齐 YMBox PlayerTopBar）：第一行电量+电池+时间
+                // 右对齐；横屏第二行动作图标，竖屏动作行在底栏（现有布局）。
+                VStack(alignment: .trailing, spacing: 2) {
+                    PlayerBatteryTimeView()
+                    if showActions {
+                        actionIconsRow
+                    }
                 }
             }
             .padding(.leading, edge + insets.leading)
@@ -431,14 +487,25 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             subtitleMenu()
                 .frame(width: 48, height: 48)
             if let onToggleDanmaku = actions.onToggleDanmaku {
-                topActionButton(
-                    icon: model.danmakuOn ? "text.bubble.fill" : "text.bubble",
-                    label: "弹幕",
-                    tinted: model.danmakuOn
-                ) {
-                    actions.onInteract()
-                    onToggleDanmaku()
-                }
+                // 点按开关、长按打开弹幕设置弹窗。
+                Image(systemName: model.danmakuOn ? "text.bubble.fill" : "text.bubble")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(model.danmakuOn ? AppTheme.primary : .white)
+                    .frame(width: 48, height: 48)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        LongPressGesture(minimumDuration: 0.45)
+                            .onEnded { _ in
+                                actions.onInteract()
+                                actions.onShowDanmakuSettings?()
+                            }
+                            .exclusively(before: TapGesture().onEnded {
+                                actions.onInteract()
+                                onToggleDanmaku()
+                            })
+                    )
+                    .accessibilityLabel("弹幕")
+                    .accessibilityHint("点按开关，长按打开弹幕设置")
             }
             audioTrackMenu
             videoTrackMenu
@@ -576,12 +643,56 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         }
     }
 
+    /// 左下片名 Logo：TMDB Logo 高 36、宽上限约半屏；取不到退回
+    /// 白 92% 半粗片名文字单行省略（对齐 YMBox PlayerResourceLogo）。
+    @ViewBuilder
+    private func logoView(context: PlayerChromeContext, width: CGFloat) -> some View {
+        if let logoURL = context.logoURL {
+            CachedAsyncImage(url: logoURL, maxPixelSize: 800) { image in
+                image.resizable().aspectRatio(contentMode: .fit)
+            } placeholder: {
+                logoFallbackText(context: context, width: width)
+            }
+            .frame(maxWidth: width * 0.5, maxHeight: 36, alignment: .leading)
+        } else if !context.showName.isEmpty {
+            logoFallbackText(context: context, width: width)
+        }
+    }
+
+    private func logoFallbackText(context: PlayerChromeContext,
+                                  width: CGFloat) -> some View {
+        Text(context.showName)
+            .font(.system(size: 17, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.92))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: width * 0.5, alignment: .leading)
+    }
+
     // MARK: 底栏
 
     private func bottomBar(width: CGFloat, portraitActions: Bool, insets: EdgeInsets) -> some View {
         let edge: CGFloat = width >= 600 ? 48 : 16
         let timeWidth: CGFloat = model.duration >= 3600 ? 66 : 48
         return VStack(spacing: 0) {
+            // 左下 Logo + 右侧网速胶囊（对齐 YMBox PlayerBottomBar，
+            // 徽章不做）；显隐跟控制栏同步（整底栏同隐）。
+            if isFullScreen, let context {
+                HStack(alignment: .bottom, spacing: 12) {
+                    logoView(context: context, width: width)
+                    Spacer(minLength: 0)
+                    if let netSpeedText = model.netSpeedText {
+                        Text(netSpeedText)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.black.opacity(0.2), in: Capsule())
+                    }
+                }
+                .padding(.bottom, 6)
+            }
             if portraitActions {
                 HStack(spacing: 8) {
                     actionIconsRow
@@ -1060,6 +1171,76 @@ struct PlayerSeekBar: View {
         let center = width * progress
         return min(max(center - 34, 0), max(width - 68, 0))
     }
+}
+
+// MARK: - 右上电量 + 时间（对齐 YMBox PlayerTopBar）
+
+/// 电量百分比% + 电池图标（六档：≤16/≤33/≤50/≤66/≤83/>83，
+/// 充电叠闪电）+ 系统时间 HH:mm，13 medium 白字，每秒刷新；
+/// 电量未知时不显百分比/图标（macOS 只显时间）。
+struct PlayerBatteryTimeView: View {
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { timeline in
+            HStack(spacing: 4) {
+                #if os(iOS)
+                if let percent = batteryPercent {
+                    Text("\(percent)%")
+                    batteryIcon(percent: percent)
+                        .padding(.trailing, 6)
+                }
+                #endif
+                Text(timeText(timeline.date))
+            }
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+        }
+        .onAppear {
+            #if os(iOS)
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            #endif
+        }
+    }
+
+    private func timeText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+
+    #if os(iOS)
+    private var batteryPercent: Int? {
+        let level = UIDevice.current.batteryLevel
+        guard level >= 0 else { return nil }
+        return min(max(Int((level * 100).rounded()), 0), 100)
+    }
+
+    private var isCharging: Bool {
+        UIDevice.current.batteryState == .charging
+            || UIDevice.current.batteryState == .full
+    }
+
+    @ViewBuilder
+    private func batteryIcon(percent: Int) -> some View {
+        // 六档填充量（对齐 Android ic_battery_1...6）。
+        let tier: Double = switch percent {
+        case ...16: 1.0 / 6
+        case ...33: 2.0 / 6
+        case ...50: 3.0 / 6
+        case ...66: 4.0 / 6
+        case ...83: 5.0 / 6
+        default: 1.0
+        }
+        ZStack {
+            Image(systemName: "battery.100percent", variableValue: tier)
+                .font(.system(size: 16))
+            if isCharging {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 8, weight: .bold))
+            }
+        }
+    }
+    #endif
 }
 
 // MARK: - AirPlay 投屏按钮

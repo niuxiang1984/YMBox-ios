@@ -1,0 +1,13 @@
+{
+  "images": [
+    {
+      "filename": "dm_food_melon_seed.png",
+      "idiom": "universal",
+      "scale": "1x"
+    }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}

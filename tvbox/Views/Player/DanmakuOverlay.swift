@@ -2,7 +2,10 @@ import SwiftUI
 
 /// 弹幕渲染层：滚动弹幕按播放时间定位（暂停即冻结、拖动即跳位），
 /// 顶部/底部弹幕居中停留。轨道贪心分配，溢出丢弃防糊屏。
-/// 设置（透明度/字号/速度/行数）读 HawkConfig 弹幕键，与设置页同键。
+/// 设置（透明度/字号/速度/行数/随机颜色/花式/图标）读 HawkConfig
+/// 弹幕键，与设置页、播放器弹幕设置弹窗同键同步。
+/// 速度口径对齐 Android：speed 为时长因子（超慢 2.4/慢 1.8/
+/// 适中 1.5/快 1.0），值越大越慢；默认 1.5 时与旧版同速。
 struct DanmakuOverlay: View {
     let items: [DanmakuItem]
     /// 当前播放时间（秒）。
@@ -13,6 +16,10 @@ struct DanmakuOverlay: View {
     @AppStorage(HawkConfig.DANMAKU_SIZE) private var sizeScale = 0.8
     @AppStorage(HawkConfig.DANMAKU_SPEED) private var speed = 1.5
     @AppStorage(HawkConfig.DANMAKU_MAX_LINE) private var maxLine = 3
+    @AppStorage(HawkConfig.DANMAKU_RANDOM_COLOR) private var randomColor = false
+    @AppStorage(HawkConfig.DANMAKU_FANCY) private var fancy = true
+    @AppStorage(HawkConfig.DANMAKU_ICON) private var icon = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// 轨道分配缓存：items/尺寸/设置变化时重算，避免逐帧贪心。
     @State private var lanes: [Int: Int] = [:]
@@ -23,17 +30,22 @@ struct DanmakuOverlay: View {
             let width = geometry.size.width
             let height = geometry.size.height
             let fontSize = Self.fontSize(height: height, scale: sizeScale)
-            let speedPx = max(width, 1) / 12 * max(speed, 0.2)
+            // 默认 1.5 与旧版 width/12*1.5 同速；因子越大越慢（Android 口径）。
+            let speedPx = max(width, 1) / 8 * CGFloat(1.5 / max(speed, 0.2))
             TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying)) { _ in
                 ZStack(alignment: .topLeading) {
-                    ForEach(activeItems(width: width, speedPx: speedPx), id: \.item.id) { entry in
-                        Text(entry.item.text)
-                            .font(.system(size: fontSize, weight: .semibold))
-                            .foregroundStyle(color(of: entry.item).opacity(alpha))
-                            .shadow(color: .black.opacity(0.75), radius: 1, x: 0, y: 1)
-                            .lineLimit(1)
-                            .fixedSize()
-                            .offset(x: entry.x, y: entry.y(fontSize: fontSize, height: height))
+                    ForEach(activeItems(width: width, fontSize: fontSize,
+                                        speedPx: speedPx), id: \.item.id) { entry in
+                        DanmakuItemView(
+                            item: entry.item,
+                            layout: entry.layout,
+                            textColor: color(of: entry.item),
+                            alpha: min(max(alpha, 0.1), 1),
+                            elapsed: currentTime - entry.item.time,
+                            reduceMotion: reduceMotion)
+                        .offset(x: entry.x,
+                                y: entry.y(fontSize: fontSize, height: height)
+                                    - entry.layout.extraTop)
                     }
                 }
                 .frame(width: width, height: height, alignment: .topLeading)
@@ -48,6 +60,18 @@ struct DanmakuOverlay: View {
             .onChange(of: maxLine) { _, _ in
                 recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
             }
+            .onChange(of: fancy) { _, _ in
+                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
+            }
+            .onChange(of: icon) { _, _ in
+                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
+            }
+            .onChange(of: sizeScale) { _, _ in
+                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
+            }
+            .onChange(of: speed) { _, _ in
+                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
+            }
         }
         .allowsHitTesting(false)
         .clipped()
@@ -58,6 +82,9 @@ struct DanmakuOverlay: View {
     }
 
     private func color(of item: DanmakuItem) -> Color {
+        if randomColor {
+            return DanmakuFancy.randomColor(text: item.text, time: item.time)
+        }
         guard let rgb = item.colorRGB else { return .white }
         return Color(
             red: Double((rgb >> 16) & 0xFF) / 255,
@@ -67,6 +94,7 @@ struct DanmakuOverlay: View {
 
     private struct ActiveEntry {
         let item: DanmakuItem
+        let layout: DanmakuLayout
         let x: CGFloat
         let lane: Int
         let isFixed: Bool
@@ -82,9 +110,10 @@ struct DanmakuOverlay: View {
         }
     }
 
-    private func activeItems(width: CGFloat, speedPx: CGFloat) -> [ActiveEntry] {
+    private func activeItems(width: CGFloat, fontSize: CGFloat,
+                             speedPx: CGFloat) -> [ActiveEntry] {
         guard !items.isEmpty, width > 0 else { return [] }
-        let traverse = Double(width + 600) / Double(speedPx)
+        let traverse = Double(width + 1200) / Double(speedPx)
         let windowStart = currentTime - max(traverse, 4)
         // items 已按时间排序，二分找窗口起点。
         var low = 0
@@ -99,29 +128,30 @@ struct DanmakuOverlay: View {
             let item = items[index]
             index += 1
             guard let lane = lanes[item.id], lane >= 0 else { continue }
+            let layout = DanmakuLayout.measure(
+                item: item, fontSize: fontSize, fancy: fancy, icon: icon)
             if item.mode == 4 || item.mode == 5 {
                 guard currentTime - item.time <= 4 else { continue }
-                let textWidth = estimatedWidth(item.text, fontSize: 18)
                 result.append(ActiveEntry(
-                    item: item, x: max((width - textWidth) / 2, 0),
+                    item: item, layout: layout,
+                    x: max((width - layout.spanWidth) / 2, 0),
                     lane: lane, isFixed: true))
             } else {
                 let x = width - CGFloat(currentTime - item.time) * speedPx
-                guard x > -estimatedWidth(item.text, fontSize: 18) - 40 else { continue }
-                result.append(ActiveEntry(item: item, x: x, lane: lane, isFixed: false))
+                guard x > -layout.spanWidth - 40 else { continue }
+                result.append(ActiveEntry(
+                    item: item, layout: layout, x: x,
+                    lane: lane, isFixed: false))
             }
             if result.count >= 120 { break }
         }
         return result
     }
 
-    private func estimatedWidth(_ text: String, fontSize: CGFloat) -> CGFloat {
-        CGFloat(text.count) * fontSize * 0.95
-    }
-
-    /// 贪心分轨：同轨上一条完全入屏（尾部离开右边缘）后才放下一条。
+    /// 贪心分轨：同轨上一条完全入屏（尾部离开右边缘）后才放下一条，
+    /// 跨度含图标与装饰额外宽。
     private func recomputeLanes(width: CGFloat, fontSize: CGFloat, speedPx: CGFloat) {
-        let key = "\(items.count)|\(Int(width))|\(maxLine)|\(speed)"
+        let key = "\(items.count)|\(Int(width))|\(maxLine)|\(speed)|\(fancy)|\(icon)|\(sizeScale)"
         guard key != laneKey, width > 0 else { return }
         laneKey = key
         let lineCount = min(max(maxLine, 1), 15)
@@ -139,8 +169,9 @@ struct DanmakuOverlay: View {
                 }
                 continue
             }
-            let textWidth = estimatedWidth(item.text, fontSize: fontSize)
-            let enterDuration = Double(textWidth + 24) / Double(max(speedPx, 1))
+            let layout = DanmakuLayout.measure(
+                item: item, fontSize: fontSize, fancy: fancy, icon: icon)
+            let enterDuration = Double(layout.spanWidth + 24) / Double(max(speedPx, 1))
             if let lane = laneFreeAt.firstIndex(where: { $0 <= item.time }) {
                 laneFreeAt[lane] = item.time + enterDuration
                 assigned[item.id] = lane

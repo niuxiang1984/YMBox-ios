@@ -1,0 +1,13 @@
+{
+  "images": [
+    {
+      "filename": "dm_food_cheese.png",
+      "idiom": "universal",
+      "scale": "1x"
+    }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}

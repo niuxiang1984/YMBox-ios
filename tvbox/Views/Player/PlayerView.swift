@@ -443,6 +443,11 @@ struct AVPlayerContentView: View {
     @State private var isBoosting = false
     @State private var isPreparing = true
     @State private var playbackError: String?
+    /// 实际视频尺寸（标题第二行分辨率）；切集/换源先回 0 X 0。
+    @State private var videoSize: CGSize = .zero
+    /// 左下网速胶囊（accessLog observedBitrate，约 1 秒刷新）。
+    @State private var netSpeedText = "0B/s"
+    @State private var showDanmakuSettings = false
     @State private var playerObservers: [NSKeyValueObservation] = []
     @State private var ownedSubtitles = SystemSubtitleController()
     private var subtitles: SystemSubtitleController { sharedController?.subtitles ?? ownedSubtitles }
@@ -554,6 +559,13 @@ struct AVPlayerContentView: View {
             .opacity(0.01)
             .allowsHitTesting(false)
         }
+        .sheet(isPresented: $showDanmakuSettings) {
+            DanmakuSettingsSheet(loader: danmakuLoader, title: danmakuTitle,
+                                 episode: danmakuEpisode, danmakuOn: $danmakuOn)
+        }
+        .onChange(of: danmakuOn) { _, on in
+            if on { loadDanmaku() }
+        }
         .onContinuousHover { phase in
             switch phase {
             case .active(_): chrome.wake()
@@ -630,6 +642,8 @@ struct AVPlayerContentView: View {
         model.errorMessage = playbackError
         model.danmakuOn = danmakuOn
         model.danmakuStatusText = danmakuSiteEnabled ? danmakuLoader.status.text : nil
+        model.videoSizeLine = VideoSizeLine.format(videoSize)
+        model.netSpeedText = netSpeedText
         model.audioTracks = audioOptions.enumerated().map {
             PlayerTrackChoice(id: $0.offset, name: $0.element.displayName)
         }
@@ -662,6 +676,7 @@ struct AVPlayerContentView: View {
                                ? (danmakuLoader.status.text ?? "弹幕已开启")
                                : "弹幕已关闭")
         }
+        actions.onShowDanmakuSettings = { showDanmakuSettings = true }
         actions.onSelectAudioTrack = { selectAudioTrack(id: $0) }
         actions.onSelectPlayScale = { mode in
             playScaleRaw = mode.rawValue
@@ -814,6 +829,9 @@ struct AVPlayerContentView: View {
             return
         }
 
+        // 切集/换源先回 0 X 0，不残留上一集分辨率/网速。
+        videoSize = .zero
+        netSpeedText = "0B/s"
         // 清理旧播放器
         cleanupPlayer()
 
@@ -899,6 +917,19 @@ struct AVPlayerContentView: View {
                 }
             }
             playerObservers.append(itemObserver)
+            // 实际视频尺寸（presentationSize 已含旋转显示方向），
+            // 只认当前 item，切集重置后由新 item 重新上报。
+            if item.presentationSize.width > 0 {
+                videoSize = item.presentationSize
+            }
+            let sizeObserver = item.observe(\.presentationSize, options: [.new]) { observedItem, _ in
+                let size = observedItem.presentationSize
+                DispatchQueue.main.async {
+                    guard player.currentItem === observedItem, size.width > 0 else { return }
+                    videoSize = size
+                }
+            }
+            playerObservers.append(sizeObserver)
         }
         observePlaybackProgress(for: player)
         observePlaybackEnd(for: player)
@@ -1032,6 +1063,14 @@ struct AVPlayerContentView: View {
             .filter { $0.isFinite }
             .max()
         bufferedSeconds = bufferedEnd
+
+        // 网速胶囊：observedBitrate（bps）换算 B/s。
+        if let event = item.accessLog()?.events.last, event.observedBitrate > 0 {
+            netSpeedText = NetSpeedFormat.display(
+                bytesPerSecond: event.observedBitrate / 8)
+        } else {
+            netSpeedText = "0B/s"
+        }
 
         var parts: [String] = []
         if let event = item.accessLog()?.events.last, event.observedBitrate > 0 {

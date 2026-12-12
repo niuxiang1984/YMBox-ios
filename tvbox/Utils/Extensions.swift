@@ -67,6 +67,12 @@ struct HawkConfig {
     static let DANMAKU_SPEED = "player_danmaku_speed"
     /// 弹幕最大行数（1...15，默认 3，对齐 Android）。
     static let DANMAKU_MAX_LINE = "player_danmaku_max_line"
+    /// 弹幕随机颜色（默认关，对齐 Android DANMU_RANDOM_COLOR）。
+    static let DANMAKU_RANDOM_COLOR = "player_danmaku_random_color"
+    /// 花式弹幕（默认开，对齐 Android DANMAKU_FANCY）。
+    static let DANMAKU_FANCY = "player_danmaku_fancy"
+    /// 弹幕图标（默认开，对齐 Android DANMAKU_ICON；花式关时不生效）。
+    static let DANMAKU_ICON = "player_danmaku_icon"
     /// 直播显示时间（默认关，对齐 Android 偏好设置）。
     static let LIVE_SHOW_TIME = "live_show_time"
     /// 直播显示网速（默认关；网速采样未接通时仅存开关）。

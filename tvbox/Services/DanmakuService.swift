@@ -12,6 +12,15 @@ struct DanmakuItem: Identifiable, Equatable {
     let text: String
 }
 
+/// 在线弹幕搜索候选（对齐 Android DanmuSearchResult）。
+struct DanmuSearchResult: Identifiable, Equatable {
+    let name: String
+    let url: String
+    let isBuiltIn: Bool
+    var id: String { url }
+    var displayName: String { name.isEmpty ? url : name }
+}
+
 /// 弹幕加载状态（播放器空态文案据此如实显示）。
 enum DanmakuLoadStatus: Equatable {
     case idle
@@ -44,6 +53,9 @@ final class DanmakuLoader: ObservableObject {
 
     private var task: Task<Void, Never>?
     private var loadedKey = ""
+    /// 在线搜索手动选中的弹幕只作用当前集：同 key 的自动加载
+    /// 不覆盖，切集（key 变）后恢复自动匹配（对齐 Android）。
+    private var manualOverride = false
 
     /// 内置默认 API（与 Android BUILTIN_API 同址）。
     static let builtinAPI = "https://logvardanmu.konfan.cn/87654321"
@@ -66,12 +78,14 @@ final class DanmakuLoader: ObservableObject {
             items = []
             status = .idle
             loadedKey = ""
+            manualOverride = false
             return
         }
         let api = Self.resolvedAPIURL()
         let key = "\(api)|\(name)|\(episode)"
         guard key != loadedKey else { return }
         loadedKey = key
+        manualOverride = false
         task?.cancel()
         items = []
         status = .loading
@@ -93,6 +107,16 @@ final class DanmakuLoader: ObservableObject {
         task?.cancel()
         task = nil
     }
+
+    /// 在线搜索选中候选后替换当前集弹幕（状态条数同步）。
+    func applyManual(_ loaded: [DanmakuItem]) {
+        task?.cancel()
+        manualOverride = true
+        items = loaded.sorted { $0.time < $1.time }
+        status = loaded.isEmpty ? .empty : .loaded(loaded.count)
+    }
+
+    var isManualOverride: Bool { manualOverride }
 }
 
 enum DanmakuService {
@@ -112,6 +136,149 @@ enum DanmakuService {
         } catch {
             return .failure(error)
         }
+    }
+
+    // MARK: 在线弹幕搜索（对齐 Android searchList/loadSearchResult）
+
+    struct SearchFailure: Error {
+        let message: String
+    }
+
+    /// 搜索候选列表：内置/dandanplay 形态走 search/episodes
+    /// （只带片名，候选为各集 comment 地址）；远程形态请求同一
+    /// 搜索接口后按 data/list/results/url 解析候选。
+    static func searchList(name: String, episode: String) async throws -> [DanmuSearchResult] {
+        let api = DanmakuLoader.resolvedAPIURL()
+        guard !api.isEmpty else {
+            throw SearchFailure(message: "弹幕搜索接口为空")
+        }
+        do {
+            if api.contains("{name}") || api.contains("{episode}") || isSearchAPI(api) {
+                let body: String
+                if api.contains("{name}") || api.contains("{episode}") {
+                    let filled = api
+                        .replacingOccurrences(of: "{name}", with: encode(name))
+                        .replacingOccurrences(of: "{episode}", with: encode(episode))
+                    body = try await requestText(urlString: filled)
+                } else {
+                    guard let url = URL(string: api) else { throw FetchError.badResponse }
+                    var request = URLRequest(url: url, timeoutInterval: 20)
+                    request.httpMethod = "POST"
+                    request.setValue("application/x-www-form-urlencoded",
+                                     forHTTPHeaderField: "Content-Type")
+                    request.httpBody = "name=\(encode(name))&episode=\(encode(episode))"
+                        .data(using: .utf8)
+                    body = try await requestText(request: request)
+                }
+                return parseSearchList(body)
+            }
+            var base = api.trimmingCharacters(in: .whitespacesAndNewlines)
+            while base.hasSuffix("/") { base.removeLast() }
+            if base.hasSuffix("/87654321") { base = String(base.dropLast("/87654321".count)) }
+            let body = try await requestText(
+                urlString: "\(base)/api/v2/search/episodes?anime=\(encode(name))")
+            return parseBuiltinSearchList(body, base: base)
+        } catch let failure as SearchFailure {
+            throw failure
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw SearchFailure(message: "弹幕搜索失败")
+        }
+    }
+
+    /// 加载候选弹幕内容（内置 comment JSON / 远程 XML·JSON 统一解析）。
+    static func loadSearchResult(_ result: DanmuSearchResult) async throws -> [DanmakuItem] {
+        guard !result.url.isEmpty else {
+            throw SearchFailure(message: "弹幕地址为空")
+        }
+        do {
+            let body = try await requestText(urlString: result.url)
+            var items = parse(body)
+            if items.isEmpty, let fileURL = extractURL(from: body) {
+                items = parse(try await requestText(urlString: fileURL))
+            }
+            guard !items.isEmpty else {
+                throw SearchFailure(message: "未获取到弹幕内容")
+            }
+            return items.sorted { $0.time < $1.time }
+        } catch let failure as SearchFailure {
+            throw failure
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw SearchFailure(message: "弹幕搜索失败")
+        }
+    }
+
+    private static func parseSearchList(_ body: String) -> [DanmuSearchResult] {
+        let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        var results: [DanmuSearchResult] = []
+        func append(_ rows: [[String: Any]]) {
+            for row in rows {
+                guard let url = stringValue(row, ["url"])?.trimmingCharacters(in: .whitespaces),
+                      !url.isEmpty else { continue }
+                let name = stringValue(row, ["name", "title", "episode", "vod_name"]) ?? ""
+                results.append(DanmuSearchResult(name: name, url: url, isBuiltIn: false))
+            }
+        }
+        if let rows = json as? [[String: Any]] {
+            append(rows)
+        } else if let dict = json as? [String: Any] {
+            for key in ["data", "list", "results"] {
+                if let rows = dict[key] as? [[String: Any]] {
+                    append(rows)
+                    return results
+                }
+            }
+            if let url = stringValue(dict, ["url"])?.trimmingCharacters(in: .whitespaces),
+               !url.isEmpty {
+                results.append(DanmuSearchResult(
+                    name: stringValue(dict, ["name", "title"]) ?? "",
+                    url: url, isBuiltIn: false))
+            }
+        }
+        return results
+    }
+
+    private static func parseBuiltinSearchList(_ body: String, base: String) -> [DanmuSearchResult] {
+        guard let data = body.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return [] }
+        var results: [DanmuSearchResult] = []
+        func appendEpisodes(_ dict: [String: Any], animeName: String) {
+            for episode in (dict["episodes"] as? [[String: Any]]) ?? [] {
+                guard let id = stringValue(episode, ["episodeId", "id"]), !id.isEmpty
+                else { continue }
+                let episodeName = stringValue(episode, ["episodeTitle", "title", "name"]) ?? ""
+                var name = animeName.isEmpty ? episodeName : "\(animeName) \(episodeName)"
+                if name.trimmingCharacters(in: .whitespaces).isEmpty { name = id }
+                results.append(DanmuSearchResult(
+                    name: name,
+                    url: "\(base)/api/v2/comment/\(id)?format=json",
+                    isBuiltIn: true))
+            }
+        }
+        func appendAnime(_ dict: [String: Any]) {
+            let animeName = stringValue(dict, ["animeTitle", "title", "name"]) ?? ""
+            appendEpisodes(dict, animeName: animeName)
+            if let bangumi = dict["bangumi"] as? [String: Any] {
+                appendEpisodes(bangumi, animeName: animeName)
+            }
+        }
+        appendEpisodes(json, animeName: "")
+        if let bangumi = json["bangumi"] as? [String: Any] {
+            appendEpisodes(bangumi,
+                           animeName: stringValue(bangumi, ["animeTitle", "title", "name"]) ?? "")
+        }
+        for key in ["animes", "anime", "data"] {
+            for anime in (json[key] as? [[String: Any]]) ?? [] {
+                appendAnime(anime)
+            }
+        }
+        return results
     }
 
     // MARK: 远程搜索形态

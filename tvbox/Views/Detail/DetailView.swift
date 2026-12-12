@@ -1912,6 +1912,18 @@ struct DetailView: View {
     private var fullScreenHostContext: FullScreenHostContext {
         let episodeName = viewModel.vodInfo?.currentEpisode?.name
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // 左上标题对齐 YMBox：多集「片名 第X集」，TMDB 当前集
+        // 剧情标题异步补「- 剧情标题」（映射按集序取，不串集；
+        // 取不到保持基础标题）；单集/电影只片名。
+        var playerTitle = displayName
+        if viewModel.currentEpisodes.count > 1 {
+            playerTitle += " 第\(viewModel.selectedEpisodeIndex + 1)集"
+            let plotTitle = tmdbEpisodeByIndex[viewModel.selectedEpisodeIndex]?
+                .name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !plotTitle.isEmpty {
+                playerTitle += " - \(plotTitle)"
+            }
+        }
         return FullScreenHostContext(
             title: displayName,
             episodeName: episodeName.isEmpty
@@ -1926,6 +1938,8 @@ struct DetailView: View {
             primary: primary,
             posterURL: tmdbMatch?.selectedPosterURL(name: displayName, size: "w500")
                 ?? URL.posterURL(from: displayPic),
+            playerTitle: playerTitle,
+            logoURL: tmdbMatch?.logoURL,
             canPlayPrevious: canPlayPreviousEpisode,
             onPlayPrevious: playPreviousEpisode,
             onSelectFlag: { flag in
@@ -2267,6 +2281,10 @@ struct FullScreenHostContext {
     var primary: Color
     /// 音频模式封面（TMDB 海报优先，方裁显示）。
     var posterURL: URL? = nil
+    /// 播放器左上标题（片名 第X集 - TMDB 剧情标题）；空回落 title。
+    var playerTitle: String = ""
+    /// 左下 TMDB 片名 Logo（详情同源，语言口径一致）。
+    var logoURL: URL? = nil
     var canPlayPrevious: Bool
     var onPlayPrevious: () -> Void
     var onSelectFlag: (String) -> Void
@@ -2308,7 +2326,11 @@ struct FullScreenPlayerView: View {
 
     private var chromeContext: PlayerChromeContext {
         var context = PlayerChromeContext()
-        context.title = hostContext?.title ?? ""
+        context.title = hostContext.map {
+            $0.playerTitle.isEmpty ? $0.title : $0.playerTitle
+        } ?? ""
+        context.logoURL = hostContext?.logoURL
+        context.showName = hostContext?.title ?? ""
         if let hostContext {
             context.subtitle = [hostContext.episodeName, hostContext.flagName]
                 .filter { !$0.isEmpty }

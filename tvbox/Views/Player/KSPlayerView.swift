@@ -31,6 +31,10 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     @Published var playbackError: String?
     @Published var audioTracks: [PlayerTrackChoice] = []
     @Published var selectedAudioTrackID: Int?
+    /// 实际视频尺寸（标题第二行分辨率）；切集/换源先回 0 X 0。
+    @Published var videoSize: CGSize = .zero
+    /// 左下网速胶囊（缓冲段增长×轨道码率估算，约 1 秒刷新）。
+    @Published var netSpeedText = "0B/s"
     /// 渲染面版本号：layer 新建/引擎切换（AVPlayer→FFmpeg 时
     /// player.view 换实例）/回前台时递增，驱动 Surface 重新挂载。
     /// 此前 layer 非 Published 且 Surface 不观察控制器，首帧前
@@ -52,6 +56,8 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     private var firstFrameWatchdog: Task<Void, Never>?
     private var playStartPosition: Double = 0
     private var sawProgressAdvance = false
+    private var lastSpeedSampleDate: Date?
+    private var lastPlayableTime: Double = 0
     private var onProgressChanged: ((Double, Double?) -> Void)?
     private var onPlaybackEnded: (() -> Void)?
     private var onPlaybackFailed: (() -> Void)?
@@ -112,6 +118,11 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         durationSeconds = 0
         audioTracks = []
         selectedAudioTrackID = nil
+        // 切集/换源先回 0 X 0，不残留上一集分辨率/网速。
+        videoSize = .zero
+        netSpeedText = "0B/s"
+        lastSpeedSampleDate = nil
+        lastPlayableTime = 0
         currentURLString = url.absoluteString
         currentHeaders = headers
         usingFFmpegFirst = ffmpegFirst
@@ -185,6 +196,8 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         onPlaybackEnded = nil
         onPlaybackFailed = nil
         stopLayer()
+        videoSize = .zero
+        netSpeedText = "0B/s"
         currentURLString = nil
         currentHeaders = [:]
         isPlaying = false
@@ -257,6 +270,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
             playbackError = nil
             durationSeconds = max(layer.player.duration, 0)
             refreshAudioTracks(layer: layer)
+            refreshVideoSize(layer: layer)
             layer.player.playbackRate = playbackRate
             // 引擎内部切换后 player.view 已换实例，必须重挂渲染面。
             surfaceRevision += 1
@@ -297,6 +311,8 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         if totalTime.isFinite, totalTime > 0 {
             durationSeconds = totalTime
         }
+        refreshVideoSize(layer: layer)
+        updateNetSpeed(layer: layer)
         onProgressChanged?(currentTimeSeconds, durationSeconds > 0 ? durationSeconds : nil)
     }
 
@@ -321,6 +337,65 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     func playerDidClear(layer: KSPlayerLayer) {
         guard layer === self.layer else { return }
         surfaceRevision += 1
+    }
+
+    /// 实际视频尺寸：KS 两引擎 player/track 的 naturalSize
+    /// （含旋转显示方向）。2.3.4 协议面未公开该属性，走
+    /// responds 守卫的 KVC 读取，取不到保持 0 X 0 不造假；
+    /// 只认当前 layer（delegate 已守卫），切集已重置。
+    private func refreshVideoSize(layer: KSPlayerLayer) {
+        let candidates: [AnyObject] = [(layer.player as AnyObject)]
+            + layer.player.tracks(mediaType: .video).map { $0 as AnyObject }
+        for candidate in candidates {
+            guard let object = candidate as? NSObject,
+                  object.responds(to: Selector("naturalSize")),
+                  let value = object.value(forKey: "naturalSize") as? NSValue
+            else { continue }
+            let size = value.cgSizeValue
+            if size.width > 0, size.height > 0 {
+                if videoSize != size { videoSize = size }
+                return
+            }
+        }
+    }
+
+    /// 网速估算：KS 无公开实时速率，用缓冲段（playableTime）
+    /// 增长秒数 × 音视频轨道码率（bitRate）换算 B/s，约 1 秒
+    /// 采样；缓冲不增长时为 0B/s。码率取不到保持 0B/s。
+    private func updateNetSpeed(layer: KSPlayerLayer) {
+        let now = Date()
+        guard let playerObject = (layer.player as AnyObject) as? NSObject,
+              playerObject.responds(to: Selector("playableTime")),
+              let playable = (playerObject.value(forKey: "playableTime")
+                              as? NSNumber)?.doubleValue,
+              playable.isFinite
+        else { return }
+        guard let lastDate = lastSpeedSampleDate else {
+            lastSpeedSampleDate = now
+            lastPlayableTime = playable
+            return
+        }
+        let elapsed = now.timeIntervalSince(lastDate)
+        guard elapsed >= 1 else { return }
+        let bufferedGrowth = playable - lastPlayableTime
+        lastSpeedSampleDate = now
+        lastPlayableTime = playable
+        var bitRate: Double = 0
+        for track in layer.player.tracks(mediaType: .video)
+            + layer.player.tracks(mediaType: .audio) {
+            if let object = (track as AnyObject) as? NSObject,
+               object.responds(to: Selector("bitRate")),
+               let rate = (object.value(forKey: "bitRate") as? NSNumber)?.doubleValue,
+               rate > 0 {
+                bitRate += rate
+            }
+        }
+        guard bufferedGrowth > 0, bitRate > 0 else {
+            netSpeedText = "0B/s"
+            return
+        }
+        netSpeedText = NetSpeedFormat.display(
+            bytesPerSecond: bufferedGrowth / elapsed * bitRate / 8)
     }
 
     private func reportFailure(message: String) {
@@ -416,6 +491,8 @@ final class KSPlayerSessionController: ObservableObject {
     @Published var playbackError: String? = "当前构建不含 KSPlayer 内核"
     @Published var audioTracks: [PlayerTrackChoice] = []
     @Published var selectedAudioTrackID: Int?
+    @Published var videoSize: CGSize = .zero
+    @Published var netSpeedText = "0B/s"
     @Published private(set) var surfaceRevision = 0
     var isActuallyPlaying: Bool { false }
 
@@ -476,6 +553,7 @@ struct KSPlayerContentView: View {
     @State private var sleepPreventionOwner = UUID()
     @State private var videoZoomScale: CGFloat = 1.0
     @State private var isBoosting = false
+    @State private var showDanmakuSettings = false
 
     private var controller: KSPlayerSessionController {
         sharedController ?? ownedController
@@ -560,6 +638,13 @@ struct KSPlayerContentView: View {
                 }
             }
         }
+        .sheet(isPresented: $showDanmakuSettings) {
+            DanmakuSettingsSheet(loader: danmakuLoader, title: danmakuTitle,
+                                 episode: danmakuEpisode, danmakuOn: $danmakuOn)
+        }
+        .onChange(of: danmakuOn) { _, on in
+            if on { loadDanmaku() }
+        }
         .onAppear {
             #if os(iOS)
             if isFullScreen { PlayerOrientation.allowLandscape() }
@@ -621,6 +706,8 @@ struct KSPlayerContentView: View {
         model.errorMessage = controller.playbackError
         model.danmakuOn = danmakuOn
         model.danmakuStatusText = danmakuSiteEnabled ? danmakuLoader.status.text : nil
+        model.videoSizeLine = VideoSizeLine.format(controller.videoSize)
+        model.netSpeedText = controller.netSpeedText
         model.audioTracks = controller.audioTracks
         model.selectedAudioTrackID = controller.selectedAudioTrackID
         model.playScale = playScale
@@ -651,6 +738,7 @@ struct KSPlayerContentView: View {
                                ? (danmakuLoader.status.text ?? "弹幕已开启")
                                : "弹幕已关闭")
         }
+        actions.onShowDanmakuSettings = { showDanmakuSettings = true }
         actions.onSelectAudioTrack = { id in
             controller.selectAudioTrack(id: id)
             if let name = controller.audioTracks.first(where: { $0.id == id })?.name {
