@@ -220,6 +220,18 @@ class DetailViewModel: ObservableObject {
         return true
     }
     
+    /// 退出全屏播放：停在详情页不再小窗续播（用户 2026-12-12
+    /// 播放只有全屏）。保留选集/线路/续播进度，playUrl 保留
+    /// 供「继续播放」文案与进度填充；再点播放走 playCurrent
+    /// 重新解析地址（旧地址可能已过期）。
+    func stopPlayback() {
+        commitPlaybackProgressSnapshot()
+        playbackResolveTask?.cancel()
+        playbackResolveTask = nil
+        playbackResolveToken = UUID()
+        isPlaying = false
+    }
+
     /// 选择清晰度
     func selectQuality(_ option: PlaybackQualityOption) {
         guard qualityOptions.contains(option) else { return }

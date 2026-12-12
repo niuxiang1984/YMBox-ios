@@ -149,8 +149,11 @@ struct PlayerGestureLayer: View {
         let size = geometry.size
         if isFullScreen {
             let portrait = size.width < size.height
-            if location.y < (portrait ? 96 : 84) { return true }
-            if location.y > size.height - (portrait ? 220 : 156) { return true }
+            // 顶/底栏已避安全区下移/上抬，避让区同步跟随，
+            // 否则竖屏返回钮落在手势区内被抢点。
+            let insets = geometry.safeAreaInsets
+            if location.y < insets.top + (portrait ? 72 : 84) { return true }
+            if location.y > size.height - insets.bottom - (portrait ? 220 : 156) { return true }
             // 侧边按钮：左右边缘、垂直居中。
             if (location.x < 88 || location.x > size.width - 88),
                abs(location.y - size.height / 2) < 44 { return true }

@@ -7,7 +7,7 @@ import AppKit
 import UIKit
 #endif
 
-/// 跨平台播放器：macOS 使用 AVPlayerView； iOS 使用 AVPlayerLayer（PiP/画面比例需要 layer）。
+/// 跨平台播放器：macOS 使用 AVPlayerView； iOS 使用 AVPlayerLayer（画面比例需要 layer）。
 struct PlatformVideoPlayer: View {
     let player: AVPlayer
 
@@ -44,12 +44,10 @@ private struct MacOSPlayerView: NSViewRepresentable {
     }
 }
 #else
-/// iOS AVPlayerLayer 渲染层：替代 SwiftUI VideoPlayer（其自带控制层与自绘 Chrome 冲突），
-/// 同时为 AVPictureInPictureController 提供 playerLayer。
+/// iOS AVPlayerLayer 渲染层：替代 SwiftUI VideoPlayer（其自带控制层与自绘 Chrome 冲突）。
 struct AVPlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     var aspectFill: Bool = false
-    var onLayerReady: ((AVPlayerLayer) -> Void)? = nil
 
     final class LayerView: UIView {
         override static var layerClass: AnyClass { AVPlayerLayer.self }
@@ -61,7 +59,6 @@ struct AVPlayerLayerView: UIViewRepresentable {
         view.backgroundColor = .black
         view.playerLayer.player = player
         view.playerLayer.videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
-        onLayerReady?(view.playerLayer)
         return view
     }
 
@@ -73,7 +70,6 @@ struct AVPlayerLayerView: UIViewRepresentable {
         if uiView.playerLayer.videoGravity != gravity {
             uiView.playerLayer.videoGravity = gravity
         }
-        onLayerReady?(uiView.playerLayer)
     }
 
     static func dismantleUIView(_ uiView: LayerView, coordinator: ()) {
@@ -438,10 +434,6 @@ struct AVPlayerContentView: View {
     @State private var audioGroup: AVMediaSelectionGroup?
     @State private var audioOptions: [AVMediaSelectionOption] = []
     @State private var selectedAudioTrackID: Int?
-    #if os(iOS)
-    @State private var playerLayer: AVPlayerLayer?
-    @State private var pipController: AVPictureInPictureController?
-    #endif
 
     private var isFullScreen: Bool { chromeContext?.isFullScreen == true }
 
@@ -450,9 +442,7 @@ struct AVPlayerContentView: View {
             Color.black
             if let player = player {
                 #if os(iOS)
-                AVPlayerLayerView(player: player, aspectFill: aspectFill) { layer in
-                    if playerLayer !== layer { playerLayer = layer }
-                }
+                AVPlayerLayerView(player: player, aspectFill: aspectFill)
                 .scaleEffect(videoZoomScale)
                 #else
                 PlatformVideoPlayer(player: player)
@@ -603,8 +593,6 @@ struct AVPlayerContentView: View {
         model.selectedAudioTrackID = selectedAudioTrackID
         model.aspectFill = aspectFill
         #if os(iOS)
-        model.pictureInPictureAvailable = isFullScreen
-            && AVPictureInPictureController.isPictureInPictureSupported()
         model.screenshotAvailable = isFullScreen
         #endif
         return model
@@ -637,7 +625,6 @@ struct AVPlayerContentView: View {
         }
         #if os(iOS)
         actions.onScreenshot = { takeScreenshot() }
-        actions.onPictureInPicture = { startPictureInPicture() }
         actions.onRotate = { PlayerOrientation.rotate() }
         #endif
         actions.onRetry = onRetry
@@ -678,19 +665,6 @@ struct AVPlayerContentView: View {
     }
 
     #if os(iOS)
-    private func startPictureInPicture() {
-        guard AVPictureInPictureController.isPictureInPictureSupported(),
-              let playerLayer else {
-            chrome.showOSD(text: "当前环境不支持画中画")
-            return
-        }
-        if pipController == nil {
-            pipController = AVPictureInPictureController(playerLayer: playerLayer)
-            pipController?.canStartPictureInPictureAutomaticallyFromInline = true
-        }
-        pipController?.startPictureInPicture()
-    }
-
     private func takeScreenshot() {
         guard let item = player?.currentItem else { return }
         let generator = AVAssetImageGenerator(asset: item.asset)

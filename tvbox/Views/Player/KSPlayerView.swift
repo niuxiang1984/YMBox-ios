@@ -58,7 +58,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
 
     private static var didConfigureEngine = false
 
-    /// 全局引擎配置：第一引擎 AVPlayer（HLS 硬解/PiP），第二引擎
+    /// 全局引擎配置：第一引擎 AVPlayer（HLS 硬解），第二引擎
     /// FFmpeg KSMEPlayer（MKV/DV/ASS 等系统不支持的格式自动切换）。
     private static func configureEngineIfNeeded() {
         guard !didConfigureEngine else { return }
@@ -246,17 +246,6 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         selectedAudioTrackID = id
     }
 
-    #if os(iOS)
-    func startPictureInPicture() -> Bool {
-        guard let pip = layer?.player.pipController else { return false }
-        if pip.isPictureInPictureActive {
-            pip.stopPictureInPicture()
-        } else {
-            pip.startPictureInPicture()
-        }
-        return true
-    }
-    #endif
 
     // MARK: KSPlayerLayerDelegate
 
@@ -426,9 +415,6 @@ final class KSPlayerSessionController: ObservableObject {
     func setRateTransient(_ rate: Float) {}
     func restorePlaybackRate() {}
     func selectAudioTrack(id: Int) {}
-    #if os(iOS)
-    func startPictureInPicture() -> Bool { false }
-    #endif
 }
 
 #endif
@@ -596,7 +582,6 @@ struct KSPlayerContentView: View {
         model.selectedAudioTrackID = controller.selectedAudioTrackID
         model.aspectFill = aspectFill
         #if os(iOS)
-        model.pictureInPictureAvailable = isFullScreen
         model.screenshotAvailable = false
         #endif
         return model
@@ -634,11 +619,6 @@ struct KSPlayerContentView: View {
             chrome.showOSD(text: aspectFill ? "画面填充" : "画面适应")
         }
         #if os(iOS)
-        actions.onPictureInPicture = {
-            if !controller.startPictureInPicture() {
-                chrome.showOSD(text: "当前环境不支持画中画")
-            }
-        }
         actions.onRotate = { PlayerOrientation.rotate() }
         #endif
         actions.onRetry = onRetry

@@ -125,14 +125,16 @@ private struct OfflinePlaybackView: View {
     @StateObject private var mpv = MPVPlayerController()
     @StateObject private var ks = KSPlayerSessionController()
     #if os(iOS)
+    @Environment(\.dismiss) private var dismiss
     @State private var fullScreen = false
     #endif
 
     var body: some View {
         Group {
             #if os(iOS)
-            if fullScreen { Color.black }
-            else { player }
+            // 播放只有全屏（用户 2026-12-12）：进页直接全屏，
+            // 返回退出播放并退回下载列表，不留内联小窗。
+            Color.black
             #else
             player
             #endif
@@ -140,30 +142,27 @@ private struct OfflinePlaybackView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.black)
             .navigationTitle(title)
-            .onDisappear {
-                #if os(iOS)
-                guard !fullScreen else { return }
-                #endif
-                system.stop(); mpv.stop(); ks.stop()
-            }
             #if os(iOS)
-            .fullScreenCover(isPresented: $fullScreen) {
+            .onAppear { fullScreen = true }
+            .fullScreenCover(isPresented: $fullScreen, onDismiss: {
+                system.stop(); mpv.stop(); ks.stop()
+                dismiss()
+            }) {
                 FullScreenPlayerView(urlString: url.absoluteString, systemController: system,
                                      mpvController: mpv, ksController: ks)
+            }
+            #else
+            .onDisappear {
+                system.stop(); mpv.stop(); ks.stop()
             }
             #endif
     }
 
+    #if os(macOS)
     private var player: some View {
-        PlayerView(urlString: url.absoluteString, onToggleFullScreen: toggleFullScreen,
-                   systemController: system, mpvController: mpv, ksController: ks)
+        PlayerView(urlString: url.absoluteString, onToggleFullScreen: {
+            (NSApp.keyWindow ?? NSApp.mainWindow)?.toggleFullScreen(nil)
+        }, systemController: system, mpvController: mpv, ksController: ks)
     }
-
-    private func toggleFullScreen() {
-        #if os(macOS)
-        (NSApp.keyWindow ?? NSApp.mainWindow)?.toggleFullScreen(nil)
-        #else
-        fullScreen = true
-        #endif
-    }
+    #endif
 }

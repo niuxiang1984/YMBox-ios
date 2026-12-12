@@ -19,7 +19,8 @@ private struct DetailScrollOffsetKey: PreferenceKey {
 /// 演职员、分类；无相关推荐、无分享、无线路区块（线路只在选集/下载弹窗），
 /// 顶栏在 Hero 内随滚走，系统导航栏隐藏。背景为固定全屏海报模糊层，
 /// 整页背景海报取色；强调色（选框/文字/图标/按钮/选中态）统一种子色。
-/// 播放沿用现有内联/全屏路径：点播进全屏，退出后内联播放器在顶部续播。
+/// 播放只有全屏（横/竖屏）：点播进全屏，返回直接退出播放，
+/// 详情页不挂内联小窗（用户 2026-12-12）。
 struct DetailView: View {
     let video: Movie.Video
     var initialInfo: VodInfo? = nil
@@ -41,7 +42,7 @@ struct DetailView: View {
     @AppStorage(AppTheme.pureBlackStorageKey) private var pureBlackDark = false
 
     @State private var showFullScreen = false
-    /// 全屏退出动画期间为 true，防止内联播放器与全屏播放器同时争抢 drawable
+    /// 全屏退出动画期间为 true（光碟出场交棒用）。
     @State private var isFullScreenDismissing = false
     #if os(macOS)
     @State private var pendingMacWindowFullScreen = false
@@ -414,6 +415,17 @@ struct DetailView: View {
             appState.exitPlayerFullScreen()
             #endif
         }
+        .onChange(of: showFullScreen) { _, presented in
+            // 返回退出全屏即停播：共享会话不留后台续播，详情页
+            // 无小窗。进度先落历史再停（persist 依赖 isPlaying）。
+            if !presented {
+                persistHistoryIfNeeded(force: true)
+                sharedSystemController.stop()
+                sharedMPVController.stop()
+                sharedKSController.stop()
+                viewModel.stopPlayback()
+            }
+        }
         #if os(macOS)
         .overlay {
             if showFullScreen, let url = viewModel.playUrl {
@@ -570,15 +582,7 @@ struct DetailView: View {
         } else {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 0) {
-                    // 内联播放器（全屏退出后在顶部续播；点播本身进全屏）。
-                    // 光碟进场期间不挂内联播放器：否则它先起播、全屏再挂
-                    // 第二个，两内核抢同一共享会话/drawable 导致黑屏无声。
-                    if !showFullScreen, !isFullScreenDismissing, !discEntering,
-                       viewModel.isPlaying, let url = viewModel.playUrl {
-                        inlinePlayer(url: url)
-                    }
-
-                    hero(size: size, topInset: inlinePlayerVisible ? 0 : topInset)
+                    hero(size: size, topInset: topInset)
 
                     if !viewModel.currentEpisodes.isEmpty {
                         episodeSection(pageWidth: size.width)
@@ -628,35 +632,6 @@ struct DetailView: View {
 
     /// 底 padding 32（详情页 dock 已隐藏，不再留底栏避让）。
     private var bottomPadding: CGFloat { 32 }
-
-    private var inlinePlayerVisible: Bool {
-        !showFullScreen && !isFullScreenDismissing && !discEntering
-            && viewModel.isPlaying && viewModel.playUrl != nil
-    }
-
-    private func inlinePlayer(url: String) -> some View {
-        PlayerView(
-            urlString: url,
-            headers: viewModel.playbackHeaders,
-            sourceSubtitles: viewModel.sourceSubtitles,
-            startPosition: viewModel.currentPlaybackSeconds(),
-            onProgressChanged: handlePlaybackProgress,
-            onPlaybackEnded: handlePlaybackEnded,
-            onToggleFullScreen: { openFullScreenPlayer() },
-            canPlayNext: canPlayNextEpisode,
-            onPlayNext: playNextEpisodeIfNeeded,
-            systemController: sharedSystemController,
-            mpvController: sharedMPVController,
-            ksController: sharedKSController,
-            danmakuTitle: displayName,
-            danmakuEpisode: danmakuEpisodeName,
-            danmakuSiteEnabled: danmakuSiteEnabled
-        )
-        .id("\(viewModel.selectedFlag)-\(viewModel.selectedEpisodeIndex)-\(url)")
-        .aspectRatio(16 / 9, contentMode: .fit)
-        .background(Color.black)
-        .onTapGesture(count: 2) { openFullScreenPlayer() }
-    }
 
     // MARK: - Hero
 
@@ -1855,7 +1830,16 @@ struct DetailView: View {
             showToast("暂无可播放的内容")
             return
         }
-        if index == viewModel.selectedEpisodeIndex, viewModel.isPlaying {
+        if index == viewModel.selectedEpisodeIndex {
+            // 同集再点：播放中直接回全屏；已退出则按续播进度
+            // 重新起播，不走 selectEpisode（会清零进度）。
+            if !viewModel.isPlaying {
+                guard viewModel.playCurrent() else {
+                    showToast("暂无可播放的内容")
+                    return
+                }
+                saveHistoryForCurrentEpisode()
+            }
             openFullScreenPlayer(afterSheetDismiss: afterSheetDismiss)
             return
         }

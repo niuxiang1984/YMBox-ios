@@ -187,7 +187,6 @@ struct PlayerChromeModel {
     var selectedVideoTrackID: Int? = nil
     /// 画面填充（AV videoGravity resizeAspectFill）；nil 表示该内核不支持切换。
     var aspectFill: Bool? = nil
-    var pictureInPictureAvailable = false
     var screenshotAvailable = false
 }
 
@@ -205,7 +204,6 @@ struct PlayerChromeActions {
     var onSelectVideoTrack: ((Int) -> Void)? = nil
     var onToggleAspect: (() -> Void)? = nil
     var onScreenshot: (() -> Void)? = nil
-    var onPictureInPicture: (() -> Void)? = nil
     var onRotate: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     var onSwitchEngine: (() -> Void)? = nil
@@ -228,12 +226,16 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     var body: some View {
         GeometryReader { proxy in
             let width = proxy.size.width
+            // 全屏宿主 ignoresSafeArea，顶/底栏必须自己避开安全区：
+            // 竖屏顶栏原顶距仅 12，与状态栏重合点不到（用户
+            // 2026-12-12 报告）；横屏避刘海侧边、底栏避 Home 指示条。
+            let insets = proxy.safeAreaInsets
             let portraitActions = isFullScreen && width < 560
             ZStack {
                 // 顶栏（内联无顶栏；竖屏动作行下移到底栏，对齐 Android portraitActions）
                 if let context, isFullScreen {
                     VStack(spacing: 0) {
-                        topBar(context: context, showActions: !portraitActions, width: width)
+                        topBar(context: context, showActions: !portraitActions, width: width, insets: insets)
                         Spacer()
                     }
                     .opacity(state.showControls && !state.locked ? 1 : 0)
@@ -243,13 +245,13 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 // 底栏：隐形时禁用点击（修复旧版 opacity 0 仍可点）
                 VStack(spacing: 0) {
                     Spacer()
-                    bottomBar(width: width, portraitActions: portraitActions)
+                    bottomBar(width: width, portraitActions: portraitActions, insets: insets)
                 }
                 .opacity(state.showControls && !state.locked ? 1 : 0)
                 .allowsHitTesting(controlsHitTesting)
 
-                sideButtons(width: width)
-                osdLayer
+                sideButtons(width: width, insets: insets)
+                osdLayer(topInset: insets.top)
                 bufferingLayer
                 if let error = model.errorMessage {
                     errorLayer(message: error)
@@ -264,7 +266,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 5)
                             .background(Color.black.opacity(0.45), in: Capsule())
-                            .padding(.top, 76)
+                            .padding(.top, 76 + insets.top)
                         Spacer()
                     }
                     .allowsHitTesting(false)
@@ -277,7 +279,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
 
     // MARK: 顶栏
 
-    private func topBar(context: PlayerChromeContext, showActions: Bool, width: CGFloat) -> some View {
+    private func topBar(context: PlayerChromeContext, showActions: Bool, width: CGFloat, insets: EdgeInsets) -> some View {
         let edge: CGFloat = width >= 600 ? 48 : 16
         return ZStack(alignment: .top) {
             LinearGradient(
@@ -288,7 +290,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 ],
                 startPoint: .top, endPoint: .bottom
             )
-            .frame(height: 140)
+            .frame(height: 140 + insets.top)
             .allowsHitTesting(false)
 
             HStack(alignment: .top, spacing: 8) {
@@ -324,8 +326,9 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     actionIconsRow
                 }
             }
-            .padding(.horizontal, edge)
-            .padding(.top, 12)
+            .padding(.leading, edge + insets.leading)
+            .padding(.trailing, edge + insets.trailing)
+            .padding(.top, 12 + insets.top)
             .padding(.bottom, 5)
         }
     }
@@ -462,7 +465,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
 
     // MARK: 底栏
 
-    private func bottomBar(width: CGFloat, portraitActions: Bool) -> some View {
+    private func bottomBar(width: CGFloat, portraitActions: Bool, insets: EdgeInsets) -> some View {
         let edge: CGFloat = width >= 600 ? 48 : 16
         let timeWidth: CGFloat = model.duration >= 3600 ? 66 : 48
         return VStack(spacing: 0) {
@@ -520,9 +523,10 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 .padding(.top, 2)
             }
         }
-        .padding(.horizontal, edge)
+        .padding(.leading, edge + insets.leading)
+        .padding(.trailing, edge + insets.trailing)
         .padding(.top, 10)
-        .padding(.bottom, isFullScreen ? 14 : 6)
+        .padding(.bottom, isFullScreen ? 14 + insets.bottom : 6)
         .background(
             LinearGradient(
                 stops: [
@@ -591,7 +595,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         .accessibilityLabel(label)
     }
 
-    /// 功能行文字按钮：倍速 / 选集 / 线路 / 清晰度 / 截图 / 画中画 / 全屏。
+    /// 功能行文字按钮：倍速 / 选集 / 线路 / 清晰度 / 截图 / 全屏。
     @ViewBuilder
     private var functionButtons: some View {
         if !isFullScreen {
@@ -628,9 +632,6 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         }
         if model.screenshotAvailable, let onScreenshot = actions.onScreenshot {
             functionButton("截图") { onScreenshot() }
-        }
-        if model.pictureInPictureAvailable, let onPiP = actions.onPictureInPicture {
-            functionButton("画中画") { onPiP() }
         }
         if let onToggleFullScreen = actions.onToggleFullScreen {
             Button {
@@ -705,7 +706,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     // MARK: 侧边按钮（左旋转 / 右锁，对齐 Android PlayerSideButtons）
 
     @ViewBuilder
-    private func sideButtons(width: CGFloat) -> some View {
+    private func sideButtons(width: CGFloat, insets: EdgeInsets) -> some View {
         if isFullScreen {
             let edge: CGFloat = width >= 600 ? 48 : 16
             HStack {
@@ -728,7 +729,8 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     }
                 }
             }
-            .padding(.horizontal, edge)
+            .padding(.leading, edge + insets.leading)
+            .padding(.trailing, edge + insets.trailing)
             .frame(maxHeight: .infinity, alignment: .center)
         }
     }
@@ -750,7 +752,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     // MARK: OSD / 缓冲 / 错误
 
     @ViewBuilder
-    private var osdLayer: some View {
+    private func osdLayer(topInset: CGFloat) -> some View {
         if state.osdIcon != nil || state.osdText != nil {
             VStack {
                 HStack(spacing: 10) {
@@ -767,7 +769,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, 8)
                 .background(Color.black.opacity(0.55), in: Capsule())
-                .padding(.top, isFullScreen ? 64 : 12)
+                .padding(.top, isFullScreen ? 64 + topInset : 12)
                 Spacer()
             }
             .allowsHitTesting(false)
