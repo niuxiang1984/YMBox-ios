@@ -398,6 +398,7 @@ struct DetailEpisodeSheet: View {
                              fontSize: 14, action: item.action)
                 }
             }
+            .horizontalDirectionLock()
             .padding(.leading, 16)
             .padding(.trailing, 16 + trailingPad)
         }
@@ -444,6 +445,7 @@ struct DetailEpisodeSheet: View {
                     }
                 }
             }
+            .horizontalDirectionLock()
             .padding(.leading, 16)
             .padding(.trailing, 16 + trailingPad)
         }

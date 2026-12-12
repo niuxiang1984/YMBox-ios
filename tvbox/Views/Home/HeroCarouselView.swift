@@ -663,8 +663,7 @@ private struct HeroSwipeProbe: UIViewRepresentable {
         /// 才接管、且接管后不停纵滚，稍微倾斜页面就上下漂。
         private enum DirectionLock { case undecided, horizontal, vertical }
         private var directionLock: DirectionLock = .undecided
-        /// 定方向的起手位移（pt）：够小不拖沓，又避开起手抖动。
-        private static let decisionDistance: CGFloat = 8
+        /// 判定距离/角度与详情页横向行同源（DirectionLockTuning）。
         /// 手势开始时的滚动位置，锁横滑时还原判定前漂移的几 pt。
         private var startContentOffset: CGPoint = .zero
         /// 是否已停掉滚动视图自身 pan（锁横滑期间），结束必恢复。
@@ -731,8 +730,8 @@ private struct HeroSwipeProbe: UIViewRepresentable {
                 if directionLock == .undecided {
                     // 起手 8pt 内定方向：横向分量 >= 纵向分量
                     // （倾斜 <= 约 45°）锁横滑，否则锁纵滑。
-                    guard hypot(translation.x, translation.y) >= Self.decisionDistance else { return }
-                    if abs(translation.x) >= abs(translation.y) {
+                    guard hypot(translation.x, translation.y) >= DirectionLockTuning.decisionDistance else { return }
+                    if DirectionLockTuning.isHorizontal(dx: translation.x, dy: translation.y) {
                         directionLock = .horizontal
                         engaged = true
                         // 停掉页面纵滚并还原判定前漂移的几 pt，

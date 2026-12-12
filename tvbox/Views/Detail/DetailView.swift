@@ -1315,6 +1315,7 @@ struct DetailView: View {
                                     .id(index)
                             }
                         }
+                        .horizontalDirectionLock()
                         .padding(.horizontal, 16)
                         .scrollTargetLayout()
                     }
@@ -1593,6 +1594,7 @@ struct DetailView: View {
                           .accessibilityLabel("\(member.name) 简介")
                         }
                     }
+                    .horizontalDirectionLock()
                     .padding(.horizontal, 16)
                 }
             }
@@ -1669,6 +1671,7 @@ struct DetailView: View {
                             .accessibilityLabel("剧照 \(index + 1)")
                         }
                     }
+                    .horizontalDirectionLock()
                     .padding(.horizontal, 16)
                 }
             }
@@ -1723,6 +1726,7 @@ struct DetailView: View {
                             .accessibilityLabel("\(item.title)，查找片源")
                         }
                     }
+                    .horizontalDirectionLock()
                     .padding(.horizontal, 16)
                 }
             }

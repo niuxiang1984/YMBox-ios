@@ -61,6 +61,7 @@ struct EpisodeListView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                    .horizontalDirectionLock()
                     .padding(.horizontal, 20)
                 }
             }
