@@ -34,7 +34,7 @@ struct FollowView: View {
                     listContent
                 }
             }
-            .background(AppTheme.background)
+            .themedPageBackground()
             .navigationTitle("追剧")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)

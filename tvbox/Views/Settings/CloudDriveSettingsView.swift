@@ -47,7 +47,7 @@ struct CloudDriveSettingsView: View {
             }
             .padding(24)
         }
-        .background(AppTheme.primaryGradient.ignoresSafeArea())
+        .themedPageBackground()
         .navigationTitle("网盘设置")
         .onAppear {
             quarkCookie = CloudDriveCredentialStore.value(for: .quarkCookie)

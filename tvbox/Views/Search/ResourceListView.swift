@@ -59,7 +59,7 @@ struct ResourceListView: View {
             }
             .padding(20)
         }
-        .background(AppTheme.primaryGradient)
+        .themedPageBackground()
         .navigationTitle(group.title)
         #if os(iOS)
         .toolbar(.hidden, for: .tabBar)

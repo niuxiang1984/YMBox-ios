@@ -32,7 +32,7 @@ struct DownloadsView: View {
                     .font(.caption).foregroundStyle(.secondary).padding(10)
             }
         }
-        .background(AppTheme.primaryGradient.ignoresSafeArea())
+        .themedPageBackground()
         .confirmationDialog("删除这份下载及其本地文件？", isPresented: Binding(
             get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
         ), titleVisibility: .visible) {

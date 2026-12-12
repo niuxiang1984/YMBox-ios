@@ -96,7 +96,7 @@ struct FavoritesView: View {
                 }
             }
         }
-        .background(AppTheme.background)
+        .themedPageBackground()
         .navigationTitle(embeddedInRecords ? "记录" : "收藏")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

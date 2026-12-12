@@ -229,7 +229,7 @@ struct SettingsView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 24)
             }
-            .background(AppTheme.primaryGradient.ignoresSafeArea())
+            .themedPageBackground()
             .navigationTitle(settingsHomeTitle)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -379,7 +379,7 @@ struct SettingsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
         }
-        .background(AppTheme.primaryGradient.ignoresSafeArea())
+        .themedPageBackground()
         .navigationTitle("配置管理")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -408,7 +408,7 @@ struct SettingsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
         }
-        .background(AppTheme.primaryGradient.ignoresSafeArea())
+        .themedPageBackground()
         .navigationTitle("主题设置")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -516,7 +516,7 @@ struct SettingsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
         }
-        .background(AppTheme.primaryGradient.ignoresSafeArea())
+        .themedPageBackground()
         .navigationTitle("播放设置")
         .onAppear {
             skipIntroDraft = Double(skipIntroSeconds)
@@ -618,7 +618,7 @@ struct SettingsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
         }
-        .background(AppTheme.primaryGradient.ignoresSafeArea())
+        .themedPageBackground()
         .navigationTitle("偏好设置")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -664,7 +664,7 @@ struct SettingsView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 24)
             }
-            .background(AppTheme.primaryGradient.ignoresSafeArea())
+            .themedPageBackground()
             .navigationTitle("关于")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -1247,7 +1247,7 @@ struct SettingsView: View {
             }
             .padding(20)
         }
-        .background(AppTheme.primaryGradient.ignoresSafeArea())
+        .themedPageBackground()
         .navigationTitle("我的点播配置")
         .onDisappear { if verificationProbe.checkingConfigID != nil { verificationProbe.stop() } }
         .onChange(of: apiConfig.configUrl) { _, _ in
@@ -1453,7 +1453,7 @@ struct SettingsView: View {
                 .padding(.bottom, 24)
             }
         }
-        .background(AppTheme.primaryGradient.ignoresSafeArea())
+        .themedPageBackground()
         .navigationTitle("选择数据源")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

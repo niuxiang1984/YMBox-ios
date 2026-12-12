@@ -50,7 +50,7 @@ struct RecordsView: View {
                     DownloadsView(manager: .shared)
                 }
             }
-            .background(AppTheme.background)
+            .themedPageBackground()
             .navigationTitle(segment == .downloads ? "下载管理" : "记录")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)

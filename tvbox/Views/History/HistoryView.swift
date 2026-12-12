@@ -60,7 +60,7 @@ struct HistoryView: View {
                 }
             }
         }
-        .background(AppTheme.background)
+        .themedPageBackground()
         .navigationTitle("历史记录")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

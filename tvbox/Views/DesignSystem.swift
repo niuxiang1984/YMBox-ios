@@ -142,6 +142,15 @@ struct AnimatedMistBackground: View {
     }
 }
 
+extension View {
+    /// 整页主题背景：动画渐变 + 红雾，深/浅/纯黑三态与首页一致
+    /// （对齐 Android 各页背景）。设置/记录/追剧/收藏/历史/下载等
+    /// 页面统一用它，不再用满饱和种子色渐变或静态底色。
+    func themedPageBackground() -> some View {
+        background { AnimatedMistBackground().ignoresSafeArea() }
+    }
+}
+
 // MARK: - True Glass（真玻璃，参考 Rex / iOS 26 Liquid Glass）
 
 extension View {
