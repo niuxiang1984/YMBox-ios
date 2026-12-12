@@ -716,8 +716,11 @@ struct DetailView: View {
             VStack(spacing: 0) {
                 // 顺序（用户 2026-12-12）：双评分行 → 简介两行 →
                 // 播放/四键行 → 来源行。
+                // 元信息行底距 8 + 此处 0 = 与评分行距 8，
+                // 同评分与简介行距（用户 2026-12-12）；无元信息时
+                // 保留 8，避免 Logo 贴评分行。
                 dualRatingRow
-                    .padding(.top, 8)
+                    .padding(.top, metaParts.isEmpty ? 8 : 0)
                 if !synopsis.isEmpty {
                     Text(synopsis)
                         .font(.system(size: 14, weight: .medium))
