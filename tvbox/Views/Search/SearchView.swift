@@ -162,7 +162,7 @@ struct SearchView: View {
     private var searchContent: some View {
         let _ = seedColorHex
         return ZStack {
-            AnimatedMistBackground().ignoresSafeArea()
+            FlowingLightBackground()
             VStack(spacing: 0) {
                 topBar
                 content
@@ -684,7 +684,7 @@ struct SearchView: View {
             .padding(.horizontal, HomeGrid.horizontalPadding)
             .padding(.vertical, 12)
         }
-        .background { AnimatedMistBackground().ignoresSafeArea() }
+        .background { FlowingLightBackground() }
         .navigationTitle(section.name)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

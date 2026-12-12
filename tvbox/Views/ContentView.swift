@@ -256,13 +256,12 @@ struct ContentView: View {
     ///
     /// 形态对齐 Android 壳子：无独立欢迎页，首页空态（64 图标 +「尚未配置订阅接口」+
     /// 「添加订阅」）进入「配置管理」页——顶栏标题 24 粗体、胶囊分段（点播/直播）、
-    /// 圆角 28 玻璃卡、描边输入框、保存按钮；背景为红雾（AnimatedMistBackground），
+    /// 圆角 28 玻璃卡、描边输入框、保存按钮；背景为 YMMusic 流光（FlowingLightBackground），
     /// 不再整屏种子红。Android 的点播/直播是分开添加的两个订阅，这里合并为同一页
     /// 分段切换输入目标，加载逻辑不变：点播必填、直播可空（跟随点播源）。
     private var setupView: some View {
         ZStack {
-            AnimatedMistBackground()
-                .ignoresSafeArea()
+            FlowingLightBackground()
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
@@ -483,7 +482,7 @@ struct ContentView: View {
             Spacer(minLength: 0)
         }
         .font(.system(size: 12))
-        .foregroundStyle(.red)
+        .foregroundStyle(AppTheme.primary)
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .glassCard(cornerRadius: 16)
@@ -552,7 +551,7 @@ struct ContentView: View {
             .padding(.vertical, 8)
             .background(
                 Capsule()
-                    .fill(Color.red.opacity(0.85))
+                    .fill(AppTheme.primary.opacity(0.85))
             )
             .shadow(color: .black.opacity(0.3), radius: 8, y: 4)
             .padding(.top, 8)
@@ -646,7 +645,7 @@ struct ConfigRestoreView: View {
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AnimatedMistBackground().ignoresSafeArea())
+        .background(FlowingLightBackground())
     }
 }
 

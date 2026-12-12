@@ -69,7 +69,7 @@ struct LiveView: View {
             if isFullScreen {
                 Color.black.ignoresSafeArea()
             } else {
-                AnimatedMistBackground().ignoresSafeArea()
+                FlowingLightBackground()
             }
 
             if viewModel.channelGroups.isEmpty {

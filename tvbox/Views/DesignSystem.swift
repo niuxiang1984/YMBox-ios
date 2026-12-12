@@ -226,12 +226,107 @@ struct AnimatedMistBackground: View {
     }
 }
 
+// MARK: - YMMusic 流光背景（其它页）
+
+/// YMMusic `FlowingLightBackground` 原样移植（用户 2026-12-12
+/// 「直接搬过来」）：深/浅底色 + 红绿两团大雾（直径 1.4×屏宽、
+/// blur 90）全屏不规则游走、互不重叠，TimelineView 30fps 驱动，
+/// Reduce Motion 时静止。设置/记录/追剧/收藏/历史/下载/搜索等
+/// 非首页详情页统一用它；首页/详情海报取色上滑机制不动。
+struct FlowingLightBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
+            GeometryReader { geo in
+                ZStack {
+                    baseColor
+                    ForEach(Array(glows.enumerated()), id: \.offset) { _, glow in
+                        Circle()
+                            .fill(glow.color.opacity(glow.opacity))
+                            .frame(width: geo.size.width * glow.diameter,
+                                   height: geo.size.width * glow.diameter)
+                            .blur(radius: 90)
+                            .position(positions(t: t, size: geo.size)[glow.index])
+                    }
+                }
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private var baseColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.04, green: 0.05, blue: 0.09)
+            : Color(red: 0.97, green: 0.97, blue: 0.99)
+    }
+
+    private struct Glow {
+        let index: Int
+        let diameter: Double
+        let speed: Double
+        let phase: Double
+        let speed2: Double
+        let phase2: Double
+        let opacity: Double
+        let color: Color
+    }
+
+    /// 两团雾全屏不规则游走；路径相遇时互相推开，永不重叠。
+    private func positions(t: Double, size: CGSize) -> [CGPoint] {
+        var points = glows.map { glow in
+            CGPoint(
+                x: size.width * (0.5 + 0.40 * (0.7 * sin(t * glow.speed + glow.phase)
+                    + 0.3 * sin(t * glow.speed2 + glow.phase2))),
+                y: size.height * (0.5 + 0.40 * (0.7 * cos(t * glow.speed * 0.83 + glow.phase)
+                    + 0.3 * cos(t * glow.speed2 * 1.13 + glow.phase2)))
+            )
+        }
+        guard points.count == 2 else { return points }
+        let minDistance = size.width * glows[0].diameter
+        let dx = points[1].x - points[0].x
+        let dy = points[1].y - points[0].y
+        let distance = hypot(dx, dy)
+        if distance < minDistance {
+            let ux = distance > 0.001 ? dx / distance : 1
+            let uy = distance > 0.001 ? dy / distance : 0
+            let push = (minDistance - distance) / 2
+            points[0].x -= ux * push
+            points[0].y -= uy * push
+            points[1].x += ux * push
+            points[1].y += uy * push
+            for index in points.indices {
+                points[index].x = min(max(points[index].x, 0), size.width)
+                points[index].y = min(max(points[index].y, 0), size.height)
+            }
+        }
+        return points
+    }
+
+    private var glows: [Glow] {
+        // 红绿两团雾；深色略淡于浅色（YMMusic 原值）。
+        if colorScheme == .dark {
+            return [
+                Glow(index: 0, diameter: 1.4, speed: 0.17, phase: 0.0, speed2: 0.29, phase2: 1.9, opacity: 0.16, color: Color(red: 0.96, green: 0.34, blue: 0.38)),
+                Glow(index: 1, diameter: 1.4, speed: 0.15, phase: 2.4, speed2: 0.26, phase2: 4.1, opacity: 0.15, color: Color(red: 0.58, green: 0.94, blue: 0.74)),
+            ]
+        }
+        return [
+            Glow(index: 0, diameter: 1.4, speed: 0.17, phase: 0.0, speed2: 0.29, phase2: 1.9, opacity: 0.22, color: Color(red: 1.00, green: 0.42, blue: 0.45)),
+            Glow(index: 1, diameter: 1.4, speed: 0.15, phase: 2.4, speed2: 0.26, phase2: 4.1, opacity: 0.20, color: Color(red: 0.68, green: 0.95, blue: 0.80)),
+        ]
+    }
+}
+
 extension View {
-    /// 整页主题背景：动画渐变 + 红雾，深/浅/纯黑三态与首页一致
-    /// （对齐 Android 各页背景）。设置/记录/追剧/收藏/历史/下载等
-    /// 页面统一用它，不再用满饱和种子色渐变或静态底色。
+    /// 整页背景（其它页）：YMMusic 流光背景——深/浅底色 + 红绿
+    /// 两团雾。设置/记录/追剧/收藏/历史/下载/搜索等页面统一用它。
     func themedPageBackground() -> some View {
-        background { AnimatedMistBackground().ignoresSafeArea() }
+        background { FlowingLightBackground() }
     }
 }
 

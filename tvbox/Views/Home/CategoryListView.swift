@@ -38,7 +38,7 @@ struct CategoryListView: View {
             }
             .padding(.vertical, 12)
         }
-        .background(AnimatedMistBackground())
+        .background(FlowingLightBackground())
         .navigationTitle(sort.name)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
