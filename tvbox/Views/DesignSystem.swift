@@ -256,6 +256,11 @@ enum RexSurface {
             ? Color(.sRGB, red: 0.239, green: 0.239, blue: 0.255, opacity: 1)
             : Color(.displayP3, red: 0.929, green: 0.929, blue: 0.984, opacity: 0.5)
     }
+    /// dock 选中 pill tint（用户 2026-12-12 纠正口径，例外于玻璃深色
+    /// 固定）：纯透明灰色玻璃，Rex 口径——不带淡蓝（不用 washFill
+    /// 浅值的蓝紫偏色），中性灰低透明度，真玻璃折射为主；深/浅主题
+    /// 下都用这一档，不随主题翻转、不用深色 washFill 的不透明灰。
+    static let selectionPillTint = Color(white: 0.82, opacity: 0.30)
     static func hairline(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.05)
     }
@@ -340,6 +345,19 @@ extension View {
                 .environment(\.colorScheme, .dark)
         } else {
             self.environment(\.colorScheme, .dark)
+        }
+    }
+
+    /// 玻璃形变身份（iOS 26 glassEffectID）：同一容器内同 id 的玻璃
+    /// 在位置/尺寸变化时液态拉伸融合过渡（Rex dock 选中 pill 同款），
+    /// 配合 matchedGeometryEffect + 弹性 spring 实现滑动形变；
+    /// 低版本无此 API，原样返回，靠 matchedGeometry 滑动。
+    @ViewBuilder
+    func glassMorph<ID: Hashable>(id: ID, in namespace: Namespace.ID) -> some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            glassEffectID(id, in: namespace)
+        } else {
+            self
         }
     }
 

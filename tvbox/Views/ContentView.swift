@@ -206,7 +206,7 @@ struct ContentView: View {
     }
 
     /// Rex dock：62 高悬浮玻璃胶囊、左右内缩 21，图标 24 + 标签 10
-    /// 全槽常显；选中 pill 高 54 填满槽宽、washFill 玻璃底衬滑动，
+    /// 全槽常显；选中 pill 高 54 填满槽宽、纯透明灰玻璃底衬滑动，
     /// 选中主色字、未选主色 55%（Rex DockThemeState 口径，
     /// 无品牌强调色）。内容区底部预留 96。
     private var floatingTabBar: some View {
@@ -229,7 +229,9 @@ struct ContentView: View {
     private func tabSlot(tab: Int, title: String, icon: String) -> some View {
         let isSelected = selectedTab == tab
         return Button {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            // Rex 选中动画：弹性 spring 让 pill 滑动时液态拉伸、落位
+            // 轻微回弹（阻尼低于常规切换，形变感来自玻璃容器融合）。
+            withAnimation(.spring(response: 0.45, dampingFraction: 0.72)) {
                 selectedTab = tab
             }
         } label: {
@@ -237,6 +239,8 @@ struct ContentView: View {
                 Image(systemName: icon)
                     .font(.system(size: 22, weight: .semibold))
                     .frame(height: 24)
+                    // 选中图标随 pill 同一弹性事务轻微放大回弹。
+                    .scaleEffect(isSelected ? 1.08 : 1.0)
                 Text(title)
                     .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
                     .lineLimit(1)
@@ -246,11 +250,14 @@ struct ContentView: View {
             .frame(height: 54)
             .background {
                 if isSelected {
-                    // Rex 选中 pill：washFill tint 真玻璃，填满槽宽，
-                    // 在玻璃容器内随 matchedGeometry 液态滑动形变。
+                    // Rex 选中 pill：纯透明灰真玻璃（不带淡蓝，深/浅
+                    // 主题同档，例外于其余玻璃的深色固定），填满槽宽；
+                    // matchedGeometry 滑动 + glassEffectID 玻璃形变，
+                    // 在玻璃容器内液态拉伸融合、落位回弹。
                     Capsule()
                         .fill(Color.clear)
-                        .glassCapsule(interactive: true, tint: RexSurface.washFill(.dark))
+                        .glassCapsule(interactive: true, tint: RexSurface.selectionPillTint)
+                        .glassMorph(id: "tabIndicator", in: tabIndicatorNamespace)
                         .matchedGeometryEffect(id: "tabIndicator", in: tabIndicatorNamespace)
                 }
             }
