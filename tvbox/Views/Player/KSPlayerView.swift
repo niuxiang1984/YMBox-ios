@@ -518,7 +518,18 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     }
 
     private func reportFailure(message: String) {
-        playbackError = message
+        // 诊断可见性：失败文案带阶段+打码域名（截图定位，
+        // 不泄露完整 token 地址）。
+        let urlString = currentURLString ?? ""
+        let stage = urlString.contains("127.0.0.1")
+            ? "代理" : (urlString.hasPrefix("file://") ? "净化" : "直连")
+        let host = URL(string: urlString)?.host ?? "本地文件"
+        let masked = host == "127.0.0.1" || host == "localhost"
+            ? "本机代理"
+            : (host.count > 4
+                ? String(host.prefix(2)) + "***" + String(host.suffix(2))
+                : host)
+        playbackError = message + "\n[\(stage) · \(masked)]"
         guard !didReportFailure else { return }
         didReportFailure = true
         onPlaybackFailed?()

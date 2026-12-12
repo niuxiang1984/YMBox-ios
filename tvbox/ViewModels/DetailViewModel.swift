@@ -32,6 +32,8 @@ class DetailViewModel: ObservableObject {
     @Published var playbackNotice: SpiderPlaybackNotice?
     /// M3U8 净化提示（已移除广告条数，详情页 Toast）。
     @Published var purifyNotice: String?
+    /// 播放诊断（失败阶段+打码域名，截图定位用，不含完整地址）。
+    @Published var playbackDiagnostic: String = ""
     /// 播放地址解析失败计数（自动换线触发信号）。
     @Published var playbackResolveFailedCount = 0
     /// 本集自动换线已试线路（每线只试一次防循环；
@@ -83,6 +85,25 @@ class DetailViewModel: ObservableObject {
     /// 再自动换线，绝不让净化/代理拖垮全部播放。
     private var rawPlayURL: String?
     private var rawRetryTried = false
+    /// fail-open 新鲜地址重试进行中：publishPlayUrl 不重置
+    /// rawRetryTried，防新地址与旧不同导致无限重试。
+    private var failOpenRetryInFlight = false
+    /// fail-open 直连重试跳过净化/代理改写（一次性消费）。
+    private var bypassRewriteOnce = false
+
+    /// 地址诊断文案：阶段 + 打码域名（不泄露 token/路径）。
+    static func diagnostic(stage: String, urlString: String) -> String {
+        let host = URL(string: urlString)?.host ?? "本地文件"
+        let masked: String
+        if host == "127.0.0.1" || host == "localhost" {
+            masked = "本机代理"
+        } else if host.count > 4 {
+            masked = String(host.prefix(2)) + "***" + String(host.suffix(2))
+        } else {
+            masked = host
+        }
+        return "\(stage) · \(masked)"
+    }
     /// 预载预备结果（详情预加载/预载下一集）：地址已解析+
     /// 净化+缓存代理改写，片头分片已落盘，起播直接消费。
     private struct PreparedPlayback {
@@ -266,15 +287,23 @@ class DetailViewModel: ObservableObject {
     /// 失败回退原地址），其余直连零开销。净化期间 playUrl
     /// 保持 nil 全屏占位，最长约 3 秒不阻塞更久。
     private func publishPlayUrl(_ url: String) {
-        if rawPlayURL != url { rawRetryTried = false }
+        if rawPlayURL != url, !failOpenRetryInFlight {
+            rawRetryTried = false
+        }
+        failOpenRetryInFlight = false
         rawPlayURL = url
         purifyTask?.cancel()
         let token = UUID()
         purifyToken = token
-        let needsPurify = M3u8Purifier.shouldPurify(url, flag: selectedFlag)
-        let needsProxy = AppSettings.prebufferToFile
+        let bypass = bypassRewriteOnce
+        bypassRewriteOnce = false
+        let needsPurify = !bypass
+            && M3u8Purifier.shouldPurify(url, flag: selectedFlag)
+        let needsProxy = !bypass && AppSettings.prebufferToFile
             && PrebufferCacheService.isHLS(url)
         guard needsPurify || needsProxy else {
+            playbackDiagnostic = Self.diagnostic(
+                stage: bypass ? "直连重试" : "直连", urlString: url)
             playUrl = url
             return
         }
@@ -293,14 +322,15 @@ class DetailViewModel: ObservableObject {
                 }
                 finalURL = result.url
             }
-            // 预缓冲落盘：HLS 改走本地缓存代理；净化产物是
-            // 本地 playlist 文件，同样改写分片进代理落盘，
-            // 净化与预缓冲同时生效。代理起不来回退原地址。
-            if PrebufferCacheService.isHLS(finalURL),
+            // 预缓冲落盘：仅预缓冲开关开时才改走本地缓存代理
+            //（旧版净化开/预缓冲关时也强行代理，开关形同虚设）。
+            // 净化产物是本地 playlist 文件，同样改写分片进代理
+            // 落盘，净化与预缓冲同时生效。代理起不来回退原地址。
+            if needsProxy, PrebufferCacheService.isHLS(finalURL),
                let proxied = await PrebufferCacheService.shared
                    .proxiedPlaylistURL(for: finalURL, headers: headers) {
                 finalURL = proxied
-            } else if finalURL.hasPrefix("file://"),
+            } else if needsProxy, finalURL.hasPrefix("file://"),
                       let proxied = await PrebufferCacheService.shared
                           .proxiedLocalPlaylistURL(fileURLString: finalURL,
                                                    headers: headers) {
@@ -309,6 +339,10 @@ class DetailViewModel: ObservableObject {
             _ = flag
             guard let self, !Task.isCancelled,
                   self.purifyToken == token else { return }
+            let stage = finalURL.contains("127.0.0.1")
+                ? "代理" : (finalURL.hasPrefix("file://") ? "净化" : "直连")
+            self.playbackDiagnostic = Self.diagnostic(
+                stage: stage, urlString: finalURL)
             self.playUrl = finalURL
             PrebufferCacheService.shared.evictIfNeeded()
         }
@@ -336,15 +370,25 @@ class DetailViewModel: ObservableObject {
     func autoSwitchLine() -> Bool {
         guard isPlaying || playUrl != nil || playbackResolveFailedCount > 0,
               let info = vodInfo else { return false }
-        // fail-open 第一级：当前地址是净化/代理改写产物且
-        // 原地址未试过，先跳过净化与代理以原地址直连重试。
-        if !rawRetryTried, let raw = rawPlayURL, !raw.isEmpty,
-           playUrl != raw {
+        // fail-open 第一级：重新解析新鲜地址直连重试（跳过
+        // 预载消费/净化/代理）。旧版复用 rawPlayURL 同一地址，
+        // 该地址已被详情预加载的净化拉取+片头预拉提前消费，
+        // 一次性 token/时效签名源站上回退必然再失败。
+        if !rawRetryTried, let episode = info.currentEpisode {
             rawRetryTried = true
+            failOpenRetryInFlight = true
+            bypassRewriteOnce = true
             purifyTask?.cancel()
             purifyToken = UUID()
+            preparedPlaybacks.removeValue(
+                forKey: preparedKey(flag: selectedFlag,
+                                    index: selectedEpisodeIndex,
+                                    episodeID: episode.url))
+            playbackDiagnostic = Self.diagnostic(
+                stage: "直连重试", urlString: rawPlayURL ?? episode.url)
             isPlaying = true
-            playUrl = raw
+            playUrl = nil
+            beginPlayback(episodeID: episode.url, flag: selectedFlag)
             return true
         }
         autoSwitchTriedFlags.insert(selectedFlag)
@@ -550,8 +594,12 @@ class DetailViewModel: ObservableObject {
             finalURL = proxied
         }
         guard !Task.isCancelled else { return }
-        await PrebufferCacheService.shared.prefetchHead(
-            urlString: finalURL, headers: headers, byteLimit: byteLimit)
+        // 片头预拉会提前消费播放地址（一次性 token 源站正式
+        // 起播即失效）：仅预缓冲开时才预拉，关时只备地址。
+        if AppSettings.prebufferToFile {
+            await PrebufferCacheService.shared.prefetchHead(
+                urlString: finalURL, headers: headers, byteLimit: byteLimit)
+        }
         guard !Task.isCancelled else { return }
         preparedPlaybacks[key] = PreparedPlayback(
             flag: flag, index: index, episodeID: episodeID,
@@ -629,6 +677,8 @@ class DetailViewModel: ObservableObject {
             purifyToken = UUID()
             if rawPlayURL != prepared.qualityBaseURL { rawRetryTried = false }
             rawPlayURL = prepared.qualityBaseURL
+            playbackDiagnostic = Self.diagnostic(
+                stage: "预载", urlString: prepared.playURL)
             playUrl = prepared.playURL
             return
         }

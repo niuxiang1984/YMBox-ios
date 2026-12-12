@@ -2234,9 +2234,13 @@ struct DetailView: View {
                 if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
             },
             onAutoSwitchLine: {
+                let beforeFlag = viewModel.selectedFlag
                 let switched = viewModel.autoSwitchLine()
                 if switched {
-                    showToast("线路切换至\(viewModel.selectedFlag)")
+                    // fail-open 直连重试不换线，文案区分便于截图定位。
+                    showToast(viewModel.selectedFlag == beforeFlag
+                        ? "直连重试中"
+                        : "线路切换至\(viewModel.selectedFlag)")
                 }
                 return switched
             },

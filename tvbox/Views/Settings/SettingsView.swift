@@ -83,17 +83,18 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
     /// 弹幕 API 地址（手填优先，空则用配置顶层 danmaku/内置）。
     @AppStorage(HawkConfig.DANMAKU_API) private var danmakuAPI = ""
-    /// M3U8 净化去广告（默认开）。
-    @AppStorage(HawkConfig.M3U8_PURIFY) private var m3u8Purify = true
-    /// 预缓冲到本地文件 Beta（默认开，对齐 Rex）。
-    @AppStorage(HawkConfig.PREBUFFER_FILE) private var prebufferToFile = true
+    /// M3U8 净化去广告（临时默认关，播放安全模式）。
+    @AppStorage(HawkConfig.M3U8_PURIFY) private var m3u8Purify = false
+    /// 预缓冲到本地文件 Beta（临时默认关，播放安全模式）。
+    @AppStorage(HawkConfig.PREBUFFER_FILE) private var prebufferToFile = false
     @AppStorage(HawkConfig.PREBUFFER_WIFI_LIMIT_MB) private var prebufferWifiLimitMB = 2048
     @AppStorage(HawkConfig.PREBUFFER_CELLULAR_LIMIT_MB) private var prebufferCellularLimitMB = 1024
     @AppStorage(HawkConfig.PREBUFFER_CLEAR_ON_CLOSE) private var prebufferClearOnClose = true
-    /// 预载下一集（默认开，用户命名）。
-    @AppStorage(HawkConfig.PRELOAD_NEXT_EPISODE) private var preloadNextEpisode = true
-    /// 进入详情后预加载：0 始终开启 / 1 仅 Wi-Fi / 2 始终关闭。
-    @AppStorage(HawkConfig.DETAIL_PRELOAD_MODE) private var detailPreloadMode = 0
+    /// 预载下一集（临时默认关，播放安全模式）。
+    @AppStorage(HawkConfig.PRELOAD_NEXT_EPISODE) private var preloadNextEpisode = false
+    /// 进入详情后预加载：0 始终开启 / 1 仅 Wi-Fi / 2 始终关闭
+    /// （临时默认 2，播放安全模式）。
+    @AppStorage(HawkConfig.DETAIL_PRELOAD_MODE) private var detailPreloadMode = 2
     /// 拖动时预览画面（默认开，对齐 Rex 进度预览组）。
     @AppStorage(HawkConfig.SEEK_PREVIEW_THUMBNAIL) private var seekPreviewThumbnail = true
     /// TMDB 启用状态（配置管理入口行显示，子页同键）。
@@ -1134,7 +1135,7 @@ struct SettingsView: View {
                         icon: "bolt",
                         title: "进入详情后预加载",
                         value: ["始终开启", "仅 Wi-Fi", "始终关闭"][
-                            (0...2).contains(detailPreloadMode) ? detailPreloadMode : 0]
+                            (0...2).contains(detailPreloadMode) ? detailPreloadMode : 2]
                     ) {
                         showingPicker = .detailPreloadMode
                     }

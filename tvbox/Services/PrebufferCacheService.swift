@@ -34,11 +34,14 @@ final class PrebufferCacheService {
 
     /// 向前缓冲时长：关时恢复 KS 默认（preferred 3s / max 30s）；
     /// 开时按上限字节 ÷ 假定码率 10Mbps 换算，preferred 钳
-    /// 10...60s（过大拖慢起播判定），max 钳 30...600s。
+    /// 10...60s（过大拖慢起播判定），max 钳 30...60s。
     func bufferDurations() -> (preferred: Double, max: Double) {
         guard AppSettings.prebufferToFile else { return (3, 30) }
         let seconds = Double(currentLimitBytes) * 8 / 10_000_000
-        return (min(max(seconds, 10), 60), min(max(seconds, 30), 600))
+        // max 钳 60s：旧版按 2GB 上限换算出 600s 喂 KS
+        // maxBufferDuration，FFmpeg 读包水位过高疑似拖垮起播，
+        // 恢复播放优先先收紧（落盘缓存不受此限）。
+        return (min(max(seconds, 10), 60), min(max(seconds, 30), 60))
     }
 
     // MARK: - 缓存目录

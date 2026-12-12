@@ -46,9 +46,10 @@ struct HawkConfig {
     /// 音乐播放页自动打开（默认开，对齐 Android music_auto_open_page）：
     /// 纯音频内容起播自动进音频模式。
     static let MUSIC_AUTO_OPEN_PAGE = "music_auto_open_page"
-    /// M3U8 净化去广告（默认开，用户口径；安卓默认关）。
+    /// M3U8 净化去广告（临时默认关：2026-12-12 真机全资源
+    /// 起播失败，恢复直连可播后再逐项恢复默认开）。
     static let M3U8_PURIFY = "m3u8_purify"
-    /// 预缓冲到本地文件 Beta（默认开，对齐 Rex）：HLS 分片经
+    /// 预缓冲到本地文件 Beta（临时默认关，见 M3U8_PURIFY）：HLS 分片经
     /// 本地缓存代理落盘，两引擎向前缓冲时长按上限换算。
     static let PREBUFFER_FILE = "prebuffer_to_file"
     /// Wi-Fi 缓冲上限 MB（256/512/1024/2048/4096/8192，默认 2048）。
@@ -57,9 +58,10 @@ struct HawkConfig {
     static let PREBUFFER_CELLULAR_LIMIT_MB = "prebuffer_cellular_limit_mb"
     /// 关闭播放器时清空视频缓存（默认开，对齐 Rex）。
     static let PREBUFFER_CLEAR_ON_CLOSE = "prebuffer_clear_on_close"
-    /// 预载下一集（默认开，用户命名；Rex「提前准备下一集」）。
+    /// 预载下一集（临时默认关，见 M3U8_PURIFY）。
     static let PRELOAD_NEXT_EPISODE = "preload_next_episode"
-    /// 进入详情后预加载：0 始终开启 / 1 仅 Wi-Fi / 2 始终关闭。
+    /// 进入详情后预加载：0 始终开启 / 1 仅 Wi-Fi / 2 始终关闭
+    /// （临时默认 2，见 M3U8_PURIFY）。
     static let DETAIL_PRELOAD_MODE = "detail_preload_mode"
     /// 拖动时预览画面（默认开，对齐 Rex 进度预览组）。
     static let SEEK_PREVIEW_THUMBNAIL = "seek_preview_thumbnail"
@@ -159,12 +161,26 @@ enum AppSettings {
             : defaults.bool(forKey: HawkConfig.MUSIC_AUTO_OPEN_PAGE)
     }
 
-    /// M3U8 净化去广告（默认开）。
-    static var m3u8Purify: Bool {
+    /// 播放安全模式迁移（2026-12-12）：预缓冲代理/去广告净化/
+    /// 详情预加载/预载下一集叠加致真机全资源 avformat 打不开，
+    /// 且 fail-open 回退的原地址已被预载提前消费。一次性把四项
+    /// 强制关（覆盖此前默认开期间可能落盘的 true），开关保留，
+    /// 用户确认直连可播后可手动逐项打开验证。
+    private static let playbackSafeModeKey = "playback_safe_mode_20261212"
+    private static func applyPlaybackSafeModeIfNeeded() {
         let defaults = UserDefaults.standard
-        return defaults.object(forKey: HawkConfig.M3U8_PURIFY) == nil
-            ? true
-            : defaults.bool(forKey: HawkConfig.M3U8_PURIFY)
+        guard !defaults.bool(forKey: playbackSafeModeKey) else { return }
+        defaults.set(true, forKey: playbackSafeModeKey)
+        defaults.set(false, forKey: HawkConfig.M3U8_PURIFY)
+        defaults.set(false, forKey: HawkConfig.PREBUFFER_FILE)
+        defaults.set(false, forKey: HawkConfig.PRELOAD_NEXT_EPISODE)
+        defaults.set(2, forKey: HawkConfig.DETAIL_PRELOAD_MODE)
+    }
+
+    /// M3U8 净化去广告（临时默认关，见播放安全模式）。
+    static var m3u8Purify: Bool {
+        applyPlaybackSafeModeIfNeeded()
+        return UserDefaults.standard.bool(forKey: HawkConfig.M3U8_PURIFY)
     }
 
     private static func boolDefaultTrue(_ key: String) -> Bool {
@@ -174,17 +190,21 @@ enum AppSettings {
             : defaults.bool(forKey: key)
     }
 
-    /// 预缓冲到本地文件 Beta（默认开，对齐 Rex）。
-    static var prebufferToFile: Bool { boolDefaultTrue(HawkConfig.PREBUFFER_FILE) }
+    /// 预缓冲到本地文件 Beta（临时默认关，见播放安全模式）。
+    static var prebufferToFile: Bool {
+        applyPlaybackSafeModeIfNeeded()
+        return UserDefaults.standard.bool(forKey: HawkConfig.PREBUFFER_FILE)
+    }
 
     /// 关闭播放器时清空视频缓存（默认开）。
     static var prebufferClearOnClose: Bool {
         boolDefaultTrue(HawkConfig.PREBUFFER_CLEAR_ON_CLOSE)
     }
 
-    /// 预载下一集（默认开）。
+    /// 预载下一集（临时默认关，见播放安全模式）。
     static var preloadNextEpisode: Bool {
-        boolDefaultTrue(HawkConfig.PRELOAD_NEXT_EPISODE)
+        applyPlaybackSafeModeIfNeeded()
+        return UserDefaults.standard.bool(forKey: HawkConfig.PRELOAD_NEXT_EPISODE)
     }
 
     /// 缓冲上限档位 MB。
@@ -211,10 +231,15 @@ enum AppSettings {
         boolDefaultTrue(HawkConfig.SEEK_PREVIEW_THUMBNAIL)
     }
 
-    /// 进入详情后预加载：0 始终开启 / 1 仅 Wi-Fi / 2 始终关闭。
+    /// 进入详情后预加载：0 始终开启 / 1 仅 Wi-Fi / 2 始终关闭
+    /// （临时默认 2，见播放安全模式）。
     static var detailPreloadMode: Int {
-        let stored = UserDefaults.standard.integer(forKey: HawkConfig.DETAIL_PRELOAD_MODE)
-        return (0...2).contains(stored) ? stored : 0
+        applyPlaybackSafeModeIfNeeded()
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: HawkConfig.DETAIL_PRELOAD_MODE) != nil
+        else { return 2 }
+        let stored = defaults.integer(forKey: HawkConfig.DETAIL_PRELOAD_MODE)
+        return (0...2).contains(stored) ? stored : 2
     }
 
     /// 无痕模式（默认关）。
