@@ -450,7 +450,7 @@ struct HomeView: View {
         #if os(iOS)
         // 悬浮底栏避让：最后一行货架可完整滚出底栏上方。
         .safeAreaInset(edge: .bottom) {
-            Color.clear.frame(height: 96)
+            Color.clear.frame(height: DockLayout.bottomInset(legacy: 96))
         }
         #endif
     }
@@ -486,7 +486,7 @@ struct HomeView: View {
         }
         #if os(iOS)
         .safeAreaInset(edge: .bottom) {
-            Color.clear.frame(height: 96)
+            Color.clear.frame(height: DockLayout.bottomInset(legacy: 96))
         }
         #endif
     }

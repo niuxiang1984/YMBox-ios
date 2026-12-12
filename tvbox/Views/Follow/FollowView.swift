@@ -53,7 +53,7 @@ struct FollowView: View {
             // 底栏悬浮胶囊占位，避免最后一行被遮挡（iOS）。
             #if os(iOS)
             .safeAreaInset(edge: .bottom) {
-                Color.clear.frame(height: 84)
+                Color.clear.frame(height: DockLayout.bottomInset(legacy: 84))
             }
             #endif
         }

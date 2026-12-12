@@ -572,8 +572,21 @@ extension View {
     }
 }
 
+/// dock 底部留白分档：iOS 26 原生 TabView 栏占系统安全区、
+/// 滚动内容自动避让，只留小间距；低版本悬浮自绘 dock 不占
+/// 安全区，沿用各页原留白（legacy 参数）。
+enum DockLayout {
+    static func bottomInset(legacy: CGFloat) -> CGFloat {
+        #if os(iOS)
+        if #available(iOS 26.0, *) { return 12 }
+        #endif
+        return legacy
+    }
+}
+
 // MARK: - YMMusic dock 玻璃表面（整套搬运，用户 2026-12-12）
 
+/// 仅低版本自绘 dock 使用（iOS 26 已走系统 TabView 原生栏）。
 /// YMMusic `FloatingGlassSurface` + `LegacyGlassBackground` 配方
 /// 搬运，透明度按用户 2026-12-12 提高：iOS 26 用 Glass.clear
 /// （YMMusic 系统 TabView 同款折射为主、面色更透，非
