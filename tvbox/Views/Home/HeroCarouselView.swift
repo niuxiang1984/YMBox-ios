@@ -5,11 +5,12 @@ import AppKit
 import UIKit
 #endif
 
-/// Hero 轮播（对齐 Android HeroSpotlight，切换参考 YMBox-TV HeroImageView）：
+/// Hero 轮播（对齐 Rex，用户 2026-12-12 视频实证）：
 /// 全宽、高 = 屏高×0.58 钳制 360–560 + 178 底部信息块，16s 自动无限循环；
-/// 切换为交叉淡入淡出——旧图静止垫底，新图 450ms 减速 alpha 0→1、
-/// scale 1.03→1 叠上（TV 版 FADE_MS/DecelerateInterpolator 口径），
-/// Logo/标题/评分/圆点/取色底同步过渡；左右滑手势切张，点击进
+/// 切换为横向分页滑动——前/当前/后三页并排，手动左右滑跟手推入、
+/// 松手按位移/速度吸附切张，自动轮播同样滑动过渡（原交叉淡入
+/// 太不明显，用户要求改 Rex 同款）；Logo/年份/评分随页滑动，
+/// 圆点固定同步选中态，取色底随切张过渡；点击进
 /// 搜索页按片名搜索（用户 2026-12-12 纠正：热门推荐条目无详情
 /// id，不进详情/跨源兜底，直接取片名聚合搜索）。
 /// 海报长羽化淡入取色底，标题/评分/圆点居中落在羽化带上；
@@ -28,15 +29,19 @@ struct HeroCarouselView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    /// 当前展示下标（淡入淡出无限循环，取模回绕，无克隆页）。
+    /// 当前展示下标（分页滑动无限循环，取模回绕，前后页并排渲染）。
     @State private var currentIndex: Int = 0
-    /// 淡入期间垫底的旧图下标（TV 版 heroBgUnder 静止垫底），动画结束清除。
-    @State private var underlayIndex: Int?
-    /// 新图淡入进度（alpha 0→1、scale 1.03→1 同步）。
-    @State private var incomingOpacity: Double = 1
-    @State private var incomingScale: CGFloat = 1
-    /// 切换代次：快速连滑时作废上一轮的垫底清除。
-    @State private var fadeGeneration: Int = 0
+    /// 跟手/吸附滑动偏移（pt，负为向左推入下一张）。
+    @State private var dragOffset: CGFloat = 0
+    /// 页宽（GeometryReader 实测），吸附目标与阈值都按它算。
+    @State private var pageWidth: CGFloat = 0
+    /// 吸附代次：快速连滑/中途抓回时作废上一轮的落位结算。
+    @State private var settleGeneration: Int = 0
+    /// 横滑进行中：抑制点击进搜索，并让自动轮播计时在松手后重启。
+    @State private var isDragging = false
+    @State private var dragEndCount: Int = 0
+    /// 滑动中已回传取色的目标下标，避免重复回传。
+    @State private var colorReportedIndex: Int?
     @State private var colorCache: [String: Color] = [:]
     /// TMDB 匹配缓存（resourceID → 结果），背景/Logo/评分增强，失败回退站点数据。
     @State private var tmdbCache: [String: TmdbMatch] = [:]
@@ -81,70 +86,103 @@ struct HeroCarouselView: View {
     private var imageAlpha: Double {
         1 - transitionProgress * 0.9
     }
-    private var underlayVideo: Movie.Video? {
-        guard let underlayIndex, videos.indices.contains(underlayIndex) else { return nil }
-        return videos[underlayIndex]
-    }
     private var currentVideo: Movie.Video? {
         videos.indices.contains(currentIndex) ? videos[currentIndex] : nil
+    }
+    /// 滑动过半时圆点/取色先切到目标页，与 Rex 跟手同步。
+    private var displayIndex: Int {
+        guard videos.count > 1, pageWidth > 0 else { return currentIndex }
+        if dragOffset < -pageWidth / 2 { return (currentIndex + 1) % videos.count }
+        if dragOffset > pageWidth / 2 { return (currentIndex - 1 + videos.count) % videos.count }
+        return currentIndex
     }
     /// 圆点最多显示 10 个：20 张轮播时每 2 张映射到同一个圆点。
     private var indicatorCount: Int { min(10, videos.count) }
     private var selectedIndicatorIndex: Int {
         guard indicatorCount > 0, !videos.isEmpty else { return 0 }
-        return min(indicatorCount - 1, currentIndex * indicatorCount / videos.count)
+        return min(indicatorCount - 1, displayIndex * indicatorCount / videos.count)
     }
     private var blurRadius: CGFloat { min(18, max(0, scrollOffset) / 14) }
     private var parallax: CGFloat { min(max(scrollOffset, -80), 240) * 0.35 }
 
     var body: some View {
         GeometryReader { geometry in
+            // Rex 横向分页：前/当前/后三页并排，整体按 dragOffset
+            // 跟手平移，松手吸附到整页；caption 随页走，圆点固定。
             ZStack {
-                // 旧图静止垫底（TV 版 heroBgUnder），新图在其上淡入。
-                if let underlayVideo {
-                    page(underlayVideo, width: geometry.size.width)
-                }
-                if let currentVideo {
-                    Button {
-                        onTap(currentVideo)
-                    } label: {
-                        page(currentVideo, width: geometry.size.width)
+                ForEach(pageOffsets, id: \.self) { relative in
+                    let index = (currentIndex + relative + videos.count) % max(videos.count, 1)
+                    if videos.indices.contains(index) {
+                        let video = videos[index]
+                        Button {
+                            guard !isDragging else { return }
+                            onTap(video)
+                        } label: {
+                            ZStack(alignment: .bottom) {
+                                page(video, width: geometry.size.width)
+                                caption(video)
+                                    .allowsHitTesting(false)
+                            }
+                            .frame(width: geometry.size.width, height: height)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .offset(x: CGFloat(relative) * geometry.size.width + dragOffset)
                     }
-                    .buttonStyle(.plain)
-                    .opacity(incomingOpacity)
-                    .scaleEffect(incomingScale)
                 }
             }
             .frame(width: geometry.size.width, height: height)
             .clipped()
             .contentShape(Rectangle())
+            .onAppear { pageWidth = geometry.size.width }
+            .onChange(of: geometry.size.width) { _, width in pageWidth = width }
         }
         .frame(height: height)
         .clipped()
         .overlay(alignment: .bottom) {
-            caption
-                // 字幕层不吃触摸，否则底部区域横滑被它吞掉（真机反馈滑不动）。
+            if videos.count > 1 {
+                // Rex 圆点：10 个等大圆点直径 5、圆心距约 14，
+                // 选中纯白（随上滑变色同 captionColor）、未选
+                // 35% 透明，不拉长变形；固定不动，选中态随滑动同步。
+                HStack(spacing: 9) {
+                    ForEach(0..<indicatorCount, id: \.self) { index in
+                        Circle()
+                            .fill(captionColor.opacity(index == selectedIndicatorIndex ? 1 : 0.35))
+                            .frame(width: 5, height: 5)
+                    }
+                }
+                .padding(.bottom, 10)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: selectedIndicatorIndex)
                 .allowsHitTesting(false)
+            }
         }
         .contentShape(Rectangle())
-        // 左右滑切张：SwiftUI DragGesture 在纵向 ScrollView +
-        // NavigationLink 内会被滚动手势取消（simultaneous 版真机
-        // 仍滑不动，2026-12-12 第二次报告），改 UIKit pan 直接挂
-        // 祖先 UIScrollView 并行识别，触摸不拦截、点击照常进搜索。
+        // 左右滑跟手分页：SwiftUI DragGesture 在纵向 ScrollView 内
+        // 会被滚动手势取消（真机两次报告滑不动），改 UIKit pan 直接
+        // 挂祖先 UIScrollView 并行识别，横向占优才接管，纵向滚动
+        // 不抢；触摸不拦截、点击照常进搜索（滑动中抑制点击）。
         #if os(iOS)
         .overlay {
-            HeroSwipeProbe { step in advance(by: step) }
-                .allowsHitTesting(false)
+            HeroSwipeProbe(
+                onDragChanged: { dx in dragChanged(dx) },
+                onDragEnded: { dx, velocity in dragEnded(dx: dx, velocity: velocity) },
+                onDragCancelled: { dragEnded(dx: 0, velocity: 0) }
+            )
+            .allowsHitTesting(false)
         }
         #else
         .simultaneousGesture(
             DragGesture(minimumDistance: 12)
-                .onEnded { value in
-                    guard videos.count > 1 else { return }
+                .onChanged { value in
                     let dx = value.translation.width
                     let dy = value.translation.height
-                    guard abs(dx) > 30, abs(dx) > abs(dy) * 1.2 else { return }
-                    advance(by: dx < 0 ? 1 : -1)
+                    guard abs(dx) > abs(dy) * 1.2 else { return }
+                    dragChanged(dx)
+                }
+                .onEnded { value in
+                    let dx = value.translation.width
+                    let velocity = (value.predictedEndTranslation.width - dx) * 3
+                    dragEnded(dx: dx, velocity: velocity)
                 }
         )
         #endif
@@ -153,54 +191,100 @@ struct HeroCarouselView: View {
             loadTmdb()
         }
         .onChange(of: videos.map(\.resourceID)) { _, _ in
+            settleGeneration += 1
             currentIndex = 0
-            underlayIndex = nil
-            incomingOpacity = 1
-            incomingScale = 1
+            dragOffset = 0
+            isDragging = false
+            colorReportedIndex = nil
             reportColor()
             loadTmdb()
         }
         .task { loadTmdb() }
-        // 16s 自动轮播；手动切张改变 currentIndex 会重启计时。Reduce Motion 不自动播。
-        .task(id: currentIndex) {
+        // 16s 自动轮播（滑动过渡同手动）；切张/松手都重启计时。
+        // Reduce Motion 不自动播。
+        .task(id: currentIndex * 100_000 + dragEndCount) {
             guard videos.count > 1, !reduceMotion else { return }
             try? await Task.sleep(nanoseconds: 16_000_000_000)
-            guard !Task.isCancelled else { return }
-            advance(by: 1)
+            guard !Task.isCancelled, !isDragging else { return }
+            slide(by: 1, duration: 0.45)
         }
     }
 
-    /// 交叉淡入淡出切张（TV 版 HeroImageView.setHeroBitmap）：
-    /// 旧图垫底静止，新图 450ms 减速 alpha 0→1、scale 1.03→1。
-    private func advance(by step: Int) {
-        guard videos.count > 1 else { return }
-        let next = (currentIndex + step + videos.count) % videos.count
-        guard next != currentIndex else { return }
-        fadeGeneration += 1
-        let generation = fadeGeneration
-        if reduceMotion {
-            underlayIndex = nil
-            currentIndex = next
-            incomingOpacity = 1
-            incomingScale = 1
-        } else {
-            underlayIndex = currentIndex
-            incomingOpacity = 0
-            incomingScale = 1.03
-            // 同一动画事务内换下标+淡入：海报、Logo/标题/评分/圆点同步过渡。
-            withAnimation(.easeOut(duration: 0.45)) {
-                currentIndex = next
-                incomingOpacity = 1
-                incomingScale = 1
-            }
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 490_000_000)
-                guard fadeGeneration == generation else { return }
-                underlayIndex = nil
-            }
+    /// 并排渲染的相对页：单张只渲染当前页，多张前后各一页。
+    private var pageOffsets: [Int] { videos.count > 1 ? [-1, 0, 1] : [0] }
+
+    /// 跟手滑动：偏移钳制在一页内，过半先回传目标页取色。
+    private func dragChanged(_ dx: CGFloat) {
+        guard videos.count > 1, pageWidth > 0 else { return }
+        if !isDragging {
+            isDragging = true
+            settleGeneration += 1
+            colorReportedIndex = nil
         }
-        reportColor()
-        loadTmdb()
+        dragOffset = min(max(dx, -pageWidth), pageWidth)
+        let target = displayIndex
+        if target != currentIndex, colorReportedIndex != target {
+            colorReportedIndex = target
+            reportColor(for: target)
+        }
+    }
+
+    /// 松手吸附：位移过 1/4 页或甩动速度够快就切张，否则弹回。
+    private func dragEnded(dx: CGFloat, velocity: CGFloat) {
+        guard videos.count > 1, pageWidth > 0 else {
+            isDragging = false
+            dragOffset = 0
+            return
+        }
+        let step: Int
+        if dx < -pageWidth * 0.25 || velocity < -500 {
+            step = 1
+        } else if dx > pageWidth * 0.25 || velocity > 500 {
+            step = -1
+        } else {
+            step = 0
+        }
+        dragEndCount += 1
+        slide(by: step, duration: 0.32)
+        // 点击抑制多留一拍，防松手同帧按钮误触进搜索。
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            isDragging = false
+        }
+    }
+
+    /// 滑动到目标页后落位结算：下标取模回绕、偏移归零（无动画跳变，
+    /// 因目标页已整页推入、与新当前页同位）。
+    private func slide(by step: Int, duration: Double) {
+        guard videos.count > 1 else { return }
+        settleGeneration += 1
+        let generation = settleGeneration
+        let next = (currentIndex + step + videos.count) % videos.count
+        if reduceMotion || pageWidth <= 0 {
+            currentIndex = next
+            dragOffset = 0
+            colorReportedIndex = nil
+            reportColor()
+            loadTmdb()
+            return
+        }
+        if step != 0 { reportColor(for: next) }
+        withAnimation(.easeOut(duration: duration)) {
+            dragOffset = -CGFloat(step) * pageWidth
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000) + 30_000_000)
+            guard settleGeneration == generation else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                currentIndex = next
+                dragOffset = 0
+            }
+            colorReportedIndex = nil
+            reportColor()
+            loadTmdb()
+        }
     }
 
     /// Hero 图源（Rex 封面样式）：iPhone 按首页封面样式（海报/横向
@@ -265,10 +349,10 @@ struct HeroCarouselView: View {
         return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
     }
 
-    /// 底部信息块：Logo/标题（110 高占位居中）→ 年份 → 评分行 → 圆点，底距 10。
+    /// 底部信息块（随页滑动）：Logo/标题（110 高占位居中）→ 年份
+    /// → 评分行；圆点固定在外层 overlay，底距给圆点留位。
     @ViewBuilder
-    private var caption: some View {
-        if let video = currentVideo {
+    private func caption(_ video: Movie.Video) -> some View {
             VStack(spacing: 0) {
                 // TMDB Logo 优先，无 Logo 回退文字标题（110 高占位不变）。
                 // Rex 规格：Logo 宽上限屏宽 70%、高约 110，是画面主角。
@@ -312,29 +396,11 @@ struct HeroCarouselView: View {
                     .padding(.top, 2)
                 ratingRow(video)
                     .padding(.top, 4)
-                if videos.count > 1 {
-                    // Rex 圆点：10 个等大圆点直径 5、圆心距约 14，
-                    // 选中纯白（随上滑变色同 captionColor）、未选
-                    // 35% 透明，不拉长变形。
-                    HStack(spacing: 9) {
-                        ForEach(0..<indicatorCount, id: \.self) { index in
-                            Circle()
-                                .fill(captionColor.opacity(index == selectedIndicatorIndex ? 1 : 0.35))
-                                .frame(width: 5, height: 5)
-                        }
-                    }
-                    .padding(.top, 10)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: selectedIndicatorIndex)
-                }
             }
-            .padding(.bottom, 10)
-            .id(currentIndex)
-            .transition(.opacity)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.45), value: currentIndex)
+            .padding(.bottom, videos.count > 1 ? 25 : 10)
             .allowsHitTesting(false)
             .accessibilityElement(children: .combine)
             .accessibilityLabel(video.name)
-        }
     }
 
     /// 评分行（Android ScoreBadges）：豆瓣 + TMDB 双徽标，图标高 11、字 12 medium；
@@ -394,7 +460,8 @@ struct HeroCarouselView: View {
 
     private func loadTmdb() {
         guard TmdbSettings.isActive, !videos.isEmpty else { return }
-        let indices = [currentIndex, (currentIndex + 1) % videos.count]
+        let indices = [currentIndex, (currentIndex + 1) % videos.count,
+                       (currentIndex - 1 + videos.count) % videos.count]
         for index in Set(indices) {
             let video = videos[index]
             guard tmdbCache[video.resourceID] == nil else { continue }
@@ -411,8 +478,11 @@ struct HeroCarouselView: View {
 
     // MARK: - 海报取色（平均色近似，失败回退种子红）
 
-    private func reportColor() {
-        guard let video = currentVideo else { onColorChange(nil); return }
+    private func reportColor() { reportColor(for: currentIndex) }
+
+    private func reportColor(for index: Int) {
+        guard videos.indices.contains(index) else { onColorChange(nil); return }
+        let video = videos[index]
         let colorKey = video.resourceID + "|" + (heroImageURL(video, width: containerWidth)?.absoluteString ?? "")
         if let cached = colorCache[colorKey] {
             onColorChange(cached)
@@ -430,7 +500,7 @@ struct HeroCarouselView: View {
             }
             guard let image, let color = Self.averageColor(of: image) else { return }
             colorCache[colorKey] = color
-            if currentVideo?.resourceID == video.resourceID {
+            if displayIndex == index {
                 onColorChange(color)
             }
         }
@@ -502,9 +572,15 @@ struct HeroCarouselView: View {
 /// cancelsTouchesInView=false 保证点击按钮不受影响，
 /// 起手位置须落在 Hero 区域内才切张，下方货架横滑不误触。
 private struct HeroSwipeProbe: UIViewRepresentable {
-    var onSwipe: (Int) -> Void
+    var onDragChanged: (CGFloat) -> Void
+    var onDragEnded: (CGFloat, CGFloat) -> Void
+    var onDragCancelled: () -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onSwipe: onSwipe) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onDragChanged: onDragChanged,
+                    onDragEnded: onDragEnded,
+                    onDragCancelled: onDragCancelled)
+    }
 
     func makeUIView(context: Context) -> ProbeView {
         let view = ProbeView()
@@ -515,7 +591,9 @@ private struct HeroSwipeProbe: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: ProbeView, context: Context) {
-        context.coordinator.onSwipe = onSwipe
+        context.coordinator.onDragChanged = onDragChanged
+        context.coordinator.onDragEnded = onDragEnded
+        context.coordinator.onDragCancelled = onDragCancelled
         uiView.coordinator = context.coordinator
         uiView.attachIfNeeded()
     }
@@ -537,13 +615,23 @@ private struct HeroSwipeProbe: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var onSwipe: (Int) -> Void
+        var onDragChanged: (CGFloat) -> Void
+        var onDragEnded: (CGFloat, CGFloat) -> Void
+        var onDragCancelled: () -> Void
         private weak var scrollView: UIScrollView?
         private weak var probeView: UIView?
         private var pan: UIPanGestureRecognizer?
         private var startInHero = false
+        /// 横向占优后才接管跟手，纵向滚动不抢。
+        private var engaged = false
 
-        init(onSwipe: @escaping (Int) -> Void) { self.onSwipe = onSwipe }
+        init(onDragChanged: @escaping (CGFloat) -> Void,
+             onDragEnded: @escaping (CGFloat, CGFloat) -> Void,
+             onDragCancelled: @escaping () -> Void) {
+            self.onDragChanged = onDragChanged
+            self.onDragEnded = onDragEnded
+            self.onDragCancelled = onDragCancelled
+        }
 
         func attach(from probe: UIView) {
             probeView = probe
@@ -572,17 +660,29 @@ private struct HeroSwipeProbe: UIViewRepresentable {
 
         @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
             guard let probeView else { return }
+            guard let scrollView else { return }
+            let translation = recognizer.translation(in: scrollView)
             switch recognizer.state {
             case .began:
                 let location = recognizer.location(in: probeView)
                 startInHero = probeView.bounds.contains(location)
+                engaged = false
+            case .changed:
+                guard startInHero else { return }
+                if !engaged {
+                    guard abs(translation.x) > 10,
+                          abs(translation.x) > abs(translation.y) * 1.2 else { return }
+                    engaged = true
+                }
+                onDragChanged(translation.x)
             case .ended:
-                guard startInHero, let scrollView else { return }
-                let translation = recognizer.translation(in: scrollView)
-                let dx = translation.x
-                let dy = translation.y
-                guard abs(dx) > 30, abs(dx) > abs(dy) * 1.2 else { return }
-                onSwipe(dx < 0 ? 1 : -1)
+                guard engaged else { return }
+                engaged = false
+                onDragEnded(translation.x, recognizer.velocity(in: scrollView).x)
+            case .cancelled, .failed:
+                guard engaged else { return }
+                engaged = false
+                onDragCancelled()
             default:
                 break
             }
