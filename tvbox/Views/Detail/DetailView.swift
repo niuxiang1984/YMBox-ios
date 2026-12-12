@@ -202,6 +202,10 @@ struct DetailView: View {
     private var isFollowing: Bool { followStore.isFollowing(effectiveVideo) }
 
     var body: some View {
+        detailLifecycle(detailSheets(detailRoot))
+    }
+
+    private var detailRoot: some View {
         GeometryReader { geometry in
             ZStack(alignment: .top) {
                 // 整页海报取色底 + 上滑双主题渐变（同首页 Rex 机制，
@@ -264,6 +268,11 @@ struct DetailView: View {
                 }
             }
         }
+    }
+
+    /// 弹窗修饰链抽出独立函数，避免 body 表达式过长 type-check 超时。
+    private func detailSheets<V: View>(_ content: V) -> some View {
+        content
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
@@ -401,6 +410,11 @@ struct DetailView: View {
         #if os(macOS)
         .toolbar((showFullScreen || pendingMacWindowFullScreen) ? .hidden : .visible, for: .windowToolbar)
         #endif
+    }
+
+    /// 生命周期修饰链抽出独立函数（同上）。
+    private func detailLifecycle<V: View>(_ content: V) -> some View {
+        content
         .task(id: effectiveVideo.resourceID) {
             await loadCurrentVideo()
         }
