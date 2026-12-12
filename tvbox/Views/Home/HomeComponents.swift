@@ -18,6 +18,29 @@ enum HomeGrid {
     static let shelfSpacing: CGFloat = 12
 }
 
+// MARK: - 程序化导航（首页栈）
+
+/// 首页栈程序化 push 动作。值型 NavigationLink 在懒加载容器里、
+/// 详情用自绘返回 dismiss 弹出后，链接激活态不重置，第二次点
+/// 同一张卡被系统当作已选中而无反应（继续观看真机 2026-12-12）。
+/// 改 Button + NavigationPath.append，每次点击都真实入栈，
+/// 返回时路径自动出栈，可反复进入。
+struct HomePushAction {
+    var pushVideo: (Movie.Video) -> Void
+    var pushRoute: (HomeCategoryRoute) -> Void
+}
+
+private struct HomePushActionKey: EnvironmentKey {
+    static let defaultValue: HomePushAction? = nil
+}
+
+extension EnvironmentValues {
+    var homePushAction: HomePushAction? {
+        get { self[HomePushActionKey.self] }
+        set { self[HomePushActionKey.self] = newValue }
+    }
+}
+
 // MARK: - 卡片（首页点击进搜索按片名搜，同大海报；其它页点击进详情。
 // 长按收藏/搜索相似保留）
 
@@ -30,6 +53,7 @@ struct HomeVideoCardLink: View {
     /// 自动搜索（用户 2026-12-12，同大海报口径），不直达详情。
     /// 分类列表等其它页保持 false，点击进详情。
     var tapToSearch = false
+    @Environment(\.homePushAction) private var pushAction
 
     var body: some View {
         // contextMenu 挂卡内层而非链接/按钮本体：挂本体上会与
@@ -38,6 +62,12 @@ struct HomeVideoCardLink: View {
             if tapToSearch {
                 Button {
                     onSearchSimilar?(video)
+                } label: {
+                    card
+                }
+            } else if let pushAction {
+                Button {
+                    pushAction.pushVideo(video)
                 } label: {
                     card
                 }
@@ -76,6 +106,7 @@ struct HomeVideoCardLink: View {
 
 struct HomeSectionHeader: View {
     @Environment(\.homeHeroTextColor) private var heroTextColor
+    @Environment(\.homePushAction) private var pushAction
     let title: String
     var onAll: (() -> Void)? = nil
     /// 「全部 ›」导航目标（独立分类列表页），优先于 onAll。
@@ -88,7 +119,11 @@ struct HomeSectionHeader: View {
                 .foregroundStyle(heroTextColor ?? Color.primary)
                 .lineLimit(1)
             Spacer(minLength: 12)
-            if let allRoute {
+            if let allRoute, let pushAction {
+                Button { pushAction.pushRoute(allRoute) } label: { allLabel }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("全部\(title)")
+            } else if let allRoute {
                 NavigationLink(value: allRoute) { allLabel }
                     .buttonStyle(.plain)
                     .accessibilityLabel("全部\(title)")

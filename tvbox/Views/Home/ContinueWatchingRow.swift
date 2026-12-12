@@ -7,6 +7,7 @@ import SwiftData
 /// playNote、updateTime；缺续播状态时降级用 playNote，皆缺只显示相对时间。
 struct ContinueWatchingRow: View {
     @Environment(\.homeHeroTextColor) private var heroTextColor
+    @Environment(\.homePushAction) private var pushAction
     /// 容器宽（首页传入），卡宽约半屏。
     var containerWidth: CGFloat = 390
     @Query(sort: \VodRecord.updateTime, order: .reverse)
@@ -20,7 +21,12 @@ struct ContinueWatchingRow: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
                         ForEach(items) { item in
-                            NavigationLink(value: video(from: item)) {
+                            // 程序化入栈而非值型 NavigationLink：懒加载行里
+                            // 详情自绘返回弹出后链接激活态不重置，第二次点
+                            // 同卡无反应（真机 2026-12-12）。
+                            Button {
+                                pushAction?.pushVideo(video(from: item))
+                            } label: {
                                 card(item, width: cardWidth)
                             }
                             .buttonStyle(.plain)

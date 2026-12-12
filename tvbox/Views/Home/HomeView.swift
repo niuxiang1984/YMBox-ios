@@ -19,6 +19,9 @@ struct HomeView: View {
     /// 仅绑定以便种子色变化时重绘（值本身不直接使用）。
     @AppStorage("ym_seed_color_hex") private var seedColorHex = ""
 
+    /// 程序化导航路径：继续观看/分类卡/全部按钮每次点击真实入栈，
+    /// 返回自动出栈，避免值型链接激活态残留导致二次点击无反应。
+    @State private var navigationPath = NavigationPath()
     @State private var heroColor: Color?
     @State private var scrollOffset: CGFloat = 0
     /// 首页全部弹层合并为单个枚举 sheet(item:)：多个 sheet 并列挂同一锚点
@@ -37,7 +40,7 @@ struct HomeView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navigationPath) {
             GeometryReader { geometry in
                 ZStack(alignment: .top) {
                     AnimatedMistBackground(
@@ -83,6 +86,10 @@ struct HomeView: View {
                     #endif
                 }
             }
+            .environment(\.homePushAction, HomePushAction(
+                pushVideo: { navigationPath.append($0) },
+                pushRoute: { navigationPath.append($0) }
+            ))
             .enableSwipeBack()
             .navigationDestination(for: Movie.Video.self) { video in
                 DetailView(video: video)
