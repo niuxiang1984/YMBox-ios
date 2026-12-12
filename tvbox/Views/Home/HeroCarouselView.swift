@@ -5,10 +5,13 @@ import AppKit
 import UIKit
 #endif
 
-/// Hero 轮播（对齐 Android HeroSpotlight）：全宽、高 = 屏高×0.58 钳制 360–560
-/// + 116 底部信息块，10s 自动无限循环；海报以约 200 长羽化淡入取色底
-/// （REX 式曲线），标题/评分/圆点居中落在羽化带上；上滑模糊+视差+图淡出，
-/// 海报取色回传首页作单层底色，点击进详情。
+/// Hero 轮播（对齐 Android HeroSpotlight，切换参考 YMBox-TV HeroImageView）：
+/// 全宽、高 = 屏高×0.58 钳制 360–560 + 116 底部信息块，10s 自动无限循环；
+/// 切换为交叉淡入淡出——旧图静止垫底，新图 450ms 减速 alpha 0→1、
+/// scale 1.03→1 叠上（TV 版 FADE_MS/DecelerateInterpolator 口径），
+/// Logo/标题/评分/圆点/取色底同步过渡；左右滑手势切张，点击进详情。
+/// 海报长羽化淡入取色底，标题/评分/圆点居中落在羽化带上；
+/// 上滑模糊+视差+图淡出，海报取色回传首页作单层底色。
 struct HeroCarouselView: View {
     let videos: [Movie.Video]
     /// 容器（屏）高度，用于算 Hero 高。
@@ -19,8 +22,15 @@ struct HeroCarouselView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    /// 当前页在克隆数组中的位置（首尾各克隆一页实现无限循环）。
-    @State private var position: Int?
+    /// 当前展示下标（淡入淡出无限循环，取模回绕，无克隆页）。
+    @State private var currentIndex: Int = 0
+    /// 淡入期间垫底的旧图下标（TV 版 heroBgUnder 静止垫底），动画结束清除。
+    @State private var underlayIndex: Int?
+    /// 新图淡入进度（alpha 0→1、scale 1.03→1 同步）。
+    @State private var incomingOpacity: Double = 1
+    @State private var incomingScale: CGFloat = 1
+    /// 切换代次：快速连滑时作废上一轮的垫底清除。
+    @State private var fadeGeneration: Int = 0
     @State private var colorCache: [String: Color] = [:]
     /// TMDB 匹配缓存（resourceID → 结果），背景/Logo/评分增强，失败回退站点数据。
     @State private var tmdbCache: [String: TmdbMatch] = [:]
@@ -54,14 +64,9 @@ struct HeroCarouselView: View {
         let fade = min(max((mix - 0.08) / 0.92, 0), 1)
         return 1 - Double(fade)
     }
-    private var pages: [Movie.Video] {
-        guard videos.count > 1, let first = videos.first, let last = videos.last else { return videos }
-        return [last] + videos + [first]
-    }
-    private var currentIndex: Int {
-        guard !videos.isEmpty else { return 0 }
-        let pos = position ?? 1
-        return min(max(pos - 1, 0), videos.count - 1)
+    private var underlayVideo: Movie.Video? {
+        guard let underlayIndex, videos.indices.contains(underlayIndex) else { return nil }
+        return videos[underlayIndex]
     }
     private var currentVideo: Movie.Video? {
         videos.indices.contains(currentIndex) ? videos[currentIndex] : nil
@@ -71,21 +76,35 @@ struct HeroCarouselView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 0) {
-                    ForEach(Array(pages.enumerated()), id: \.offset) { _, video in
-                        NavigationLink(value: video) {
-                            page(video, width: geometry.size.width)
-                        }
-                        .buttonStyle(.plain)
-                        .frame(width: geometry.size.width, height: height)
-                    }
+            ZStack {
+                // 旧图静止垫底（TV 版 heroBgUnder），新图在其上淡入。
+                if let underlayVideo {
+                    page(underlayVideo, width: geometry.size.width)
                 }
-                .scrollTargetLayout()
+                if let currentVideo {
+                    NavigationLink(value: currentVideo) {
+                        page(currentVideo, width: geometry.size.width)
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(incomingOpacity)
+                    .scaleEffect(incomingScale)
+                }
             }
-            .scrollTargetBehavior(.paging)
-            .scrollPosition(id: $position)
-            .scrollDisabled(videos.count <= 1)
+            .frame(width: geometry.size.width, height: height)
+            .clipped()
+            .contentShape(Rectangle())
+            // 左右滑切张（TV 无手势，iOS 保留）：横向位移占优才触发，
+            // 不抢首页纵向滚动。
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24)
+                    .onEnded { value in
+                        guard videos.count > 1 else { return }
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        guard abs(dx) > 40, abs(dx) > abs(dy) * 1.5 else { return }
+                        advance(by: dx < 0 ? 1 : -1)
+                    }
+            )
         }
         .frame(height: height)
         .clipped()
@@ -93,35 +112,58 @@ struct HeroCarouselView: View {
             caption
         }
         .onAppear {
-            if position == nil { position = videos.count > 1 ? 1 : 0 }
-            reportColor()
-        }
-        .onChange(of: position) { _, newValue in
-            guard videos.count > 1, let newValue else { return }
-            // 落到克隆页时无动画跳回真实页，形成无限循环。
-            if newValue == 0 {
-                DispatchQueue.main.async { position = videos.count }
-            } else if newValue == videos.count + 1 {
-                DispatchQueue.main.async { position = 1 }
-            }
             reportColor()
             loadTmdb()
         }
         .onChange(of: videos.map(\.resourceID)) { _, _ in
-            position = videos.count > 1 ? 1 : 0
+            currentIndex = 0
+            underlayIndex = nil
+            incomingOpacity = 1
+            incomingScale = 1
             reportColor()
             loadTmdb()
         }
         .task { loadTmdb() }
-        // 10s 自动轮播；手动滑动改变 position 会重启计时。Reduce Motion 不自动播。
-        .task(id: position) {
+        // 10s 自动轮播；手动切张改变 currentIndex 会重启计时。Reduce Motion 不自动播。
+        .task(id: currentIndex) {
             guard videos.count > 1, !reduceMotion else { return }
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.6)) {
-                position = (position ?? 1) + 1
+            advance(by: 1)
+        }
+    }
+
+    /// 交叉淡入淡出切张（TV 版 HeroImageView.setHeroBitmap）：
+    /// 旧图垫底静止，新图 450ms 减速 alpha 0→1、scale 1.03→1。
+    private func advance(by step: Int) {
+        guard videos.count > 1 else { return }
+        let next = (currentIndex + step + videos.count) % videos.count
+        guard next != currentIndex else { return }
+        fadeGeneration += 1
+        let generation = fadeGeneration
+        if reduceMotion {
+            underlayIndex = nil
+            currentIndex = next
+            incomingOpacity = 1
+            incomingScale = 1
+        } else {
+            underlayIndex = currentIndex
+            incomingOpacity = 0
+            incomingScale = 1.03
+            // 同一动画事务内换下标+淡入：海报、Logo/标题/评分/圆点同步过渡。
+            withAnimation(.easeOut(duration: 0.45)) {
+                currentIndex = next
+                incomingOpacity = 1
+                incomingScale = 1
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 490_000_000)
+                guard fadeGeneration == generation else { return }
+                underlayIndex = nil
             }
         }
+        reportColor()
+        loadTmdb()
     }
 
     private func page(_ video: Movie.Video, width: CGFloat) -> some View {
@@ -217,6 +259,9 @@ struct HeroCarouselView: View {
                 }
             }
             .padding(.bottom, 10)
+            .id(currentIndex)
+            .transition(.opacity)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.45), value: currentIndex)
             .allowsHitTesting(false)
             .accessibilityElement(children: .combine)
             .accessibilityLabel(video.name)

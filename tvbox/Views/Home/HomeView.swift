@@ -326,7 +326,10 @@ struct HomeView: View {
                         containerHeight: containerSize.height,
                         scrollOffset: scrollOffset
                     ) { color in
-                        heroColor = color
+                        // 取色底与 Hero 淡入淡出同步过渡（450ms 减速，TV 口径）。
+                        withAnimation(.easeOut(duration: 0.45)) {
+                            heroColor = color
+                        }
                     }
                 } else if viewModel.isLoadingHome || viewModel.isLoading {
                     heroSkeleton(containerHeight: containerSize.height)
