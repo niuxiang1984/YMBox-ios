@@ -755,10 +755,18 @@ struct YimiPetalLoadingView: View {
     var body: some View {
         VStack(spacing: 10) {
             TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { timeline in
+                // 四叶峰值半径 = 0.5·size·0.80·(1+0.34+0.05)
+                // ≈ 0.556·size，超出 size 画布半宽，SwiftUI
+                // Canvas 按 frame 裁剪会切掉四角（Android
+                // Compose Canvas 不裁溢出，故原规格无此问题）。
+                // 画布放大 1.18 倍绘制、布局仍占 size，
+                // 视觉大小不变且全周期不裁角。
                 Canvas { context, canvasSize in
-                    draw(context: &context, size: canvasSize,
+                    draw(context: &context, canvasSize: canvasSize,
+                         nominalSize: size,
                          time: timeline.date.timeIntervalSinceReferenceDate)
                 }
+                .frame(width: size * 1.18, height: size * 1.18)
                 .frame(width: size, height: size)
             }
             if let label {
@@ -776,7 +784,8 @@ struct YimiPetalLoadingView: View {
         .accessibilityLabel(label ?? "正在加载")
     }
 
-    private func draw(context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
+    private func draw(context: inout GraphicsContext, canvasSize: CGSize,
+                      nominalSize: CGFloat, time: TimeInterval) {
         let twoPi = Double.pi * 2
         let spin = reduceMotion ? 0 : (time.truncatingRemainder(dividingBy: 7.2) / 7.2) * twoPi
         let hue = reduceMotion ? 0 : (time.truncatingRemainder(dividingBy: 3.6) / 3.6) * 360
@@ -786,8 +795,8 @@ struct YimiPetalLoadingView: View {
         let scale = 0.72 + 0.28 * min(max(fraction, 0), 1)
         let extraSpin = fraction > 1 ? (fraction - 1) * Double.pi : 0
         let totalSpin = spin + extraSpin
-        let center = CGPoint(x: size.width / 2, y: size.height / 2)
-        let baseRadius = min(size.width, size.height) / 2 * 0.80 * scale * (1 + 0.03 * morph)
+        let center = CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
+        let baseRadius = nominalSize / 2 * 0.80 * scale * (1 + 0.03 * morph)
 
         var path = Path()
         let steps = 360
