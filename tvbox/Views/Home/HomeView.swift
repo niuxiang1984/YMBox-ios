@@ -59,7 +59,11 @@ struct HomeView: View {
                                      isImmersive && !viewModel.heroVideos.isEmpty
                                         ? heroTextColor(containerHeight: geometry.size.height) : nil)
                     VStack(spacing: 8) {
-                        topBar(containerHeight: geometry.size.height)
+                        // iOS 26 顶栏走原生 toolbar（见 nativeTopBarContent），
+                        // overlay 只留状态条/下拉指示；低版本自绘胶囊不变。
+                        if !usesNativeTopBar {
+                            topBar(containerHeight: geometry.size.height)
+                        }
                         statusBanner
                         if isImmersive, pullDistance > 12 || isPullRefreshing {
                             YimiPetalLoadingView(
@@ -98,8 +102,11 @@ struct HomeView: View {
                 }
             }
             #if os(iOS)
-            // 首页自绘顶栏，隐藏空系统导航栏，避免它占命中区/呈现锚点。
-            .toolbar(.hidden, for: .navigationBar)
+            // iOS 26：原生 toolbar 液态玻璃胶囊（同 dock 原生化口径，
+            // 透明度跟随系统清透/着色/降低透明度），导航栏背景隐藏、
+            // Hero 仍延伸到栏下；低版本隐藏空系统导航栏走自绘胶囊，
+            // 避免它占命中区/呈现锚点。
+            .homeTopBar(native: usesNativeTopBar) { nativeTopBarContent }
             #endif
         }
         .task {
@@ -308,6 +315,67 @@ struct HomeView: View {
         .accessibilityLabel(label)
     }
 
+    /// iOS 26 原生顶栏开关（同 dock 分流：新编译器 + iOS 26）。
+    private var usesNativeTopBar: Bool {
+        #if os(iOS) && compiler(>=6.2)
+        if #available(iOS 26.0, *) { return true }
+        return false
+        #else
+        return false
+        #endif
+    }
+
+    /// iOS 26 原生 toolbar 内容：左站点胶囊（图标+站名+下拉，宽度
+    /// 随站名自适应、过长截断）、右搜索设置+搜索双钮同组共享系统
+    /// 玻璃背景（ToolbarItemGroup 默认 shared background）。玻璃与
+    /// 透明度全由系统液态玻璃决定，跟随清透/着色/降低透明度设置；
+    /// 文字图标沿用自绘口径浅色纯黑/深色纯白（显式 foregroundStyle
+    /// 盖过根视图种子色 tint）。尺寸/边距由系统决定，不再是自绘
+    /// 44 高/距边 16。
+    #if os(iOS)
+    @ToolbarContentBuilder
+    private var nativeTopBarContent: some ToolbarContent {
+        let chrome = colorScheme == .dark ? Color.white : Color.black
+        ToolbarItem(placement: .topBarLeading) {
+            Button { activeSheet = .sitePicker } label: {
+                HStack(spacing: 6) {
+                    Image("YMBoxIcon")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 22, height: 22)
+                    Text(apiConfig.homeSourceBean?.name ?? "选择站点")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(chrome)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 180, alignment: .leading)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(chrome)
+                }
+            }
+            .accessibilityLabel("当前站点：\(apiConfig.homeSourceBean?.name ?? "未选择")，点按切换")
+        }
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            Button { activeSheet = .searchSettings } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(chrome)
+                    .rotationEffect(.degrees(90))
+            }
+            .accessibilityLabel("搜索设置")
+            Button {
+                activeSheet = .search(HomeSearchRequest(keyword: "", searchOnAppear: false))
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(chrome)
+            }
+            .accessibilityLabel("搜索")
+        }
+    }
+    #endif
+
     // MARK: - 状态条（仅源失效恢复；加载/更新不再弹提示，骨架屏承接）
 
     @ViewBuilder
@@ -366,7 +434,7 @@ struct HomeView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity)
-        .padding(.top, 64)
+        .padding(.top, usesNativeTopBar ? 12 : 64)
     }
 
     // MARK: - 沉浸布局
@@ -479,7 +547,9 @@ struct HomeView: View {
 
     private var normalContent: some View {
         VStack(spacing: 0) {
-            Color.clear.frame(height: 52)
+            // 自绘顶栏悬浮需预留 52；原生 toolbar 占系统安全区，
+            // 内容已在栏下，不再预留避免双重留白。
+            Color.clear.frame(height: usesNativeTopBar ? 0 : 52)
             categoryTabBar
             Divider()
             normalGrid
@@ -735,3 +805,23 @@ private struct HomeScrollOffsetKey: PreferenceKey {
         value = nextValue()
     }
 }
+
+#if os(iOS)
+extension View {
+    /// 首页顶栏分流：iOS 26 原生 toolbar（背景隐藏，内容延伸到
+    /// 栏下保持沉浸，滚动边缘效果由系统处理）/ 低版本隐藏系统
+    /// 导航栏走自绘胶囊。
+    @ViewBuilder
+    func homeTopBar<Content: ToolbarContent>(
+        native: Bool,
+        @ToolbarContentBuilder content: () -> Content
+    ) -> some View {
+        if native {
+            self.toolbar(content: content)
+                .toolbarBackground(.hidden, for: .navigationBar)
+        } else {
+            self.toolbar(.hidden, for: .navigationBar)
+        }
+    }
+}
+#endif
