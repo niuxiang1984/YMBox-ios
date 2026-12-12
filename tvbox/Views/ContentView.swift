@@ -13,6 +13,8 @@ struct ContentView: View {
     
     /// 全局状态（配置加载、分栏状态等）。
     @EnvironmentObject var appState: AppState
+    /// Rex dock washFill 深/浅取值。
+    @Environment(\.colorScheme) private var colorScheme
     /// 网络连接状态。
     @EnvironmentObject var networkMonitor: NetworkMonitor
     /// 设置页 ViewModel。根视图复用它处理首次配置与多仓库选择。
@@ -181,7 +183,7 @@ struct ContentView: View {
             // 我的直达设置；底部留白避开悬浮底栏。
             SettingsView()
                 .safeAreaInset(edge: .bottom) {
-                    Color.clear.frame(height: 84)
+                    Color.clear.frame(height: 96)
                 }
                 .tag(4)
                 .toolbar(.hidden, for: .tabBar)
@@ -189,8 +191,8 @@ struct ContentView: View {
         .overlay(alignment: .bottom) {
             if selectedTab != 2 {
                 floatingTabBar
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 12)
+                    .padding(.horizontal, 21)
+                    .padding(.bottom, 10)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -200,8 +202,10 @@ struct ContentView: View {
         }
     }
 
-    /// 悬浮玻璃胶囊：左右边距16、底距12、高64；仅选中项显示文字，
-    /// 选中指示胶囊以 matchedGeometryEffect 在槽位间滑动。
+    /// Rex dock：62 高悬浮玻璃胶囊、左右内缩 21，图标 24 + 标签 10
+    /// 全槽常显；选中 pill 高 54 填满槽宽、washFill 玻璃底衬滑动，
+    /// 选中主色字、未选主色 55%（Rex DockThemeState 口径，
+    /// 无品牌强调色）。内容区底部预留 96。
     private var floatingTabBar: some View {
         HStack(spacing: 4) {
             tabSlot(tab: 0, title: "首页", icon: "house.fill")
@@ -212,10 +216,10 @@ struct ContentView: View {
             tabSlot(tab: 3, title: "追剧", icon: "calendar.badge.clock")
             tabSlot(tab: 4, title: "我的", icon: "person.fill")
         }
-        .padding(.horizontal, 8)
-        .frame(height: 64)
+        .padding(.horizontal, 4)
+        .frame(height: 62)
         .glassCapsule(interactive: true)
-        // Rex 同款：dock 整体进玻璃容器，选中指示与底栏玻璃液态融合。
+        // Rex 同款：dock 整体进玻璃容器，选中 pill 与底栏玻璃液态融合。
         .glassContainer(spacing: 4)
     }
 
@@ -226,26 +230,24 @@ struct ContentView: View {
                 selectedTab = tab
             }
         } label: {
-            HStack(spacing: 6) {
+            VStack(spacing: 2) {
                 Image(systemName: icon)
-                    .font(.system(size: 19, weight: .semibold))
-                if isSelected {
-                    Text(title)
-                        .font(.system(size: 14, weight: .semibold))
-                        .lineLimit(1)
-                        .fixedSize()
-                }
+                    .font(.system(size: 22, weight: .semibold))
+                    .frame(height: 24)
+                Text(title)
+                    .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                    .lineLimit(1)
             }
-            .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.55))
-            .padding(.horizontal, isSelected ? 16 : 10)
-            .frame(height: 48)
+            .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.55))
+            .frame(maxWidth: .infinity)
+            .frame(height: 54)
             .background {
                 if isSelected {
-                    // Rex 同款选中指示：种子色 tint 的真玻璃胶囊（非实色块），
-                    // 在玻璃容器内随 matchedGeometry 液态滑动形变到新槽位。
+                    // Rex 选中 pill：washFill tint 真玻璃，填满槽宽，
+                    // 在玻璃容器内随 matchedGeometry 液态滑动形变。
                     Capsule()
                         .fill(Color.clear)
-                        .glassCapsule(interactive: true, tint: AppTheme.primary)
+                        .glassCapsule(interactive: true, tint: RexSurface.washFill(colorScheme))
                         .matchedGeometryEffect(id: "tabIndicator", in: tabIndicatorNamespace)
                 }
             }

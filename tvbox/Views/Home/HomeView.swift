@@ -9,6 +9,7 @@ struct HomeView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.modelContext) private var modelContext
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @Query(sort: \VodCollect.updateTime, order: .reverse)
     private var favorites: [VodCollect]
 
@@ -47,10 +48,11 @@ struct HomeView: View {
                         .environment(\.homeHeroTextColor,
                                      isImmersive && !viewModel.heroVideos.isEmpty
                                         ? heroTextColor(containerHeight: geometry.size.height) : nil)
-                    VStack(spacing: 6) {
-                        topBar
+                    VStack(spacing: 8) {
+                        topBar(containerHeight: geometry.size.height)
                         statusBanner
                     }
+                    .padding(.top, 8)
                 }
             }
             .navigationDestination(for: Movie.Video.self) { video in
@@ -124,12 +126,29 @@ struct HomeView: View {
         return Double(min(max(fraction / end, 0), 1))
     }
 
-    /// 分区文字色：圆点越过屏幕中线整页白→主色（Android vc118，与 Hero 标题同阈值）。
-    private func heroTextColor(containerHeight: CGFloat) -> Color {
+    /// 上滑变色进度（Rex 口径）：scrollOffset 连续输入，圆点越过
+    /// 屏幕中线前后各 12% 窗口内 smoothstep 插值，不再二值硬翻转。
+    /// 深色主题主色即白，进度只影响浅色（白→黑）与顶栏玻璃浓度感。
+    private func chromeProgress(containerHeight: CGFloat) -> Double {
         let heroPx = heroTotalHeight(containerHeight: containerHeight)
-        guard heroPx > 0, containerHeight > 0 else { return .white }
-        let switchFraction = min(max((heroPx * 0.95 - containerHeight * 0.5) / heroPx, 0.02), 0.90)
-        return scrollOffset / heroPx >= switchFraction ? Color.primary : Color.white
+        guard heroPx > 0, containerHeight > 0 else { return 0 }
+        let center = min(max((heroPx * 0.95 - containerHeight * 0.5) / heroPx, 0.02), 0.90)
+        let fraction = Double(scrollOffset / heroPx)
+        let t = min(max((fraction - (center - 0.12)) / 0.24, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    /// 壳层主文字色：Hero 上白字 → 内容区主色（浅黑/深白），连续插值。
+    private func chromePrimaryColor(containerHeight: CGFloat) -> Color {
+        guard isImmersive, !viewModel.heroVideos.isEmpty else { return .primary }
+        let target: Color = colorScheme == .dark ? .white : .black
+        return AnimatedMistBackground.blend(.white, target,
+                                            fraction: chromeProgress(containerHeight: containerHeight))
+    }
+
+    /// 分区文字色与顶栏同源同进度，整页同步渐变（内容规格仍 YMBox）。
+    private func heroTextColor(containerHeight: CGFloat) -> Color {
+        chromePrimaryColor(containerHeight: containerHeight)
     }
 
     /// 沉浸选中“推荐”，普通选中首个源分类（Tab 直出）。
@@ -144,31 +163,32 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - 顶栏（64 高悬浮玻璃胶囊）
+    // MARK: - 顶栏（Rex：44 高玻璃胶囊/圆钮，距边 16、间距 8）
 
-    private var topBar: some View {
-        HStack(spacing: 10) {
+    private func topBar(containerHeight: CGFloat) -> some View {
+        let chrome = chromePrimaryColor(containerHeight: containerHeight)
+        return HStack(spacing: 8) {
             Button { activeSheet = .sitePicker } label: {
                 HStack(spacing: 6) {
                     // App 内用透明底壹米图标（桌面图标为白底版）。
                     Image("YMBoxIcon")
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 26, height: 26)
+                        .frame(width: 24, height: 24)
                     // 站点名决定胶囊长短：短名收紧、长名撑开，过长尾部省略。
                     Text(apiConfig.homeSourceBean?.name ?? "选择站点")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(chrome)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .layoutPriority(1)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 20, height: 20)
+                        .foregroundStyle(chrome.opacity(0.6))
+                        .frame(width: 18, height: 18)
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 40)
+                .padding(.horizontal, 14)
+                .frame(height: 44)
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
@@ -179,30 +199,31 @@ struct HomeView: View {
 
             // 右上角双钮同装一个真玻璃胶囊（Android actions 胶囊，各 40×40）。
             HStack(spacing: 0) {
-                topBarIconButton(systemName: "ellipsis", rotated: true, label: "搜索设置") {
+                topBarIconButton(systemName: "ellipsis", rotated: true, label: "搜索设置", chrome: chrome) {
                     activeSheet = .searchSettings
                 }
-                topBarIconButton(systemName: "magnifyingglass", rotated: false, label: "搜索") {
+                topBarIconButton(systemName: "magnifyingglass", rotated: false, label: "搜索", chrome: chrome) {
                     activeSheet = .search(HomeSearchRequest(keyword: "", searchOnAppear: false))
                 }
             }
-            .frame(height: 40)
+            .frame(height: 44)
             .glassCapsule(interactive: true)
         }
         .padding(.horizontal, 16)
-        .frame(height: 64)
+        .frame(height: 44)
         // Rex 同款：顶栏两组胶囊进同一玻璃容器，共享折射采样。
-        .glassContainer(spacing: 10)
+        .glassContainer(spacing: 8)
     }
 
     private func topBarIconButton(systemName: String, rotated: Bool, label: String,
+                                  chrome: Color,
                                   action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.primary)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(chrome)
                 .rotationEffect(.degrees(rotated ? 90 : 0))
-                .frame(width: 40, height: 40)
+                .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -355,7 +376,7 @@ struct HomeView: View {
         #if os(iOS)
         // 悬浮底栏避让：最后一行货架可完整滚出底栏上方。
         .safeAreaInset(edge: .bottom) {
-            Color.clear.frame(height: 84)
+            Color.clear.frame(height: 96)
         }
         #endif
         .refreshable { await viewModel.refresh() }
@@ -385,14 +406,14 @@ struct HomeView: View {
 
     private var normalContent: some View {
         VStack(spacing: 0) {
-            Color.clear.frame(height: 64)
+            Color.clear.frame(height: 52)
             categoryTabBar
             Divider()
             normalGrid
         }
         #if os(iOS)
         .safeAreaInset(edge: .bottom) {
-            Color.clear.frame(height: 84)
+            Color.clear.frame(height: 96)
         }
         #endif
     }

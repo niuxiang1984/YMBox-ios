@@ -91,7 +91,8 @@ struct HomeSectionHeader: View {
                 .font(.system(size: 13, weight: .semibold))
                 .frame(width: 18, height: 18)
         }
-        .foregroundStyle(heroTextColor ?? Color.secondary)
+        // 次级层级：随上滑变色同进度，但恒为标题色的 75%。
+        .foregroundStyle(heroTextColor?.opacity(0.75) ?? Color.secondary)
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
         .contentShape(Rectangle())

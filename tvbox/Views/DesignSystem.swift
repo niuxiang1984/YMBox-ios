@@ -99,12 +99,12 @@ struct AnimatedMistBackground: View {
         return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
     }
 
-    /// Hero 插值终点（Android：深色 #211820，浅色 surface 近白）。
+    /// Hero 插值终点：首页壳层对齐 Rex pageBackground
+    /// （浅 #F2F2F7 / 深 #000000，资产实测）；非首页页仍走
+    /// 上方 Android 主题渐变，不受影响。
     private var themeBaseColor: Color {
-        if colorScheme == .dark {
-            return pureBlackDark ? .black : Self.rgb(0x211820)
-        }
-        return Color(.sRGB, red: 0.99, green: 0.985, blue: 0.99, opacity: 1)
+        _ = pureBlackDark
+        return RexSurface.pageBackground(colorScheme)
     }
 
     /// 实际底色：有 Hero 取色时由取色底按上滑进度插值到主题底。
@@ -222,6 +222,39 @@ extension View {
     /// 页面统一用它，不再用满饱和种子色渐变或静态底色。
     func themedPageBackground() -> some View {
         background { AnimatedMistBackground().ignoresSafeArea() }
+    }
+}
+
+// MARK: - Rex 表面色（资产实测）
+
+/// Rex 深/浅主题表面色板（RexDesign Assets.car 实测）：
+/// pageBackground 浅 #F2F2F7 / 深 #000000，groupedFill 浅 #F2F2F7 /
+/// 深 #1C1C1E，canvasFill 浅 #FFFFFF / 深 #222222，
+/// washFill 浅 P3(0.929,0.929,0.984) α0.5 / 深 #3D3D41，
+/// hairline 浅黑 α0.05 / 深白 α0.10。首页壳层（顶栏/dock/背景）
+/// 按此对齐 Rex；内容区卡片/标题/评分仍按 YMBox。
+enum RexSurface {
+    static func pageBackground(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? .black
+            : Color(.sRGB, red: 0.949, green: 0.949, blue: 0.969, opacity: 1)
+    }
+    static func groupedFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(.sRGB, red: 0.110, green: 0.110, blue: 0.118, opacity: 1)
+            : Color(.sRGB, red: 0.949, green: 0.949, blue: 0.969, opacity: 1)
+    }
+    static func canvasFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(.sRGB, red: 0.133, green: 0.133, blue: 0.133, opacity: 1)
+            : .white
+    }
+    static func washFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(.sRGB, red: 0.239, green: 0.239, blue: 0.255, opacity: 1)
+            : Color(.displayP3, red: 0.929, green: 0.929, blue: 0.984, opacity: 0.5)
+    }
+    static func hairline(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.05)
     }
 }
 

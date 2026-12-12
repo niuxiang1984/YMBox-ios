@@ -18,6 +18,7 @@ struct HeroCarouselView: View {
     var onColorChange: (Color?) -> Void = { _ in }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     /// 当前页在克隆数组中的位置（首尾各克隆一页实现无限循环）。
     @State private var position: Int?
     @State private var colorCache: [String: Color] = [:]
@@ -38,8 +39,13 @@ struct HeroCarouselView: View {
         guard heroPx > 0, containerHeight > 0 else { return 0.30 }
         return min(max((heroPx * 0.95 - containerHeight * 0.5) / heroPx, 0.02), 0.90)
     }
+    /// 上滑变色（Rex 连续口径）：切换点前后各 12% 窗口 smoothstep
+    /// 插值白→主色（浅黑/深白），与首页顶栏/分区文字同进度。
     private var captionColor: Color {
-        scrollFraction >= textSwitchFraction ? Color.primary : Color.white
+        let t = min(max((Double(scrollFraction) - (Double(textSwitchFraction) - 0.12)) / 0.24, 0), 1)
+        let smooth = t * t * (3 - 2 * t)
+        let target: Color = colorScheme == .dark ? .white : .black
+        return AnimatedMistBackground.blend(.white, target, fraction: smooth)
     }
     /// 海报图淡出：与底色插值同一终点（圆点到屏高 1/12），起淡 0.08 铺满窗口。
     private var imageAlpha: Double {
@@ -179,6 +185,9 @@ struct HeroCarouselView: View {
                         Color.clear
                     }
                     .frame(maxWidth: 260, maxHeight: 64)
+                    // 白 Logo 在浅色羽化底上靠暗投影保可读（内容仍 YMBox 规格）。
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.28),
+                            radius: 6, y: 1)
                     .frame(maxWidth: .infinity)
                     .frame(height: 84)
                     .padding(.horizontal, 24)
