@@ -1,6 +1,6 @@
 // Safe, offline fixture covering the complete mobile source lifecycle.
 var A=null,B=1,D={},activeExt="";async function C(t){A={
-register(){},async ready(){},async close(){},inject(){
+register(){},async ready(){},async listen(){},async close(){},inject(){
 const response=value=>({body:JSON.stringify(value),statusCode:200,json(){return value;}});
 return {get:async()=>response({video:{sites:[{key:"mobile-fixture",name:"Mobile fixture",api:"/spider/mobile/3"}]}}),
 post(route){return {payload:async payload=>{

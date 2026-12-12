@@ -30,10 +30,17 @@ final class MobileSpiderGateway {
         let requestedURLs = Set(Self.allowedBundleURLs(for: allowedBundleURL))
         activeAllowedURLs = replacingAllowlist ? requestedURLs : activeAllowedURLs.union(requestedURLs)
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        // 引擎配置数据库（/website 网盘凭据）放 Application Support
+        // 持久保存，不随 Caches 清理丢失。
+        let configDirectory = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("TVBox/MobileSpiderConfig", isDirectory: true)
+        try FileManager.default.createDirectory(at: configDirectory, withIntermediateDirectories: true)
         let config = try JSONSerialization.data(withJSONObject: [
             "token": authenticationToken,
             "cloudConfig": CloudDriveCredentialStore.gatewayValues,
             "cacheRoot": cacheDirectory.path,
+            "configRoot": configDirectory.path,
             "nodeBundleAllowedURLs": activeAllowedURLs.sorted(),
             "nodeBundleAllowChecksumRedirects": true
         ], options: [.sortedKeys])

@@ -1,6 +1,6 @@
 // Minimal CatVod lifecycle with the same empty-cache failure as affected bundles.
 var A=null,B=1,D={};async function C(t){A={
-  register(){},async ready(){},async close(){},
+  register(){},async ready(){},async listen(){},async close(){},
   inject(){
     const respond=(value)=>({body:JSON.stringify(value),statusCode:200,json(){return value;}});
     return {

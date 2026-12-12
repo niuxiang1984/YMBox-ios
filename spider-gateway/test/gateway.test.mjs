@@ -147,25 +147,23 @@ test("private address detection blocks common local ranges", () => {
   assert.equal(isPrivateAddress("2001:4860:4860::8888"), false);
 });
 
-test("patchBundle readies CatVod for injection without opening a listener", () => {
+test("patchBundle keeps the CatVod listener for the /website config center", () => {
   const source = 'var A=null,B=1;async function C(t){A={},A.register(D),A.listen({port:process.env.DEV_HTTP_PORT||0,host:"127.0.0.1"})}async function E(){A&&(A.close()),A=null}0&&(module.exports={start,stop});';
   const patched = patchBundle(source);
-  assert.match(patched, /await A\.ready\(\),globalThis\.__catvodServer=A/);
+  assert.match(patched, /await A\.listen\(\{port:process\.env\.DEV_HTTP_PORT\|\|9988,host:"127\.0\.0\.1"\}\),globalThis\.__catvodServer=A/);
   assert.match(patched, /globalThis\.__catvodExports=\{start:C,stop:E\}/);
-  assert.doesNotMatch(patched, /process\.env\.DEV_HTTP_PORT/);
 });
 
 test("patchBundle supports current CatVod lifecycle without replacing its default config", () => {
   const source = 'var S=null;async function A(e=D){S&&await Z();S=await F({config:e}),S.address=function(){let x=this.server.address();return x},await L(Number(process.env.DEV_HTTP_PORT||process.env.PORT||9988))}async function Z(){S&&(await S.close(),S=null)}async function L(e){await S.listen({port:e})}0&&(module.exports={start,stop});';
   const patched = patchBundle(source);
 
-  assert.match(patched, /await S\.ready\(\),globalThis\.__catvodServer=S/);
+  assert.match(patched, /await L\(Number\(process\.env\.DEV_HTTP_PORT\|\|process\.env\.PORT\|\|9988\)\),globalThis\.__catvodServer=S/);
   assert.match(patched, /globalThis\.__catvodExports=\{start:\(\)=>A\(\),stop:Z\}/);
   assert.match(
     patched,
-    /this\.server\.address\(\)\|\|\{address:"127\.0\.0\.1",port:0\}/
+    /this\.server\.address\(\)\|\|\{address:"127\.0\.0\.1",port:9988\}/
   );
-  assert.doesNotMatch(patched, /await L\(Number\(process\.env\.DEV_HTTP_PORT/);
 });
 
 test("patchBundle does not export account-provider helpers", () => {
@@ -174,13 +172,13 @@ test("patchBundle does not export account-provider helpers", () => {
   assert.doesNotMatch(patched, /globalThis\.__catvodCloud/);
 });
 
-test("patchBundle supplies a virtual address when the injected CatVod server is not listening", () => {
+test("patchBundle supplies the 9988 address before the CatVod server is listening", () => {
   const source = 'var A=null,Z=1;async function B(t){A={},A.register(C),A.listen({port:process.env.DEV_HTTP_PORT||0,host:"127.0.0.1"})}async function D(){A&&(A.close()),A=null}A.address=function(){let e=this.server.address();return e};0&&(module.exports={start,stop});';
   const patched = patchBundle(source);
 
   assert.match(
     patched,
-    /this\.server\.address\(\)\|\|\{address:"127\.0\.0\.1",port:0\}/
+    /this\.server\.address\(\)\|\|\{address:"127\.0\.0\.1",port:9988\}/
   );
 });
 

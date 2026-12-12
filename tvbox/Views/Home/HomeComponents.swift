@@ -62,7 +62,7 @@ struct HomeVideoCardLink: View {
             if ConfigCenterLink.isConfigCenterItem(name: video.name,
                                                     remark: video.note) {
                 // 扫码配置卡（货架/网格/分类列表）：点击进配置页，
-                // 经 onSearchSimilar 回调由首页拦截打开网盘设置，
+                // 经 onSearchSimilar 回调由首页拦截打开引擎配置页，
                 // 不进详情/不按片名搜索。
                 Button {
                     onSearchSimilar?(video)

@@ -14,11 +14,12 @@ export async function startMobileGateway(bridge, dependencies = {}) {
     host: '127.0.0.1', port: 0, workerCommand: '',
     cacheDir: path.join(initial.cacheRoot, 'jars'),
     nodeBundleCacheDir: path.join(initial.cacheRoot, 'bundles'),
-    nodeBundleRuntimeDir: path.join(initial.cacheRoot, 'runtime'),
+    nodeBundleRuntimeDir: path.join(initial.configRoot || initial.cacheRoot, 'runtime'),
     nodeBundleAllowHTTP: initial.nodeBundleAllowedURLs.some(url => url.startsWith('http://')),
-    // Idle recycle at 15s forced a full bundle reload between searches;
-    // keep the single session warm for two minutes instead.
-    catVodMaxSessions: 1, catVodIdleMs: 120000
+    // Resident session: the engine's own /website config center listens
+    // on 9988 and must stay reachable (browser/WebView) while the app is
+    // foreground; its config database persists under configRoot.
+    catVodMaxSessions: 1, catVodIdleMs: 0, catVodPersistentRuntime: true
   });
   const nodeBundleCache = new NodeBundleCache(config);
   const catVod = new CatVodManager({ ...config, createProcess: createMobileCatVodProcess });

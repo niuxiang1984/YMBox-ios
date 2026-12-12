@@ -37,9 +37,11 @@ export function patchBundle(source) {
       `(${escapeRegex(serverName)}\\.register\\([A-Za-z_$][\\w$]*\\)),${escapeRegex(serverName)}\\.listen\\(\\{port:process\\.env\\.DEV_HTTP_PORT\\|\\|0,host:"127\\.0\\.0\\.1"\\}\\)`
     );
     if (!listenPattern.test(source)) throw new Error("Unsupported CatVod bundle listener");
+    // Keep the engine's own HTTP listener (config center /website on
+    // 9988); injection and listening coexist on the same Fastify server.
     patched = source.replace(
       listenPattern,
-      `$1,await ${serverName}.ready(),globalThis.__catvodServer=${serverName}`
+      `$1,await ${serverName}.listen({port:process.env.DEV_HTTP_PORT||9988,host:"127.0.0.1"}),globalThis.__catvodServer=${serverName}`
     );
     startExport = startName;
   } else {
@@ -49,12 +51,15 @@ export function patchBundle(source) {
     );
     if (!stopPattern.test(source)) throw new Error("Unsupported CatVod bundle stop lifecycle");
     const listenerPattern = new RegExp(
-      `,await [A-Za-z_$][\\w$]*\\(Number\\(process\\.env\\.DEV_HTTP_PORT\\|\\|process\\.env\\.PORT\\|\\|9988\\)\\)\\}async function ${escapeRegex(stopName)}`
+      `(,await [A-Za-z_$][\\w$]*\\(Number\\(process\\.env\\.DEV_HTTP_PORT\\|\\|process\\.env\\.PORT\\|\\|9988\\)\\))\\}async function ${escapeRegex(stopName)}`
     );
     if (!listenerPattern.test(source)) throw new Error("Unsupported CatVod bundle listener");
+    // Keep the engine's own HTTP listener: it binds HOST||0.0.0.0:9988
+    // (EADDRINUSE increments) and serves /website config center; the
+    // QR card image and LAN config URL come from the engine itself.
     patched = source.replace(
       listenerPattern,
-      `,await ${serverName}.ready(),globalThis.__catvodServer=${serverName}}async function ${stopName}`
+      `$1,globalThis.__catvodServer=${serverName}}async function ${stopName}`
     );
     // Newer bundles take a large internal default config. Passing the legacy
     // cloud credential object would replace that config instead of extending it.
@@ -68,7 +73,7 @@ export function patchBundle(source) {
   if (addressMatch) {
     patched = patched.replace(
       addressPattern,
-      `${serverName}.address=function(){let ${addressMatch[1]}=this.server.address()||{address:"127.0.0.1",port:0};`
+      `${serverName}.address=function(){let ${addressMatch[1]}=this.server.address()||{address:"127.0.0.1",port:9988};`
     );
   }
   const exportMarker = "0&&(module.exports={start,stop});";

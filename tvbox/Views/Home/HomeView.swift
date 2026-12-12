@@ -162,16 +162,9 @@ struct HomeView: View {
                     }
                 )
             case .cloudDrive:
-                // 接口「配置|中心」扫码配置条目拦截：打开原生网盘
-                // 设置（含本机 9988 扫码配置服务），不走裸地址。
-                NavigationStack {
-                    CloudDriveSettingsView()
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("关闭") { activeSheet = nil }
-                            }
-                        }
-                }
+                // 接口「配置|中心」：点网址标题/扫码配置卡片打开
+                // 猫源引擎自带 /website 站源配置页（WebView）。
+                ConfigCenterWebView()
             case .searchSettings:
                 HomeSearchSettingsSheet()
             case .settings:
@@ -586,7 +579,7 @@ struct HomeView: View {
 
                 ForEach(viewModel.visibleRecommendationSections) { section in
                     // 配置中心分类（标题为 127.0.0.1:9988/website）：
-                    // 点标题或「全部」都进原生网盘配置页，不进分类列表。
+                    // 点标题或「全部」都进引擎配置页，不进分类列表。
                     let isConfigCenter = ConfigCenterLink
                         .isConfigCenterCategory(name: section.title)
                     HomeRecommendationSectionView(
@@ -728,7 +721,7 @@ struct HomeView: View {
     private func categoryTab(_ sort: MovieSort.SortData) -> some View {
         let isSelected = viewModel.selectedSort?.id == sort.id
         return Button {
-            // 配置中心分类 Tab：点进原生网盘配置页。
+            // 配置中心分类 Tab：点进引擎配置页。
             if ConfigCenterLink.isConfigCenterCategory(name: sort.name) {
                 activeSheet = .cloudDrive
             } else {
@@ -887,7 +880,7 @@ struct HomeView: View {
     }
 
     private func searchSimilar(_ video: Movie.Video) {
-        // 配置中心「扫码配置」条目拦截：打开原生网盘设置，
+        // 配置中心「扫码配置」条目拦截：打开引擎配置页，
         // 不按片名搜索。
         if ConfigCenterLink.isConfigCenterItem(name: video.name,
                                                remark: video.note) {

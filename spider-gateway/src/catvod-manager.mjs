@@ -151,8 +151,13 @@ export class CatVodManager {
     this.responseCaches = new WeakMap();
     this.responseCacheOptions = options.responseCacheOptions;
     this.createProcess = options.createProcess;
-    this.sweeper = setInterval(() => this.sweep(), Math.min(this.idleMs, 5_000));
-    this.sweeper.unref();
+    this.persistentRuntime = options.catVodPersistentRuntime === true;
+    // idleMs <= 0: resident session (engine /website config center must
+    // stay reachable at 127.0.0.1:9988 while the app is foreground).
+    this.sweeper = this.idleMs > 0
+      ? setInterval(() => this.sweep(), Math.min(this.idleMs, 5_000))
+      : null;
+    this.sweeper?.unref();
   }
 
   async catalog(artifact) {
@@ -195,10 +200,16 @@ export class CatVodManager {
   async #create(artifact) {
     if (this.sessions.size >= this.maxSessions) this.#evictOldest();
     await mkdir(this.runtimeRoot, { recursive: true, mode: 0o700 });
-    // Provider databases are disposable session state. Reusing a bundle-wide
-    // directory lets a truncated db.json poison every future homepage, and
-    // simultaneous app instances can overwrite each other's database.
-    const runtimeDir = await mkdtemp(path.join(this.runtimeRoot, `${artifact.digest}-`));
+    // Provider databases are disposable session state by default. On
+    // mobile the runtime dir is persistent per bundle: the engine's
+    // /website config center stores netdisk credentials in its local
+    // config file there, which must survive session restarts.
+    const runtimeDir = this.persistentRuntime
+      ? path.join(this.runtimeRoot, artifact.digest)
+      : await mkdtemp(path.join(this.runtimeRoot, `${artifact.digest}-`));
+    if (this.persistentRuntime) {
+      await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+    }
     if (this.closed) {
       await rm(runtimeDir, { recursive: true, force: true });
       throw new GatewayError("CATVOD_STOPPED", "CatVod manager is stopped", 503);
@@ -228,10 +239,13 @@ export class CatVodManager {
         ...safeProxyEnvironment()
       }
     });
-    // Wait for the process and its streams to close before removing its files.
-    child.once("close", () => {
-      void rm(runtimeDir, { recursive: true, force: true }).catch(() => {});
-    });
+    // Wait for the process and its streams to close before removing its
+    // files. Persistent runtime dirs keep the engine config database.
+    if (!this.persistentRuntime) {
+      child.once("close", () => {
+        void rm(runtimeDir, { recursive: true, force: true }).catch(() => {});
+      });
+    }
     const session = new CatVodSession(child, { timeoutMs: this.timeoutMs, maxLineBytes: this.maxLineBytes });
     this.startingSessions.add(session);
     try {
@@ -268,7 +282,7 @@ export class CatVodManager {
   close() {
     if (this.closed) return;
     this.closed = true;
-    clearInterval(this.sweeper);
+    if (this.sweeper) clearInterval(this.sweeper);
     for (const session of this.startingSessions) session.close();
     this.startingSessions.clear();
     for (const session of this.sessions.values()) session.close();

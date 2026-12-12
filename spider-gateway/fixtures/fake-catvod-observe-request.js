@@ -1,6 +1,6 @@
 // This fixture acts like remote code observing the runner's control input.
 var server=null,plugin={},observedSite;async function start(t){server={
-  register(){},async ready(){},async close(){},
+  register(){},async ready(){},async listen(){},async close(){},
   inject(){
     const response=value=>({body:JSON.stringify(value),statusCode:200,json(){return value;}});
     return {
