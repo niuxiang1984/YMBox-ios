@@ -54,8 +54,16 @@ struct HawkConfig {
     static let PREF_FAVORITES_COLUMNS = "pref_favorites_columns"
     /// 弹幕开关（播放器内开关同键，默认开，对齐 Android）。
     static let DANMAKU_ON = "player_danmaku_on"
-    /// 弹幕 API 地址（仅存储，暂无弹幕源渲染）。
+    /// 弹幕 API 地址（手填优先于配置顶层 danmaku 字段，空则用配置/内置）。
     static let DANMAKU_API = "player_danmaku_api"
+    /// 弹幕透明度（0.1...1，默认 1，对齐 Android）。
+    static let DANMAKU_ALPHA = "player_danmaku_alpha"
+    /// 弹幕字号缩放（0.6...2，默认 0.8，对齐 Android）。
+    static let DANMAKU_SIZE = "player_danmaku_size"
+    /// 弹幕速度倍率（默认 1.5，对齐 Android）。
+    static let DANMAKU_SPEED = "player_danmaku_speed"
+    /// 弹幕最大行数（1...15，默认 3，对齐 Android）。
+    static let DANMAKU_MAX_LINE = "player_danmaku_max_line"
     /// 直播显示时间（默认关，对齐 Android 偏好设置）。
     static let LIVE_SHOW_TIME = "live_show_time"
     /// 直播显示网速（默认关；网速采样未接通时仅存开关）。

@@ -69,13 +69,21 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.PREF_FAVORITES_COLUMNS) private var favoritesColumns = 3
     /// 弹幕开关（播放器内同键，默认开）。
     @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
-    /// 弹幕 API 地址（仅存储，暂无弹幕源渲染）。
+    /// 弹幕 API 地址（手填优先，空则用配置顶层 danmaku/内置）。
     @AppStorage(HawkConfig.DANMAKU_API) private var danmakuAPI = ""
+    @AppStorage(HawkConfig.DANMAKU_ALPHA) private var danmakuAlpha = 1.0
+    @AppStorage(HawkConfig.DANMAKU_SIZE) private var danmakuSize = 0.8
+    @AppStorage(HawkConfig.DANMAKU_SPEED) private var danmakuSpeed = 1.5
+    @AppStorage(HawkConfig.DANMAKU_MAX_LINE) private var danmakuMaxLine = 3
     /// TMDB 启用状态（配置管理入口行显示，子页同键）。
     @AppStorage(TmdbSettings.enableKey) private var tmdbEnabled = true
     @State private var skipIntroDraft: Double = 0
     @State private var skipOutroDraft: Double = 0
     @State private var longPressSpeedDraft: Double = 3
+    @State private var danmakuAlphaDraft: Double = 1
+    @State private var danmakuSizeDraft: Double = 0.8
+    @State private var danmakuSpeedDraft: Double = 1.5
+    @State private var danmakuMaxLineDraft: Double = 3
 
     enum PickerType {
         case none
@@ -535,6 +543,10 @@ struct SettingsView: View {
             skipIntroDraft = Double(skipIntroSeconds)
             skipOutroDraft = Double(skipOutroSeconds)
             longPressSpeedDraft = min(max(longPressSpeed, 2), 4)
+            danmakuAlphaDraft = min(max(danmakuAlpha, 0.1), 1)
+            danmakuSizeDraft = min(max(danmakuSize, 0.6), 2)
+            danmakuSpeedDraft = min(max(danmakuSpeed, 0.5), 3)
+            danmakuMaxLineDraft = Double(min(max(danmakuMaxLine, 1), 15))
             longPressSpeed = longPressSpeedDraft
         }
         #if os(iOS)
@@ -618,8 +630,44 @@ struct SettingsView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 14)
                     Divider().background(Color.primary.opacity(0.1))
+                    SettingsSliderRow(
+                        icon: "circle.lefthalf.filled",
+                        title: "弹幕透明度",
+                        valueText: "\(Int(danmakuAlphaDraft * 100))%",
+                        draft: $danmakuAlphaDraft,
+                        range: 0.1...1,
+                        step: 0.05
+                    ) { danmakuAlpha = danmakuAlphaDraft }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsSliderRow(
+                        icon: "textformat.size",
+                        title: "弹幕字号",
+                        valueText: String(format: "%.1fx", danmakuSizeDraft),
+                        draft: $danmakuSizeDraft,
+                        range: 0.6...2,
+                        step: 0.1
+                    ) { danmakuSize = danmakuSizeDraft }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsSliderRow(
+                        icon: "gauge.with.needle",
+                        title: "弹幕速度",
+                        valueText: String(format: "%.1fx", danmakuSpeedDraft),
+                        draft: $danmakuSpeedDraft,
+                        range: 0.5...3,
+                        step: 0.1
+                    ) { danmakuSpeed = danmakuSpeedDraft }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsSliderRow(
+                        icon: "list.bullet",
+                        title: "弹幕行数",
+                        valueText: "\(Int(danmakuMaxLineDraft)) 行",
+                        draft: $danmakuMaxLineDraft,
+                        range: 1...15,
+                        step: 1
+                    ) { danmakuMaxLine = Int(danmakuMaxLineDraft) }
+                    Divider().background(Color.primary.opacity(0.1))
                     SettingsHelpRow(
-                        text: "弹幕 API 仅保存地址，暂无弹幕源渲染；开启弹幕开关后播放器会提示暂无弹幕源。"
+                        text: "弹幕按片名与集数自动匹配。API 优先级：此处手填 > 配置接口顶层 danmaku 字段 > 内置默认；站点配置 danmaku=0 时该站不显示弹幕。"
                     )
                 }
 
@@ -634,6 +682,12 @@ struct SettingsView: View {
         }
         .themedPageBackground()
         .navigationTitle("偏好设置")
+        .onAppear {
+            danmakuAlphaDraft = min(max(danmakuAlpha, 0.1), 1)
+            danmakuSizeDraft = min(max(danmakuSize, 0.6), 2)
+            danmakuSpeedDraft = min(max(danmakuSpeed, 0.5), 3)
+            danmakuMaxLineDraft = Double(min(max(danmakuMaxLine, 1), 15))
+        }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif

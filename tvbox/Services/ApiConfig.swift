@@ -30,6 +30,8 @@ class ApiConfig: ObservableObject {
     @Published var configUrl: String = ""
     @Published var liveConfigUrl: String = ""
     @Published var wallpaper: String = ""
+    /// 配置顶层 danmaku 字段声明的弹幕 API 地址（空为未声明）。
+    @Published var danmakuApi: String = ""
     
     private let network = NetworkManager.shared
     private var activeLoadToken = UUID()
@@ -605,7 +607,8 @@ class ApiConfig: ObservableObject {
                         type: site.type?.value ?? 1,
                         ext: site.ext?.stringValue,
                         jar: Self.resolvedSpiderJar(siteJar: site.jar, defaultJar: config.spider),
-                        hide: site.hide?.value ?? 0
+                        hide: site.hide?.value ?? 0,
+                        danmaku: site.danmaku?.value ?? 1
                     ).applyingNodeCompatibility(baseConfigURL: apiUrl)
                     sources.append(bean)
                 }
@@ -660,6 +663,8 @@ class ApiConfig: ObservableObject {
             
             // 壁纸
             self.wallpaper = config.wallpaper ?? ""
+            // 弹幕 API（配置顶层 danmaku 字段）
+            self.danmakuApi = config.danmaku ?? ""
         }
         
         if includeLive {

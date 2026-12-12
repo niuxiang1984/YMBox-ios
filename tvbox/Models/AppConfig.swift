@@ -156,6 +156,8 @@ struct ParseBean: Codable, Identifiable, Hashable {
 struct AppConfigData: Codable {
     var spider: String?
     var wallpaper: String?
+    /// 弹幕 API 地址（顶层 danmaku 字段，对齐 Android ApiConfig.danmaku）。
+    var danmaku: String?
     var sites: [SiteConfig]?
     var parses: [ParseConfig]?
     var lives: [LiveConfig]?
@@ -181,10 +183,12 @@ struct AppConfigData: Codable {
         var categories: [String]?
         var click: String?
         var hide: FlexibleInt?
+        /// 站点弹幕开关：0 关闭（对齐 Android SourceBean.danmaku，默认 1）。
+        var danmaku: FlexibleInt?
 
         enum CodingKeys: String, CodingKey {
             case key, name, api, searchable, filterable, quickSearch
-            case playerType, type, ext, jar, style, playUrl, categories, click, hide
+            case playerType, type, ext, jar, style, playUrl, categories, click, hide, danmaku
             // type_flag 也可能出现
         }
     }

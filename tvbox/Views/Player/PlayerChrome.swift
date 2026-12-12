@@ -179,6 +179,8 @@ struct PlayerChromeModel {
     var bufferingText: String? = nil
     var errorMessage: String? = nil
     var danmakuOn = false
+    /// 弹幕加载状态文案（加载中/已加载 N 条/暂无弹幕/加载失败），nil 不显示。
+    var danmakuStatusText: String? = nil
     var audioTracks: [PlayerTrackChoice] = []
     var selectedAudioTrackID: Int? = nil
     var videoTracks: [PlayerTrackChoice] = []
@@ -252,10 +254,11 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 if let error = model.errorMessage {
                     errorLayer(message: error)
                 }
-                if model.danmakuOn, state.showControls, !state.locked, isFullScreen {
-                    // 无弹幕源/渲染的诚实空态：只在控制栏可见时提示，不做假弹幕。
+                if model.danmakuOn, let danmakuStatus = model.danmakuStatusText,
+                   state.showControls, !state.locked, isFullScreen {
+                    // 弹幕状态如实提示：只在控制栏可见时显示。
                     VStack {
-                        Text("弹幕已开启 · 暂无弹幕源")
+                        Text(danmakuStatus)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.white.opacity(0.85))
                             .padding(.horizontal, 12)

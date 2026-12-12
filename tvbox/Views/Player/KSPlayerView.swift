@@ -445,6 +445,10 @@ struct KSPlayerContentView: View {
     var onPlayNext: (() -> Void)? = nil
     var sharedController: KSPlayerSessionController? = nil
     var chromeContext: PlayerChromeContext? = nil
+    /// 弹幕匹配用片名/集名与站点开关。
+    var danmakuTitle: String = ""
+    var danmakuEpisode: String = ""
+    var danmakuSiteEnabled: Bool = true
     var onPlaybackFailed: (() -> Void)? = nil
     var onSwitchEngine: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
@@ -455,6 +459,7 @@ struct KSPlayerContentView: View {
     @StateObject private var chrome = PlayerChromeState()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
+    @StateObject private var danmakuLoader = DanmakuLoader()
     @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
     @State private var scrubPreviewSeconds: Double?
     @State private var sleepPreventionOwner = UUID()
@@ -479,6 +484,14 @@ struct KSPlayerContentView: View {
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(.white.opacity(0.85))
             #endif
+        }
+        .overlay {
+            if interactive, danmakuOn, danmakuSiteEnabled {
+                DanmakuOverlay(
+                    items: danmakuLoader.items,
+                    currentTime: controller.currentTimeSeconds,
+                    isPlaying: controller.isPlaying)
+            }
         }
         #if os(iOS)
         .overlay {
@@ -523,6 +536,7 @@ struct KSPlayerContentView: View {
             if isFullScreen { PlayerOrientation.allowLandscape() }
             #endif
             startPlayback()
+            loadDanmaku()
             chrome.wake()
             chrome.setPlaying(controller.isPlaying)
             if interactive { beginNowPlaying() }
@@ -530,6 +544,7 @@ struct KSPlayerContentView: View {
         .onChange(of: urlString) { _, _ in
             endBoost()
             startPlayback()
+            loadDanmaku()
             chrome.wake()
             if interactive { beginNowPlaying() }
         }
@@ -576,6 +591,7 @@ struct KSPlayerContentView: View {
         model.bufferingText = nil
         model.errorMessage = controller.playbackError
         model.danmakuOn = danmakuOn
+        model.danmakuStatusText = danmakuSiteEnabled ? danmakuLoader.status.text : nil
         model.audioTracks = controller.audioTracks
         model.selectedAudioTrackID = controller.selectedAudioTrackID
         model.aspectFill = aspectFill
@@ -600,8 +616,11 @@ struct KSPlayerContentView: View {
         actions.onToggleFullScreen = onToggleFullScreen
         actions.onToggleDanmaku = {
             danmakuOn.toggle()
+            if danmakuOn { loadDanmaku() }
             chrome.showOSD(icon: danmakuOn ? "text.bubble.fill" : "text.bubble",
-                           text: danmakuOn ? "弹幕已开启 · 暂无弹幕源" : "弹幕已关闭")
+                           text: danmakuOn
+                               ? (danmakuLoader.status.text ?? "弹幕已开启")
+                               : "弹幕已关闭")
         }
         actions.onSelectAudioTrack = { id in
             controller.selectAudioTrack(id: id)
@@ -626,6 +645,11 @@ struct KSPlayerContentView: View {
         actions.onSwitchEngine = onSwitchEngine
         actions.onInteract = { chrome.wake() }
         return actions
+    }
+
+    private func loadDanmaku() {
+        danmakuLoader.load(title: danmakuTitle, episode: danmakuEpisode,
+                           enabled: interactive && danmakuSiteEnabled)
     }
 
     private func applyAspectFill() {

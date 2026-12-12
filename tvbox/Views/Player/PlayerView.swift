@@ -136,6 +136,11 @@ struct PlayerView: View {
     var ksController: KSPlayerSessionController? = nil
     /// 全屏宿主上下文（标题/集名/线路/选集入口等）；nil 为内联紧凑形态。
     var chromeContext: PlayerChromeContext? = nil
+    /// 弹幕匹配用片名/集名（空则不拉弹幕，如下载本地播放）。
+    var danmakuTitle: String = ""
+    var danmakuEpisode: String = ""
+    /// 站点配置 danmaku=0 时关该站弹幕。
+    var danmakuSiteEnabled: Bool = true
     @AppStorage(HawkConfig.PLAY_TYPE_VOD) private var vodPlayTypeRaw = -1
     @AppStorage(HawkConfig.PLAY_TYPE) private var legacyPlayTypeRaw = PlayerEngine.system.rawValue
 
@@ -265,6 +270,9 @@ struct PlayerView: View {
                     onPlayNext: onPlayNext,
                     sharedController: systemController,
                     chromeContext: chromeContext,
+                    danmakuTitle: danmakuTitle,
+                    danmakuEpisode: danmakuEpisode,
+                    danmakuSiteEnabled: danmakuSiteEnabled,
                     onPlaybackFailed: handleEngineFailure,
                     onSwitchEngine: alternateEngine == nil ? nil : switchEngineManually,
                     onRetry: retryCurrentEngine
@@ -290,6 +298,9 @@ struct PlayerView: View {
                     onPlayNext: onPlayNext,
                     sharedController: ksController,
                     chromeContext: chromeContext,
+                    danmakuTitle: danmakuTitle,
+                    danmakuEpisode: danmakuEpisode,
+                    danmakuSiteEnabled: danmakuSiteEnabled,
                     onPlaybackFailed: handleEngineFailure,
                     onSwitchEngine: alternateEngine == nil ? nil : switchEngineManually,
                     onRetry: retryCurrentEngine
@@ -386,11 +397,16 @@ struct AVPlayerContentView: View {
     var onPlayNext: (() -> Void)? = nil
     var sharedController: SystemPlayerSessionController? = nil
     var chromeContext: PlayerChromeContext? = nil
+    /// 弹幕匹配用片名/集名与站点开关。
+    var danmakuTitle: String = ""
+    var danmakuEpisode: String = ""
+    var danmakuSiteEnabled: Bool = true
     var onPlaybackFailed: (() -> Void)? = nil
     var onSwitchEngine: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     @AppStorage(HawkConfig.PLAY_SPEED) private var savedPlaybackRate = 1.0
     @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
+    @StateObject private var danmakuLoader = DanmakuLoader()
     @StateObject private var chrome = PlayerChromeState()
     @State private var player: AVPlayer?
     @State private var playbackEndObserver: NSObjectProtocol?
@@ -441,6 +457,12 @@ struct AVPlayerContentView: View {
                 #else
                 PlatformVideoPlayer(player: player)
                 #endif
+            }
+        }
+        .overlay {
+            if danmakuOn, danmakuSiteEnabled {
+                DanmakuOverlay(items: danmakuLoader.items,
+                               currentTime: currentTime, isPlaying: isPlaying)
             }
         }
         #if !os(iOS)
@@ -512,6 +534,7 @@ struct AVPlayerContentView: View {
             PlayerAudioSession.activate()
             syncRateFromSettings()
             setupPlayer()
+            loadDanmaku()
             chrome.wake()
             chrome.setPlaying(isPlaying)
             beginNowPlaying()
@@ -523,6 +546,7 @@ struct AVPlayerContentView: View {
             endBoost()
             syncRateFromSettings()
             setupPlayer()
+            loadDanmaku()
             chrome.wake()
             beginNowPlaying()
         }
@@ -555,6 +579,11 @@ struct AVPlayerContentView: View {
 
     // MARK: - Chrome 模型/动作
 
+    private func loadDanmaku() {
+        danmakuLoader.load(title: danmakuTitle, episode: danmakuEpisode,
+                           enabled: danmakuSiteEnabled)
+    }
+
     private var chromeModel: PlayerChromeModel {
         var model = PlayerChromeModel()
         model.isPlaying = isPlaying
@@ -567,6 +596,7 @@ struct AVPlayerContentView: View {
         model.bufferingText = bufferingText
         model.errorMessage = playbackError
         model.danmakuOn = danmakuOn
+        model.danmakuStatusText = danmakuSiteEnabled ? danmakuLoader.status.text : nil
         model.audioTracks = audioOptions.enumerated().map {
             PlayerTrackChoice(id: $0.offset, name: $0.element.displayName)
         }
@@ -594,8 +624,11 @@ struct AVPlayerContentView: View {
         actions.onToggleFullScreen = onToggleFullScreen
         actions.onToggleDanmaku = {
             danmakuOn.toggle()
+            if danmakuOn { loadDanmaku() }
             chrome.showOSD(icon: danmakuOn ? "text.bubble.fill" : "text.bubble",
-                           text: danmakuOn ? "弹幕已开启 · 暂无弹幕源" : "弹幕已关闭")
+                           text: danmakuOn
+                               ? (danmakuLoader.status.text ?? "弹幕已开启")
+                               : "弹幕已关闭")
         }
         actions.onSelectAudioTrack = { selectAudioTrack(id: $0) }
         actions.onToggleAspect = {

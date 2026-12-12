@@ -125,6 +125,18 @@ struct DetailView: View {
         ApiConfig.shared.getSource(key: effectiveVideo.sourceKey)?.name ?? ""
     }
 
+    /// 弹幕匹配集名（当前集名，空则第N集）。
+    private var danmakuEpisodeName: String {
+        let name = viewModel.vodInfo?.currentEpisode?.name
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "第\(viewModel.selectedEpisodeIndex + 1)集" : name
+    }
+
+    /// 站点配置 danmaku=0 时关该站弹幕。
+    private var danmakuSiteEnabled: Bool {
+        ApiConfig.shared.getSource(key: effectiveVideo.sourceKey)?.isDanmakuEnabled ?? true
+    }
+
     /// 头图当前海报 URL：按海报展示样式取 TMDB 海报组——固定取首张、
     /// 随机按片名稳定取一张、轮播按 4 秒轮换下标取（仅详情页）；
     /// 无 TMDB 海报组回退背景图/站点海报。
@@ -418,7 +430,8 @@ struct DetailView: View {
                     mpvController: sharedMPVController,
                     ksController: sharedKSController,
                     onCloseRequested: closeMacFullScreenOverlay,
-                    hostContext: fullScreenHostContext
+                    hostContext: fullScreenHostContext,
+                    danmakuSiteEnabled: danmakuSiteEnabled
                 )
                 .ignoresSafeArea()
                 .transition(.opacity)
@@ -465,7 +478,8 @@ struct DetailView: View {
                     mpvController: sharedMPVController,
                     ksController: sharedKSController,
                     onCloseRequested: { startDiscExit() },
-                    hostContext: fullScreenHostContext
+                    hostContext: fullScreenHostContext,
+                    danmakuSiteEnabled: danmakuSiteEnabled
                 )
             } else {
                 // Spider 解析中先全屏占位，地址到达后自动切到播放器；
@@ -633,7 +647,10 @@ struct DetailView: View {
             onPlayNext: playNextEpisodeIfNeeded,
             systemController: sharedSystemController,
             mpvController: sharedMPVController,
-            ksController: sharedKSController
+            ksController: sharedKSController,
+            danmakuTitle: displayName,
+            danmakuEpisode: danmakuEpisodeName,
+            danmakuSiteEnabled: danmakuSiteEnabled
         )
         .id("\(viewModel.selectedFlag)-\(viewModel.selectedEpisodeIndex)-\(url)")
         .aspectRatio(16 / 9, contentMode: .fit)
@@ -2245,6 +2262,8 @@ struct FullScreenPlayerView: View {
     var ksController: KSPlayerSessionController? = nil
     var onCloseRequested: (() -> Void)? = nil
     var hostContext: FullScreenHostContext? = nil
+    /// 站点配置 danmaku=0 时关该站弹幕。
+    var danmakuSiteEnabled: Bool = true
     @Environment(\.dismiss) private var dismiss
     @State private var showEpisodeSheet = false
 
@@ -2301,7 +2320,10 @@ struct FullScreenPlayerView: View {
                 systemController: systemController,
                 mpvController: mpvController,
                 ksController: ksController,
-                chromeContext: chromeContext
+                chromeContext: chromeContext,
+                danmakuTitle: hostContext?.title ?? "",
+                danmakuEpisode: hostContext?.episodeName ?? "",
+                danmakuSiteEnabled: danmakuSiteEnabled
             )
                 .ignoresSafeArea()
         }

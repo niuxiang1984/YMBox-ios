@@ -28,11 +28,13 @@ struct SourceBean: Codable, Identifiable, Hashable {
     /// 配置声明的隐藏标记：1 隐藏。对齐 Android SourceBean.hide，
     /// 站点可见性只认这个字段，不按站点种类（豆瓣/gengxin）推断。
     let hide: Int
+    /// 配置声明的弹幕开关：0 关闭该站弹幕（Android SourceBean.danmaku）。
+    let danmaku: Int
 
     init(key: String = "", name: String = "", api: String = "",
          searchable: Int = 1, filterable: Int = 1, quickSearch: Int = 0,
          playerType: Int = 0, type: Int = 1, ext: String? = nil,
-         jar: String? = nil, hide: Int = 0) {
+         jar: String? = nil, hide: Int = 0, danmaku: Int = 1) {
         self.key = key
         self.name = name
         self.api = api
@@ -44,7 +46,11 @@ struct SourceBean: Codable, Identifiable, Hashable {
         self.ext = ext
         self.jar = jar
         self.hide = hide
+        self.danmaku = danmaku
     }
+
+    /// 该站是否允许弹幕（配置 danmaku=0 时关）。
+    var isDanmakuEnabled: Bool { danmaku != 0 }
     
     /// The CatVod Douban provider exposes recommendations, not media details.
     var isRecommendationCatalog: Bool {
