@@ -6,6 +6,9 @@ on:
     branches: [main]
     paths:
       - 'tvbox/**'
+      - 'Vendor/**'
+      - 'scripts/**'
+      - 'spider-gateway/**'
       - 'project.yml'
       - '.github/workflows/ios-build.yml'
 

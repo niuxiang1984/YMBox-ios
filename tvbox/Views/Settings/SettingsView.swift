@@ -338,9 +338,9 @@ struct SettingsView: View {
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsRow(
                         icon: "shippingbox",
-                        title: "Spider Gateway",
+                        title: "外部 Spider Gateway（可选）",
                         value: viewModel.spiderGatewayUrl.isEmpty
-                            ? "未配置"
+                            ? "CatVod 使用手机内置引擎"
                             : SensitiveURLRedactor.redact(viewModel.spiderGatewayUrl)
                     ) {
                         beginEditingApi(.spiderGateway, host: .config)
