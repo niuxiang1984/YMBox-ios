@@ -389,7 +389,7 @@ enum RexSurface {
     /// 固定）：纯透明灰色玻璃，Rex 口径——不带淡蓝（不用 washFill
     /// 浅值的蓝紫偏色），中性灰低透明度，真玻璃折射为主；深/浅主题
     /// 下都用这一档，不随主题翻转、不用深色 washFill 的不透明灰。
-    static let selectionPillTint = Color(white: 0.82, opacity: 0.30)
+    static let selectionPillTint = Color(white: 0.82, opacity: 0.18)
     static func hairline(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.05)
     }
@@ -410,15 +410,19 @@ extension View {
     /// 文字图标按用户口径在调用点用真实 colorScheme 解析（浅色纯黑、
     /// 深色纯白，如首页顶栏 chrome、dock 未选中色）。
     @ViewBuilder
-    func trueGlass<S: InsettableShape>(in shape: S, interactive: Bool = false, tint: Color? = nil) -> some View {
+    /// `clear`（用户 2026-12-12 透明度提高）：iOS 26 用 Glass.clear
+    /// （折射为主、面色更透），低版本回退把面色/渐变/tint alpha
+    /// 约减半；深色固定环境不变，玻璃仍是深色样子、只是更透。
+    func trueGlass<S: InsettableShape>(in shape: S, interactive: Bool = false, tint: Color? = nil, clear: Bool = false) -> some View {
         if #available(iOS 26.0, macOS 26.0, *) {
             // Rex 同款：系统 Liquid Glass + tint 着色（其二进制含
             // GlassEffectContainer / Glass.tint / UIGlassContainerEffect）。
+            let glass = (clear ? Glass.clear : Glass.regular).tint(tint)
             if interactive {
-                glassEffect(.regular.tint(tint).interactive(), in: shape)
+                glassEffect(glass.interactive(), in: shape)
                     .environment(\.colorScheme, .dark)
             } else {
-                glassEffect(.regular.tint(tint), in: shape)
+                glassEffect(glass, in: shape)
                     .environment(\.colorScheme, .dark)
             }
         } else {
@@ -428,19 +432,23 @@ extension View {
                         // 玻璃体微染：上亮下透，压住材质的灰感。
                         shape.fill(
                             LinearGradient(
-                                colors: [Color.white.opacity(0.22), Color.white.opacity(0.05), Color.black.opacity(0.04)],
+                                colors: clear
+                                    ? [Color.white.opacity(0.10), Color.white.opacity(0.02), Color.black.opacity(0.02)]
+                                    : [Color.white.opacity(0.22), Color.white.opacity(0.05), Color.black.opacity(0.04)],
                                 startPoint: .top, endPoint: .bottom
                             )
                         )
                         if let tint {
-                            shape.fill(tint.opacity(0.55))
+                            shape.fill(tint.opacity(clear ? 0.25 : 0.55))
                         }
                     }
                     .overlay {
                         // 顶部高光边：光从上沿打进玻璃的亮线，向下渐隐。
                         shape.strokeBorder(
                             LinearGradient(
-                                colors: [Color.white.opacity(0.85), Color.white.opacity(0.18), Color.white.opacity(0.35)],
+                                colors: clear
+                                    ? [Color.white.opacity(0.65), Color.white.opacity(0.12), Color.white.opacity(0.25)]
+                                    : [Color.white.opacity(0.85), Color.white.opacity(0.18), Color.white.opacity(0.35)],
                                 startPoint: .top, endPoint: .bottom
                             ),
                             lineWidth: 1
@@ -448,12 +456,12 @@ extension View {
                     }
                     .overlay {
                         // 内阴影：下沿暗线，做出玻璃厚度与悬浮感。
-                        shape.strokeBorder(Color.black.opacity(0.16), lineWidth: 2)
+                        shape.strokeBorder(Color.black.opacity(clear ? 0.10 : 0.16), lineWidth: 2)
                             .blur(radius: 2)
                             .offset(y: 1.5)
                             .clipShape(shape)
                     }
-                    .shadow(color: .black.opacity(0.16), radius: 14, y: 5)
+                    .shadow(color: .black.opacity(clear ? 0.12 : 0.16), radius: 14, y: 5)
                     .allowsHitTesting(false)
             }
             .environment(\.colorScheme, .dark)
@@ -461,8 +469,8 @@ extension View {
     }
 
     /// 真玻璃胶囊：站点胶囊、右上角按钮组、dock 底栏共用。
-    func glassCapsule(interactive: Bool = false, tint: Color? = nil) -> some View {
-        trueGlass(in: Capsule(), interactive: interactive, tint: tint)
+    func glassCapsule(interactive: Bool = false, tint: Color? = nil, clear: Bool = false) -> some View {
+        trueGlass(in: Capsule(), interactive: interactive, tint: tint, clear: clear)
     }
 
     /// 玻璃容器（Rex 同款 GlassEffectContainer）：容器内多块玻璃
@@ -502,12 +510,14 @@ extension View {
 
 // MARK: - YMMusic dock 玻璃表面（整套搬运，用户 2026-12-12）
 
-/// YMMusic `FloatingGlassSurface` + `LegacyGlassBackground` 配方原样
-/// 搬运：iOS 26 系统 Liquid Glass（regular，非 interactive），
-/// 低版本超薄材质 + 面色（浅 0.10 白 / 深 0.14 黑）+ 对角渐变
-/// + 方向高光描边；外加投影（深 0.22 / 浅 0.09，半径 12，
-/// y 4）。与 trueGlass 的区别：不强制深色环境，材质随真实
-/// 主题解析（YMMusic 口径），仅 dock 使用。
+/// YMMusic `FloatingGlassSurface` + `LegacyGlassBackground` 配方
+/// 搬运，透明度按用户 2026-12-12 提高：iOS 26 用 Glass.clear
+/// （YMMusic 系统 TabView 同款折射为主、面色更透，非
+/// interactive），低版本超薄材质 + 面色（浅 0.05 白 / 深 0.07
+/// 黑，原 0.10/0.14）+ 对角渐变（alpha 约减半）+ 方向高光
+/// 描边；外加投影（深 0.16 / 浅 0.07，半径 12，y 4）。与
+/// trueGlass 的区别：不强制深色环境，材质随真实主题解析
+/// （YMMusic 口径），仅 dock 使用。
 struct YMMusicDockSurface: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
@@ -515,9 +525,9 @@ struct YMMusicDockSurface: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, macOS 26.0, *) {
             content
-                .glassEffect(.regular, in: Capsule())
+                .glassEffect(.clear, in: Capsule())
                 .clipShape(Capsule())
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.09),
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.16 : 0.07),
                         radius: 12, y: 4)
         } else {
             let dark = colorScheme == .dark
@@ -526,20 +536,20 @@ struct YMMusicDockSurface: ViewModifier {
                     Capsule().fill(.ultraThinMaterial)
                         .overlay {
                             Capsule().fill((dark ? Color.black : .white)
-                                .opacity(dark ? 0.14 : 0.10))
+                                .opacity(dark ? 0.07 : 0.05))
                         }
                         .overlay {
                             Capsule().fill(LinearGradient(
-                                colors: [.white.opacity(dark ? 0.07 : 0.18),
+                                colors: [.white.opacity(dark ? 0.04 : 0.09),
                                          .white.opacity(0.01),
-                                         .black.opacity(dark ? 0.06 : 0.02)],
+                                         .black.opacity(dark ? 0.03 : 0.01)],
                                 startPoint: .topLeading, endPoint: .bottomTrailing))
                         }
                         .overlay {
                             Capsule().stroke(LinearGradient(
-                                colors: [.white.opacity(dark ? 0.28 : 0.58),
-                                         .white.opacity(dark ? 0.04 : 0.10),
-                                         .white.opacity(dark ? 0.14 : 0.30)],
+                                colors: [.white.opacity(dark ? 0.22 : 0.45),
+                                         .white.opacity(dark ? 0.03 : 0.08),
+                                         .white.opacity(dark ? 0.11 : 0.24)],
                                 startPoint: .topLeading, endPoint: .bottomTrailing),
                                 lineWidth: 1)
                                 .clipShape(Capsule())
@@ -547,7 +557,7 @@ struct YMMusicDockSurface: ViewModifier {
                         .allowsHitTesting(false)
                 }
                 .clipShape(Capsule())
-                .shadow(color: .black.opacity(dark ? 0.22 : 0.09),
+                .shadow(color: .black.opacity(dark ? 0.16 : 0.07),
                         radius: 12, y: 4)
         }
     }

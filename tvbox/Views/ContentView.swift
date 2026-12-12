@@ -679,6 +679,19 @@ final class DockVisibilityStore: ObservableObject {
 /// 原为 primary 0.8）。适配点：tab 为 Int 五槽；直播槽是全屏
 /// 动作页，拖动经过时不实时切入（dock 会消失打断手势），
 /// 松手落在直播槽才进入。
+///
+/// 液态补全（用户 2026-12-12）：YMMusic iOS 26 走系统 TabView
+/// （IOSMainWindow iOS26TabView），视频里的 pill 形变融合与
+/// 图标跳动是系统行为，GlassTabBar 只是低版本回退。此处在
+/// 自定义 dock 上复刻：iOS 26 pill 本身是 clear 玻璃
+/// （tint=RexSurface.selectionPillTint）+ glassEffectID，
+/// 与 dock 本体同处一个 GlassEffectContainer，滑动/跟指时
+/// 两块玻璃液态融合形变；点击/落位时 pill 按跨槽距离横向
+/// 拉伸再以低阻尼 spring 回弹（纵向反向收窄保体积感），
+/// 图标 symbolEffect bounce（参数同 YMMusic
+/// PlayerSymbolBounce：.bounce speed 1.3）。低版本 pill 回退
+/// 淡色填充 + 原 spring 位置滑动，拉伸回弹与 bounce 保留
+/// （iOS 17 API）。减弱动态效果时三者全关。
 struct YMMusicGlassTabBar: View {
     struct Item: Identifiable {
         let tab: Int
@@ -697,6 +710,14 @@ struct YMMusicGlassTabBar: View {
     /// Finger x (in content space) while actively dragging the pill; nil at rest.
     @State private var dragX: CGFloat?
     @State private var isDragging = false
+    /// pill 横向拉伸系数（1 为静止）：点击/落位瞬间按跨槽距离
+    /// 撑开，再 spring 回弹到 1。
+    @State private var pillStretch: CGFloat = 1
+    /// 每槽图标 bounce 触发计数，仅点按推进（同 YMMusic
+    /// PlayerSymbolBounce 口径：外部切换不跳）。
+    @State private var bounceTriggers: [Int: Int] = [:]
+    /// pill 玻璃形变身份命名空间（iOS 26 glassEffectID）。
+    @Namespace private var pillNamespace
 
     private let innerInset: CGFloat = 4
     private let contentHeight: CGFloat = 56
@@ -717,12 +738,17 @@ struct YMMusicGlassTabBar: View {
             ZStack(alignment: .leading) {
                 selectionPill
                     .frame(width: cellW - 8, height: contentHeight)
+                    .scaleEffect(x: pillStretch,
+                                 y: 1 - (pillStretch - 1) * 0.45)
                     .position(x: pillX, y: geo.size.height / 2)
 
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                     Button {
+                        bounceTriggers[item.tab, default: 0] += 1
                         if selection != item.tab {
+                            let distance = abs(index - selectedIndex)
                             withAnimation(settle) { selection = item.tab }
+                            stretchPill(distance: distance)
                         }
                     } label: {
                         itemLabel(item)
@@ -739,6 +765,21 @@ struct YMMusicGlassTabBar: View {
         .frame(height: contentHeight)
         .padding(innerInset)
         .modifier(YMMusicDockSurface())
+        // pill 玻璃与 dock 本体玻璃同容器，滑动时液态融合；
+        // 低版本 glassContainer 原样返回。
+        .glassContainer(spacing: 16)
+    }
+
+    /// pill 拉伸回弹：先瞬时撑开（跨 1/2/3+ 槽 → 1.09/1.18/1.27），
+    /// 再以低阻尼 spring 弹回，叠加在位置 settle 滑动上形成
+    /// 液态形变感。调用方须在 withAnimation(settle) 之外调用，
+    /// 否则撑开这一步会被一并动画掉。
+    private func stretchPill(distance: Int) {
+        guard !reduceMotion, distance > 0 else { return }
+        pillStretch = 1 + min(CGFloat(distance), 3) * 0.09
+        withAnimation(.spring(response: 0.45, dampingFraction: 0.55)) {
+            pillStretch = 1
+        }
     }
 
     private func itemLabel(_ item: Item) -> some View {
@@ -747,6 +788,9 @@ struct YMMusicGlassTabBar: View {
             Image(systemName: item.icon)
                 .font(.system(size: 23, weight: .semibold))
                 .symbolVariant(.fill)
+                .symbolEffect(.bounce, options: .speed(1.3),
+                              value: bounceTriggers[item.tab] ?? 0)
+                .symbolEffectsRemoved(reduceMotion)
             Text(item.title)
                 .font(.system(size: 10, weight: .semibold))
         }
@@ -755,12 +799,24 @@ struct YMMusicGlassTabBar: View {
         .contentShape(Rectangle())
     }
 
-    /// The sliding indicator — a bar-height capsule with Telegram's faint tint.
+    /// The sliding indicator — iOS 26 为 clear 玻璃胶囊
+    /// （tint 中性灰 selectionPillTint，折射为主），带
+    /// glassEffectID 与 dock 本体在同一 GlassEffectContainer
+    /// 内液态融合形变；低版本回退 YMMusic 原淡色填充
+    /// （深白 0.10 / 浅黑 0.075），靠 spring 位置滑动。
+    @ViewBuilder
     private var selectionPill: some View {
-        Capsule(style: .continuous)
-            .fill(colorScheme == .dark
-                  ? Color.white.opacity(0.10)
-                  : Color.black.opacity(0.075))
+        if #available(iOS 26.0, *) {
+            Color.clear
+                .glassEffect(.clear.tint(RexSurface.selectionPillTint),
+                             in: Capsule(style: .continuous))
+                .glassEffectID("dockSelectionPill", in: pillNamespace)
+        } else {
+            Capsule(style: .continuous)
+                .fill(colorScheme == .dark
+                      ? Color.white.opacity(0.10)
+                      : Color.black.opacity(0.075))
+        }
     }
 
     private func index(for x: CGFloat, cellW: CGFloat, count: Int) -> Int {
@@ -782,8 +838,14 @@ struct YMMusicGlassTabBar: View {
             }
             .onEnded { value in
                 guard isDragging, !items.isEmpty else { return }
-                let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
+                let landing = index(for: value.location.x, cellW: cellW, count: count)
+                let tab = items[landing].tab
+                // 落位拉伸按 pill 实际滑行距离（跟指位置到落点槽
+                // 中心）折算槽数，直播槽未实时切入时同样成立。
+                let travel = abs((dragX ?? value.location.x)
+                                 - cellW * (CGFloat(landing) + 0.5)) / cellW
                 withAnimation(settle) { selection = tab; dragX = nil; isDragging = false }
+                stretchPill(distance: Int(travel.rounded()))
             }
     }
 }

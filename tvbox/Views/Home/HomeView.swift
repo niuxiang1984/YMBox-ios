@@ -264,7 +264,7 @@ struct HomeView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .glassCapsule(interactive: true)
+            .glassCapsule(interactive: true, clear: true)
             .accessibilityLabel("当前站点：\(apiConfig.homeSourceBean?.name ?? "未选择")，点按切换")
 
             Spacer(minLength: 0)
@@ -279,7 +279,7 @@ struct HomeView: View {
                 }
             }
             .frame(height: 44)
-            .glassCapsule(interactive: true)
+            .glassCapsule(interactive: true, clear: true)
         }
         .padding(.horizontal, 16)
         .frame(height: 44)
