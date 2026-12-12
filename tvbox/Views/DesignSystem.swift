@@ -248,7 +248,6 @@ struct AnimatedMistBackground: View {
 /// 非首页详情页统一用它；首页/详情海报取色上滑机制不动。
 struct FlowingLightBackground: View {
     @Environment(\.colorScheme) private var colorScheme
-    @AppStorage(AppTheme.pureBlackStorageKey) private var pureBlackDark = false
 
     var body: some View {
         ZStack {
@@ -260,13 +259,14 @@ struct FlowingLightBackground: View {
         .accessibilityHidden(true)
     }
 
-    /// 底色与首页上滑终点同口径（用户 2026-12-12 澄清：
-    /// 系统白/深灰壁纸 + 两团雾）：浅色纯白、深色中性深灰
-    /// #1E1E20（纯黑深色开启为纯黑），不再用 YMMusic 原
-    /// 近白/深蓝黑底。设置/其它页与详情弹窗全屏档共用。
+    /// 底色用 Yimi Music 原色（用户 2026-12-12 拍板「原底
+    /// 就按照 yimimusic 的颜色」）：浅色近白、深色深蓝黑，
+    /// 不接纯黑深色开关；与首页上滑终点（纯白/中性深灰）
+    /// 是两套口径，互不影响。设置/其它页与详情弹窗全屏档共用。
     private var baseColor: Color {
-        AnimatedMistBackground.heroEndpointColor(
-            dark: colorScheme == .dark, pureBlackDark: pureBlackDark)
+        colorScheme == .dark
+            ? Color(red: 0.04, green: 0.05, blue: 0.09)
+            : Color(red: 0.97, green: 0.97, blue: 0.99)
     }
 }
 
