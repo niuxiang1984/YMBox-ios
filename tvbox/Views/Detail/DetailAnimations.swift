@@ -184,7 +184,10 @@ struct FollowTicketOverlay: View {
             // 抖动根源：原始加速度计含手抖高频噪声，60Hz 直驱
             // rotation/drift 使票根肉眼抖。低通滤波（α=0.12）+
             // 死区平滑，只保留缓慢倾斜趋势（Android 传感器同有滤波）。
-            let raw = min(max(CGFloat(-x / 0.4), -1), 1)
+            // 符号：iOS acceleration 是重力方向（右倾 x>0），与 Android
+            // TYPE_ACCELEROMETER 符号相反，照搬 Android 的 -x 会左右反。
+            // tilt>0 = 向右漂移落点 + 顺时针倾斜，与 driftX/rot 同号。
+            let raw = min(max(CGFloat(x / 0.4), -1), 1)
             let filtered = tiltBox.value + (raw - tiltBox.value) * 0.12
             tiltBox.value = abs(filtered) < 0.02 ? 0 : filtered
             tilt = tiltBox.value
