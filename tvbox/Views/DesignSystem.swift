@@ -21,12 +21,11 @@ import UIKit
 ///
 /// - `heroColor` 非 nil（首页沉浸 Hero）：Rex 双主题机制——整页
 ///   单层底色为海报取色深色版，随上滑连续渐变（浅色到近白、
-///   深色到深蓝黑，即 Yimi Music 原色，纯黑深色到纯黑），文字同步变色
+///   深色到深蓝黑，即 Yimi Music 原色），文字同步变色
 ///   （浅色白→黑、深色一直白），进度由
 ///   `HeroCarouselView.scrollTransitionProgress` 统一驱动；
 ///   叠三团同色柔光（alpha 0.22/0.16/0.12，深色全量、
 ///   浅色 0.55 倍，随上滑淡出，90 秒线性漂移）。
-/// - 纯黑深色开启且处于深色模式时底为纯黑，红雾照常点缀。
 /// - 开启「减弱动态效果」时红雾静止。
 struct AnimatedMistBackground: View {
     /// Hero 海报取色底（已按 Android heroBackdropTintOf 拉亮收饱和）。
@@ -40,7 +39,6 @@ struct AnimatedMistBackground: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(AppTheme.pureBlackStorageKey) private var pureBlackDark = false
 
     /// 红雾游走周期（秒，Android GradientCycleMs）。
     private static let mistPeriod: Double = 18
@@ -60,8 +58,6 @@ struct AnimatedMistBackground: View {
                     // 单层底色：取色底随上滑插值到主题底，换页时颜色平滑转过去。
                     resolvedBaseColor
                         .animation(.easeInOut(duration: 0.42), value: heroColorKey)
-                } else if colorScheme == .dark && pureBlackDark {
-                    Color.black
                 } else {
                     themeGradient
                 }
@@ -116,19 +112,15 @@ struct AnimatedMistBackground: View {
 
     /// Hero 上滑插值终点（用户 2026-12-12 拍板）：与流光壁纸
     /// 同为 Yimi Music 原色——浅色渐变到近白、深色渐变到深蓝黑，
-    /// 共用 `FlowingLightBackground` 底色常量避免分叉；纯黑深色
-    /// 开关开启时仍为纯黑（独立档位）。HomeView 算 dock tint
-    /// 时共用此终点，详情页经本视图同路。
-    static func heroEndpointColor(dark: Bool, pureBlackDark: Bool) -> Color {
-        if dark {
-            return pureBlackDark ? .black : FlowingLightBackground.darkBaseColor
-        }
-        return FlowingLightBackground.lightBaseColor
+    /// 共用 `FlowingLightBackground` 底色常量避免分叉。HomeView
+    /// 算 dock tint 时共用此终点，详情页经本视图同路。
+    static func heroEndpointColor(dark: Bool) -> Color {
+        dark ? FlowingLightBackground.darkBaseColor
+            : FlowingLightBackground.lightBaseColor
     }
 
     private var themeBaseColor: Color {
-        Self.heroEndpointColor(dark: colorScheme == .dark,
-                               pureBlackDark: pureBlackDark)
+        Self.heroEndpointColor(dark: colorScheme == .dark)
     }
 
     /// 实际底色：有 Hero 取色时由取色底按上滑进度插值到主题底。
@@ -267,9 +259,8 @@ struct FlowingLightBackground: View {
         .accessibilityHidden(true)
     }
 
-    /// 底色用 Yimi Music 原色共享常量（见上），不接纯黑深色
-    /// 开关；首页/详情上滑终点同值。设置/其它页与详情弹窗
-    /// 全屏档共用。
+    /// 底色用 Yimi Music 原色共享常量（见上）；首页/详情
+    /// 上滑终点同值。设置/其它页与详情弹窗全屏档共用。
     private var baseColor: Color {
         colorScheme == .dark ? Self.darkBaseColor : Self.lightBaseColor
     }

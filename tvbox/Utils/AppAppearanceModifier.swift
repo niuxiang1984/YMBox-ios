@@ -6,9 +6,6 @@ import AppKit
 /// 只在窗口根视图应用偏好，切换主题不会重建导航或播放器状态。
 struct AppAppearanceModifier: ViewModifier {
     @AppStorage(AppAppearance.storageKey) private var appearance: AppAppearance = .system
-    // 字面量键：本文件会被测试单独编译为探针 App，不引用 AppTheme；
-    // 须与 AppTheme.pureBlackStorageKey 保持一致。
-    @AppStorage("ym_pure_black_dark") private var pureBlackDark = false
     #if os(macOS)
     @StateObject private var systemAppearance = SystemAppearanceObserver()
     #endif
@@ -24,11 +21,11 @@ struct AppAppearanceModifier: ViewModifier {
             #endif
         }
         .onChange(of: appearance, initial: true) { _, newValue in
-            // 「纯黑」模式（含旧版本遗留的存储值）同步打开纯黑开关，
-            // AnimatedMistBackground 据此在深色下使用纯黑底。
-            // 只强制打开、不强制关闭：开关可独立于模式保持开启。
-            if newValue.isPureBlack && !pureBlackDark {
-                pureBlackDark = true
+            // 纯黑模式已删除：旧存储值迁移回普通深色，并清掉
+            // 旧纯黑开关的存值。
+            if newValue.isPureBlack {
+                appearance = .dark
+                UserDefaults.standard.removeObject(forKey: "ym_pure_black_dark")
             }
         }
     }

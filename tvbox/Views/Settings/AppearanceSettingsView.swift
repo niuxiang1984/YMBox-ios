@@ -1,21 +1,20 @@
 import SwiftUI
 
-/// 外观设置：显示模式（含纯黑选项）、纯黑深色开关、种子色选择。
+/// 外观设置：显示模式（跟随系统/浅色/深色）、种子色选择
+/// （预设色板 + 任意选色 + 亮度，对齐 YMBox HSV 选色口径）。
 ///
 /// 种子色写入 `@AppStorage("ym_seed_color_hex")`；首页等页面绑定同一键
-/// 触发重绘，`AppTheme.primary` 读同一键取色。纯黑开关写入
-/// `@AppStorage("ym_pure_black_dark")`，与显示模式的「纯黑」选项双向同步。
+/// 触发重绘，`AppTheme.primary` 读同一键取色，选色实时全 App 生效。
 struct AppearanceSettingsView: View {
     // 注意：本文件会被 AppAppearanceTests 与 AppAppearance/AppAppearanceModifier
     // 单独编译为探针 App（不含 Extensions.swift），因此键名与默认色用字面量、
     // 取色用文件内私有解析，不引用 AppTheme / Color(hex:)。
-    // 字面量须与 AppTheme 的 seedColorStorageKey / pureBlackStorageKey /
+    // 字面量须与 AppTheme 的 seedColorStorageKey /
     // defaultSeedColorHex 保持一致。
     private static let defaultSeedColorHex = "D02020"
 
     @AppStorage(AppAppearance.storageKey) private var appearance: AppAppearance = .system
     @AppStorage("ym_seed_color_hex") private var seedColorHex: String = "D02020"
-    @AppStorage("ym_pure_black_dark") private var pureBlackDark = false
 
     /// 预设种子色板（名称 + 6 位十六进制 RGB），首项为默认红。
     private static let seedPresets: [(name: String, hex: String)] = [
@@ -44,18 +43,6 @@ struct AppearanceSettingsView: View {
             .labelsHidden()
             .accessibilityIdentifier("appearancePicker")
 
-            Toggle(isOn: $pureBlackDark) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("纯黑深色")
-                        .font(.body)
-                        .foregroundStyle(.primary)
-                    Text("深色模式下背景使用纯黑")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .tint(seedColor)
-            .accessibilityIdentifier("pureBlackDarkToggle")
 
             Text("跟随系统会自动切换日间与夜间外观，视频播放区域始终保持深色。")
                 .font(.caption)
@@ -89,24 +76,95 @@ struct AppearanceSettingsView: View {
                 }
             }
 
+            HStack(spacing: 12) {
+                Label("任意选色", systemImage: "eyedropper")
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("#\(normalizedSeed)")
+                    .font(.subheadline.monospaced())
+                    .foregroundStyle(.secondary)
+                ColorPicker("任意选色", selection: seedColorBinding, supportsOpacity: false)
+                    .labelsHidden()
+                    .accessibilityLabel("任意选色")
+            }
+
+            HStack(spacing: 12) {
+                Label("亮度", systemImage: "sun.max")
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                Slider(value: brightnessBinding, in: 0.15...1)
+                    .tint(seedColor)
+                    .accessibilityLabel("主题色亮度")
+            }
+
             Text("主题色会应用到首页背景、筛选胶囊与强调按钮。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(16)
-        .onChange(of: appearance) { _, newValue in
-            // 选「纯黑」模式时同步打开纯黑开关，首页背景据此变纯黑。
-            if newValue.isPureBlack {
-                pureBlackDark = true
+    }
+
+    /// 任意选色绑定：系统选色器选中的颜色转 6 位十六进制落盘，
+    /// 与预设色板写同一键，实时全 App 生效。
+    private var seedColorBinding: Binding<Color> {
+        Binding(
+            get: { seedColor },
+            set: { newColor in
+                if let hex = Self.hexString(from: newColor) {
+                    seedColorHex = hex
+                }
             }
-        }
-        .onChange(of: pureBlackDark) { _, newValue in
-            // 关掉纯黑开关时，若当前是「纯黑」模式则退回普通深色，避免状态矛盾。
-            if !newValue && appearance.isPureBlack {
-                appearance = .dark
+        )
+    }
+
+    /// 亮度绑定（HSV 的 V = RGB 最大分量）：拖动按比例缩放
+    /// 三分量保持色相，写回同一键。
+    private var brightnessBinding: Binding<Double> {
+        Binding(
+            get: {
+                let rgb = Self.rgbComponents(fromHex: normalizedSeed)
+                return max(rgb.0, rgb.1, rgb.2)
+            },
+            set: { newValue in
+                let rgb = Self.rgbComponents(fromHex: normalizedSeed)
+                let current = max(rgb.0, rgb.1, rgb.2)
+                guard current > 0 else { return }
+                let scale = min(max(newValue, 0.15), 1) / current
+                seedColorHex = Self.hexString(
+                    red: rgb.0 * scale, green: rgb.1 * scale, blue: rgb.2 * scale
+                )
             }
+        )
+    }
+
+    private static func rgbComponents(fromHex hex: String) -> (Double, Double, Double) {
+        var value: UInt64 = 0
+        Scanner(string: hex).scanHexInt64(&value)
+        return (
+            Double((value >> 16) & 0xFF) / 255,
+            Double((value >> 8) & 0xFF) / 255,
+            Double(value & 0xFF) / 255
+        )
+    }
+
+    private static func hexString(red: Double, green: Double, blue: Double) -> String {
+        func byte(_ component: Double) -> Int {
+            min(max(Int((component * 255).rounded()), 0), 255)
         }
+        return String(format: "%02X%02X%02X", byte(red), byte(green), byte(blue))
+    }
+
+    private static func hexString(from color: Color) -> String? {
+        // Color.Resolved 为 iOS 17+/macOS 14+ 公开解析口径，
+        // 不依赖 UIColor/NSColor 动态色。
+        let resolved = color.resolve(in: EnvironmentValues())
+        return hexString(
+            red: Double(resolved.red),
+            green: Double(resolved.green),
+            blue: Double(resolved.blue)
+        )
     }
 
     /// 当前种子色的规范化值（非法存储值按默认红处理，与 AppTheme 一致）。

@@ -14,8 +14,6 @@ struct HomeView: View {
     private var favorites: [VodCollect]
 
     @AppStorage("home_layout_mode") private var layoutMode = "immersive"
-    /// 纯黑深色：算 dock tint 的上滑终点色时与背景层同口径。
-    @AppStorage(AppTheme.pureBlackStorageKey) private var pureBlackDark = false
     /// 仅绑定以便种子色变化时重绘（值本身不直接使用）。
     @AppStorage("ym_seed_color_hex") private var seedColorHex = ""
 
@@ -203,7 +201,7 @@ struct HomeView: View {
     private func heroTint(containerHeight: CGFloat) -> HomeHeroTint? {
         guard isImmersive, !viewModel.heroVideos.isEmpty, let heroColor else { return nil }
         let endpoint = AnimatedMistBackground.heroEndpointColor(
-            dark: colorScheme == .dark, pureBlackDark: pureBlackDark)
+            dark: colorScheme == .dark)
         let resolved = AnimatedMistBackground.blend(
             heroColor, endpoint,
             fraction: heroBackdropProgress(containerHeight: containerHeight))

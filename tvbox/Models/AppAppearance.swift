@@ -2,16 +2,17 @@ import SwiftUI
 
 /// 默认跟随系统；手动选择会跨启动、跨窗口保存。
 ///
-/// 纯黑深色有两种入口且保持同步（见 `AppearanceSettingsView` 与
-/// `AppAppearanceModifier`）：本枚举的 `.pureBlack` 选项，以及独立开关
-/// `@AppStorage(AppTheme.pureBlackStorageKey)`（"ym_pure_black_dark"，
-/// 首页背景据此决定是否纯黑底）。开关单独开启时，深色模式下同样纯黑。
+/// 纯黑模式已删除（用户 2026-12-12）：`.pureBlack` 仅保留解码
+/// 旧存储值，启动时由 `AppAppearanceModifier` 迁移为 `.dark`，
+/// 不出现在可选列表里。
 enum AppAppearance: String, CaseIterable, Identifiable {
     case system
     case light
     case dark
-    /// 深色 + 纯黑背景。
+    /// 旧版纯黑（已删除，仅迁移解码用）。
     case pureBlack
+
+    static var allCases: [AppAppearance] { [.system, .light, .dark] }
 
     static let storageKey = "app_appearance"
     var id: String { rawValue }
@@ -33,6 +34,6 @@ enum AppAppearance: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 是否为纯黑深色选项。
+    /// 是否为旧版纯黑存储值（待迁移为深色）。
     var isPureBlack: Bool { self == .pureBlack }
 }
