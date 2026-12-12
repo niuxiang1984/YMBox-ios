@@ -172,7 +172,7 @@ URLQueryItem(name: "include_adult", value: "false"),
 guard let searchURL = components?.url,
 let searchData = await request(searchURL),
 let hit = Self.pickBest(searchData, name: query, year: year) else {
-memoryCache[cacheKey] =.some(nil)
+memoryCache[cacheKey] = .some(nil)
 return nil
 }
 // 详情一次带 images+credits：海报组/背景/Logo/演职员头像。
