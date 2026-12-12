@@ -185,7 +185,9 @@ struct DetailView: View {
                 // 整页海报取色底 + 上滑双主题渐变（同首页 Rex 机制，
                 // 第 13 条）：浅色渐白、深色渐深灰，文字同步变色。
                 AnimatedMistBackground(heroColor: backdropTintColor,
-                                       heroProgress: scrollProgress(size: geometry.size))
+                                       heroProgress: scrollProgress(size: geometry.size),
+                                       // 上滑后黑白背景上加 YMMusic 两团雾随进度淡入（同首页，用户 2026-12-12）。
+                                       scrollMists: true)
                     .ignoresSafeArea()
 
                 content(size: geometry.size, topInset: geometry.safeAreaInsets.top)
