@@ -78,6 +78,23 @@ class DetailViewModel: ObservableObject {
     /// M3U8 净化任务/令牌（切集换线取消旧净化防串地址）。
     private var purifyTask: Task<Void, Never>?
     private var purifyToken = UUID()
+    /// 预载预备结果（详情预加载/预载下一集）：地址已解析+
+    /// 净化+缓存代理改写，片头分片已落盘，起播直接消费。
+    private struct PreparedPlayback {
+        var flag: String
+        var index: Int
+        var episodeID: String
+        var playURL: String
+        var headers: [String: String]
+        var subtitles: [SourceSubtitle]
+        var notice: SpiderPlaybackNotice?
+        var spiderQualityOptions: [SpiderPlaybackQualityOption]
+        var qualityBaseURL: String
+    }
+    private var preparedPlaybacks: [String: PreparedPlayback] = [:]
+    private var detailPreloadTask: Task<Void, Never>?
+    private var nextPreloadTask: Task<Void, Never>?
+    private var nextPreloadArmedKey: String?
     /// 解析令牌，防止异步结果回写到过期状态。
     private var qualityResolveToken = UUID()
     
@@ -96,6 +113,7 @@ class DetailViewModel: ObservableObject {
         playbackNotice = nil
         vodInfo = nil
         // 换源重载时清掉上一源的播放态，避免旧地址串到新详情。
+        cancelPreloads(clearPrepared: true)
         isPlaying = false
         playUrl = nil
         playbackHeaders = [:]
@@ -246,19 +264,46 @@ class DetailViewModel: ObservableObject {
         purifyTask?.cancel()
         let token = UUID()
         purifyToken = token
-        guard M3u8Purifier.shouldPurify(url, flag: selectedFlag) else {
+        let needsPurify = M3u8Purifier.shouldPurify(url, flag: selectedFlag)
+        let needsProxy = AppSettings.prebufferToFile
+            && PrebufferCacheService.isHLS(url)
+        guard needsPurify || needsProxy else {
             playUrl = url
             return
         }
         playUrl = nil
         let headers = playbackHeaders
+        let flag = selectedFlag
         purifyTask = Task { [weak self] in
-            let result = await M3u8Purifier.purify(urlString: url, headers: headers)
-            guard let self, !Task.isCancelled, self.purifyToken == token else { return }
-            if result.removed > 0 {
-                self.purifyNotice = "已移除视频广告 \(result.removed) 条"
+            var finalURL = url
+            if needsPurify {
+                let result = await M3u8Purifier.purify(
+                    urlString: url, headers: headers)
+                if result.removed > 0 {
+                    await MainActor.run {
+                        self?.purifyNotice = "已移除视频广告 \(result.removed) 条"
+                    }
+                }
+                finalURL = result.url
             }
-            self.playUrl = result.url
+            // 预缓冲落盘：HLS 改走本地缓存代理；净化产物是
+            // 本地 playlist 文件，同样改写分片进代理落盘，
+            // 净化与预缓冲同时生效。代理起不来回退原地址。
+            if PrebufferCacheService.isHLS(finalURL),
+               let proxied = await PrebufferCacheService.shared
+                   .proxiedPlaylistURL(for: finalURL, headers: headers) {
+                finalURL = proxied
+            } else if finalURL.hasPrefix("file://"),
+                      let proxied = await PrebufferCacheService.shared
+                          .proxiedLocalPlaylistURL(fileURLString: finalURL,
+                                                   headers: headers) {
+                finalURL = proxied
+            }
+            _ = flag
+            guard let self, !Task.isCancelled,
+                  self.purifyToken == token else { return }
+            self.playUrl = finalURL
+            PrebufferCacheService.shared.evictIfNeeded()
         }
     }
 
@@ -267,6 +312,7 @@ class DetailViewModel: ObservableObject {
     /// 再点播放走 playCurrent 重新解析地址（旧地址可能已过期）。
     func stopPlayback() {
         commitPlaybackProgressSnapshot()
+        cancelPreloads(clearPrepared: true)
         purifyTask?.cancel()
         purifyToken = UUID()
         playbackResolveTask?.cancel()
@@ -331,6 +377,7 @@ class DetailViewModel: ObservableObject {
         realtimeProgressSeconds = max(seconds, 0)
         if let duration, duration.isFinite, duration > 0 {
             lastKnownDurationSeconds = duration
+            scheduleNextPreloadIfNeeded(seconds: seconds, duration: duration)
         }
     }
     
@@ -391,6 +438,150 @@ class DetailViewModel: ObservableObject {
         return fallback
     }
 
+    // MARK: - 预载（详情预加载 / 预载下一集，对齐 Rex）
+
+    private func preparedKey(flag: String, index: Int, episodeID: String) -> String {
+        "\(flag)|\(index)|\(episodeID)"
+    }
+
+    /// 进入详情后预加载：详情选定线路/集后调用（详情页在
+    /// 加载完成与切线/选集变化时触发）。三档口径：始终开启/
+    /// 仅 Wi-Fi/始终关闭；播放中不重复预载当前集。
+    func scheduleDetailPreload() {
+        detailPreloadTask?.cancel()
+        guard !isPlaying, let episode = vodInfo?.currentEpisode else { return }
+        let mode = AppSettings.detailPreloadMode
+        guard mode != 2 else { return }
+        if mode == 1, PrebufferCacheService.shared.isCellular { return }
+        let flag = selectedFlag
+        let index = selectedEpisodeIndex
+        let key = preparedKey(flag: flag, index: index, episodeID: episode.url)
+        guard preparedPlaybacks[key] == nil else { return }
+        detailPreloadTask = Task { [weak self] in
+            await self?.preparePlayback(flag: flag, index: index,
+                                        episodeID: episode.url,
+                                        byteLimit: 8 * 1024 * 1024)
+        }
+    }
+
+    /// 预载下一集：剩余时长进入阈值（180 秒）且本集已在播
+    /// 时后台预备下一集（地址解析+净化+片头落盘），切集/
+    /// 自动连播直接消费。蜂窝限量减半。
+    private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
+        guard AppSettings.preloadNextEpisode, isPlaying,
+              duration > 0, seconds > 0,
+              duration - seconds <= 180,
+              let info = vodInfo else { return }
+        let episodes = info.playUrlMap[selectedFlag] ?? []
+        let nextIndex = selectedEpisodeIndex + 1
+        guard episodes.indices.contains(nextIndex) else { return }
+        let episode = episodes[nextIndex]
+        let key = preparedKey(flag: selectedFlag, index: nextIndex,
+                              episodeID: episode.url)
+        guard preparedPlaybacks[key] == nil, nextPreloadArmedKey != key
+        else { return }
+        nextPreloadArmedKey = key
+        let flag = selectedFlag
+        let byteLimit = PrebufferCacheService.shared.isCellular
+            ? 8 * 1024 * 1024 : 16 * 1024 * 1024
+        nextPreloadTask = Task { [weak self] in
+            await self?.preparePlayback(flag: flag, index: nextIndex,
+                                        episodeID: episode.url,
+                                        byteLimit: byteLimit)
+        }
+    }
+
+    /// 预备一集：与正式起播同一解析/净化/代理口径，片头
+    /// 预拉落盘；失败静默（正式起播时重新解析报错）。
+    private func preparePlayback(flag: String, index: Int,
+                                 episodeID: String, byteLimit: Int) async {
+        let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
+        guard preparedPlaybacks[key] == nil else { return }
+        var resolvedURL = episodeID
+        var headers: [String: String] = [:]
+        var subtitles: [SourceSubtitle] = []
+        var notice: SpiderPlaybackNotice?
+        var spiderQuality: [SpiderPlaybackQualityOption] = []
+        if let sourceKey = vodInfo?.sourceKey,
+           let source = ApiConfig.shared.getSource(key: sourceKey),
+           source.type == 3 {
+            guard let result = try? await resolveSpiderPlayback(
+                source: source, flag: flag, episodeID: episodeID),
+                  !Task.isCancelled else { return }
+            resolvedURL = result.url
+            headers = result.headers
+            subtitles = result.subtitles
+            notice = result.notice
+            spiderQuality = result.qualityOptions
+        }
+        var finalURL = resolvedURL
+        if M3u8Purifier.shouldPurify(finalURL, flag: flag) {
+            let result = await M3u8Purifier.purify(
+                urlString: finalURL, headers: headers)
+            finalURL = result.url
+        }
+        guard !Task.isCancelled else { return }
+        if PrebufferCacheService.isHLS(finalURL),
+           let proxied = await PrebufferCacheService.shared
+               .proxiedPlaylistURL(for: finalURL, headers: headers) {
+            finalURL = proxied
+        } else if finalURL.hasPrefix("file://"),
+                  let proxied = await PrebufferCacheService.shared
+                      .proxiedLocalPlaylistURL(fileURLString: finalURL,
+                                               headers: headers) {
+            finalURL = proxied
+        }
+        guard !Task.isCancelled else { return }
+        await PrebufferCacheService.shared.prefetchHead(
+            urlString: finalURL, headers: headers, byteLimit: byteLimit)
+        guard !Task.isCancelled else { return }
+        preparedPlaybacks[key] = PreparedPlayback(
+            flag: flag, index: index, episodeID: episodeID,
+            playURL: finalURL, headers: headers, subtitles: subtitles,
+            notice: notice, spiderQualityOptions: spiderQuality,
+            qualityBaseURL: resolvedURL)
+        if preparedPlaybacks.count > 4 {
+            preparedPlaybacks.removeValue(
+                forKey: preparedPlaybacks.keys.sorted().first ?? key)
+        }
+    }
+
+    /// Spider 地址解析（35 秒超时），正式起播与预载共用。
+    private func resolveSpiderPlayback(
+        source: SourceBean, flag: String, episodeID: String
+    ) async throws -> SpiderPlaybackResult {
+        try await withThrowingTaskGroup(of: SpiderPlaybackResult.self) { group in
+            group.addTask {
+                try await self.sourceService.resolvePlayback(
+                    sourceBean: source, flag: flag, episodeID: episodeID)
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 35_000_000_000)
+                throw NSError(
+                    domain: "YMBoxPlaybackResolve", code: -1001,
+                    userInfo: [NSLocalizedDescriptionKey: "解析播放地址超时，请重试或换源"])
+            }
+            guard let first = try await group.next() else {
+                throw NSError(
+                    domain: "YMBoxPlaybackResolve", code: -1002,
+                    userInfo: [NSLocalizedDescriptionKey: "解析播放地址失败，请重试或换源"])
+            }
+            group.cancelAll()
+            return first
+        }
+    }
+
+    func cancelPreloads(clearPrepared: Bool = false) {
+        detailPreloadTask?.cancel()
+        detailPreloadTask = nil
+        nextPreloadTask?.cancel()
+        nextPreloadTask = nil
+        nextPreloadArmedKey = nil
+        if clearPrepared {
+            preparedPlaybacks = [:]
+        }
+    }
+
     /// 把 Spider 的剧集 id 解析为真实媒体地址；普通源保持原有直连行为。
     private func beginPlayback(episodeID: String, flag: String) {
         playbackResolveTask?.cancel()
@@ -399,6 +590,28 @@ class DetailViewModel: ObservableObject {
         sourceSubtitles = []
         errorMessage = nil
         playbackNotice = nil
+
+        // 预载命中：地址已解析/净化/代理改写、片头已落盘，
+        // 直接起播不重复解析（详情预加载/预载下一集）。
+        let key = preparedKey(flag: flag, index: selectedEpisodeIndex,
+                              episodeID: episodeID)
+        if let prepared = preparedPlaybacks[key] {
+            preparedPlaybacks.removeValue(forKey: key)
+            playbackHeaders = prepared.headers
+            sourceSubtitles = prepared.subtitles
+            playbackNotice = prepared.notice
+            if prepared.spiderQualityOptions.count > 1 {
+                applySpiderQualityOptions(prepared.spiderQualityOptions,
+                                          automaticURL: prepared.qualityBaseURL)
+            } else {
+                updateQualityOptions(for: prepared.qualityBaseURL,
+                                     resetSelection: true)
+            }
+            purifyTask?.cancel()
+            purifyToken = UUID()
+            playUrl = prepared.playURL
+            return
+        }
 
         guard let sourceKey = vodInfo?.sourceKey,
               let source = ApiConfig.shared.getSource(key: sourceKey) else {
@@ -418,32 +631,8 @@ class DetailViewModel: ObservableObject {
             do {
                 // 解析超时兜底：引擎队列塞满/源无响应时 35 秒报错可见，
                 // 不让全屏占位无限转圈（表现为点播放没用）。
-                let result = try await withThrowingTaskGroup(of: SpiderPlaybackResult.self) { group in
-                    group.addTask {
-                        try await self.sourceService.resolvePlayback(
-                            sourceBean: source,
-                            flag: flag,
-                            episodeID: episodeID
-                        )
-                    }
-                    group.addTask {
-                        try await Task.sleep(nanoseconds: 35_000_000_000)
-                        throw NSError(
-                            domain: "YMBoxPlaybackResolve",
-                            code: -1001,
-                            userInfo: [NSLocalizedDescriptionKey: "解析播放地址超时，请重试或换源"]
-                        )
-                    }
-                    guard let first = try await group.next() else {
-                        throw NSError(
-                            domain: "YMBoxPlaybackResolve",
-                            code: -1002,
-                            userInfo: [NSLocalizedDescriptionKey: "解析播放地址失败，请重试或换源"]
-                        )
-                    }
-                    group.cancelAll()
-                    return first
-                }
+                let result = try await self.resolveSpiderPlayback(
+                    source: source, flag: flag, episodeID: episodeID)
                 guard !Task.isCancelled, playbackResolveToken == token else { return }
                 playbackHeaders = result.headers
                 sourceSubtitles = result.subtitles

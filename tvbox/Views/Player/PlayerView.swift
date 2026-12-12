@@ -872,7 +872,12 @@ struct AVPlayerContentView: View {
         let asset = AVURLAsset(url: url, options: options)
         asset.resourceLoader.setDelegate(nil, queue: nil)
         let playerItem = AVPlayerItem(asset: asset)
-        playerItem.preferredForwardBufferDuration = 0
+        // 预缓冲开时按上限换算向前缓冲（系统引擎无落盘，
+        // HLS 落盘靠本地缓存代理分片文件）；关时 0=系统默认。
+        playerItem.preferredForwardBufferDuration =
+            AppSettings.prebufferToFile
+                ? PrebufferCacheService.shared.bufferDurations().preferred
+                : 0
         let newPlayer = AVPlayer(playerItem: playerItem)
         newPlayer.defaultRate = preferredRate
         // 后台/锁屏继续播放（配合 UIBackgroundModes=audio）。

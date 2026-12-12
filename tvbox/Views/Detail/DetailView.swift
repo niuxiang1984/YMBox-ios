@@ -456,6 +456,17 @@ struct DetailView: View {
         .onChange(of: viewModel.playUrl) { _, url in
             maybeAutoOpenAudioMode(url: url)
         }
+        // 进入详情后预加载（对齐 Rex）：详情加载完成/切线/
+        // 选集变化且未在播放时预备当前集，点播放直接消费。
+        .onChange(of: viewModel.currentEpisodes.count) { _, _ in
+            if !showFullScreen { viewModel.scheduleDetailPreload() }
+        }
+        .onChange(of: viewModel.selectedFlag) { _, _ in
+            if !showFullScreen { viewModel.scheduleDetailPreload() }
+        }
+        .onChange(of: viewModel.selectedEpisodeIndex) { _, _ in
+            if !showFullScreen { viewModel.scheduleDetailPreload() }
+        }
         .onChange(of: sharedKSController.isAudioOnly) { _, audioOnly in
             if audioOnly {
                 maybeAutoOpenAudioMode(url: viewModel.playUrl)
@@ -490,6 +501,11 @@ struct DetailView: View {
                 sharedMPVController.stop()
                 sharedKSController.stop()
                 viewModel.stopPlayback()
+                // 关闭播放器时清空视频缓存（对齐 Rex，默认开）：
+                // 只清预缓冲目录，下载/净化文件不受影响。
+                if AppSettings.prebufferClearOnClose {
+                    PrebufferCacheService.shared.clearCache()
+                }
             }
         }
         #if os(macOS)

@@ -85,6 +85,15 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.DANMAKU_API) private var danmakuAPI = ""
     /// M3U8 净化去广告（默认开）。
     @AppStorage(HawkConfig.M3U8_PURIFY) private var m3u8Purify = true
+    /// 预缓冲到本地文件 Beta（默认开，对齐 Rex）。
+    @AppStorage(HawkConfig.PREBUFFER_FILE) private var prebufferToFile = true
+    @AppStorage(HawkConfig.PREBUFFER_WIFI_LIMIT_MB) private var prebufferWifiLimitMB = 2048
+    @AppStorage(HawkConfig.PREBUFFER_CELLULAR_LIMIT_MB) private var prebufferCellularLimitMB = 1024
+    @AppStorage(HawkConfig.PREBUFFER_CLEAR_ON_CLOSE) private var prebufferClearOnClose = true
+    /// 预载下一集（默认开，用户命名）。
+    @AppStorage(HawkConfig.PRELOAD_NEXT_EPISODE) private var preloadNextEpisode = true
+    /// 进入详情后预加载：0 始终开启 / 1 仅 Wi-Fi / 2 始终关闭。
+    @AppStorage(HawkConfig.DETAIL_PRELOAD_MODE) private var detailPreloadMode = 0
     /// TMDB 启用状态（配置管理入口行显示，子页同键）。
     @AppStorage(TmdbSettings.enableKey) private var tmdbEnabled = true
     @State private var skipIntroDraft: Double = 0
@@ -101,6 +110,9 @@ struct SettingsView: View {
         case playScale
         case playAspectRatio
         case favoritesColumns
+        case prebufferWifiLimit
+        case prebufferCellularLimit
+        case detailPreloadMode
     }
 
     /// 默认倍速候选（与播放器内倍速档位一致）。
@@ -1053,6 +1065,74 @@ struct SettingsView: View {
                     )
                 }
 
+                SectionCard(title: "视频缓存") {
+                    SettingsToggleRow(
+                        icon: "internaldrive",
+                        title: "预缓冲到本地文件（Beta）",
+                        subtitle: "HLS 分片落盘缓存，回看与切回同集更快",
+                        isOn: $prebufferToFile
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsRow(
+                        icon: "wifi",
+                        title: "Wi-Fi 缓冲上限",
+                        value: AppSettings.prebufferLimitTitle(
+                            AppSettings.prebufferLimitOptionsMB.contains(prebufferWifiLimitMB)
+                                ? prebufferWifiLimitMB : 2048)
+                    ) {
+                        showingPicker = .prebufferWifiLimit
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsRow(
+                        icon: "antenna.radiowaves.left.and.right",
+                        title: "蜂窝网络缓冲上限",
+                        value: AppSettings.prebufferLimitTitle(
+                            AppSettings.prebufferLimitOptionsMB.contains(prebufferCellularLimitMB)
+                                ? prebufferCellularLimitMB : 1024)
+                    ) {
+                        showingPicker = .prebufferCellularLimit
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsToggleRow(
+                        icon: "trash",
+                        title: "关闭播放器时清空视频缓存",
+                        subtitle: "退出播放后删除预缓冲文件",
+                        isOn: $prebufferClearOnClose
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsHelpRow(
+                        text: "上限是播放时预先缓冲的数据量，不是视频缓存的总大小。已播放的内容会保留，便于回看，存储空间不足时自动清理；也可开启「关闭播放器时清空视频缓存」。高码率影片频繁卡顿时，可适当提高上限。"
+                    )
+                }
+
+                SectionCard(title: "下一集预加载") {
+                    SettingsToggleRow(
+                        icon: "forward.end.alt",
+                        title: "预载下一集",
+                        subtitle: "本集缓冲完成后提前加载下一集",
+                        isOn: $preloadNextEpisode
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsHelpRow(
+                        text: "本集缓冲完成后，提前加载下一集的部分内容，减少切换时的等待。"
+                    )
+                }
+
+                SectionCard(title: "提前准备播放") {
+                    SettingsRow(
+                        icon: "bolt",
+                        title: "进入详情后预加载",
+                        value: ["始终开启", "仅 Wi-Fi", "始终关闭"][
+                            (0...2).contains(detailPreloadMode) ? detailPreloadMode : 0]
+                    ) {
+                        showingPicker = .detailPreloadMode
+                    }
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsHelpRow(
+                        text: "在详情页选定资源后，先加载少量视频数据，减少起播等待。需要服务器支持。"
+                    )
+                }
+
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
@@ -1319,6 +1399,45 @@ struct SettingsView: View {
                 itemTitle: { $0 == 2 ? "双列" : "三列" },
                 onSelect: { columns in
                     favoritesColumns = columns
+                    showingPicker = .none
+                },
+                onCancel: { showingPicker = .none }
+            )
+        case .prebufferWifiLimit:
+            SelectionModal(
+                title: "Wi-Fi 缓冲上限",
+                icon: "wifi",
+                items: AppSettings.prebufferLimitOptionsMB,
+                selectedItem: AppSettings.prebufferWifiLimitMB,
+                itemTitle: { AppSettings.prebufferLimitTitle($0) },
+                onSelect: { limit in
+                    prebufferWifiLimitMB = limit
+                    showingPicker = .none
+                },
+                onCancel: { showingPicker = .none }
+            )
+        case .prebufferCellularLimit:
+            SelectionModal(
+                title: "蜂窝网络缓冲上限",
+                icon: "antenna.radiowaves.left.and.right",
+                items: AppSettings.prebufferLimitOptionsMB,
+                selectedItem: AppSettings.prebufferCellularLimitMB,
+                itemTitle: { AppSettings.prebufferLimitTitle($0) },
+                onSelect: { limit in
+                    prebufferCellularLimitMB = limit
+                    showingPicker = .none
+                },
+                onCancel: { showingPicker = .none }
+            )
+        case .detailPreloadMode:
+            SelectionModal(
+                title: "进入详情后预加载",
+                icon: "bolt.fill",
+                items: [0, 1, 2],
+                selectedItem: AppSettings.detailPreloadMode,
+                itemTitle: { ["始终开启", "仅 Wi-Fi", "始终关闭"][$0] },
+                onSelect: { mode in
+                    detailPreloadMode = mode
                     showingPicker = .none
                 },
                 onCancel: { showingPicker = .none }

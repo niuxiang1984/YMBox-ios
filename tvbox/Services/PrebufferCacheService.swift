@@ -1,0 +1,561 @@
+import Foundation
+import Network
+import CryptoKit
+
+/// 预缓冲到本地文件（Beta，对齐 Rex 18/19/27 号）：
+/// KSPlayer 2.3.4 的 options.cache 是死开关（源码注释
+/// 「这个开关不能用」且无消费方），落盘缓存自研——HLS 经
+/// 本地 HTTP 缓存代理播放，分片落盘 Caches/PrebufferCache，
+/// 回看/切回同集直接命中文件；两引擎向前缓冲时长按
+/// Wi-Fi/蜂窝上限换算。直链文件（mp4/mkv 等）不走代理，
+/// 只有缓冲时长生效（Range 稀疏缓存未做，口径明说）。
+/// 缓存只清本目录，去广告净化文件与下载文件不在此目录。
+@MainActor
+final class PrebufferCacheService {
+    static let shared = PrebufferCacheService()
+
+    private let proxy = PrebufferProxyServer()
+
+    private init() {}
+
+    // MARK: - 设置口径
+
+    var isCellular: Bool {
+        NetworkMonitor.shared.connectionType == .cellular
+    }
+
+    /// 当前网络对应的缓冲上限（字节）。
+    var currentLimitBytes: Int64 {
+        let mb = isCellular
+            ? AppSettings.prebufferCellularLimitMB
+            : AppSettings.prebufferWifiLimitMB
+        return Int64(mb) * 1024 * 1024
+    }
+
+    /// 向前缓冲时长：关时恢复 KS 默认（preferred 3s / max 30s）；
+    /// 开时按上限字节 ÷ 假定码率 10Mbps 换算，preferred 钳
+    /// 10...60s（过大拖慢起播判定），max 钳 30...600s。
+    func bufferDurations() -> (preferred: Double, max: Double) {
+        guard AppSettings.prebufferToFile else { return (3, 30) }
+        let seconds = Double(currentLimitBytes) * 8 / 10_000_000
+        return (min(max(seconds, 10), 60), min(max(seconds, 30), 600))
+    }
+
+    // MARK: - 缓存目录
+
+    nonisolated static var cacheDirectory: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory,
+                                              in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent("PrebufferCache", isDirectory: true)
+    }
+
+    nonisolated static var segmentsDirectory: URL {
+        cacheDirectory.appendingPathComponent("segments", isDirectory: true)
+    }
+
+    nonisolated static var headsDirectory: URL {
+        cacheDirectory.appendingPathComponent("heads", isDirectory: true)
+    }
+
+    /// 清空预缓冲缓存（只删本目录；净化/下载文件不在此）。
+    func clearCache() {
+        let dir = Self.cacheDirectory
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    /// 超上限或磁盘紧张时按最旧优先清理到上限以内。
+    func evictIfNeeded() {
+        let limit = currentLimitBytes
+        Task.detached(priority: .utility) {
+            Self.evict(limitBytes: limit)
+        }
+    }
+
+    nonisolated static func evict(limitBytes: Int64) {
+        let fm = FileManager.default
+        var files: [(url: URL, size: Int64, date: Date)] = []
+        for dir in [segmentsDirectory, headsDirectory] {
+            guard let items = try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])
+            else { continue }
+            for item in items {
+                let values = try? item.resourceValues(
+                    forKeys: [.fileSizeKey, .contentModificationDateKey])
+                files.append((item,
+                              Int64(values?.fileSize ?? 0),
+                              values?.contentModificationDate ?? .distantPast))
+            }
+        }
+        var total = files.reduce(Int64(0)) { $0 + $1.size }
+        // 磁盘可用不足 1GB 时收紧到上限一半，优先保系统空间。
+        if let available = try? cacheDirectory.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage,
+           available < 1024 * 1024 * 1024 {
+            total = max(total, limitBytes / 2 + 1)
+        }
+        guard total > limitBytes else { return }
+        for file in files.sorted(by: { $0.date < $1.date }) {
+            if total <= limitBytes { break }
+            try? fm.removeItem(at: file.url)
+            total -= file.size
+        }
+    }
+
+    // MARK: - HLS 缓存代理入口
+
+    static func isHLS(_ urlString: String) -> Bool {
+        let lower = urlString.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else {
+            return false
+        }
+        if lower.contains("127.0.0.1") { return false }
+        return lower.contains(".m3u8") || lower.contains(".m3u")
+            || lower.contains("/m3u8/") || lower.contains("getm3u8")
+            || lower.contains("type=hls") || lower.contains("format=hls")
+            || lower.contains("type=m3u8") || lower.contains("format=m3u8")
+    }
+
+    /// HLS 地址改写为本地缓存代理地址；开关关/非 HLS/代理
+    /// 起不来返回 nil，调用方回退原地址（绝不阻塞起播）。
+    func proxiedPlaylistURL(for urlString: String,
+                            headers: [String: String]) async -> String? {
+        guard AppSettings.prebufferToFile, Self.isHLS(urlString) else {
+            return nil
+        }
+        return await proxy.playlistURL(upstream: urlString, headers: headers)
+    }
+
+    /// 本地 playlist 文件（去广告净化产物）改写为缓存代理
+    /// 地址：分片仍落盘缓存，净化与预缓冲可同时生效。
+    func proxiedLocalPlaylistURL(fileURLString: String,
+                                 headers: [String: String]) async -> String? {
+        guard AppSettings.prebufferToFile,
+              let fileURL = URL(string: fileURLString), fileURL.isFileURL,
+              let text = try? String(contentsOf: fileURL, encoding: .utf8),
+              text.hasPrefix("#EXTM3U") else { return nil }
+        return await proxy.localPlaylistURL(content: text, headers: headers)
+    }
+
+    // MARK: - 片头预拉（详情预加载 / 预载下一集共用）
+
+    /// 预拉片头数据限量：HLS 经代理拉 playlist + 前几个分片
+    /// 落盘（正式播放命中缓存）；直链 Range 拉前 byteLimit
+    /// 字节存 heads（暖连接/服务器，播放器不复用该文件）。
+    /// 任何失败静默放弃（服务器不支持 Range 等）。
+    func prefetchHead(urlString: String, headers: [String: String],
+                      byteLimit: Int) async {
+        if Self.isHLS(urlString),
+           let proxied = await proxiedPlaylistURL(for: urlString, headers: headers),
+           let playlistURL = URL(string: proxied) {
+            await prefetchSegments(playlistURL: playlistURL, byteLimit: byteLimit)
+            return
+        }
+        guard let url = URL(string: urlString),
+              url.scheme == "http" || url.scheme == "https" else { return }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue("bytes=0-\(max(byteLimit - 1, 0))",
+                         forHTTPHeaderField: "Range")
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 206 || http.statusCode == 200,
+              !data.isEmpty else { return }
+        let capped = data.prefix(byteLimit)
+        let dir = Self.headsDirectory
+        let name = Self.cacheKey(for: urlString) + ".head"
+        Task.detached(priority: .utility) {
+            try? FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+            try? Data(capped).write(to: dir.appendingPathComponent(name))
+        }
+        evictIfNeeded()
+    }
+
+    private func prefetchSegments(playlistURL: URL, byteLimit: Int) async {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        guard let (data, _) = try? await session.data(from: playlistURL),
+              let text = String(data: data, encoding: .utf8) else { return }
+        // 主 playlist：先跟随第一个变体（同样经代理改写）。
+        var segmentURLs: [URL] = []
+        for line in text.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
+                  let url = URL(string: trimmed) else { continue }
+            segmentURLs.append(url)
+        }
+        if segmentURLs.count == 1,
+           segmentURLs[0].absoluteString.contains("/playlist?") {
+            await prefetchSegments(playlistURL: segmentURLs[0],
+                                   byteLimit: byteLimit)
+            return
+        }
+        var fetched = 0
+        for url in segmentURLs {
+            if Task.isCancelled || fetched >= byteLimit { break }
+            if let (data, _) = try? await session.data(from: url) {
+                fetched += data.count
+            }
+        }
+        evictIfNeeded()
+    }
+
+    nonisolated static func cacheKey(for urlString: String) -> String {
+        let digest = SHA256.hash(data: Data(urlString.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+// MARK: - 本地 HTTP 缓存代理
+
+/// 极简本地代理：/playlist 拉上游 playlist 并把分片/key/map
+/// 地址改写到 /seg；/seg 先查落盘缓存，命中直出，未命中
+/// 拉上游落盘再出。只监听回环，请求头按会话 token 保存
+/// （猫源 UA/Referer/Cookie 透传上游）。
+final class PrebufferProxyServer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.tvbox.prebuffer-proxy")
+    private var listener: NWListener?
+    private var port: UInt16 = 0
+    private var startWaiters: [(UInt16?) -> Void] = []
+    private var sessions: [String: [String: String]] = [:]
+    private var sessionOrder: [String] = []
+    private var localPlaylists: [String: String] = [:]
+
+    func localPlaylistURL(content: String,
+                          headers: [String: String]) async -> String? {
+        guard let port = await ensureStarted() else { return nil }
+        let token = UUID().uuidString
+        queue.sync {
+            sessions[token] = headers
+            sessionOrder.append(token)
+            localPlaylists[token] = content
+            while sessionOrder.count > 32 {
+                let old = sessionOrder.removeFirst()
+                sessions.removeValue(forKey: old)
+                localPlaylists.removeValue(forKey: old)
+            }
+        }
+        return "http://127.0.0.1:\(port)/localplaylist?t=\(token)"
+    }
+
+    func playlistURL(upstream: String, headers: [String: String]) async -> String? {
+        guard let port = await ensureStarted() else { return nil }
+        let token = UUID().uuidString
+        queue.sync {
+            sessions[token] = headers
+            sessionOrder.append(token)
+            while sessionOrder.count > 32 {
+                sessions.removeValue(forKey: sessionOrder.removeFirst())
+            }
+        }
+        let encoded = Self.base64URL(Data(upstream.utf8))
+        return "http://127.0.0.1:\(port)/playlist?u=\(encoded)&t=\(token)"
+    }
+
+    private func ensureStarted() async -> UInt16? {
+        if port != 0 { return port }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                if self.port != 0 {
+                    continuation.resume(returning: self.port)
+                    return
+                }
+                self.startWaiters.append { continuation.resume(returning: $0) }
+                guard self.listener == nil else { return }
+                do {
+                    let listener = try NWListener(using: .tcp, on: .any)
+                    self.listener = listener
+                    listener.stateUpdateHandler = { [weak self] state in
+                        guard let self else { return }
+                        switch state {
+                        case .ready:
+                            self.port = listener.port?.rawValue ?? 0
+                            let waiters = self.startWaiters
+                            self.startWaiters = []
+                            waiters.forEach {
+                                $0(self.port == 0 ? nil : self.port)
+                            }
+                        case .failed, .cancelled:
+                            self.port = 0
+                            self.listener = nil
+                            let waiters = self.startWaiters
+                            self.startWaiters = []
+                            waiters.forEach { $0(nil) }
+                        default:
+                            break
+                        }
+                    }
+                    listener.newConnectionHandler = { [weak self] connection in
+                        self?.handle(connection)
+                    }
+                    listener.start(queue: self.queue)
+                } catch {
+                    let waiters = self.startWaiters
+                    self.startWaiters = []
+                    waiters.forEach { $0(nil) }
+                }
+            }
+        }
+    }
+
+    private func handle(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1,
+                           maximumLength: 65536) { [weak self] data, _, _, _ in
+            guard let self, let data,
+                  let request = Self.parseRequest(data) else {
+                connection.cancel()
+                return
+            }
+            Task {
+                let response = await self.respond(to: request)
+                connection.send(content: response,
+                                completion: .contentProcessed { _ in
+                                    connection.cancel()
+                                })
+            }
+        }
+    }
+
+    private struct Request {
+        var method: String
+        var path: String
+        var query: [String: String]
+        var range: String?
+    }
+
+    private static func parseRequest(_ data: Data) -> Request? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        let lines = text.split(separator: "\r\n", omittingEmptySubsequences: false)
+        guard let first = lines.first else { return nil }
+        let parts = first.split(separator: " ")
+        guard parts.count >= 2 else { return nil }
+        let target = String(parts[1])
+        let pathQuery = target.split(separator: "?", maxSplits: 1)
+        var query: [String: String] = [:]
+        if pathQuery.count == 2 {
+            for pair in pathQuery[1].split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1)
+                if kv.count == 2 {
+                    query[String(kv[0])] = String(kv[1])
+                }
+            }
+        }
+        var range: String?
+        for line in lines.dropFirst() {
+            if line.lowercased().hasPrefix("range:") {
+                range = line.dropFirst(6)
+                    .trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return Request(method: String(parts[0]),
+                       path: String(pathQuery[0]),
+                       query: query, range: range)
+    }
+
+    private func respond(to request: Request) async -> Data {
+        if request.path == "/localplaylist" {
+            let token = request.query["t"] ?? ""
+            let content = queue.sync { localPlaylists[token] }
+            guard let content,
+                  let base = URL(string: "http://127.0.0.1/") else {
+                return Self.httpResponse(status: 404, body: Data(),
+                                         contentType: "text/plain")
+            }
+            let rewritten = Self.rewritePlaylist(
+                content, base: base, port: port, token: token)
+            return Self.httpResponse(
+                status: 200, body: Data(rewritten.utf8),
+                contentType: "application/vnd.apple.mpegurl",
+                headOnly: request.method == "HEAD")
+        }
+        guard let encoded = request.query["u"],
+              let upstreamData = Self.base64URLDecode(encoded),
+              let upstream = String(data: upstreamData, encoding: .utf8),
+              let upstreamURL = URL(string: upstream) else {
+            return Self.httpResponse(status: 400, body: Data(),
+                                     contentType: "text/plain")
+        }
+        let headers = queue.sync { sessions[request.query["t"] ?? ""] ?? [:] }
+        if request.path == "/playlist" {
+            guard let (data, _) = await Self.fetch(url: upstreamURL,
+                                                   headers: headers),
+                  let text = String(data: data, encoding: .utf8)
+                    ?? String(data: data, encoding: .isoLatin1) else {
+                return Self.httpResponse(status: 502, body: Data(),
+                                         contentType: "text/plain")
+            }
+            let rewritten = Self.rewritePlaylist(
+                text, base: upstreamURL, port: port,
+                token: request.query["t"] ?? "")
+            return Self.httpResponse(
+                status: 200, body: Data(rewritten.utf8),
+                contentType: "application/vnd.apple.mpegurl",
+                headOnly: request.method == "HEAD")
+        }
+        if request.path == "/seg" {
+            let cacheFile = PrebufferCacheService.segmentsDirectory
+                .appendingPathComponent(
+                    PrebufferCacheService.cacheKey(for: upstream) + ".seg")
+            if let cached = try? Data(contentsOf: cacheFile), !cached.isEmpty {
+                // 命中刷新 mtime，淘汰按最近使用走。
+                try? FileManager.default.setAttributes(
+                    [.modificationDate: Date()], ofItemAtPath: cacheFile.path)
+                return Self.httpResponse(
+                    status: 200, body: cached,
+                    contentType: Self.contentType(for: upstreamURL),
+                    range: request.range,
+                    headOnly: request.method == "HEAD")
+            }
+            guard let (data, _) = await Self.fetch(url: upstreamURL,
+                                                   headers: headers),
+                  !data.isEmpty else {
+                return Self.httpResponse(status: 502, body: Data(),
+                                         contentType: "text/plain")
+            }
+            Task.detached(priority: .utility) {
+                try? FileManager.default.createDirectory(
+                    at: PrebufferCacheService.segmentsDirectory,
+                    withIntermediateDirectories: true)
+                try? data.write(to: cacheFile)
+            }
+            return Self.httpResponse(
+                status: 200, body: data,
+                contentType: Self.contentType(for: upstreamURL),
+                range: request.range,
+                headOnly: request.method == "HEAD")
+        }
+        return Self.httpResponse(status: 404, body: Data(),
+                                 contentType: "text/plain")
+    }
+
+    /// playlist 改写：URI 行与 URI="..." 属性补全绝对地址后
+    /// 指向代理；变体 playlist 走 /playlist，分片/key/map 走 /seg。
+    static func rewritePlaylist(_ text: String, base: URL,
+                                port: UInt16, token: String) -> String {
+        func proxied(_ uri: String) -> String {
+            let absolute = URL(string: uri, relativeTo: base)?
+                .absoluteURL.absoluteString ?? uri
+            let route = PrebufferCacheService.isHLS(absolute)
+                ? "playlist" : "seg"
+            let encoded = base64URL(Data(absolute.utf8))
+            return "http://127.0.0.1:\(port)/\(route)?u=\(encoded)&t=\(token)"
+        }
+        var out: [String] = []
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                out.append(line)
+            } else if trimmed.hasPrefix("#") {
+                if let range = line.range(of: "URI=\""),
+                   let end = line[range.upperBound...].firstIndex(of: "\"") {
+                    let uri = String(line[range.upperBound..<end])
+                    out.append(String(line[..<range.upperBound])
+                        + proxied(uri) + String(line[end...]))
+                } else {
+                    out.append(line)
+                }
+            } else {
+                out.append(proxied(trimmed))
+            }
+        }
+        return out.joined(separator: "\n")
+    }
+
+    private static func fetch(url: URL,
+                              headers: [String: String]) async -> (Data, HTTPURLResponse)? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else { return nil }
+        return (data, http)
+    }
+
+    private static func contentType(for url: URL) -> String {
+        switch url.pathExtension.lowercased() {
+        case "ts", "m2ts": return "video/mp2t"
+        case "m4s", "mp4": return "video/mp4"
+        case "aac": return "audio/aac"
+        case "key": return "application/octet-stream"
+        default: return "application/octet-stream"
+        }
+    }
+
+    private static func httpResponse(status: Int, body: Data,
+                                     contentType: String,
+                                     range: String? = nil,
+                                     headOnly: Bool = false) -> Data {
+        var payload = body
+        var statusLine = "\(status) \(status == 200 ? "OK" : "Error")"
+        var extraHeaders = ""
+        if let range, status == 200,
+           let parsed = parseRange(range, total: body.count) {
+            payload = body.subdata(in: parsed)
+            statusLine = "206 Partial Content"
+            extraHeaders = "Content-Range: bytes \(parsed.lowerBound)-\(parsed.upperBound - 1)/\(body.count)\r\n"
+        }
+        let header = "HTTP/1.1 \(statusLine)\r\n"
+            + "Content-Type: \(contentType)\r\n"
+            + "Content-Length: \(payload.count)\r\n"
+            + "Accept-Ranges: bytes\r\n"
+            + extraHeaders
+            + "Connection: close\r\n\r\n"
+        var response = Data(header.utf8)
+        if !headOnly {
+            response.append(payload)
+        }
+        return response
+    }
+
+    private static func parseRange(_ header: String, total: Int) -> Range<Int>? {
+        // 仅支持 bytes=start-end / bytes=start- 形态。
+        guard header.hasPrefix("bytes=") else { return nil }
+        let spec = header.dropFirst(6)
+        let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2, let start = Int(parts[0]),
+              start >= 0, start < total else { return nil }
+        let end = Int(parts[1]).map { min($0 + 1, total) } ?? total
+        guard end > start else { return nil }
+        return start..<end
+    }
+
+    static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func base64URLDecode(_ string: String) -> Data? {
+        var base64 = string
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while base64.count % 4 != 0 { base64 += "=" }
+        return Data(base64Encoded: base64)
+    }
+}

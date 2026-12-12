@@ -143,6 +143,15 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         }
         options.startPlayTime = max(startPosition, 0)
         options.startPlayRate = playbackRate
+        // 预缓冲（对齐 Rex）：KS 2.3.4 的 options.cache 是死
+        // 开关不启用，落盘走 PrebufferCacheService 本地代理；
+        // 这里按 Wi-Fi/蜂窝上限换算向前缓冲时长（关时默认
+        // 3s/30s）。AVPlayer 引擎经 KSOptions 同步到
+        // preferredForwardBufferDuration，FFmpeg 引擎用
+        // maxBufferDuration 控制读包水位。
+        let buffer = PrebufferCacheService.shared.bufferDurations()
+        options.preferredForwardBufferDuration = buffer.preferred
+        options.maxBufferDuration = buffer.max
         // 直播/点播都允许后台播放（配合 UIBackgroundModes=audio）。
         options.registerRemoteControll = false
 
