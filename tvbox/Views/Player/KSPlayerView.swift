@@ -31,6 +31,12 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     @Published var playbackError: String?
     @Published var audioTracks: [PlayerTrackChoice] = []
     @Published var selectedAudioTrackID: Int?
+    /// 渲染面版本号：layer 新建/引擎切换（AVPlayer→FFmpeg 时
+    /// player.view 换实例）/回前台时递增，驱动 Surface 重新挂载。
+    /// 此前 layer 非 Published 且 Surface 不观察控制器，首帧前
+    /// 创建的容器永远等不到挂载，表现为有声无画/黑屏有进度；
+    /// 是否有画取决于 layer 与容器谁先建好，故间歇出现。
+    @Published private(set) var surfaceRevision = 0
 
     var isActuallyPlaying: Bool { isPlaying }
 
@@ -39,6 +45,13 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     private var currentHeaders: [String: String] = [:]
     private var wantsPlay = false
     private var didReportFailure = false
+    /// 本地址是否已切 FFmpeg 引擎自愈过（每地址只切一次防循环）。
+    private var didRetryWithFFmpeg = false
+    /// 当前 layer 是否已强制 FFmpeg 首选引擎。
+    private var usingFFmpegFirst = false
+    private var firstFrameWatchdog: Task<Void, Never>?
+    private var playStartPosition: Double = 0
+    private var sawProgressAdvance = false
     private var onProgressChanged: ((Double, Double?) -> Void)?
     private var onPlaybackEnded: (() -> Void)?
     private var onPlaybackFailed: (() -> Void)?
@@ -72,21 +85,36 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
 
         // 同地址同请求头复用会话（内联↔全屏切换不重新拉流）。
         if let layer, currentURLString == url.absoluteString, currentHeaders == headers {
+            surfaceRevision += 1
             if !layer.state.isPlaying { layer.play() }
             return
         }
 
+        didRetryWithFFmpeg = false
+        // 非 HLS/MP4 容器（MKV/FLV/TS/AVI 等）AVPlayer 必然失败或
+        // 有声无画，直接 FFmpeg 首选，不走失败切换丢渲染面。
+        let ext = url.pathExtension.lowercased()
+        let ffmpegFirst = !ext.isEmpty && !["m3u8", "mp4", "m4v", "mov"].contains(ext)
+        startLayer(url: url, startPosition: startPosition, headers: headers,
+                   ffmpegFirst: ffmpegFirst)
+    }
+
+    private func startLayer(url: URL, startPosition: Double,
+                            headers: [String: String], ffmpegFirst: Bool) {
         stopLayer()
         didReportFailure = false
         playbackError = nil
         isPreparing = true
         isPlaying = false
         currentTimeSeconds = max(startPosition, 0)
+        playStartPosition = max(startPosition, 0)
+        sawProgressAdvance = false
         durationSeconds = 0
         audioTracks = []
         selectedAudioTrackID = nil
         currentURLString = url.absoluteString
         currentHeaders = headers
+        usingFFmpegFirst = ffmpegFirst
 
         let options = KSOptions()
         if !headers.isEmpty {
@@ -99,12 +127,59 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         // 直播/点播都允许后台播放（配合 UIBackgroundModes=audio）。
         options.registerRemoteControll = false
 
+        // firstPlayerType 是全局静态：仅在建 layer 前临时切换，
+        // 建完立即恢复默认，避免污染其它会话（直播/下载）。
+        if ffmpegFirst {
+            KSOptions.firstPlayerType = KSMEPlayer.self
+        }
         let newLayer = KSPlayerLayer(url: url, isAutoPlay: true, options: options, delegate: self)
+        if ffmpegFirst {
+            KSOptions.firstPlayerType = KSAVPlayer.self
+        }
         layer = newLayer
+        surfaceRevision += 1
         newLayer.play()
+        scheduleFirstFrameWatchdog()
+    }
+
+    /// 黑屏自愈：起播 8 秒后仍无首帧迹象（未 ready、或已播放但
+    /// 进度不推进、或无视频轨只有音频）且未切过 FFmpeg，则以当前
+    /// 位置切 FFmpeg 引擎重建。AVPlayer 对部分 HEVC/DV/封装会
+    /// 有声无画且不报错，KS 内部失败切换不会触发，靠这里兜底。
+    private func scheduleFirstFrameWatchdog() {
+        firstFrameWatchdog?.cancel()
+        firstFrameWatchdog = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.checkFirstFrame()
+        }
+    }
+
+    private func checkFirstFrame() {
+        guard wantsPlay, let layer, !didRetryWithFFmpeg, !usingFFmpegFirst,
+              let urlString = currentURLString, let url = URL(string: urlString)
+        else { return }
+        let hasVideoTrack = !layer.player.tracks(mediaType: .video).isEmpty
+        let noFirstFrame = (!hasVideoTrack && (isPlaying || !isPreparing))
+            || (!sawProgressAdvance && !isPreparing)
+        guard noFirstFrame else { return }
+        didRetryWithFFmpeg = true
+        startLayer(url: url,
+                   startPosition: max(currentTimeSeconds, playStartPosition),
+                   headers: currentHeaders, ffmpegFirst: true)
+    }
+
+    /// 回前台/旋转后强制渲染面重挂（Metal drawable 可能已失效）。
+    func refreshSurface() {
+        surfaceRevision += 1
+        if wantsPlay, let layer, !layer.state.isPlaying {
+            layer.play()
+        }
     }
 
     func stop() {
+        firstFrameWatchdog?.cancel()
+        firstFrameWatchdog = nil
         wantsPlay = false
         onProgressChanged = nil
         onPlaybackEnded = nil
@@ -193,7 +268,13 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
             durationSeconds = max(layer.player.duration, 0)
             refreshAudioTracks(layer: layer)
             layer.player.playbackRate = playbackRate
+            // 引擎内部切换后 player.view 已换实例，必须重挂渲染面。
+            surfaceRevision += 1
             if wantsPlay { layer.play() }
+            // ready 但无视频轨 = 有声无画，不等看门狗立即切 FFmpeg。
+            if layer.player.tracks(mediaType: .video).isEmpty {
+                checkFirstFrame()
+            }
         case .buffering, .preparing, .initialized:
             isPreparing = true
         case .bufferFinished:
@@ -219,6 +300,9 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         guard layer === self.layer else { return }
         if currentTime.isFinite, currentTime >= 0 {
             currentTimeSeconds = currentTime
+            if currentTime > playStartPosition + 0.5 {
+                sawProgressAdvance = true
+            }
         }
         if totalTime.isFinite, totalTime > 0 {
             durationSeconds = totalTime
@@ -244,7 +328,10 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         }
     }
 
-    func playerDidClear(layer: KSPlayerLayer) {}
+    func playerDidClear(layer: KSPlayerLayer) {
+        guard layer === self.layer else { return }
+        surfaceRevision += 1
+    }
 
     private func reportFailure(message: String) {
         playbackError = message
@@ -267,8 +354,11 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
 }
 
 /// KSPlayer 渲染面：把 layer.player.view 挂进 SwiftUI 容器。
+/// 必须 @ObservedObject 观察控制器：layer 在 onAppear 后才创建、
+/// 引擎切换时 player.view 换实例，不观察则 updateUIView 不再
+/// 被调用，容器停留在黑底（有声无画的间歇黑屏主因）。
 private struct KSPlayerSurfaceView: UIViewRepresentable {
-    let controller: KSPlayerSessionController
+    @ObservedObject var controller: KSPlayerSessionController
 
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
@@ -278,11 +368,16 @@ private struct KSPlayerSurfaceView: UIViewRepresentable {
     }
 
     func updateUIView(_ container: UIView, context: Context) {
+        _ = controller.surfaceRevision
         attach(to: container)
     }
 
     private func attach(to container: UIView) {
         guard let playerView = controller.layer?.player.view else { return }
+        // 清掉旧引擎残留的渲染视图，避免叠在新画面上呈黑。
+        for subview in container.subviews where subview !== playerView {
+            subview.removeFromSuperview()
+        }
         if playerView.superview === container {
             playerView.frame = container.bounds
             return
@@ -312,6 +407,7 @@ final class KSPlayerSessionController: ObservableObject {
     @Published var playbackError: String? = "当前构建不含 KSPlayer 内核"
     @Published var audioTracks: [PlayerTrackChoice] = []
     @Published var selectedAudioTrackID: Int?
+    @Published private(set) var surfaceRevision = 0
     var isActuallyPlaying: Bool { false }
 
     func play(url: URL, startPosition: Double, headers: [String: String] = [:],
@@ -321,6 +417,7 @@ final class KSPlayerSessionController: ObservableObject {
         onPlaybackFailed?()
     }
     func stop() {}
+    func refreshSurface() { surfaceRevision += 1 }
     func togglePlayback() {}
     func seek(to seconds: Double) {}
     func seek(by offset: Double) {}
@@ -355,6 +452,7 @@ struct KSPlayerContentView: View {
 
     @StateObject private var ownedController = KSPlayerSessionController()
     @StateObject private var chrome = PlayerChromeState()
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
     @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
     @State private var scrubPreviewSeconds: Double?
@@ -442,6 +540,12 @@ struct KSPlayerContentView: View {
         }
         .onChange(of: controller.currentTimeSeconds) { _, _ in
             updateNowPlaying()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // 后台回来 Metal drawable 可能失效，重挂渲染面自愈。
+            if phase == .active {
+                controller.refreshSurface()
+            }
         }
         .onDisappear {
             PlayerIdleTimer.shared.end(owner: sleepPreventionOwner)
