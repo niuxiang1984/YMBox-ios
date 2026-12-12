@@ -170,8 +170,7 @@ struct DownloadSelectionView: View {
         }
         .padding(16)
         #if os(iOS)
-        .presentationDetents([.fraction(0.65), .large])
-        .presentationDragIndicator(.visible)
+        .detailSheetStyle(detents: [.fraction(0.65), .large])
         #else
         .frame(minWidth: 480, idealWidth: 560, minHeight: 420, idealHeight: 520)
         #endif

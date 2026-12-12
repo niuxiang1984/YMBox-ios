@@ -3,10 +3,12 @@ import SwiftUI
 // MARK: - 选集弹窗
 
 /// 选集弹窗（对齐 YMBox Android DetailEpisodes.kt EpisodeSheet）：
-/// 横屏右侧滑入抽屉（宽 min(420, 屏宽 42%)，左圆角 36），
-/// 竖屏底部 sheet（60% 屏高，上圆角 36）；点遮罩/右滑/下滑关闭。
-/// 播放器之上玻璃底白字（glassTintAlpha 0.08 口径），详情页
-/// 流光背景主题字色。标题「{片名} 选集」+ 图文/列表切换
+/// 横屏右侧滑入抽屉（宽 min(420, 屏宽 42%)，左圆角 36，
+/// 点遮罩/右滑关闭）；竖屏恢复系统 sheet（用户 2026-12-12：
+/// 半屏玻璃透海报，上滑全屏流光壁纸，见 detailSheetStyle）。
+/// 横屏抽屉播放器之上玻璃底白字（glassTintAlpha 0.08 口径），
+/// 详情页流光背景主题字色；竖屏系统 sheet 两处都主题字色。
+/// 标题「{片名} 选集」+ 图文/列表切换
 /// （偏好持久化默认图文）+ 正倒序（与详情选集区共用偏好）；
 /// 线路 chip（>1，播放中切换立刻重播当前集）、清晰度 chip
 /// 独立一行（>1）、分组 chip「1 - 20」点按滚动，打开定位
@@ -30,12 +32,15 @@ struct DetailEpisodeSheet: View {
     /// 切线路集数变化时按集号兜底对齐。
     var episodeMetaByIndex: [Int: TmdbEpisodeInfo] = [:]
     var episodeMetaByNumber: [Int: TmdbEpisodeInfo] = [:]
-    /// true = 播放器之上（玻璃白字）；false = 详情页（流光主题字）。
+    /// true = 播放器之上（横屏抽屉玻璃白字）；false = 详情页。
     var overPlayer: Bool = false
     let onSelectFlag: (String) -> Void
     let onSelectQuality: (PlaybackQualityOption) -> Void
     let onSelectEpisode: (Int) -> Void
     let onClose: () -> Void
+    /// true = 竖屏系统 sheet 呈现（半屏玻璃→全屏流光壁纸，
+    /// 主题字色）；false = 横屏右侧抽屉 overlay。
+    var inSystemSheet: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 图文（graphic）/ 列表（list）偏好持久化，默认图文
@@ -78,25 +83,78 @@ struct DetailEpisodeSheet: View {
         return 1
     }
 
-    // MARK: 颜色口径（播放器之上白字 / 详情主题字，选中种子色）
+    // MARK: 颜色口径（横屏抽屉播放器之上白字 / 其余主题字，选中种子色）
 
-    private var textPrimary: Color { overPlayer ? .white : Color.primary }
+    /// 仅横屏抽屉在播放器之上用白字；竖屏系统 sheet 半屏玻璃
+    /// 与全屏流光壁纸都随主题字色（浅黑/深白）可读。
+    private var glassWhiteText: Bool { overPlayer && !inSystemSheet }
+
+    private var textPrimary: Color { glassWhiteText ? .white : Color.primary }
     private var textSecondary: Color {
-        overPlayer ? Color.white.opacity(0.72) : Color.secondary
+        glassWhiteText ? Color.white.opacity(0.72) : Color.secondary
     }
     /// chip 未选中字色（Android SheetTextChip：播放器之上 #C9CDD4，
     /// 详情 onSurface 72%）。
     private var chipTextUnselected: Color {
-        overPlayer
+        glassWhiteText
             ? Color(red: 0.79, green: 0.80, blue: 0.83)
             : Color.primary.opacity(0.72)
     }
     /// chip 选中描边（Android：播放器之上白 0.9，详情种子色 0.85）。
     private var chipBorderSelected: Color {
-        overPlayer ? Color.white.opacity(0.9) : primary.opacity(0.85)
+        glassWhiteText ? Color.white.opacity(0.9) : primary.opacity(0.85)
     }
 
     var body: some View {
+        Group {
+            if inSystemSheet {
+                systemSheetContent
+            } else {
+                drawerContent
+            }
+        }
+        .onAppear {
+            prepare()
+            if !inSystemSheet {
+                if reduceMotion {
+                    appeared = true
+                } else {
+                    DispatchQueue.main.async { appeared = true }
+                }
+            }
+        }
+        .onChange(of: selectedFlag) { _, _ in
+            prepare()
+        }
+        .onChange(of: descending) { _, _ in
+            currentGroup = group(of: selectedIndex)
+        }
+    }
+
+    /// 打开/切线路时定位当前组并重提取集号。
+    private func prepare() {
+        currentGroup = group(of: selectedIndex)
+        episodeNumbers = episodes.map {
+            Self.extractEpisodeNumber(from: $0.name)
+        }
+    }
+
+    /// 竖屏系统 sheet：半屏玻璃透海报，上滑全屏流光壁纸
+    /// （detailSheetStyle）；列表区随 detent 高度伸展。
+    private var systemSheetContent: some View {
+        content(slideFromEnd: false, insets: EdgeInsets(), trailingPad: 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                   alignment: .top)
+        #if os(iOS)
+            .detailSheetStyle(detents: [.fraction(0.60), .large])
+        #else
+            .frame(minWidth: 520, idealWidth: 620,
+                   minHeight: 480, idealHeight: 640)
+        #endif
+    }
+
+    /// 横屏右侧抽屉 overlay（播放器/详情同规则）。
+    private var drawerContent: some View {
         GeometryReader { geometry in
             // 调用方以 ignoresSafeArea 呈现：geometry.size 为全屏，
             // safeAreaInsets 仍为设备安全区（同 PlayerChrome 口径），
@@ -129,32 +187,19 @@ struct DetailEpisodeSheet: View {
                        value: appeared)
             .animation(reduceMotion ? nil : .easeIn(duration: 0.26),
                        value: closing)
-            .onAppear {
-                currentGroup = group(of: selectedIndex)
-                episodeNumbers = episodes.map {
-                    Self.extractEpisodeNumber(from: $0.name)
-                }
-                if reduceMotion {
-                    appeared = true
-                } else {
-                    DispatchQueue.main.async { appeared = true }
-                }
-            }
-            .onChange(of: selectedFlag) { _, _ in
-                currentGroup = group(of: selectedIndex)
-                episodeNumbers = episodes.map {
-                    Self.extractEpisodeNumber(from: $0.name)
-                }
-            }
-            .onChange(of: descending) { _, _ in
-                currentGroup = group(of: selectedIndex)
-            }
         }
     }
 
     /// 关闭：先滑出动画再通知父级移除；点集时回调立即执行
     /// （Android dismissAnimated + onEpisodeClick 同步口径）。
     private func requestClose(action: (() -> Void)? = nil) {
+        if inSystemSheet {
+            // 系统 sheet：回调立即执行，父级置 false 后由
+            // 系统播放收起动画，不等抽屉滑出。
+            action?()
+            onClose()
+            return
+        }
         guard !closing else { return }
         closing = true
         action?()
@@ -185,11 +230,13 @@ struct DetailEpisodeSheet: View {
         )
     }
 
-    private func panel(slideFromEnd: Bool, insets: EdgeInsets,
-                       panelWidth: CGFloat, panelHeight: CGFloat) -> some View {
-        let shape = panelShape(slideFromEnd: slideFromEnd)
-        let trailingPad: CGFloat = slideFromEnd ? insets.trailing : 0
-        return VStack(spacing: 0) {
+    /// 弹窗内容本体：横屏抽屉与竖屏系统 sheet 共用
+    /// （标题/线路/清晰度/分组/图文列表全保留）。
+    private func content(slideFromEnd: Bool, insets: EdgeInsets,
+                         trailingPad: CGFloat,
+                         panelWidth: CGFloat = 0,
+                         panelHeight: CGFloat = 0) -> some View {
+        VStack(spacing: 0) {
             header(slideFromEnd: slideFromEnd, insets: insets,
                    panelWidth: panelWidth, panelHeight: panelHeight)
             if flags.count > 1 {
@@ -219,6 +266,16 @@ struct DetailEpisodeSheet: View {
                 }
             }
         }
+    }
+
+    /// 横屏抽屉面板：内容 + 玻璃/流光底 + 圆角描边阴影。
+    private func panel(slideFromEnd: Bool, insets: EdgeInsets,
+                       panelWidth: CGFloat, panelHeight: CGFloat) -> some View {
+        let shape = panelShape(slideFromEnd: slideFromEnd)
+        let trailingPad: CGFloat = slideFromEnd ? insets.trailing : 0
+        return content(slideFromEnd: slideFromEnd, insets: insets,
+                       trailingPad: trailingPad,
+                       panelWidth: panelWidth, panelHeight: panelHeight)
         .background {
             if overPlayer {
                 // 玻璃底（Android glass + glassTintAlpha 0.08）：
@@ -244,10 +301,11 @@ struct DetailEpisodeSheet: View {
                 x: slideFromEnd ? -8 : 0, y: slideFromEnd ? 0 : -8)
     }
 
+    @ViewBuilder
     private func header(slideFromEnd: Bool, insets: EdgeInsets,
                         panelWidth: CGFloat, panelHeight: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            if !slideFromEnd {
+        let base = VStack(spacing: 0) {
+            if !slideFromEnd && !inSystemSheet {
                 Capsule()
                     .fill(textPrimary.opacity(0.35))
                     .frame(width: 36, height: 5)
@@ -292,13 +350,19 @@ struct DetailEpisodeSheet: View {
             }
             .padding(.leading, 16)
             .padding(.trailing, 16 + (slideFromEnd ? insets.trailing : 0))
-            .padding(.top, slideFromEnd ? insets.top + 14 : 8)
+            .padding(.top, inSystemSheet ? 20
+                     : (slideFromEnd ? insets.top + 14 : 8))
             .padding(.bottom, 4)
         }
         .contentShape(Rectangle())
-        // 拖拽关闭只挂标题区（Android sheetDragState 同口径，
-        // 不与列表滚动抢手势）：右滑/下滑超 1/4 或快速甩动关闭。
-        .simultaneousGesture(
+        if inSystemSheet {
+            // 系统 sheet 自带拖拽柄与下滑关闭，不挂自绘手势
+            // 免得与系统 detent 拖拽抢手势。
+            base
+        } else {
+            // 拖拽关闭只挂标题区（Android sheetDragState 同口径，
+            // 不与列表滚动抢手势）：右滑超 1/4 或快速甩动关闭。
+            base.simultaneousGesture(
             DragGesture(minimumDistance: 8)
                 .onChanged { value in
                     let translation = slideFromEnd
@@ -317,7 +381,8 @@ struct DetailEpisodeSheet: View {
                         }
                     }
                 }
-        )
+            )
+        }
     }
 
     /// 纯文字 chip 行（Android SheetTextChip：高 36，无填充，
@@ -523,7 +588,7 @@ struct DetailEpisodeSheet: View {
                             .font(.system(size: 12))
                             .lineSpacing(3)
                             .foregroundStyle(
-                                isCurrent && overPlayer ? Color.white : textSecondary
+                                isCurrent && glassWhiteText ? Color.white : textSecondary
                             )
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
@@ -542,7 +607,7 @@ struct DetailEpisodeSheet: View {
             .background(
                 isCurrent
                     ? primary.opacity(0.16)
-                    : (overPlayer ? Color.white.opacity(0.06)
+                    : (glassWhiteText ? Color.white.opacity(0.06)
                                   : Color.primary.opacity(0.04)),
                 in: RoundedRectangle(cornerRadius: 12)
             )
@@ -619,9 +684,67 @@ struct DetailEpisodeSheet: View {
     }
 }
 
+// MARK: - 选集呈现分流（横屏抽屉 / 竖屏系统 sheet）
+
+/// 选集弹窗呈现：横屏右侧抽屉 overlay，竖屏系统 sheet
+/// （半屏玻璃→全屏流光壁纸）。方向由根视图尺寸判定，
+/// 打开期间旋转自动切换呈现方式（图文/列表/倒序偏好
+/// 持久化不丢，当前组重新定位）。
+struct EpisodeSheetPresenter<SheetContent: View,
+                             DrawerContent: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    let sheetContent: () -> SheetContent
+    let drawerContent: () -> DrawerContent
+    @State private var isLandscape = false
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                GeometryReader { geometry in
+                    Color.clear
+                        .onAppear {
+                            isLandscape = geometry.size.width
+                                > geometry.size.height
+                        }
+                        .onChange(of: geometry.size) { _, size in
+                            isLandscape = size.width > size.height
+                        }
+                }
+            }
+            .overlay {
+                if isPresented && isLandscape {
+                    drawerContent()
+                        .ignoresSafeArea()
+                        .zIndex(6)
+                }
+            }
+            .sheet(isPresented: Binding(
+                get: { isPresented && !isLandscape },
+                set: { if !$0 { isPresented = false } }
+            )) {
+                sheetContent()
+            }
+    }
+}
+
+extension View {
+    func episodeSheetPresenter<SheetContent: View,
+                               DrawerContent: View>(
+        isPresented: Binding<Bool>,
+        @ViewBuilder sheetContent: @escaping () -> SheetContent,
+        @ViewBuilder drawerContent: @escaping () -> DrawerContent
+    ) -> some View {
+        modifier(EpisodeSheetPresenter(
+            isPresented: isPresented,
+            sheetContent: sheetContent,
+            drawerContent: drawerContent))
+    }
+}
+
 // MARK: - 换源弹窗
 
-/// 换源弹窗（对齐 Android）：底部 62% 屏高，左栏 152 站源勾选列表，
+/// 换源弹窗（对齐 Android）：底部 62% 屏高可上滑全屏（半屏
+/// 玻璃→全屏流光壁纸），左栏 152 站源勾选列表，
 /// 右栏结果卡（海报 64×64 圆角 12、片名 16 SemiBold、备注 12）。
 /// 用 `SourceService.searchAll` 搜勾选站源，点结果切源重载详情。
 struct DetailSourceSwitchSheet: View {
@@ -686,8 +809,7 @@ struct DetailSourceSwitchSheet: View {
             }
         }
         #if os(iOS)
-        .presentationDetents([.fraction(0.62)])
-        .presentationDragIndicator(.visible)
+        .detailSheetStyle(detents: [.fraction(0.62), .large])
         #else
         .frame(minWidth: 640, idealWidth: 760, minHeight: 460, idealHeight: 580)
         #endif

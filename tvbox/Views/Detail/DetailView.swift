@@ -275,11 +275,10 @@ struct DetailView: View {
                                       primary: primary)
             }
         }
-        // 选集弹窗 overlay 抽屉（对齐 YMBox：横屏右侧滑入、
-        // 竖屏底部 sheet；详情页流光背景主题字色）。
-        .overlay {
-            if showEpisodeSheet {
-                DetailEpisodeSheet(
+        // 选集弹窗（对齐 YMBox 横屏右侧抽屉；竖屏系统 sheet
+        // 半屏玻璃→上滑全屏流光壁纸，用户 2026-12-12）。
+        .episodeSheetPresenter(isPresented: $showEpisodeSheet) {
+            DetailEpisodeSheet(
                     title: displayName,
                     flags: viewModel.flags,
                     selectedFlag: viewModel.selectedFlag,
@@ -303,11 +302,36 @@ struct DetailView: View {
                     onSelectEpisode: { index in
                         playEpisode(index: index, afterSheetDismiss: true)
                     },
-                    onClose: { showEpisodeSheet = false }
+                    onClose: { showEpisodeSheet = false },
+                    inSystemSheet: true
                 )
-                .ignoresSafeArea()
-                .zIndex(6)
-            }
+        } drawerContent: {
+            DetailEpisodeSheet(
+                title: displayName,
+                flags: viewModel.flags,
+                selectedFlag: viewModel.selectedFlag,
+                episodes: viewModel.currentEpisodes,
+                selectedIndex: viewModel.selectedEpisodeIndex,
+                isPlaying: viewModel.isPlaying,
+                qualityOptions: viewModel.qualityOptions,
+                selectedQualityId: viewModel.selectedQualityId,
+                primary: primary,
+                episodeMetaByIndex: tmdbEpisodeByIndex,
+                episodeMetaByNumber: episodeMetaByNumber,
+                overPlayer: false,
+                onSelectFlag: { flag in
+                    viewModel.selectFlag(flag)
+                    if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
+                },
+                onSelectQuality: { option in
+                    viewModel.selectQuality(option)
+                    if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
+                },
+                onSelectEpisode: { index in
+                    playEpisode(index: index, afterSheetDismiss: true)
+                },
+                onClose: { showEpisodeSheet = false }
+            )
         }
         .sheet(isPresented: $showSourceSwitch) {
             DetailSourceSwitchSheet(
@@ -2454,9 +2478,35 @@ struct FullScreenPlayerView: View {
             )
                 .ignoresSafeArea()
 
-            // 选集抽屉（对齐 YMBox：横屏右侧滑入、竖屏底部
-            // sheet；播放器之上玻璃底白字）。
-            if showEpisodeSheet, let hostContext {
+        }
+        // 选集弹窗（横屏右侧抽屉玻璃白字；竖屏系统 sheet
+        // 半屏玻璃透视频→上滑全屏流光壁纸，主题字色）。
+        .episodeSheetPresenter(isPresented: $showEpisodeSheet) {
+            if let hostContext {
+                DetailEpisodeSheet(
+                    title: hostContext.title,
+                    flags: hostContext.flags,
+                    selectedFlag: hostContext.flagName,
+                    episodes: hostContext.episodes,
+                    selectedIndex: hostContext.selectedIndex,
+                    isPlaying: hostContext.isPlaying,
+                    qualityOptions: hostContext.qualityOptions,
+                    selectedQualityId: hostContext.selectedQualityId,
+                    primary: hostContext.primary,
+                    episodeMetaByIndex: hostContext.episodeMetaByIndex,
+                    episodeMetaByNumber: hostContext.episodeMetaByNumber,
+                    overPlayer: true,
+                    onSelectFlag: hostContext.onSelectFlag,
+                    onSelectQuality: hostContext.onSelectQuality,
+                    onSelectEpisode: { index in
+                        hostContext.onSelectEpisode(index)
+                    },
+                    onClose: { showEpisodeSheet = false },
+                    inSystemSheet: true
+                )
+            }
+        } drawerContent: {
+            if let hostContext {
                 DetailEpisodeSheet(
                     title: hostContext.title,
                     flags: hostContext.flags,
@@ -2477,8 +2527,6 @@ struct FullScreenPlayerView: View {
                     },
                     onClose: { showEpisodeSheet = false }
                 )
-                .ignoresSafeArea()
-                .zIndex(6)
             }
         }
     }
@@ -2685,8 +2733,7 @@ private struct DetailCalendarSheet: View {
             .padding(.vertical, 12)
         }
         #if os(iOS)
-        .presentationDetents([.fraction(0.88), .large])
-        .presentationDragIndicator(.visible)
+        .detailSheetStyle(detents: [.fraction(0.88), .large])
         #else
         .frame(minWidth: 520, idealWidth: 620, minHeight: 560, idealHeight: 720)
         #endif
@@ -2954,8 +3001,7 @@ private struct DetailCastSheet: View {
             .frame(maxWidth: .infinity)
         }
         #if os(iOS)
-        .presentationDetents([.fraction(0.60), .large])
-        .presentationDragIndicator(.visible)
+        .detailSheetStyle(detents: [.fraction(0.60), .large])
         #else
         .frame(minWidth: 440, idealWidth: 520, minHeight: 420, idealHeight: 560)
         #endif
@@ -2992,8 +3038,7 @@ private struct DetailTrailerSheet: View {
                 }
         }
         #if os(iOS)
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
+        .detailSheetStyle(detents: [.large])
         #else
         .frame(minWidth: 640, idealWidth: 800, minHeight: 420, idealHeight: 520)
         #endif

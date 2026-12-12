@@ -248,6 +248,7 @@ struct AnimatedMistBackground: View {
 /// 非首页详情页统一用它；首页/详情海报取色上滑机制不动。
 struct FlowingLightBackground: View {
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(AppTheme.pureBlackStorageKey) private var pureBlackDark = false
 
     var body: some View {
         ZStack {
@@ -259,10 +260,13 @@ struct FlowingLightBackground: View {
         .accessibilityHidden(true)
     }
 
+    /// 底色与首页上滑终点同口径（用户 2026-12-12 澄清：
+    /// 系统白/深灰壁纸 + 两团雾）：浅色纯白、深色中性深灰
+    /// #1E1E20（纯黑深色开启为纯黑），不再用 YMMusic 原
+    /// 近白/深蓝黑底。设置/其它页与详情弹窗全屏档共用。
     private var baseColor: Color {
-        colorScheme == .dark
-            ? Color(red: 0.04, green: 0.05, blue: 0.09)
-            : Color(red: 0.97, green: 0.97, blue: 0.99)
+        AnimatedMistBackground.heroEndpointColor(
+            dark: colorScheme == .dark, pureBlackDark: pureBlackDark)
     }
 }
 
@@ -354,6 +358,70 @@ extension View {
     /// 两团雾。设置/记录/追剧/收藏/历史/下载/搜索等页面统一用它。
     func themedPageBackground() -> some View {
         background { FlowingLightBackground() }
+    }
+}
+
+// MARK: - 详情弹窗背景（半屏玻璃 → 全屏流光壁纸）
+
+/// 详情页系统弹窗统一背景（用户 2026-12-12 拍板）：半屏档
+/// 玻璃材质透出海报（iOS 26 系统 Liquid Glass，低版本
+/// ultraThinMaterial），上滑到全屏档（.large）后交叉淡入
+/// 我们的系统壁纸 FlowingLightBackground（流光底 + 红绿
+/// 两团雾），不再是系统白/黑底。selectedDetent 变化时
+/// 0.35 秒 crossfade；拖拽中途系统不回报中间高度，故
+/// 不是随手指连续插值，松手落档时淡入掩盖跳变。
+struct DetailSheetStyleModifier: ViewModifier {
+    let detents: [PresentationDetent]
+    @State private var selectedDetent: PresentationDetent
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(detents: [PresentationDetent]) {
+        self.detents = detents
+        _selectedDetent = State(initialValue: detents.first ?? .large)
+    }
+
+    private var isLarge: Bool { selectedDetent == .large }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content
+            .presentationDetents(Set(detents), selection: $selectedDetent)
+            .presentationDragIndicator(.visible)
+            .presentationBackground {
+                ZStack {
+                    glassLayer
+                        .opacity(isLarge ? 0 : 1)
+                    FlowingLightBackground()
+                        .opacity(isLarge ? 1 : 0)
+                }
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35),
+                           value: isLarge)
+            }
+        #else
+        content
+        #endif
+    }
+
+    /// 半屏玻璃层：不强制深色环境，材质随真实主题解析，
+    /// 弹窗内主题字色（浅黑/深白）两档都可读。
+    @ViewBuilder
+    private var glassLayer: some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            Color.clear
+                .glassEffect(.regular, in: Rectangle())
+        } else {
+            Rectangle().fill(.ultraThinMaterial)
+        }
+    }
+}
+
+extension View {
+    /// 详情弹窗样式：detents + 拖拽柄 + 半屏玻璃/全屏流光
+    /// 壁纸背景（见 DetailSheetStyleModifier）。macOS 无
+    /// detent 概念，原样返回，尺寸由调用点 frame 决定。
+    func detailSheetStyle(detents: [PresentationDetent]) -> some View {
+        modifier(DetailSheetStyleModifier(detents: detents))
     }
 }
 
