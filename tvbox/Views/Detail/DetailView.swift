@@ -726,14 +726,24 @@ struct DetailView: View {
                 }
                 playRow
                     .padding(.top, 14)
-                if !sourceName.isEmpty {
-                    Text("来源：\(sourceName)")
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(pageTextColor)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 16)
+                HStack(spacing: 8) {
+                    if !sourceName.isEmpty {
+                        Text("来源：\(sourceName)")
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundStyle(pageTextColor)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button { showEpisodeSheet = true } label: {
+                        Text("全部")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(pageTextColor)
+                            .frame(minHeight: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
+                .padding(.top, 16)
             }
             .padding(.horizontal, 16)
         }
@@ -1072,14 +1082,6 @@ struct DetailView: View {
                     .foregroundStyle(pageTextColor)
                     .frame(minHeight: 34)
                     .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                Button { showEpisodeSheet = true } label: {
-                    Text("全部")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(pageTextColor)
-                        .frame(minHeight: 34)
-                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
