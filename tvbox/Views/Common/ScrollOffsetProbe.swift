@@ -13,12 +13,25 @@ extension GeometryProxy {
     /// 原生栏时差值为 0 不变。
     var legacyContainerSize: CGSize {
         #if os(iOS)
-        let windowInsets = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }?.safeAreaInsets ?? .zero
-        let extraTop = max(0, safeAreaInsets.top - windowInsets.top)
-        let extraBottom = max(0, safeAreaInsets.bottom - windowInsets.bottom)
+        // 高度直接按窗口 bounds 减设备安全区算，不读本视图的
+        // size/safeAreaInsets：push/pop 转场中原生 toolbar/tab bar
+        // 显隐会让两者分步变化（size 已变、insets 未跟上或反之），
+        // 相加口径在转场中途跳变，Hero 高按 0.58 重算产生缩放
+        // 式跳动（用户 2026-12-12 真机：详情右滑回首页跳一下）。
+        // 窗口 bounds 与设备安全区转场期恒定，算出的容器高与
+        // 原口径稳态值相同（屏高 − 状态栏 − Home 指示条），
+        // 羽化位置不变；旋转/分屏时窗口尺寸随之变化，照常更新。
+        if let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap({ $0.windows })
+            .first(where: { $0.isKeyWindow }),
+           window.bounds.height > 0 {
+            let insets = window.safeAreaInsets
+            return CGSize(width: size.width,
+                          height: window.bounds.height - insets.top - insets.bottom)
+        }
+        let extraTop = max(0, safeAreaInsets.top)
+        let extraBottom = max(0, safeAreaInsets.bottom)
         return CGSize(width: size.width,
                       height: size.height + extraTop + extraBottom)
         #else
@@ -84,6 +97,10 @@ struct ScrollOffsetProbe: UIViewRepresentable {
         private var observation: NSKeyValueObservation?
         private var lastDragging = false
         private var lastReported: CGFloat = .nan
+        /// 转场期 adjustedContentInset 跳变吸收量（见 attach 内注释）。
+        private var insetShift: CGFloat = 0
+        private var lastInsetTop: CGFloat?
+        private var lastContentOffsetY: CGFloat?
 
         init(onOffset: @escaping (CGFloat) -> Void) { self.onOffset = onOffset }
 
@@ -104,8 +121,24 @@ struct ScrollOffsetProbe: UIViewRepresentable {
                 self, action: #selector(handlePan(_:)))
             observation = scroll.observe(\.contentOffset, options: [.initial, .new]) { [weak self] scrollView, _ in
                 guard let self else { return }
+                // push/pop 转场中原生栏显隐会改 adjustedContentInset.top，
+                // contentOffset 本身没动，offset 却跳变一个栏高：
+                // 首页 pullDistance=max(0,-offset) 随之虚增，海报
+                // scaleEffect 放大成缩放式跳动（用户 2026-12-12 真机
+                // 详情右滑回首页）。inset 变而 contentOffset 未动时
+                // 把差值吸收进 insetShift，上报偏移保持连续；inset
+                // 恢复时差值反向吸收，自动归零。真实滚动与 inset
+                // 同帧变化极罕见，且只差一帧量测，不影响下拉判定。
+                let insetTop = scrollView.adjustedContentInset.top
+                if let lastInsetTop, let lastContentOffsetY,
+                   insetTop != lastInsetTop,
+                   abs(scrollView.contentOffset.y - lastContentOffsetY) < 1 {
+                    self.insetShift += insetTop - lastInsetTop
+                }
+                self.lastInsetTop = insetTop
+                self.lastContentOffsetY = scrollView.contentOffset.y
                 // 停顶为 0：contentOffset 含安全区内缩，减掉 adjustedContentInset。
-                let offset = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+                let offset = scrollView.contentOffset.y + insetTop - self.insetShift
                 // 量化到 1pt：逐像素回调会让整页逐帧重绘（Android 同样量化 1/32 档）。
                 guard self.lastReported.isNaN || abs(offset - self.lastReported) >= 1
                         || (offset <= 0 && self.lastReported != 0) else { return }
@@ -134,6 +167,10 @@ struct ScrollOffsetProbe: UIViewRepresentable {
         func detach() {
             observation?.invalidate()
             observation = nil
+            insetShift = 0
+            lastInsetTop = nil
+            lastContentOffsetY = nil
+            lastReported = .nan
             scrollView?.panGestureRecognizer.removeTarget(
                 self, action: #selector(handlePan(_:)))
             scrollView = nil
