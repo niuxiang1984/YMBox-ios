@@ -42,6 +42,13 @@ struct DetailView: View {
     @AppStorage(AppTheme.pureBlackStorageKey) private var pureBlackDark = false
 
     @State private var showFullScreen = false
+    /// 音频模式（唱片页）开关：详情音乐键置 true 打开，
+    /// 播放器功能行「音频」置 true 切入；返回语义见
+    /// audioReturnToDetail。
+    @State private var audioMode = false
+    /// 音频页返回是否回详情停播（详情音乐键进入）；
+    /// 播放器内切入则返回视频继续播。
+    @State private var audioReturnToDetail = false
     /// 全屏退出动画期间为 true（光碟出场交棒用）。
     @State private var isFullScreenDismissing = false
     #if os(macOS)
@@ -419,6 +426,8 @@ struct DetailView: View {
             // 返回退出全屏即停播：共享会话不留后台续播，详情页
             // 无小窗。进度先落历史再停（persist 依赖 isPlaying）。
             if !presented {
+                audioMode = false
+                audioReturnToDetail = false
                 persistHistoryIfNeeded(force: true)
                 sharedSystemController.stop()
                 sharedMPVController.stop()
@@ -443,7 +452,9 @@ struct DetailView: View {
                     ksController: sharedKSController,
                     onCloseRequested: closeMacFullScreenOverlay,
                     hostContext: fullScreenHostContext,
-                    danmakuSiteEnabled: danmakuSiteEnabled
+                    danmakuSiteEnabled: danmakuSiteEnabled,
+                    audioMode: $audioMode,
+                    audioReturnToDetail: $audioReturnToDetail
                 )
                 .ignoresSafeArea()
                 .transition(.opacity)
@@ -491,7 +502,9 @@ struct DetailView: View {
                     ksController: sharedKSController,
                     onCloseRequested: { startDiscExit() },
                     hostContext: fullScreenHostContext,
-                    danmakuSiteEnabled: danmakuSiteEnabled
+                    danmakuSiteEnabled: danmakuSiteEnabled,
+                    audioMode: $audioMode,
+                    audioReturnToDetail: $audioReturnToDetail
                 )
             } else {
                 // Spider 解析中先全屏占位，地址到达后自动切到播放器；
@@ -982,7 +995,7 @@ struct DetailView: View {
                 // 四键 Rex 同款玻璃胶囊（dock 同款 clear 透明玻璃）：音乐/换源/下载/追剧。
                 HStack(spacing: 0) {
                     fourKeyButton(icon: "music.note", label: "音乐", tint: .white) {
-                        showToast("暂不支持")
+                        musicTapped()
                     }
                     fourKeyButton(icon: "arrow.left.arrow.right", label: "换源", tint: .white) {
                         showSourceSwitch = true
@@ -1809,6 +1822,8 @@ struct DetailView: View {
     }
 
     private func playTapped() {
+        audioMode = false
+        audioReturnToDetail = false
         guard !viewModel.currentEpisodes.isEmpty else {
             showToast("暂无可播放的内容")
             return
@@ -1825,7 +1840,32 @@ struct DetailView: View {
         openFullScreenPlayer()
     }
 
+    /// 详情音乐键：同播放口径起播（续播进度），直接进音频
+    /// 模式唱片页；返回回详情并停播存进度（无小窗）。
+    private func musicTapped() {
+        guard !viewModel.currentEpisodes.isEmpty else {
+            showToast("暂无可播放的内容")
+            return
+        }
+        audioMode = true
+        audioReturnToDetail = true
+        if viewModel.isPlaying {
+            openFullScreenPlayer()
+            return
+        }
+        guard viewModel.playCurrent() else {
+            audioMode = false
+            audioReturnToDetail = false
+            showToast("暂无可播放的内容")
+            return
+        }
+        saveHistoryForCurrentEpisode()
+        openFullScreenPlayer()
+    }
+
     private func playEpisode(index: Int, afterSheetDismiss: Bool = false) {
+        audioMode = false
+        audioReturnToDetail = false
         guard viewModel.currentEpisodes.indices.contains(index) else {
             showToast("暂无可播放的内容")
             return
@@ -1884,6 +1924,8 @@ struct DetailView: View {
             qualityOptions: viewModel.qualityOptions,
             selectedQualityId: viewModel.selectedQualityId,
             primary: primary,
+            posterURL: tmdbMatch?.selectedPosterURL(name: displayName, size: "w500")
+                ?? URL.posterURL(from: displayPic),
             canPlayPrevious: canPlayPreviousEpisode,
             onPlayPrevious: playPreviousEpisode,
             onSelectFlag: { flag in
@@ -2223,6 +2265,8 @@ struct FullScreenHostContext {
     var qualityOptions: [PlaybackQualityOption]
     var selectedQualityId: String
     var primary: Color
+    /// 音频模式封面（TMDB 海报优先，方裁显示）。
+    var posterURL: URL? = nil
     var canPlayPrevious: Bool
     var onPlayPrevious: () -> Void
     var onSelectFlag: (String) -> Void
@@ -2248,6 +2292,9 @@ struct FullScreenPlayerView: View {
     var hostContext: FullScreenHostContext? = nil
     /// 站点配置 danmaku=0 时关该站弹幕。
     var danmakuSiteEnabled: Bool = true
+    /// 音频模式开关/返回语义（详情页持有；下载页默认关且无入口）。
+    var audioMode: Binding<Bool> = .constant(false)
+    var audioReturnToDetail: Binding<Bool> = .constant(false)
     @Environment(\.dismiss) private var dismiss
     @State private var showEpisodeSheet = false
 
@@ -2287,6 +2334,26 @@ struct FullScreenPlayerView: View {
         return context
     }
 
+    /// 音频模式信息：无宿主（下载页）不提供音频入口。
+    private var audioInfo: AudioModeInfo? {
+        guard let hostContext else { return nil }
+        return AudioModeInfo(
+            title: hostContext.title,
+            episode: hostContext.episodeName,
+            posterURL: hostContext.posterURL,
+            canPrevious: hostContext.canPlayPrevious,
+            canNext: canPlayNext,
+            onPrevious: hostContext.onPlayPrevious,
+            onNext: onPlayNext,
+            onBack: {
+                if audioReturnToDetail.wrappedValue {
+                    close()
+                } else {
+                    audioMode.wrappedValue = false
+                }
+            })
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -2307,7 +2374,13 @@ struct FullScreenPlayerView: View {
                 chromeContext: chromeContext,
                 danmakuTitle: hostContext?.title ?? "",
                 danmakuEpisode: hostContext?.episodeName ?? "",
-                danmakuSiteEnabled: danmakuSiteEnabled
+                danmakuSiteEnabled: danmakuSiteEnabled,
+                audioMode: audioMode,
+                audioInfo: audioInfo,
+                onShowAudioMode: {
+                    audioReturnToDetail.wrappedValue = false
+                    audioMode.wrappedValue = true
+                }
             )
                 .ignoresSafeArea()
         }

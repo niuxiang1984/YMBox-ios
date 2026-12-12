@@ -454,6 +454,9 @@ struct KSPlayerContentView: View {
     var danmakuTitle: String = ""
     var danmakuEpisode: String = ""
     var danmakuSiteEnabled: Bool = true
+    var audioMode: Binding<Bool>? = nil
+    var audioInfo: AudioModeInfo? = nil
+    var onShowAudioMode: (() -> Void)? = nil
     var onPlaybackFailed: (() -> Void)? = nil
     var onSwitchEngine: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
@@ -498,16 +501,30 @@ struct KSPlayerContentView: View {
             #endif
         }
         .overlay {
-            if interactive, danmakuOn, danmakuSiteEnabled {
+            if interactive, danmakuOn, danmakuSiteEnabled,
+               audioMode?.wrappedValue != true {
                 DanmakuOverlay(
                     items: danmakuLoader.items,
                     currentTime: controller.currentTimeSeconds,
                     isPlaying: controller.isPlaying)
             }
         }
+        .overlay {
+            if audioMode?.wrappedValue == true, let audioInfo {
+                AudioModeView(info: audioInfo, playback: AudioModePlayback(
+                    isPlaying: controller.isPlaying,
+                    isPreparing: controller.isPreparing,
+                    currentTime: controller.currentTimeSeconds,
+                    duration: controller.durationSeconds,
+                    rate: controller.playbackRate,
+                    onTogglePlayPause: { controller.togglePlayback() },
+                    onSeekTo: { controller.seek(to: $0) },
+                    onSelectRate: { controller.setPlaybackRate($0) }))
+            }
+        }
         #if os(iOS)
         .overlay {
-            if interactive {
+            if interactive, audioMode?.wrappedValue != true {
                 PlayerGestureLayer(
                     onSeekPreview: { scrubPreviewSeconds = $0 },
                     onSeekCommit: { controller.seek(to: $0) },
@@ -530,7 +547,7 @@ struct KSPlayerContentView: View {
         }
         #endif
         .overlay {
-            if interactive {
+            if interactive, audioMode?.wrappedValue != true {
                 PlayerChromeOverlay(
                     state: chrome,
                     context: chromeContext,
@@ -654,6 +671,7 @@ struct KSPlayerContentView: View {
         #endif
         actions.onRetry = onRetry
         actions.onSwitchEngine = onSwitchEngine
+        actions.onShowAudioMode = audioInfo == nil ? nil : onShowAudioMode
         actions.onInteract = { chrome.wake() }
         return actions
     }
@@ -731,7 +749,8 @@ struct KSPlayerContentView: View {
         PlayerNowPlaying.shared.begin(
             owner: sleepPreventionOwner,
             title: chromeContext?.title ?? "",
-            subtitle: chromeContext?.subtitle ?? "",
+            subtitle: audioInfo?.episode ?? chromeContext?.subtitle ?? "",
+            artworkURL: audioInfo?.posterURL,
             actions: PlayerRemoteActions(
                 onPlay: { if !controller.isPlaying { controller.togglePlayback() } },
                 onPause: { if controller.isPlaying { controller.togglePlayback() } },

@@ -289,6 +289,8 @@ struct PlayerChromeActions {
     var onSelectPlayScale: ((PlayScaleMode) -> Void)? = nil
     var onSelectPlayAspectRatio: ((PlayAspectRatioMode) -> Void)? = nil
     var onScreenshot: (() -> Void)? = nil
+    /// 进入音频模式（唱片页）；nil 不渲染入口（下载/直播等）。
+    var onShowAudioMode: (() -> Void)? = nil
     var onRotate: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     var onSwitchEngine: (() -> Void)? = nil
@@ -740,6 +742,9 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 }
                 .buttonStyle(.plain)
             }
+        }
+        if isFullScreen, let onShowAudioMode = actions.onShowAudioMode {
+            functionButton("音频") { onShowAudioMode() }
         }
         if model.screenshotAvailable, let onScreenshot = actions.onScreenshot {
             functionButton("截图") { onScreenshot() }

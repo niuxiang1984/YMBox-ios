@@ -154,7 +154,8 @@ final class PlayerNowPlaying {
     private var commandsInstalled = false
     #endif
 
-    func begin(owner: UUID, title: String, subtitle: String, actions: PlayerRemoteActions) {
+    func begin(owner: UUID, title: String, subtitle: String,
+               artworkURL: URL? = nil, actions: PlayerRemoteActions) {
         self.owner = owner
         self.actions = actions
         #if os(iOS)
@@ -167,6 +168,17 @@ final class PlayerNowPlaying {
             info[MPMediaItemPropertyArtist] = subtitle
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        if let artworkURL {
+            Task { @MainActor [weak self] in
+                guard let image = try? await ImageLoader.shared.load(
+                    url: artworkURL, maxPixelSize: 600),
+                      self?.owner == owner else { return }
+                var current = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+                current[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(
+                    boundsSize: image.size) { _ in image }
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = current
+            }
+        }
         #endif
     }
 

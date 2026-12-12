@@ -146,6 +146,10 @@ struct PlayerView: View {
     var danmakuEpisode: String = ""
     /// 站点配置 danmaku=0 时关该站弹幕。
     var danmakuSiteEnabled: Bool = true
+    /// 音频模式（唱片页）开关与宿主信息；nil 无音频入口（下载等）。
+    var audioMode: Binding<Bool>? = nil
+    var audioInfo: AudioModeInfo? = nil
+    var onShowAudioMode: (() -> Void)? = nil
     @AppStorage(HawkConfig.PLAY_TYPE_VOD) private var vodPlayTypeRaw = -1
     @AppStorage(HawkConfig.PLAY_TYPE) private var legacyPlayTypeRaw = PlayerEngine.system.rawValue
 
@@ -278,6 +282,9 @@ struct PlayerView: View {
                     danmakuTitle: danmakuTitle,
                     danmakuEpisode: danmakuEpisode,
                     danmakuSiteEnabled: danmakuSiteEnabled,
+                    audioMode: audioMode,
+                    audioInfo: audioInfo,
+                    onShowAudioMode: onShowAudioMode,
                     onPlaybackFailed: handleEngineFailure,
                     onSwitchEngine: alternateEngine == nil ? nil : switchEngineManually,
                     onRetry: retryCurrentEngine
@@ -306,6 +313,9 @@ struct PlayerView: View {
                     danmakuTitle: danmakuTitle,
                     danmakuEpisode: danmakuEpisode,
                     danmakuSiteEnabled: danmakuSiteEnabled,
+                    audioMode: audioMode,
+                    audioInfo: audioInfo,
+                    onShowAudioMode: onShowAudioMode,
                     onPlaybackFailed: handleEngineFailure,
                     onSwitchEngine: alternateEngine == nil ? nil : switchEngineManually,
                     onRetry: retryCurrentEngine
@@ -406,6 +416,9 @@ struct AVPlayerContentView: View {
     var danmakuTitle: String = ""
     var danmakuEpisode: String = ""
     var danmakuSiteEnabled: Bool = true
+    var audioMode: Binding<Bool>? = nil
+    var audioInfo: AudioModeInfo? = nil
+    var onShowAudioMode: (() -> Void)? = nil
     var onPlaybackFailed: (() -> Void)? = nil
     var onSwitchEngine: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
@@ -466,9 +479,19 @@ struct AVPlayerContentView: View {
             }
         }
         .overlay {
-            if danmakuOn, danmakuSiteEnabled {
+            if danmakuOn, danmakuSiteEnabled, audioMode?.wrappedValue != true {
                 DanmakuOverlay(items: danmakuLoader.items,
                                currentTime: currentTime, isPlaying: isPlaying)
+            }
+        }
+        .overlay {
+            if audioMode?.wrappedValue == true, let audioInfo {
+                AudioModeView(info: audioInfo, playback: AudioModePlayback(
+                    isPlaying: isPlaying, isPreparing: isPreparing,
+                    currentTime: currentTime, duration: duration, rate: rate,
+                    onTogglePlayPause: { togglePlayPause() },
+                    onSeekTo: { seek(to: $0) },
+                    onSelectRate: { setPlaybackRate($0) }))
             }
         }
         #if !os(iOS)
@@ -481,6 +504,7 @@ struct AVPlayerContentView: View {
         #endif
         #if os(iOS)
         .overlay {
+            if audioMode?.wrappedValue != true {
             PlayerGestureLayer(
                 onSeekPreview: { scrubPreviewSeconds = $0 },
                 onSeekCommit: { seek(to: $0) },
@@ -499,9 +523,11 @@ struct AVPlayerContentView: View {
                 currentTime: currentTime,
                 duration: duration
             )
+            }
         }
         #endif
         .overlay {
+            if audioMode?.wrappedValue != true {
             PlayerChromeOverlay(
                 state: chrome,
                 context: chromeContext,
@@ -512,6 +538,7 @@ struct AVPlayerContentView: View {
                     chrome.wake()
                     subtitles.select(selection)
                 }
+            }
             }
         }
         .overlay {
@@ -650,6 +677,7 @@ struct AVPlayerContentView: View {
         #endif
         actions.onRetry = onRetry
         actions.onSwitchEngine = onSwitchEngine
+        actions.onShowAudioMode = audioInfo == nil ? nil : onShowAudioMode
         actions.onInteract = { chrome.wake() }
         return actions
     }
@@ -712,7 +740,8 @@ struct AVPlayerContentView: View {
         PlayerNowPlaying.shared.begin(
             owner: sleepPreventionOwner,
             title: chromeContext?.title ?? "",
-            subtitle: chromeContext?.subtitle ?? "",
+            subtitle: audioInfo?.episode ?? chromeContext?.subtitle ?? "",
+            artworkURL: audioInfo?.posterURL,
             actions: PlayerRemoteActions(
                 onPlay: { if let player { playAtPreferredRate(player) } },
                 onPause: { player?.pause() },
