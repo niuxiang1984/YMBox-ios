@@ -17,9 +17,10 @@ configFiles:
 packages:
   MobileNodeRuntime:
     path: Vendor/MobileNodeRuntime
-  MPVKit:
-    url: https://github.com/mpvkit/MPVKit.git
-    exactVersion: 1.0.0
+  # MPVKit 已移除：其 Libav* 二进制 target 与 KSPlayer 依赖的
+  # FFmpegKit 同名，SwiftPM 包图解析直接报错（CI run 48939909058），
+  # 且 MPV 仅 macOS 用。代码侧 canImport(Libmpv) 守卫，移除后
+  # macOS 自动无 mpv 引擎、回退系统内核，iOS 不受影响。
   # KSPlayer 内核（对齐 Rex）：2.3.4 是最后一个源码版，5.x 免费版为
   # 二进制包且无 iPhone 真机切片（仅模拟器/macOS/tvOS），真机编不过，
   # 故精确锁定 2.3.4，不要升级到 5.x。
@@ -101,8 +102,6 @@ targets:
     platform: macOS
     deploymentTarget: "14.0"
     dependencies:
-      - package: MPVKit
-        product: MPVKit
       - package: KSPlayer
         product: KSPlayer
     sources:
