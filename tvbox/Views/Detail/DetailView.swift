@@ -104,6 +104,11 @@ struct DetailView: View {
         _ = seedColorHex
         return posterColor ?? AppTheme.primary
     }
+    /// 种子色（正在播放线框/选集标题/日历笔刷，不随海报取色）。
+    private var seedColor: Color {
+        _ = seedColorHex
+        return AppTheme.primary
+    }
     private var info: VodInfo? { viewModel.vodInfo }
     private var displayName: String {
         let name = info?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -301,7 +306,7 @@ struct DetailView: View {
                 tmdbRating: tmdbMatch?.ratingText,
                 networkName: tmdbMatch?.networks?.first?.name,
                 networkLogoURL: tmdbMatch?.networks?.first?.logoURL,
-                brushColor: backdropTintColor,
+                brushColor: seedColor,
                 episodes: calendarEpisodes,
                 primary: primary,
                 playableIndex: { siteIndex(season: $0.seasonNumber, episode: $0.episodeNumber) },
@@ -1248,7 +1253,7 @@ struct DetailView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14)
-                            .strokeBorder(isCurrent ? primary : Color.clear,
+                            .strokeBorder(isCurrent ? seedColor : Color.clear,
                                           lineWidth: 2)
                     )
 
@@ -1279,7 +1284,7 @@ struct DetailView: View {
                     .lineLimit(1)
                 Text(meta?.name.isEmpty == false ? meta!.name : episode.name)
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(isCurrent ? primary : pageTextColor)
+                    .foregroundStyle(isCurrent ? seedColor : pageTextColor)
                     .lineLimit(1)
                 if let meta, !meta.overview.isEmpty {
                     Text(meta.overview)
@@ -2613,7 +2618,7 @@ private struct DetailCalendarSheet: View {
         return VStack(spacing: 14) {
             HStack(spacing: 14) {
                 Rectangle().fill(Color.primary.opacity(0.15)).frame(height: 1)
-                Text("\(year)年\(monthNumber)月")
+                Text(verbatim: "\(year)年\(monthNumber)月")
                     .font(.system(size: 22, weight: .bold))
                     .fixedSize()
                 Rectangle().fill(Color.primary.opacity(0.15)).frame(height: 1)
