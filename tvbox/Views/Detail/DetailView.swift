@@ -168,10 +168,13 @@ struct DetailView: View {
                 ?? URL.posterURL(from: displayPic)
         }
         if TmdbSettings.posterStyle == 2 {
-            let base = match.posterPaths.firstIndex(
+            // 轮播只在选图池内转：有无字海报时池=无字组（对齐安卓
+            // 详情轮播只用无字海报），不会轮到带字海报。
+            let pool = match.preferredPosterPaths
+            let base = pool.firstIndex(
                 of: match.selectedPosterPath(name: displayName) ?? "") ?? 0
-            let index = (base + detailPosterRollIndex) % match.posterPaths.count
-            return TmdbSettings.imageURL(path: match.posterPaths[index], size: "w1280")
+            let index = (base + detailPosterRollIndex) % max(pool.count, 1)
+            return TmdbSettings.imageURL(path: pool[index], size: "w1280")
                 ?? match.backdropURL ?? URL.posterURL(from: displayPic)
         }
         return match.selectedPosterURL(name: displayName, size: "w1280")
@@ -466,7 +469,7 @@ struct DetailView: View {
         .task(id: "posterRoll|\(tmdbMatch?.id ?? 0)|\(TmdbSettings.posterStyle)") {
             detailPosterRollIndex = 0
             guard TmdbSettings.posterStyle == 2, !reduceMotion,
-                  let count = tmdbMatch?.posterPaths.count, count > 1 else { return }
+                  let count = tmdbMatch?.preferredPosterPaths.count, count > 1 else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
                 guard !Task.isCancelled else { return }

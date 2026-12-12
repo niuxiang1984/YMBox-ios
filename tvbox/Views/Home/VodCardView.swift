@@ -50,7 +50,8 @@ struct VodCardView: View {
                   let match = await TmdbService.shared.match(name: video.name, year: video.year) else {
                 return
             }
-            tmdbPosterPaths = match.posterPaths
+            // 选图池：有无字海报时只在无字组内取（固定/随机同口径）。
+            tmdbPosterPaths = match.preferredPosterPaths
         }
     }
 

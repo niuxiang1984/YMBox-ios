@@ -125,6 +125,9 @@ var runtimeMinutes: Int?
 var trailerKey: String?
 var backdropPaths: [String]?
 var originalLanguage: String?
+/// 无字海报组（iso_639_1 为空，vote/宽度降序）；nil=旧缓存未重选，
+/// 空数组=确认无无字海报。详情轮播/随机只在此组内取（对齐安卓）。
+var textlessPosterPaths: [String]?
 
 struct TmdbSeasonInfo: Codable, Equatable, Identifiable {
 var seasonNumber: Int
@@ -150,16 +153,29 @@ var id: String { name + "|" + character}
 
 /// 首页/详情同图保证：固定/轮播取选图首张，随机按片名 hash 稳定取，
 /// 首页 Hero 与详情头图共用此口径（详情轮播档从此张起轮换）。
+/// 选图池：优先无字开关开（默认）且未指定带字海报语言时，
+/// 有无字海报就只在无字组内选（固定/随机/轮播同口径，对齐安卓
+/// 详情轮播只用无字海报）；无无字或开关关才退回全部海报组。
+var preferredPosterPaths: [String] {
+let language = TmdbSettings.posterLanguage
+if TmdbSettings.preferTextlessPoster,
+language.isEmpty || language == "null",
+let textless = textlessPosterPaths, !textless.isEmpty {
+return textless
+}
+return posterPaths
+}
 func selectedPosterPath(name: String) -> String? {
-guard !posterPaths.isEmpty else { return nil }
+let pool = preferredPosterPaths
+guard !pool.isEmpty else { return nil }
 if TmdbSettings.posterStyle == 1 {
 var hash: UInt64 = 5381
 for scalar in name.unicodeScalars {
 hash = hash &* 33 &+ UInt64(scalar.value)
 }
-return posterPaths[Int(hash % UInt64(posterPaths.count))]
+return pool[Int(hash % UInt64(pool.count))]
 }
-return posterPaths.first
+return pool.first
 }
 func selectedPosterURL(name: String, size: String) -> URL? {
 TmdbSettings.imageURL(path: selectedPosterPath(name: name), size: size)
@@ -181,6 +197,8 @@ private var memoryCache: [String: TmdbMatch?] = [:]
 private var inFlight: [String: Task<TmdbMatch?, Never>] = [:]
 /// 本会话已补拉过 Logo 的缓存键（成功/确认无 Logo 才记，失败不记待重试）。
 private var logoRevalidated: Set<String> = []
+/// 本会话已后台重选过图片的缓存键（旧缓存无字组自愈，失败不记待重试）。
+private var imageRevalidated: Set<String> = []
 private var episodesCache: [String: [TmdbEpisodeInfo]] = [:]
 private var personCache: [Int: TmdbPersonInfo?] = [:]
 private var similarCache: [String: [TmdbSimilarItem]] = [:]
@@ -471,7 +489,12 @@ private func revalidateInBackground(_ match: TmdbMatch, cacheKey: String) {
 let needsDetail = match.releaseDate == nil && match.seasons == nil
 && match.networks == nil && match.originalLanguage == nil
 let needsLogo = match.logoPath == nil && !logoRevalidated.contains(cacheKey)
-guard needsDetail || needsLogo, !revalidating.contains(cacheKey) else { return }
+// 旧缓存图片排序自愈：无无字海报组字段说明是无字优先口径之前落盘的，
+// backdrop 可能带字排前，后台补拉 /images 重选回写。
+let needsImages = match.textlessPosterPaths == nil
+&& !imageRevalidated.contains(cacheKey)
+guard needsDetail || needsLogo || needsImages,
+!revalidating.contains(cacheKey) else { return }
 revalidating.insert(cacheKey)
 Task { [weak self] in
 guard let self else { return }
@@ -499,6 +522,20 @@ if let url = components?.url { data = await request(url) } else { data = nil }
 release()
 if let data {
 current = Self.mergeDetail(current, data)
+memoryCache[cacheKey] = current
+Self.storeDisk(cacheKey, current)
+}
+}
+if current.textlessPosterPaths == nil,
+!imageRevalidated.contains(cacheKey) {
+await acquire()
+let images = await fetchImages(mediaType: current.mediaType, id: current.id)
+release()
+if let images {
+imageRevalidated.insert(cacheKey)
+let oldLogo = current.logoPath
+current = Self.applyImageSelection(current, images)
+if current.logoPath == nil { current.logoPath = oldLogo }
 memoryCache[cacheKey] = current
 Self.storeDisk(cacheKey, current)
 }
@@ -552,16 +589,14 @@ var match = base
 if let posters = images["posters"] as? [[String: Any]], !posters.isEmpty {
 let paths = sortPosters(posters).compactMap { $0["file_path"] as? String }
 if !paths.isEmpty { match.posterPaths = Array(paths.prefix(10)) }
+match.textlessPosterPaths = Array(
+textlessPaths(posters).prefix(10))
 }
 if let logos = images["logos"] as? [[String: Any]] {
 match.logoPath = pickLogoPath(logos, originalLanguage: match.originalLanguage)
 }
 if let backdrops = images["backdrops"] as? [[String: Any]], !backdrops.isEmpty {
-let paths = backdrops
-.sorted {
-(($0["vote_average"] as? NSNumber)?.doubleValue ?? 0)
-> (($1["vote_average"] as? NSNumber)?.doubleValue ?? 0)
-}
+let paths = sortBackdrops(backdrops)
 .compactMap { $0["file_path"] as? String }
 if !paths.isEmpty {
 match.backdropPaths = Array(paths.prefix(12))
@@ -590,6 +625,39 @@ return 0
 return posters.sorted { a, b in
 let ra = rank(a), rb = rank(b)
 if ra != rb { return ra < rb }
+let va = (a["vote_average"] as? NSNumber)?.doubleValue ?? 0
+let vb = (b["vote_average"] as? NSNumber)?.doubleValue ?? 0
+if va != vb { return va > vb }
+return ((a["width"] as? NSNumber)?.intValue ?? 0)
+> ((b["width"] as? NSNumber)?.intValue ?? 0)
+}
+}
+
+/// 无字图组路径：iso_639_1 为空，同档 vote 降序、宽度降序。
+static func textlessPaths(_ items: [[String: Any]]) -> [String] {
+items
+.filter { ($0["iso_639_1"] as? String) == nil }
+.sorted { a, b in
+let va = (a["vote_average"] as? NSNumber)?.doubleValue ?? 0
+let vb = (b["vote_average"] as? NSNumber)?.doubleValue ?? 0
+if va != vb { return va > vb }
+return ((a["width"] as? NSNumber)?.intValue ?? 0)
+> ((b["width"] as? NSNumber)?.intValue ?? 0)
+}
+.compactMap { $0["file_path"] as? String }
+}
+
+/// 背景图/剧照排序：优先无字开关开（默认）时无字（iso 为空）排前，
+/// 带字排后（对齐安卓横版剧照无字优先，投票最高常带片名文字）；
+/// 开关关则纯 vote。同档 vote 降序、宽度降序。
+static func sortBackdrops(_ backdrops: [[String: Any]]) -> [[String: Any]] {
+let preferTextless = TmdbSettings.preferTextlessPoster
+return backdrops.sorted { a, b in
+if preferTextless {
+let ta = (a["iso_639_1"] as? String) == nil ? 0 : 1
+let tb = (b["iso_639_1"] as? String) == nil ? 0 : 1
+if ta != tb { return ta < tb }
+}
 let va = (a["vote_average"] as? NSNumber)?.doubleValue ?? 0
 let vb = (b["vote_average"] as? NSNumber)?.doubleValue ?? 0
 if va != vb { return va > vb }
@@ -706,6 +774,7 @@ if let images = json["images"] as? [String: Any] {
 if let posters = images["posters"] as? [[String: Any]] {
 let paths = sortPosters(posters).compactMap { $0["file_path"] as? String}
 if !paths.isEmpty { match.posterPaths = Array(paths.prefix(10))}
+match.textlessPosterPaths = Array(textlessPaths(posters).prefix(10))
 }
 if let logos = images["logos"] as? [[String: Any]] {
 match.logoPath = pickLogoPath(logos, originalLanguage: json["original_language"] as? String)
@@ -759,13 +828,13 @@ match.trailerKey = Self.pickTrailerKey(results)
 }
 if let images = json["images"] as? [String: Any],
 let backdrops = images["backdrops"] as? [[String: Any]] {
-let paths = backdrops
-.sorted {
-(($0["vote_average"] as? NSNumber)?.doubleValue ?? 0)
-> (($1["vote_average"] as? NSNumber)?.doubleValue ?? 0)
-}
+let paths = sortBackdrops(backdrops)
 .compactMap { $0["file_path"] as? String }
-if !paths.isEmpty { match.backdropPaths = Array(paths.prefix(12)) }
+if !paths.isEmpty {
+match.backdropPaths = Array(paths.prefix(12))
+// 覆盖搜索/详情 backdrop_path（常带字）：头图横档取无字优先首张。
+match.backdropPath = paths.first
+}
 }
 return match
 }
