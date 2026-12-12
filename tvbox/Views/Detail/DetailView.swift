@@ -136,7 +136,7 @@ struct DetailView: View {
         return pic.isEmpty ? effectiveVideo.pic : pic
     }
 
-    /// 来源站点名（简介下行左侧展示）。
+    /// 来源站点名（选集标题行右侧展示，点开换源弹窗）。
     private var sourceName: String {
         ApiConfig.shared.getSource(key: effectiveVideo.sourceKey)?.name ?? ""
     }
@@ -748,7 +748,10 @@ struct DetailView: View {
                         .padding(.top, 28)
                     } else if !viewModel.currentEpisodes.isEmpty {
                         episodeSection(pageWidth: size.width)
-                            .padding(.top, 2)
+                            // 来源行删除后播放行与选集标题行距 14
+                            // （原来源行占位时等效间距约 40，整页
+                            // 下移后收至此，选集卡片底距屏底约 26）。
+                            .padding(.top, 14)
                     } else if !viewModel.isLoading {
                         Text("暂无片源,可尝试换源或搜索")
                             .font(.system(size: 14))
@@ -797,11 +800,20 @@ struct DetailView: View {
 
     // MARK: - Hero
 
+    /// 海报头高：0.68×容器高（原 0.62，用户 2026-12-12 对比
+    /// 首页羽化位置太靠上：来源行删除+胶囊改窄空出的空间
+    /// 全部用于整页下移，海报头加高使羽化带整体下移约 52
+    /// 与首页羽化起点基本对齐；选集卡片底净下移约 10，
+    /// 首屏距屏底约 38）。上下限防小屏溢出/大屏空太多。
+    private func detailPosterHeight(size: CGSize) -> CGFloat {
+        min(700, max(460, size.height * 0.68))
+    }
+
     /// 上滑过渡进度（同首页 Rex 双主题）：底色/文字/海报淡出共用。
     private func scrollProgress(size: CGSize) -> Double {
         // 终点对齐 YMBox vc126：头图底部（0.95×头图高）上移到
         // 屏高 1/12 处底色完全变白/变深灰，与首页同一 mix 口径。
-        let posterHeight = min(700, max(460, size.height * 0.62))
+        let posterHeight = detailPosterHeight(size: size)
         let endScroll = max(posterHeight * 0.95 - size.height / 12, 240)
         let t = min(max(Double(scrollOffset / endScroll), 0), 1)
         return t * t * (3 - 2 * t)
@@ -824,10 +836,11 @@ struct DetailView: View {
     private var pageSecondaryColor: Color { pageTextColor.opacity(0.72) }
 
     private func hero(size: CGSize, topInset: CGFloat) -> some View {
-        // 头图对齐 Rex（同首页）：全幅竖版海报约 62% 屏高，底部
-        // 羽化渐变到取色底，Logo/元信息叠在羽化区，播放行与简介
-        // 紧随其下，信息与海报一体无分段。
-        let posterHeight = min(700, max(460, size.height * 0.62))
+        // 头图对齐 Rex（同首页）：全幅竖版海报约 68% 容器高，
+        // 底部羽化渐变到取色底，Logo/元信息叠在羽化区，播放行
+        // 与简介紧随其下，信息与海报一体无分段。Logo 起整页
+        // 随海报头加高下移（来源行已删，见选集标题行）。
+        let posterHeight = detailPosterHeight(size: size)
         return VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
                 heroPoster(width: size.width, height: posterHeight)
@@ -867,7 +880,8 @@ struct DetailView: View {
 
             VStack(spacing: 0) {
                 // 顺序（用户 2026-12-12）：双评分行 → 简介两行 →
-                // 播放/四键行 → 来源行。
+                // 播放/四键行。来源行已删，来源/全部移到选集
+                // 标题行右侧（来源、预告片、倒序、全部）。
                 // 元信息行底距 8 + 此处 0 = 与评分行距 8，
                 // 同评分与简介行距（用户 2026-12-12）；无元信息时
                 // 保留 8，避免 Logo 贴评分行。
@@ -890,28 +904,6 @@ struct DetailView: View {
                 }
                 playRow
                     .padding(.top, 10)
-                HStack(spacing: 8) {
-                    if !sourceName.isEmpty {
-                        Text("来源：\(sourceName)")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(pageTextColor)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button { showEpisodeSheet = true } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "square.grid.2x2")
-                                .font(.system(size: 13, weight: .medium))
-                            Text("全部")
-                                .font(.system(size: 14, weight: .medium))
-                        }
-                        .foregroundStyle(pageTextColor)
-                        .frame(minHeight: 28)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.top, 6)
             }
             .padding(.horizontal, 16)
         }
@@ -1174,7 +1166,7 @@ struct DetailView: View {
     }
 
     /// 播放行对齐 Rex 截图：白底两行胶囊（继续播放/第1季·1集 4:48，
-    /// 带进度填充）+ 四键真玻璃胶囊；高度 56，两胶囊等长均分一行。
+    /// 带进度填充）+ 四键真玻璃胶囊；高度 48（原 56，用户 2026-12-12 对比 Rex 改窄），两胶囊等长均分一行。
     private var playRow: some View {
         GeometryReader { proxy in
             let spacing: CGFloat = 10
@@ -1211,7 +1203,7 @@ struct DetailView: View {
                     .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
                 }
                 .buttonStyle(.plain)
-                .frame(width: playWidth, height: 56)
+                .frame(width: playWidth, height: 48)
                 .accessibilityLabel(hasProgress ? "继续播放" : "播放")
 
                 // 四键 Rex 同款玻璃胶囊（dock 同款 clear 透明玻璃）：音乐/换源/下载/追剧。
@@ -1237,11 +1229,11 @@ struct DetailView: View {
                         toggleFollow()
                     }
                 }
-                .frame(width: playWidth, height: 56)
+                .frame(width: playWidth, height: 48)
                 .glassCapsule(interactive: true, clear: true)
             }
         }
-        .frame(height: 56)
+        .frame(height: 48)
     }
 
     /// 播放胶囊第二行：「第1季·1集 4:48」（季集取 TMDB 映射，
@@ -1274,7 +1266,7 @@ struct DetailView: View {
                 .font(.system(size: 21, weight: .medium))
                 .foregroundStyle(tint)
                 .frame(maxWidth: .infinity)
-                .frame(height: 56)
+                .frame(height: 48)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1308,7 +1300,25 @@ struct DetailView: View {
                 Text("第\(currentSeasonNumber)季")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(pageTextColor)
+                    .fixedSize()
                 Spacer()
+                // 右侧顺序（用户 2026-12-12）：来源、预告片、
+                // 倒序、全部。来源原在播放行下独立一行，移入
+                // 此行后原行删除、整页下移；点来源开换源弹窗
+                // （同四键换源）。长站名截断，其余项不压缩。
+                if !sourceName.isEmpty {
+                    Button { showSourceSwitch = true } label: {
+                        Text("来源：\(sourceName)")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(pageSecondaryColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(minHeight: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .layoutPriority(-1)
+                }
                 if trailerKey != nil {
                     Button { showTrailer = true } label: {
                         Text("预告片")
@@ -1318,6 +1328,7 @@ struct DetailView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .fixedSize()
                 }
                 Button {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
@@ -1335,6 +1346,21 @@ struct DetailView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
+                // 「全部」原在来源行右侧，移到倒序后面，点开选集弹窗。
+                Button { showEpisodeSheet = true } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("全部")
+                            .font(.system(size: 14, weight: .medium))
+                    }
+                    .foregroundStyle(pageTextColor)
+                    .frame(minHeight: 34)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
             }
             .padding(.horizontal, 16)
 
