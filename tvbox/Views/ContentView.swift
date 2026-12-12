@@ -124,7 +124,7 @@ struct ContentView: View {
                 Label("设置", systemImage: "gearshape.fill")
                     .tag(4)
             }
-            .navigationTitle("TVBox")
+            .navigationTitle("壹米影视")
             .listStyle(.sidebar)
         } detail: {
             switch selectedTab {

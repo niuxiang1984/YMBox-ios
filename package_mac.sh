@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 source scripts/build_paths.sh
 
 SCHEME="tvbox-macOS"
-APP_PATH="${TVBOX_DERIVED_DATA_PATH}/Build/Products/Release/TVBox.app"
+APP_PATH="${TVBOX_DERIVED_DATA_PATH}/Build/Products/Release/YMBox.app"
 DMG_STAGE="${TVBOX_DERIVED_DATA_PATH}/Packaging/macOS/dmg-stage"
 OUTPUT_DMG="${TVBOX_DERIVED_DATA_PATH}/Packages/TVBox-macOS.dmg"
 
