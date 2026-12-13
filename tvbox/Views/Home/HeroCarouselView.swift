@@ -203,15 +203,13 @@ struct HeroCarouselView: View {
             // 0.8px）；caption 随各自页走、旧 caption 被覆盖，
             // 圆点/下方内容不动，整页底色随滑动进度在两页取色
             // 间连续插值。
-            ZStack {
-                // 整页 Equatable 隔离：跟手逐帧只有两页外层
-                // offset 变，当前/进场两页的海报/蒙版/羽化/
-                // caption 修饰链不重建、不重 diff。
-                ForEach(renderedPagesCache.isEmpty
-                        ? makeRenderedPages() : renderedPagesCache) { rendered in
+            // iOS 原生分页滚动（TabView .page = UIScrollView paging）：
+            // 跟手/吸附/惯性全系统，不再自绘 pan+offset。
+            TabView(selection: $currentIndex) {
+                ForEach(Array(videos.enumerated()), id: \.element.resourceID) { index, video in
                     HeroPageView(
-                        video: rendered.video,
-                        data: pageData(for: rendered.video),
+                        video: video,
+                        data: pageData(for: video),
                         width: geometry.size.width,
                         height: height,
                         captionColor: captionColor,
@@ -230,9 +228,12 @@ struct HeroCarouselView: View {
                         onTap: onTap
                     )
                     .equatable()
-                    .offset(x: CGFloat(rendered.relative) * geometry.size.width + dragOffset)
+                    .tag(index)
                 }
             }
+            #if os(iOS)
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            #endif
             .frame(width: geometry.size.width, height: height)
             .clipShape(TopExtendedClip(extra: clipExtra))
             .contentShape(Rectangle())
@@ -262,31 +263,6 @@ struct HeroCarouselView: View {
         // 会被滚动手势取消（真机两次报告滑不动），改 UIKit pan 直接
         // 挂祖先 UIScrollView 并行识别，横向占优才接管，纵向滚动
         // 不抢；触摸不拦截、点击照常进搜索（滑动中抑制点击）。
-        #if os(iOS)
-        .overlay {
-            HeroSwipeProbe(
-                onDragChanged: { dx in dragChanged(dx) },
-                onDragEnded: { dx, velocity in dragEnded(dx: dx, velocity: velocity) },
-                onDragCancelled: { dragEnded(dx: 0, velocity: 0) }
-            )
-            .allowsHitTesting(false)
-        }
-        #else
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 12)
-                .onChanged { value in
-                    let dx = value.translation.width
-                    let dy = value.translation.height
-                    guard abs(dx) >= abs(dy) else { return }
-                    dragChanged(dx)
-                }
-                .onEnded { value in
-                    let dx = value.translation.width
-                    let velocity = (value.predictedEndTranslation.width - dx) * 3
-                    dragEnded(dx: dx, velocity: velocity)
-                }
-        )
-        #endif
         .onAppear {
             refreshRenderedPages()
             refreshPageData()
@@ -313,7 +289,7 @@ struct HeroCarouselView: View {
             loadTmdb()
             scheduleNeighborColorPrecompute(delay: 0.8)
         }
-        .onChange(of: currentIndex) { _, _ in refreshRenderedPages() }
+        .onChange(of: currentIndex) { _, _ in refreshRenderedPages(); reportColor(); dragEndCount += 1 }
         .onChange(of: tmdbCache) { _, _ in refreshPageData() }
         .onChange(of: containerWidth) { _, _ in refreshPageData() }
         .onChange(of: [homeCoverStyle, posterStyle]) { _, _ in refreshPageData() }
@@ -460,49 +436,14 @@ struct HeroCarouselView: View {
     /// 因目标页已整页推入、与新当前页同位）。
     private func slide(by step: Int, duration: Double) {
         guard videos.count > 1 else { return }
-        settleGeneration += 1
-        let generation = settleGeneration
         let next = (currentIndex + step + videos.count) % videos.count
-        if reduceMotion || pageWidth <= 0 {
-            currentIndex = next
-            dragOffset = 0
-            isSettling = false
-            onSlideStateChange(false)
-            applyPendingTmdb()
-            reportColor()
-            loadTmdb(deferred: true)
-            scheduleNeighborColorPrecompute(delay: 0.7)
-            return
-        }
-        isSettling = true
-        lastBlendedColorStep = ""
-        onSlideStateChange(true)
-        // 吸附/弹回/自动：底色动画到目标页取色，时长与滑动
-        // 同步（跟手段已按进度插值到中途色，动画从中途色续走）。
         reportColor(for: next, animationDuration: duration)
-        withAnimation(.spring(response: duration, dampingFraction: 0.9)) {
-            dragOffset = -CGFloat(step) * pageWidth
+        withAnimation(.easeInOut(duration: duration)) {
+            currentIndex = next
         }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000) + 30_000_000)
-            guard settleGeneration == generation else { return }
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                currentIndex = next
-                dragOffset = 0
-            }
-            isSettling = false
-            onSlideStateChange(false)
-            // 落位后再应用挂起的 TMDB 结果；预取/匹配/邻页
-            // 取色全部延后到动画结束之后排期，不在落位帧
-            // 同步触发解码与网络（旧实现落位即 loadTmdb，
-            // 新邻页解码与落位重栅格同帧抢资源）。
-            applyPendingTmdb()
-            reportColor()
-            loadTmdb(deferred: true)
-            scheduleNeighborColorPrecompute(delay: 0.7)
-        }
+        applyPendingTmdb()
+        loadTmdb(deferred: true)
+        scheduleNeighborColorPrecompute(delay: 0.7)
     }
 
     /// Hero 图源（Rex 封面样式）：iPhone 按首页封面样式（海报/横向
