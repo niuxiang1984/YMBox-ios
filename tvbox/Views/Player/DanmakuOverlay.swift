@@ -51,7 +51,7 @@ struct DanmakuOverlay: View {
                 .frame(width: width, height: height, alignment: .topLeading)
             }
             .onAppear { recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx) }
-            .onChange(of: items.count) { _, _ in
+            .onChange(of: items) { _, _ in
                 recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
             }
             .onChange(of: width) { _, _ in
@@ -151,7 +151,11 @@ struct DanmakuOverlay: View {
     /// 贪心分轨：同轨上一条完全入屏（尾部离开右边缘）后才放下一条，
     /// 跨度含图标与装饰额外宽。
     private func recomputeLanes(width: CGFloat, fontSize: CGFloat, speedPx: CGFloat) {
-        let key = "\(items.count)|\(Int(width))|\(maxLine)|\(speed)|\(fancy)|\(icon)|\(sizeScale)"
+        // 指纹含首尾时间与中段文本：切集后条数相同也不能复用旧轨道。
+        let fingerprint = items.isEmpty ? "empty"
+            : "\(items.count)|\(items.first?.time ?? 0)|\(items.last?.time ?? 0)"
+                + "|\(items[items.count / 2].text.hashValue)"
+        let key = "\(fingerprint)|\(Int(width))|\(maxLine)|\(speed)|\(fancy)|\(icon)|\(sizeScale)"
         guard key != laneKey, width > 0 else { return }
         laneKey = key
         let lineCount = min(max(maxLine, 1), 15)

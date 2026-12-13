@@ -125,6 +125,8 @@ struct ConfigCenterWebView: View {
         do {
             let status = try await SpiderGatewayService.shared
                 .ensureConfigCenterListening(bundleURL: bundle)
+            AppDiagnosticStore.shared.configSection =
+                "监听 \(status.listening) · 端口 \(status.port.map(String.init) ?? "无") · 错误 \(status.error ?? "无")"
             if status.listening {
                 let port = status.port ?? url.port ?? 9988
                 resolvedURL = URL(string: "http://127.0.0.1:\(port)/website") ?? url

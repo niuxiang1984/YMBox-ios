@@ -130,9 +130,16 @@ struct PlayerGestureLayer: View {
             Color.clear
                 .contentShape(Rectangle())
                 .gesture(tapGestures(in: geometry))
-                .simultaneousGesture(dragGesture(in: geometry))
-                .simultaneousGesture(longPressGesture(in: geometry))
-                .simultaneousGesture(pinchGesture)
+                // 控制栏可见时拖动/长按/捏合手势整体停用：
+                // simultaneous 识别会取消按钮按压（回调里守卫
+                // 按钮区没用，识别本身已吞点），表现为控制
+                // 按钮要点很多遍。隐藏时全屏手势恢复。
+                .simultaneousGesture(dragGesture(in: geometry),
+                                     including: controlsVisible ? .none : .all)
+                .simultaneousGesture(longPressGesture(in: geometry),
+                                     including: controlsVisible ? .none : .all)
+                .simultaneousGesture(pinchGesture,
+                                     including: controlsVisible ? .none : .all)
                 .overlay { gestureIndicatorOverlay }
         }
         .onDisappear {

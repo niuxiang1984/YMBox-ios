@@ -163,9 +163,15 @@ final class BadgeStore: ObservableObject {
             .filter { !$0.isEmpty }
         guard !list.isEmpty else { return [] }
         let box = entriesBox
-        return await Task.detached(priority: .userInitiated) {
+        let matched = await Task.detached(priority: .userInitiated) {
             box.match(candidates: list, limit: BadgeStore.maxMatch)
         }.value
+        await MainActor.run {
+            AppDiagnosticStore.shared.badgeSection =
+                "规则 \(count) · 候选 \(list.count) · 命中 \(matched.count)"
+                + " · 图标 \(matched.map { URL(string: $0.iconURL)?.lastPathComponent ?? "?" }.joined(separator: ","))"
+        }
+        return matched
     }
 
     // MARK: - 切包 / 导入

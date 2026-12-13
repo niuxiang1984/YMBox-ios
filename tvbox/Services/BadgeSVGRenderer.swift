@@ -8,9 +8,17 @@ import UIKit
 #endif
 
 /// 徽章 SVG 真渲染（用户明确不要文字兜底）：徽章图全是 .svg，
-/// iOS 原生不支持，用共享 WKWebView 离屏串行渲染成透明底高清图，
+/// iOS 原生不支持，用共享 WKWebView 串行渲染成透明底高清图，
 /// 内存 + 磁盘（Caches/BadgeSVG）缓存。下载/渲染失败重试一次，
 /// 仍失败返回 nil，调用方隐藏该枚（不显文字徽章）。
+///
+/// 本地优先（对齐 YMBox-TV MediaBadgeIconLoader）：27 枚最常用
+/// 图标随包内置 Resources/BadgeIcons，按 URL 文件名命中直接读
+/// 本地 SVG 渲染、不联网（心悦包 97% 图标在不可达的 agentos
+/// 服务器上，常用徽章不能陪葬）；未命中才联网 + 磁盘缓存。
+/// 下载在串行渲染链之外并发进行，死服务器的超时不再堵住后面
+/// 的徽章；空白快照判失败且不入缓存（旧版离屏快照若产出空白
+/// 图会被磁盘缓存永久保存，徽章永远不显）。
 @MainActor
 final class BadgeSVGRenderer {
     static let shared = BadgeSVGRenderer()
@@ -30,10 +38,29 @@ final class BadgeSVGRenderer {
 
     private init() {}
 
-    /// 取徽章图（缓存命中直出；失败重试一次后 nil）。
+    /// 取徽章图（本地内置 > 内存/磁盘缓存 > 联网；失败重试
+    /// 一次后 nil）。
     func image(for urlString: String) async -> PlatformImage? {
         let key = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, URL(string: key) != nil else { return nil }
+
+        // 本地优先：文件名命中内置 27 枚直接读本地，不联网、
+        // 不读旧磁盘缓存（旧缓存可能是空白图）。缓存键带
+        // local: 前缀，与联网图分开，避免旧空白 PNG 顶替。
+        if let fileName = Self.localIconFileName(from: key),
+           let data = Self.bundledIconData(fileName: fileName) {
+            let localKey = "local:\(fileName)"
+            if let cached = memoryCache[localKey] { return cached }
+            if let disk = Self.readDiskCache(key: localKey) {
+                memoryCache[localKey] = disk
+                return disk
+            }
+            if let image = await renderQueued(data: data, cacheKey: localKey) {
+                return image
+            }
+            // 本地渲染失败再试联网同名图（不直接放弃）。
+        }
+
         if let cached = memoryCache[key] { return cached }
         if let disk = Self.readDiskCache(key: key) {
             memoryCache[key] = disk
@@ -43,26 +70,88 @@ final class BadgeSVGRenderer {
            Date().timeIntervalSince(failed) < 60 {
             return nil
         }
+        // 下载在渲染链外并发：死服务器一枚超时 15s×2 不再
+        // 堵住其余徽章的渲染。
+        guard let url = URL(string: key) else { return nil }
+        var data: Data?
+        for _ in 0..<2 {
+            data = await Self.download(url: url)
+            if data != nil { break }
+        }
+        guard let data else {
+            failedAt[key] = Date()
+            return nil
+        }
+        let image = await renderQueued(data: data, cacheKey: key)
+        if image == nil {
+            failedAt[key] = Date()
+        } else {
+            failedAt[key] = nil
+        }
+        return image
+    }
+
+    /// 串行渲染一段 SVG/位图数据（渲染逐个进行，不并发抢
+    /// WebView）；成功写内存 + 磁盘缓存，失败重试一次。
+    private func renderQueued(data: Data,
+                              cacheKey: String) async -> PlatformImage? {
+        if let cached = memoryCache[cacheKey] { return cached }
+        // 个别包 imageURL 实际是位图：能直接解码就直出。
+        if !Self.looksLikeSVG(data), let image = PlatformImage(data: data),
+           Self.hasVisiblePixels(image) {
+            memoryCache[cacheKey] = image
+            Self.writeDiskCache(key: cacheKey, image: image)
+            return image
+        }
+        guard Self.looksLikeSVG(data) else { return nil }
         let previous = chain
         let task = Task<PlatformImage?, Never> { @MainActor [weak self] in
             _ = await previous?.value
             guard let self else { return nil }
-            if let cached = self.memoryCache[key] { return cached }
+            if let cached = self.memoryCache[cacheKey] { return cached }
             for _ in 0..<2 {
-                if let image = await self.renderOnce(urlString: key) {
-                    self.memoryCache[key] = image
-                    self.failedAt[key] = nil
-                    Self.writeDiskCache(key: key, image: image)
+                if let image = await self.renderOnce(svgData: data) {
+                    self.memoryCache[cacheKey] = image
+                    Self.writeDiskCache(key: cacheKey, image: image)
                     return image
                 }
             }
-            self.failedAt[key] = Date()
             return nil
         }
         chain = task
         let result = await task.value
         scheduleIdleRelease()
         return result
+    }
+
+    // MARK: - 本地内置图标
+
+    /// URL 文件名（去 query/fragment、百分号解码；对齐 TV
+    /// fileNameOf）。只认 .svg，避免同名位图误命中。
+    nonisolated static func localIconFileName(from urlString: String) -> String? {
+        var value = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cut = value.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            value = String(value[..<cut])
+        }
+        let name = value.components(separatedBy: "/").last ?? ""
+        let decoded = name.removingPercentEncoding ?? name
+        guard decoded.lowercased().hasSuffix(".svg"), decoded.count > 4
+        else { return nil }
+        return decoded
+    }
+
+    /// 读内置图标（Resources/BadgeIcons folder 资源；兜底包根
+    /// 目录，防打包方式变化时整批失效）。
+    nonisolated static func bundledIconData(fileName: String) -> Data? {
+        let base = (fileName as NSString).deletingPathExtension
+        let ext = (fileName as NSString).pathExtension
+        let url = Bundle.main.url(forResource: base, withExtension: ext,
+                                  subdirectory: "BadgeIcons")
+            ?? Bundle.main.url(forResource: base, withExtension: ext)
+        guard let url, let data = try? Data(contentsOf: url),
+              !data.isEmpty, looksLikeSVG(data)
+        else { return nil }
+        return data
     }
 
     /// 空闲释放渲染 WebView：常驻 WKWebView 进程占内存，
@@ -88,35 +177,31 @@ final class BadgeSVGRenderer {
 
     // MARK: - 单次渲染
 
-    private func renderOnce(urlString: String) async -> PlatformImage? {
-        guard let url = URL(string: urlString),
-              let data = await Self.download(url: url)
-        else { return nil }
-        // 个别包 imageURL 实际是位图：能直接解码就直出。
-        if !Self.looksLikeSVG(data), let image = PlatformImage(data: data) {
-            return image
-        }
-        guard Self.looksLikeSVG(data) else { return nil }
+    private func renderOnce(svgData data: Data) async -> PlatformImage? {
         let aspect = Self.aspectRatio(svgData: data)
         let width = min(max(Self.renderHeight * aspect, 12),
                         Self.renderHeight * Self.maxAspect)
         let webView = makeWebView(width: width)
+        // SVG 包进 HTML 以 <img> 铺满画布再快照：直接以
+        // image/svg+xml 文档加载 + JS 改根节点尺寸的旧路子
+        // 在真机上产出过空白图（徽章整行不显），HTML 文档
+        // 渲染路径可靠得多；宽高比已按 viewBox 定框，不变形。
+        let html = """
+            <!DOCTYPE html><html><head><meta charset="utf-8">\
+            <meta name="viewport" content="width=device-width,initial-scale=1">\
+            <style>html,body{margin:0;padding:0;background:transparent;\
+            width:100%;height:100%;overflow:hidden}\
+            img{display:block;width:100%;height:100%}</style></head>\
+            <body><img src="data:image/svg+xml;base64,\(data.base64EncodedString())">\
+            </body></html>
+            """
         let loaded = await navDelegate.load(
-            webView: webView, data: data,
-            baseURL: url.deletingLastPathComponent())
+            webView: webView, data: Data(html.utf8),
+            mimeType: "text/html", baseURL: nil)
         guard loaded else {
             discardWebView()
             return nil
         }
-        // 让根 svg 铺满画布（宽高比已按 viewBox 定框，不变形）。
-        _ = try? await webView.evaluateJavaScript(
-            """
-            (function(){var s=document.documentElement;\
-            s.setAttribute('width','100%');s.setAttribute('height','100%');\
-            s.style.margin='0';s.style.display='block';\
-            document.body && (document.body.style.margin='0');\
-            return true;})()
-            """)
         // 等一帧布局/字体落定再快照。
         try? await Task.sleep(nanoseconds: 60_000_000)
         let config = WKSnapshotConfiguration()
@@ -129,15 +214,56 @@ final class BadgeSVGRenderer {
                 continuation.resume(returning: image)
             }
         }
-        guard let image, image.size.width > 0, image.size.height > 0 else {
+        // 空白（全透明）快照判失败：不缓存、不显示，重试/联网
+        // 兜底还有机会；缓存了就永久空白。
+        guard let image, image.size.width > 0, image.size.height > 0,
+              Self.hasVisiblePixels(image)
+        else {
             discardWebView()
             return nil
         }
         return image
     }
 
+    /// 图里是否有可见像素（抽样 alpha 通道；全透明 = 空白）。
+    nonisolated static func hasVisiblePixels(_ image: PlatformImage) -> Bool {
+        #if os(macOS)
+        var rect = CGRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &rect,
+                                          context: nil, hints: nil)
+        else { return false }
+        #else
+        guard let cgImage = image.cgImage else { return false }
+        #endif
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0,
+              let context = CGContext(
+                data: nil, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return false }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0,
+                                         width: width, height: height))
+        guard let pixels = context.data else { return false }
+        let buffer = pixels.bindMemory(to: UInt8.self,
+                                       capacity: width * height * 4)
+        // 抽样步长约 37 像素一探，足够判空白且不耗时。
+        var offset = 3
+        let total = width * height * 4
+        while offset < total {
+            if buffer[offset] > 8 { return true }
+            offset += 37 * 4
+        }
+        return false
+    }
+
     private func makeWebView(width: CGFloat) -> WKWebView {
-        let frame = CGRect(x: -2000, y: 0, width: width,
+        // 框在窗口内原点、压在 app UI 之下（见 attach）：旧版
+        // 放到屏幕外 x=-2000，WKWebView 对屏外区域快照可能
+        // 直接给空白图。
+        let frame = CGRect(x: 0, y: 0, width: width,
                            height: Self.renderHeight)
         if let webView {
             webView.frame = frame
@@ -161,8 +287,8 @@ final class BadgeSVGRenderer {
         return created
     }
 
-    /// 离屏但挂进窗口层级（未挂载的 WKWebView 快照可能空白）；
-    /// 位置在屏幕外，不闪现、不挡触摸。
+    /// 挂进窗口层级最底层（未挂载/屏外的 WKWebView 快照可能
+    /// 空白）；压在 app UI 之下不闪现、不挡触摸。
     private func attach(_ webView: WKWebView) {
         webView.isUserInteractionEnabled = false
         #if os(iOS)
@@ -171,11 +297,12 @@ final class BadgeSVGRenderer {
             .compactMap { $0 as? UIWindowScene }
             .flatMap { $0.windows }
             .first { $0.isKeyWindow }
-        window?.addSubview(webView)
+        window?.insertSubview(webView, at: 0)
         #else
         guard webView.superview == nil else { return }
-        (NSApp.keyWindow ?? NSApp.mainWindow)?.contentView?
-            .addSubview(webView)
+        if let content = (NSApp.keyWindow ?? NSApp.mainWindow)?.contentView {
+            content.addSubview(webView, positioned: .below, relativeTo: nil)
+        }
         #endif
     }
 
@@ -266,9 +393,16 @@ final class BadgeSVGRenderer {
     private nonisolated static func readDiskCache(key: String) -> PlatformImage? {
         guard let url = diskCacheURL(key: key),
               let data = try? Data(contentsOf: url),
-              !data.isEmpty
+              !data.isEmpty,
+              let image = PlatformImage(data: data)
         else { return nil }
-        return PlatformImage(data: data)
+        // 旧版可能把空白快照写进了磁盘缓存：读到空白就删掉
+        // 重渲染，不能让它永久顶替真图。
+        guard hasVisiblePixels(image) else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return image
     }
 
     private nonisolated static func writeDiskCache(key: String,
@@ -293,7 +427,8 @@ private final class BadgeSVGNavDelegate: NSObject, WKNavigationDelegate {
     private var continuation: CheckedContinuation<Bool, Never>?
     private var timeoutTask: Task<Void, Never>?
 
-    func load(webView: WKWebView, data: Data, baseURL: URL) async -> Bool {
+    func load(webView: WKWebView, data: Data, mimeType: String,
+              baseURL: URL?) async -> Bool {
         finish(false)
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
@@ -301,8 +436,9 @@ private final class BadgeSVGNavDelegate: NSObject, WKNavigationDelegate {
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
                 self?.finish(false)
             }
-            webView.load(data, mimeType: "image/svg+xml",
-                         characterEncodingName: "utf-8", baseURL: baseURL)
+            webView.load(data, mimeType: mimeType,
+                         characterEncodingName: "utf-8",
+                         baseURL: baseURL ?? URL(string: "about:blank")!)
         }
     }
 

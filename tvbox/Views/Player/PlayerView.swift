@@ -578,6 +578,10 @@ struct AVPlayerContentView: View {
         .onChange(of: danmakuOn) { _, on in
             if on { loadDanmaku() }
         }
+        // 切集时地址先变、片名/集名后到（或反之）：任一变化都重拉，
+        // Loader 按 key 去重，同集不重复请求。
+        .onChange(of: danmakuTitle) { _, _ in loadDanmaku() }
+        .onChange(of: danmakuEpisode) { _, _ in loadDanmaku() }
         .onContinuousHover { phase in
             switch phase {
             case .active(_): chrome.wake()
@@ -656,7 +660,10 @@ struct AVPlayerContentView: View {
         model.bufferingText = bufferingText
         model.errorMessage = playbackError
         model.danmakuOn = danmakuOn
-        model.danmakuStatusText = danmakuSiteEnabled ? danmakuLoader.status.text : nil
+        model.danmakuStatusText = danmakuSiteEnabled
+            ? danmakuLoader.status.text : "本站配置已关闭弹幕"
+        model.danmakuStatusPersistent = danmakuSiteEnabled
+            && danmakuLoader.status.isProblem
         model.videoSizeLine = VideoSizeLine.format(videoSize)
         model.netSpeedText = netSpeedText
         model.badgeRuntimeSources = badgeRuntimeSources

@@ -21,13 +21,53 @@ struct DanmuSearchResult: Identifiable, Equatable {
     var displayName: String { name.isEmpty ? url : name }
 }
 
+/// 弹幕请求失败分型：播放页状态文案据此如实显示，不把
+/// 反爬网页/HTTP 错误误报成「暂无弹幕」。
+enum DanmakuFailure: Equatable, Error {
+    /// 没有任何可用 API（手填/配置为空且内置源表为空时）。
+    case noAPI
+    /// API 地址本身无效（非 http/https 或无 host）。
+    case badURL
+    /// HTTP 非 2xx（body 非网页）。
+    case http(status: Int, host: String)
+    /// 返回 HTML 网页（反爬挑战/拦截页），status 为 HTTP 码（2xx 时 nil）。
+    case html(status: Int?, host: String)
+    /// 响应不是可识别的弹幕/搜索数据。
+    case badBody(host: String)
+    /// 网络层错误（超时/断网/DNS 等），文案已人话化。
+    case network(String)
+
+    var text: String {
+        switch self {
+        case .noAPI:
+            return "未配置弹幕 API"
+        case .badURL:
+            return "弹幕 API 地址无效"
+        case .http(let status, let host):
+            return "弹幕请求失败 HTTP \(status)（\(host)）"
+        case .html(let status, let host):
+            if let status {
+                return "弹幕接口被拦截 HTTP \(status)（\(host)）"
+            }
+            return "弹幕接口返回网页，疑似反爬拦截（\(host)）"
+        case .badBody(let host):
+            return "弹幕接口返回异常内容（\(host)）"
+        case .network(let message):
+            return "弹幕请求失败：\(message)"
+        }
+    }
+}
+
 /// 弹幕加载状态（播放器空态文案据此如实显示）。
 enum DanmakuLoadStatus: Equatable {
     case idle
     case loading
     case loaded(Int)
-    case empty
-    case failed
+    /// 接口正常响应但没匹配到本集。
+    case noMatch
+    /// 匹配到本集但弹幕内容解析为 0 条。
+    case parseZero
+    case failed(DanmakuFailure)
 
     /// 播放器状态文案（idle 不显示）。
     var text: String? {
@@ -35,21 +75,49 @@ enum DanmakuLoadStatus: Equatable {
         case .idle: return nil
         case .loading: return "弹幕加载中…"
         case .loaded(let count): return "弹幕已加载 \(count) 条"
-        case .empty: return "暂无弹幕"
-        case .failed: return "弹幕加载失败"
+        case .noMatch: return "未匹配到本集弹幕"
+        case .parseZero: return "已匹配本集，弹幕解析为 0 条"
+        case .failed(let failure): return failure.text
+        }
+    }
+
+    /// 问题态（无匹配/解析 0 条/失败）：控制栏隐藏时也常显，
+    /// 否则用户只看到「没弹幕」无从判断断在哪一环。
+    var isProblem: Bool {
+        switch self {
+        case .noMatch, .parseZero, .failed: return true
+        case .idle, .loading, .loaded: return false
         }
     }
 }
 
-/// 弹幕服务：对齐 Android DanmakuApi 口径。
-/// API 地址优先级：设置里手填 > 配置顶层 `danmaku` 字段 > 内置默认。
+/// 一次弹幕抓取的结局（多源兜底时按此聚合最终状态）。
+enum DanmakuFetchOutcome: Equatable {
+    case loaded([DanmakuItem])
+    case noMatch
+    case parseZero
+    case failed(DanmakuFailure)
+}
+
+/// 弹幕服务：对齐 Android DanmakuApi + DandanplayApi 口径。
+/// API 优先级：设置手填 > 配置顶层 `danmaku` 字段 > 内置多源；
+/// 手填/配置接口搜不到或失败时继续走内置多源兜底（Android 同序）。
 /// 地址形态：含 {name}/{episode} 占位或以 /danmaku 结尾走远程搜索
-/// （返回弹幕文件 URL 再拉内容）；其余按 dandanplay 风格
-/// /api/v2/search/episodes → /api/v2/comment/{id} 匹配集数拉弹幕。
+/// （POST 表单 name/episode，返回弹幕文件 URL 再拉内容）；其余先按
+/// dandanplay 风格 {base}/api/v2/search/episodes → comment 匹配，
+/// base 的 token 路径段（如 /87654321）必须保留、不能剥掉，
+/// 剥掉后请求落到无 token 路径，源站直接拦截/404；
+/// dandanplay 形态失败再按远程搜索形态（Android getSearchUrl
+/// 补 /danmaku）试一次，覆盖两种配置口径。
 @MainActor
 final class DanmakuLoader: ObservableObject {
     @Published private(set) var items: [DanmakuItem] = []
-    @Published private(set) var status: DanmakuLoadStatus = .idle
+    @Published private(set) var status: DanmakuLoadStatus = .idle {
+        didSet {
+            AppDiagnosticStore.shared.danmakuSection =
+                "状态 \(status.text ?? "空闲") · API \(Self.primaryAPIURL().map(AppDiagnosticStore.maskedURL) ?? "内置多源")"
+        }
+    }
 
     private var task: Task<Void, Never>?
     private var loadedKey = ""
@@ -57,17 +125,16 @@ final class DanmakuLoader: ObservableObject {
     /// 不覆盖，切集（key 变）后恢复自动匹配（对齐 Android）。
     private var manualOverride = false
 
-    /// 内置默认 API（与 Android BUILTIN_API 同址）。
-    static let builtinAPI = "https://logvardanmu.konfan.cn/87654321"
-
-    static func resolvedAPIURL() -> String {
+    /// 手填/配置声明的 API（手填优先）；空或地址无效视为未声明，
+    /// 落到内置多源（对齐 Android getValidApiUrl 校验口径）。
+    static func primaryAPIURL() -> String? {
         let custom = (UserDefaults.standard.string(forKey: HawkConfig.DANMAKU_API) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !custom.isEmpty { return custom }
+        if DanmakuService.isValidAPIURL(custom) { return custom }
         let config = ApiConfig.shared.danmakuApi
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !config.isEmpty { return config }
-        return builtinAPI
+        if DanmakuService.isValidAPIURL(config) { return config }
+        return nil
     }
 
     /// 按片名/集名加载；同 key 重复调用不重拉，切集自动重拉。
@@ -81,8 +148,8 @@ final class DanmakuLoader: ObservableObject {
             manualOverride = false
             return
         }
-        let api = Self.resolvedAPIURL()
-        let key = "\(api)|\(name)|\(episode)"
+        let primary = Self.primaryAPIURL()
+        let key = "\(primary ?? "builtin")|\(name)|\(episode)"
         guard key != loadedKey else { return }
         loadedKey = key
         manualOverride = false
@@ -90,15 +157,22 @@ final class DanmakuLoader: ObservableObject {
         items = []
         status = .loading
         task = Task { [weak self] in
-            let result = await DanmakuService.fetch(api: api, name: name, episode: episode)
+            let outcome = await DanmakuService.fetch(
+                primary: primary, name: name, episode: episode)
             guard !Task.isCancelled, let self, self.loadedKey == key else { return }
-            switch result {
-            case .success(let loaded):
+            switch outcome {
+            case .loaded(let loaded):
                 self.items = loaded
-                self.status = loaded.isEmpty ? .empty : .loaded(loaded.count)
-            case .failure:
+                self.status = .loaded(loaded.count)
+            case .noMatch:
                 self.items = []
-                self.status = .failed
+                self.status = .noMatch
+            case .parseZero:
+                self.items = []
+                self.status = .parseZero
+            case .failed(let failure):
+                self.items = []
+                self.status = .failed(failure)
             }
         }
     }
@@ -113,29 +187,324 @@ final class DanmakuLoader: ObservableObject {
         task?.cancel()
         manualOverride = true
         items = loaded.sorted { $0.time < $1.time }
-        status = loaded.isEmpty ? .empty : .loaded(loaded.count)
+        status = loaded.isEmpty ? .parseZero : .loaded(loaded.count)
     }
 
     var isManualOverride: Bool { manualOverride }
 }
 
 enum DanmakuService {
-    enum FetchError: Error { case badResponse }
+    /// 内置 dandanplay 源（对齐 Android DandanplayApi 默认启用表，
+    /// 顺序一致；末尾保留旧版单内置源作最后兜底）。
+    /// 单源被反爬/下线时逐个换源，总预算见 builtinBudget。
+    static let builtinSources: [(label: String, base: String)] = [
+        ("ecs", "http://ecs.dysobo.cn:9321/87654321"),
+        ("快源", "http://43.143.108.212/87654321"),
+        ("阿里云", "http://47.107.188.112:6008/87654321"),
+        ("量大", "http://38.207.186.41/87654321"),
+        ("luosen", "https://dm.ljiaovm.com/luosen"),
+        ("内置", "https://logvardanmu.konfan.cn/87654321"),
+    ]
 
-    static func fetch(api: String, name: String, episode: String) async -> Result<[DanmakuItem], Error> {
-        do {
-            let items: [DanmakuItem]
-            if api.contains("{name}") || api.contains("{episode}") || isSearchAPI(api) {
-                items = try await fetchRemote(api: api, name: name, episode: episode)
-            } else {
-                items = try await fetchBuiltinStyle(api: api, name: name, episode: episode)
+    /// 内置多源总预算（对齐 Android TOTAL_BUDGET_MS）。
+    private static let builtinBudget: TimeInterval = 15
+    private static let primaryTimeout: TimeInterval = 8
+    private static let commentTimeout: TimeInterval = 10
+
+    static func isValidAPIURL(_ value: String) -> Bool {
+        guard !value.isEmpty, let url = URL(string: value),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else { return false }
+        return true
+    }
+
+    // MARK: 自动匹配（手填/配置优先，内置多源兜底）
+
+    static func fetch(primary: String?, name: String,
+                      episode: String) async -> DanmakuFetchOutcome {
+        var sawParseZero = false
+        var sawNoMatch = false
+        var lastFailure: DanmakuFailure?
+
+        func record(_ outcome: DanmakuFetchOutcome) -> [DanmakuItem]? {
+            switch outcome {
+            case .loaded(let items): return items
+            case .parseZero: sawParseZero = true
+            case .noMatch: sawNoMatch = true
+            case .failed(let failure): lastFailure = failure
             }
-            return .success(items.sorted { $0.time < $1.time })
-        } catch is CancellationError {
-            return .failure(CancellationError())
-        } catch {
-            return .failure(error)
+            return nil
         }
+
+        if let primary {
+            for outcome in await fetchPrimary(api: primary, name: name, episode: episode) {
+                if Task.isCancelled { return .failed(.network("已取消")) }
+                if let items = record(outcome) { return .loaded(items) }
+            }
+        }
+
+        // 内置多源逐个试：单源被拦/超时只跳过该源。
+        let deadline = Date().addingTimeInterval(builtinBudget)
+        for source in builtinSources where source.base != primary {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0.5 { break }
+            let outcome = await fetchDandanplay(
+                base: source.base, name: name, episode: episode,
+                timeout: min(5, remaining), richFallback: false)
+            if Task.isCancelled { return .failed(.network("已取消")) }
+            if let items = record(outcome) { return .loaded(items) }
+        }
+
+        if sawParseZero { return .parseZero }
+        if sawNoMatch { return .noMatch }
+        if let lastFailure { return .failed(lastFailure) }
+        return .failed(.noAPI)
+    }
+
+    /// 手填/配置接口按形态试：占位//danmaku 只走远程搜索；
+    /// 其余先 dandanplay、失败或无匹配再远程搜索补 /danmaku。
+    private static func fetchPrimary(api: String, name: String,
+                                     episode: String) async -> [DanmakuFetchOutcome] {
+        if api.contains("{name}") || api.contains("{episode}") || isSearchAPI(api) {
+            return [await fetchRemote(api: api, name: name, episode: episode,
+                                      timeout: primaryTimeout)]
+        }
+        let dandanplay = await fetchDandanplay(
+            base: api, name: name, episode: episode,
+            timeout: primaryTimeout, richFallback: true)
+        if case .loaded = dandanplay { return [dandanplay] }
+        if Task.isCancelled { return [dandanplay] }
+        let remote = await fetchRemote(
+            api: searchURL(api), name: name, episode: episode,
+            timeout: primaryTimeout)
+        return [dandanplay, remote]
+    }
+
+    /// Android getSearchUrl：末段已是 danmaku 或路径多于一段时
+    /// 原样 POST；单段（裸域名/token）补 /danmaku。
+    static func searchURL(_ api: String) -> String {
+        var url = api.trimmingCharacters(in: .whitespacesAndNewlines)
+        while url.hasSuffix("/") { url.removeLast() }
+        guard let parsed = URL(string: url) else { return url }
+        let segments = parsed.path.split(separator: "/")
+        if segments.last?.lowercased() == "danmaku" { return url }
+        if segments.count > 1 { return url }
+        return url + "/danmaku"
+    }
+
+    private static func isSearchAPI(_ api: String) -> Bool {
+        var url = api.trimmingCharacters(in: .whitespacesAndNewlines)
+        while url.hasSuffix("/") { url.removeLast() }
+        return url.lowercased().hasSuffix("/danmaku")
+    }
+
+    // MARK: 远程搜索形态
+
+    private static func fetchRemote(api: String, name: String, episode: String,
+                                    timeout: TimeInterval) async -> DanmakuFetchOutcome {
+        do {
+            let body: String
+            if api.contains("{name}") || api.contains("{episode}") {
+                let filled = api
+                    .replacingOccurrences(of: "{name}", with: encode(name))
+                    .replacingOccurrences(of: "{episode}", with: encode(episode))
+                body = try await requestText(urlString: filled, timeout: timeout)
+            } else {
+                // 无占位的搜索接口：POST 表单 name/episode（Android 口径）。
+                body = try await requestText(
+                    urlString: api, timeout: timeout, method: "POST",
+                    formBody: "name=\(encode(name))&episode=\(encode(episode))")
+            }
+            // 响应本身可能就是弹幕内容，也可能只是弹幕文件 URL/候选列表。
+            let direct = parse(body)
+            if !direct.isEmpty { return .loaded(direct.sorted { $0.time < $1.time }) }
+            guard let fileURL = extractURL(from: body) else {
+                return isJSONBody(body) ? .noMatch
+                    : .failed(.badBody(host: host(of: api)))
+            }
+            let content = try await requestText(urlString: fileURL,
+                                                timeout: commentTimeout)
+            let items = parse(content)
+            return items.isEmpty ? .parseZero
+                : .loaded(items.sorted { $0.time < $1.time })
+        } catch is CancellationError {
+            return .failed(.network("已取消"))
+        } catch let failure as DanmakuFailure {
+            return .failed(failure)
+        } catch {
+            return .failed(.network(error.localizedDescription))
+        }
+    }
+
+    private static func extractURL(from body: String) -> String? {
+        let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("http") { return text }
+        guard let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        func url(in dict: [String: Any]) -> String? {
+            guard let value = (dict["url"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty else { return nil }
+            return value
+        }
+        if let dict = json as? [String: Any] {
+            if let found = url(in: dict) { return found }
+            for key in ["data", "list", "results"] {
+                for row in (dict[key] as? [[String: Any]]) ?? [] {
+                    if let found = url(in: row) { return found }
+                }
+            }
+        }
+        if let array = json as? [[String: Any]] {
+            for row in array {
+                if let found = url(in: row) { return found }
+            }
+        }
+        return nil
+    }
+
+    // MARK: dandanplay 风格（base 含 token 路径，整段保留）
+
+    private static func fetchDandanplay(base rawBase: String, name: String,
+                                        episode: String, timeout: TimeInterval,
+                                        richFallback: Bool) async -> DanmakuFetchOutcome {
+        var base = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        do {
+            let body = try await requestText(
+                urlString: "\(base)/api/v2/search/episodes?anime=\(encode(name))",
+                timeout: timeout)
+            guard isJSONBody(body) else {
+                return .failed(.badBody(host: host(of: base)))
+            }
+            if let match = matchEpisode(inSearchBody: body, name: name, episode: episode) {
+                return try await loadComment(base: base, episodeID: match)
+            }
+            guard richFallback else { return .noMatch }
+            // 手填/配置接口的 anime→bangumi 兜底（内置源不走，省预算）。
+            let animeBody = try await requestText(
+                urlString: "\(base)/api/v2/search/anime?keyword=\(encode(name))",
+                timeout: timeout)
+            guard let animeID = firstAnimeID(in: animeBody) else { return .noMatch }
+            let bangumiBody = try await requestText(
+                urlString: "\(base)/api/v2/bangumi/\(animeID)", timeout: timeout)
+            guard let match = matchEpisode(inSearchBody: bangumiBody,
+                                           name: name, episode: episode)
+            else { return .noMatch }
+            return try await loadComment(base: base, episodeID: match)
+        } catch is CancellationError {
+            return .failed(.network("已取消"))
+        } catch let failure as DanmakuFailure {
+            return .failed(failure)
+        } catch {
+            return .failed(.network(error.localizedDescription))
+        }
+    }
+
+    private static func loadComment(base: String,
+                                    episodeID: String) async throws -> DanmakuFetchOutcome {
+        let body = try await requestText(
+            urlString: "\(base)/api/v2/comment/\(episodeID)?format=json",
+            timeout: commentTimeout)
+        var items = parse(body)
+        if items.isEmpty {
+            // 个别 token 源只认 XML：json 解析 0 条再试 xml 一次。
+            let xml = try await requestText(
+                urlString: "\(base)/api/v2/comment/\(episodeID)?format=xml",
+                timeout: commentTimeout)
+            items = parse(xml)
+        }
+        return items.isEmpty ? .parseZero
+            : .loaded(items.sorted { $0.time < $1.time })
+    }
+
+    /// 在 search/episodes 或 bangumi 响应里匹配目标集，返回 episodeId。
+    /// 先按片名归一化选番剧（完全相同优先），再在该番剧内按集号匹配，
+    /// 不跨番剧乱抓同号集；电影无集数取首集兜底（Android 同口径）。
+    static func matchEpisode(inSearchBody body: String, name: String,
+                             episode: String) -> String? {
+        guard let data = body.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        struct Group {
+            let title: String
+            let isMovie: Bool
+            let episodes: [[String: Any]]
+        }
+        var groups: [Group] = []
+        func collect(_ dict: [String: Any], title: String) {
+            guard let episodes = dict["episodes"] as? [[String: Any]],
+                  !episodes.isEmpty else { return }
+            let type = (dict["type"] as? String)
+                ?? (dict["typeDescription"] as? String) ?? ""
+            groups.append(Group(title: title, isMovie: type == "电影",
+                                episodes: episodes))
+        }
+        collect(json, title: "")
+        if let bangumi = json["bangumi"] as? [String: Any] {
+            collect(bangumi,
+                    title: stringValue(bangumi, ["animeTitle", "title", "name"]) ?? "")
+        }
+        for key in ["animes", "anime", "data"] {
+            for anime in (json[key] as? [[String: Any]]) ?? [] {
+                let title = stringValue(anime, ["animeTitle", "title", "name"]) ?? ""
+                collect(anime, title: title)
+                if let bangumi = anime["bangumi"] as? [String: Any] {
+                    collect(bangumi, title: title)
+                }
+            }
+        }
+        guard !groups.isEmpty else { return nil }
+        let wanted = normalizeTitle(name)
+        let ordered = groups.sorted { lhs, rhs in
+            let lhsExact = !wanted.isEmpty && normalizeTitle(lhs.title) == wanted
+            let rhsExact = !wanted.isEmpty && normalizeTitle(rhs.title) == wanted
+            return lhsExact && !rhsExact
+        }
+        let target = extractNumber(episode)
+        for group in ordered {
+            var firstID: String?
+            for item in group.episodes {
+                guard let id = stringValue(item, ["episodeId", "id"]),
+                      !id.isEmpty else { continue }
+                if firstID == nil { firstID = id }
+                let title = (stringValue(item, ["episodeTitle", "title", "name"]) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !episode.isEmpty, title == episode { return id }
+                if target > 0 {
+                    let numberText = stringValue(
+                        item, ["episodeNumber", "number", "sort"]) ?? ""
+                    if Int(Double(numberText) ?? -1) == target { return id }
+                    if extractNumber(title) == target { return id }
+                }
+            }
+            // 无集号（电影/单集）或电影番剧：取首集；有集号对不上
+            // 不猜，继续看下一番剧组，最终无匹配如实上报。
+            if target <= 0 || group.isMovie { return firstID }
+        }
+        return nil
+    }
+
+    /// 标题归一化（对齐 Android normalizeTitle）：去空白标点转小写。
+    static func normalizeTitle(_ title: String) -> String {
+        let stripped = title.replacingOccurrences(
+            of: "[\\s·•:：\\-_/\\\\|()（）\\[\\]【】.,，。！？!?\"“”‘’・]+",
+            with: "", options: .regularExpression)
+        return stripped.lowercased()
+    }
+
+    private static func firstAnimeID(in body: String) -> String? {
+        guard let data = body.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        for key in ["animes", "anime", "data"] {
+            if let first = (json[key] as? [[String: Any]])?.first,
+               let id = stringValue(first, ["animeId", "id"]), !id.isEmpty {
+                return id
+            }
+        }
+        return nil
     }
 
     // MARK: 在线弹幕搜索（对齐 Android searchList/loadSearchResult）
@@ -144,70 +513,105 @@ enum DanmakuService {
         let message: String
     }
 
-    /// 搜索候选列表：内置/dandanplay 形态走 search/episodes
-    /// （只带片名，候选为各集 comment 地址）；远程形态请求同一
-    /// 搜索接口后按 data/list/results/url 解析候选。
+    /// 搜索候选列表：手填/配置接口优先（远程形态按候选解析、
+    /// dandanplay 形态按各集 comment 地址），无结果再逐个试内置源；
+    /// 全部失败时抛最后一次失败分型文案，不装作「未查询到」。
     static func searchList(name: String, episode: String) async throws -> [DanmuSearchResult] {
-        let api = await MainActor.run { DanmakuLoader.resolvedAPIURL() }
-        guard !api.isEmpty else {
-            throw SearchFailure(message: "弹幕搜索接口为空")
+        let primary = await MainActor.run { DanmakuLoader.primaryAPIURL() }
+        var sawEmptyResponse = false
+        var lastFailure: DanmakuFailure?
+
+        func attempt(_ results: [DanmuSearchResult]) -> [DanmuSearchResult]? {
+            if !results.isEmpty { return results }
+            sawEmptyResponse = true
+            return nil
         }
-        do {
-            if api.contains("{name}") || api.contains("{episode}") || isSearchAPI(api) {
-                let body: String
-                if api.contains("{name}") || api.contains("{episode}") {
-                    let filled = api
-                        .replacingOccurrences(of: "{name}", with: encode(name))
-                        .replacingOccurrences(of: "{episode}", with: encode(episode))
-                    body = try await requestText(urlString: filled)
-                } else {
-                    guard let url = URL(string: api) else { throw FetchError.badResponse }
-                    var request = URLRequest(url: url, timeoutInterval: 20)
-                    request.httpMethod = "POST"
-                    request.setValue("application/x-www-form-urlencoded",
-                                     forHTTPHeaderField: "Content-Type")
-                    request.httpBody = "name=\(encode(name))&episode=\(encode(episode))"
-                        .data(using: .utf8)
-                    body = try await requestText(request: request)
+
+        if let primary {
+            do {
+                if let found = attempt(try await searchPrimary(
+                    api: primary, name: name, episode: episode)) {
+                    return found
                 }
-                return parseSearchList(body)
+            } catch let failure as DanmakuFailure {
+                lastFailure = failure
             }
-            var base = api.trimmingCharacters(in: .whitespacesAndNewlines)
-            while base.hasSuffix("/") { base.removeLast() }
-            if base.hasSuffix("/87654321") { base = String(base.dropLast("/87654321".count)) }
-            let body = try await requestText(
-                urlString: "\(base)/api/v2/search/episodes?anime=\(encode(name))")
-            return parseBuiltinSearchList(body, base: base)
-        } catch let failure as SearchFailure {
-            throw failure
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw SearchFailure(message: "弹幕搜索失败")
         }
+        let deadline = Date().addingTimeInterval(builtinBudget)
+        for source in builtinSources where source.base != primary {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0.5 { break }
+            do {
+                let body = try await requestText(
+                    urlString: "\(source.base)/api/v2/search/episodes?anime=\(encode(name))",
+                    timeout: min(5, remaining))
+                guard isJSONBody(body) else {
+                    lastFailure = .badBody(host: host(of: source.base))
+                    continue
+                }
+                if let found = attempt(parseBuiltinSearchList(body, base: source.base)) {
+                    return found
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let failure as DanmakuFailure {
+                lastFailure = failure
+            }
+        }
+        if sawEmptyResponse { return [] }
+        if let lastFailure { throw SearchFailure(message: lastFailure.text) }
+        throw SearchFailure(message: DanmakuFailure.noAPI.text)
+    }
+
+    private static func searchPrimary(api: String, name: String,
+                                      episode: String) async throws -> [DanmuSearchResult] {
+        if api.contains("{name}") || api.contains("{episode}") {
+            let filled = api
+                .replacingOccurrences(of: "{name}", with: encode(name))
+                .replacingOccurrences(of: "{episode}", with: encode(episode))
+            let body = try await requestText(urlString: filled, timeout: primaryTimeout)
+            return parseSearchList(body)
+        }
+        if isSearchAPI(api) {
+            let body = try await requestText(
+                urlString: api, timeout: primaryTimeout, method: "POST",
+                formBody: "name=\(encode(name))&episode=\(encode(episode))")
+            return parseSearchList(body)
+        }
+        var base = api
+        while base.hasSuffix("/") { base.removeLast() }
+        let body = try await requestText(
+            urlString: "\(base)/api/v2/search/episodes?anime=\(encode(name))",
+            timeout: primaryTimeout)
+        guard isJSONBody(body) else {
+            throw DanmakuFailure.badBody(host: host(of: base))
+        }
+        return parseBuiltinSearchList(body, base: base)
     }
 
     /// 加载候选弹幕内容（内置 comment JSON / 远程 XML·JSON 统一解析）。
-    static func loadSearchResult(_ result: DanmuSearchResult) async throws -> [DanmakuItem] {
+    static func loadSearchResult(_ result: DanmuSearchResult) async throws -> [DanmuItem] {
         guard !result.url.isEmpty else {
             throw SearchFailure(message: "弹幕地址为空")
         }
         do {
-            let body = try await requestText(urlString: result.url)
+            let body = try await requestText(urlString: result.url,
+                                             timeout: commentTimeout)
             var items = parse(body)
             if items.isEmpty, let fileURL = extractURL(from: body) {
-                items = parse(try await requestText(urlString: fileURL))
+                items = parse(try await requestText(urlString: fileURL,
+                                                    timeout: commentTimeout))
             }
             guard !items.isEmpty else {
-                throw SearchFailure(message: "未获取到弹幕内容")
+                throw SearchFailure(message: "弹幕文件解析为 0 条")
             }
             return items.sorted { $0.time < $1.time }
         } catch let failure as SearchFailure {
             throw failure
         } catch is CancellationError {
             throw CancellationError()
-        } catch {
-            throw SearchFailure(message: "弹幕搜索失败")
+        } catch let failure as DanmakuFailure {
+            throw SearchFailure(message: failure.text)
         }
     }
 
@@ -279,151 +683,6 @@ enum DanmakuService {
             }
         }
         return results
-    }
-
-    // MARK: 远程搜索形态
-
-    private static func isSearchAPI(_ api: String) -> Bool {
-        var url = api.trimmingCharacters(in: .whitespacesAndNewlines)
-        while url.hasSuffix("/") { url.removeLast() }
-        return url.hasSuffix("/danmaku")
-    }
-
-    private static func fetchRemote(api: String, name: String, episode: String) async throws -> [DanmakuItem] {
-        let body: String
-        if api.contains("{name}") || api.contains("{episode}") {
-            let filled = api
-                .replacingOccurrences(of: "{name}", with: encode(name))
-                .replacingOccurrences(of: "{episode}", with: encode(episode))
-            body = try await requestText(urlString: filled)
-        } else {
-            // 无占位的 /danmaku 搜索接口：POST 表单 name/episode（Android 口径）。
-            guard let url = URL(string: api) else { throw FetchError.badResponse }
-            var request = URLRequest(url: url, timeoutInterval: 20)
-            request.httpMethod = "POST"
-            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-            request.httpBody = "name=\(encode(name))&episode=\(encode(episode))".data(using: .utf8)
-            body = try await requestText(request: request)
-        }
-        // 响应本身可能就是弹幕内容，也可能只是弹幕文件 URL。
-        let direct = parse(body)
-        if !direct.isEmpty { return direct }
-        guard let fileURL = extractURL(from: body) else { return [] }
-        let content = try await requestText(urlString: fileURL)
-        return parse(content)
-    }
-
-    private static func extractURL(from body: String) -> String? {
-        let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("http") { return text }
-        guard let data = text.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
-        if let dict = json as? [String: Any],
-           let url = (dict["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !url.isEmpty {
-            return url
-        }
-        if let array = json as? [[String: Any]] {
-            for item in array {
-                if let url = (item["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !url.isEmpty {
-                    return url
-                }
-            }
-        }
-        return nil
-    }
-
-    // MARK: dandanplay 风格（内置/配置同形态）
-
-    private static func fetchBuiltinStyle(api: String, name: String, episode: String) async throws -> [DanmakuItem] {
-        var base = api.trimmingCharacters(in: .whitespacesAndNewlines)
-        while base.hasSuffix("/") { base.removeLast() }
-        if base.hasSuffix("/87654321") { base = String(base.dropLast("/87654321".count)) }
-
-        let number = extractNumber(episode)
-        // 先带集数搜，匹配不到再不带集数搜，最后走 anime→bangumi。
-        var queries: [String] = []
-        if number > 0 {
-            queries.append("\(base)/api/v2/search/episodes?anime=\(encode(name))&episode=\(number)")
-        }
-        queries.append("\(base)/api/v2/search/episodes?anime=\(encode(name))")
-        for query in queries {
-            if let body = try? await requestText(urlString: query),
-               let match = matchEpisode(inSearchBody: body, episode: episode),
-               let items = try? await loadComment(base: base, episodeID: match),
-               !items.isEmpty {
-                return items
-            }
-            try Task.checkCancellation()
-        }
-        // anime 搜索兜底。
-        let animeBody = try await requestText(
-            urlString: "\(base)/api/v2/search/anime?keyword=\(encode(name))")
-        guard let animeID = firstAnimeID(in: animeBody) else { return [] }
-        let bangumiBody = try await requestText(urlString: "\(base)/api/v2/bangumi/\(animeID)")
-        guard let match = matchEpisode(inSearchBody: bangumiBody, episode: episode) else { return [] }
-        return try await loadComment(base: base, episodeID: match)
-    }
-
-    private static func loadComment(base: String, episodeID: String) async throws -> [DanmakuItem] {
-        let body = try await requestText(
-            urlString: "\(base)/api/v2/comment/\(episodeID)?format=json")
-        return parse(body)
-    }
-
-    /// 在 search/episodes 或 bangumi 响应里匹配目标集，返回 episodeId。
-    private static func matchEpisode(inSearchBody body: String, episode: String) -> String? {
-        guard let data = body.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        var episodeLists: [(episodes: [[String: Any]], isMovie: Bool)] = []
-        func collect(_ dict: [String: Any]) {
-            if let episodes = dict["episodes"] as? [[String: Any]], !episodes.isEmpty {
-                let type = (dict["type"] as? String) ?? (dict["typeDescription"] as? String) ?? ""
-                episodeLists.append((episodes, type == "电影"))
-            }
-        }
-        collect(json)
-        if let bangumi = json["bangumi"] as? [String: Any] { collect(bangumi) }
-        for key in ["animes", "anime", "data"] {
-            for anime in (json[key] as? [[String: Any]]) ?? [] {
-                collect(anime)
-                if let bangumi = anime["bangumi"] as? [String: Any] { collect(bangumi) }
-            }
-        }
-        let target = extractNumber(episode)
-        var firstID: String?
-        var firstMovieID: String?
-        for list in episodeLists {
-            for item in list.episodes {
-                guard let id = stringValue(item, ["episodeId", "id"]), !id.isEmpty else { continue }
-                if firstID == nil { firstID = id }
-                if list.isMovie, firstMovieID == nil { firstMovieID = id }
-                let title = stringValue(item, ["episodeTitle", "title", "name"]) ?? ""
-                let numberText = stringValue(item, ["episodeNumber", "number", "sort"]) ?? ""
-                let number = Int(Double(numberText) ?? -1)
-                if !episode.isEmpty, title.contains(episode) { return id }
-                if target > 0, number == target { return id }
-                if target > 0, extractNumber(title) == target { return id }
-            }
-        }
-        if episode.isEmpty { return firstID }
-        // 电影无集数概念：取首个电影集兜底（Android 同口径）。
-        return firstMovieID
-    }
-
-    private static func firstAnimeID(in body: String) -> String? {
-        guard let data = body.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        for key in ["animes", "anime", "data"] {
-            if let first = (json[key] as? [[String: Any]])?.first,
-               let id = stringValue(first, ["animeId", "id"]), !id.isEmpty {
-                return id
-            }
-        }
-        return nil
     }
 
     // MARK: 解析
@@ -529,33 +788,119 @@ enum DanmakuService {
             .replacingOccurrences(of: "&amp;", with: "&")
     }
 
-    // MARK: 工具
+    // MARK: 请求（失败分型：HTTP 码/反爬网页/网络错误分开报）
 
-    private static func requestText(urlString: String) async throws -> String {
-        guard let url = URL(string: urlString) else { throw FetchError.badResponse }
-        var request = URLRequest(url: url, timeoutInterval: 20)
-        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-        return try await requestText(request: request)
-    }
-
-    private static func requestText(request: URLRequest) async throws -> String {
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw FetchError.badResponse
+    private static func requestText(urlString: String, timeout: TimeInterval,
+                                    method: String = "GET",
+                                    formBody: String? = nil) async throws -> String {
+        guard let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            throw DanmakuFailure.badURL
         }
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw FetchError.badResponse
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.httpMethod = method
+        // 裸 "Mozilla/5.0" 易被 WAF 当爬虫拦，给完整 Safari UA。
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+                + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                + "Version/17.0 Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json, text/xml, */*",
+                         forHTTPHeaderField: "Accept")
+        if let formBody {
+            request.setValue("application/x-www-form-urlencoded",
+                             forHTTPHeaderField: "Content-Type")
+            request.httpBody = formBody.data(using: .utf8)
+        }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch let error as URLError {
+            throw DanmakuFailure.network(networkMessage(error))
+        }
+        let text = decodeText(data)
+        let host = url.host ?? urlString
+        if let http = response as? HTTPURLResponse,
+           !(200..<300).contains(http.statusCode) {
+            if isHTMLBody(text) {
+                throw DanmakuFailure.html(status: http.statusCode, host: host)
+            }
+            throw DanmakuFailure.http(status: http.statusCode, host: host)
+        }
+        // 200 返回反爬挑战页：不能当空结果/无匹配吞掉。
+        if isHTMLBody(text) {
+            throw DanmakuFailure.html(status: nil, host: host)
+        }
+        guard let text else {
+            throw DanmakuFailure.badBody(host: host)
         }
         return text
     }
+
+    private static func networkMessage(_ error: URLError) -> String {
+        switch error.code {
+        case .timedOut: return "请求超时"
+        case .notConnectedToInternet: return "网络未连接"
+        case .cannotFindHost, .dnsLookupFailed: return "域名解析失败"
+        case .cannotConnectToHost: return "无法连接服务器"
+        case .secureConnectionFailed, .serverCertificateUntrusted,
+             .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot:
+            return "HTTPS 证书异常"
+        default: return "网络错误（\(error.code.rawValue)）"
+        }
+    }
+
+    /// UTF-8 优先，个别老源 GB18030 兜底，避免整包解析失败。
+    private static func decodeText(_ data: Data) -> String? {
+        if let text = String(data: data, encoding: .utf8) { return text }
+        let gb18030 = String.Encoding(rawValue:
+            CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        return String(data: data, encoding: gb18030)
+    }
+
+    static func isHTMLBody(_ text: String?) -> Bool {
+        guard let text else { return false }
+        let head = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return head.hasPrefix("<!doctype html") || head.hasPrefix("<html")
+    }
+
+    private static func isJSONBody(_ body: String) -> Bool {
+        let head = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        return head.hasPrefix("{") || head.hasPrefix("[")
+    }
+
+    private static func host(of urlString: String) -> String {
+        URL(string: urlString)?.host ?? urlString
+    }
+
+    // MARK: 工具
 
     private static func encode(_ text: String) -> String {
         text.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? text
     }
 
-    private static func extractNumber(_ text: String) -> Int {
-        let digits = text.filter(\.isNumber)
-        return Int(digits) ?? -1
+    /// 集号提取：第N集/话/期优先（避开「第1季第5集」的季号），
+    /// 其次 EP/E 后数字，最后首段数字；无数字返回 -1。
+    /// 旧版把所有数字拼起来（第1季第5集→15），必然匹配不到。
+    static func extractNumber(_ text: String) -> Int {
+        for pattern in [#"第\s*(\d+)\s*[集话期]"#,
+                        #"(?i)(?:ep|e)\s*(\d+)"#,
+                        #"(\d+)"#] {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(
+                    in: text, range: NSRange(text.startIndex..., in: text)),
+                  match.numberOfRanges > 1,
+                  let range = Range(match.range(at: 1), in: text),
+                  let number = Int(text[range]) else { continue }
+            return number
+        }
+        return -1
     }
 
     private static func stringValue(_ dict: [String: Any], _ keys: [String]) -> String? {

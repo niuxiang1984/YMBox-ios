@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreMedia
 #if canImport(KSPlayer)
 import KSPlayer
 #endif
@@ -121,7 +122,11 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         // 非 HLS/MP4 容器（MKV/FLV/TS/AVI 等）AVPlayer 必然失败或
         // 有声无画，直接 FFmpeg 首选，不走失败切换丢渲染面。
         let ext = url.pathExtension.lowercased()
-        let ffmpegFirst = !ext.isEmpty && !["m3u8", "mp4", "m4v", "mov"].contains(ext)
+        // 无扩展名直链（网盘原画/采集代理形态）AVPlayer 先开
+        // 多半失败且消费一次性地址，FFmpeg 首选；仅明确
+        // HLS/MP4 走系统硬解。UC 低清转码多为 m3u8 可播，
+        // 夸克/百度原画无后缀直链失败与此相关。
+        let ffmpegFirst = !["m3u8", "mp4", "m4v", "mov"].contains(ext)
         startLayer(url: url, startPosition: startPosition, headers: headers,
                    ffmpegFirst: ffmpegFirst)
     }
@@ -430,17 +435,21 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     /// responds 守卫的 KVC 读取，取不到保持 0 X 0 不造假；
     /// 只认当前 layer（delegate 已守卫），切集已重置。
     private func refreshVideoSize(layer: KSPlayerLayer) {
-        let candidates: [AnyObject] = [(layer.player as AnyObject)]
-            + layer.player.tracks(mediaType: .video).map { $0 as AnyObject }
-        for candidate in candidates {
-            guard let object = candidate as? NSObject,
-                  object.responds(to: Selector("naturalSize")),
-                  let value = object.value(forKey: "naturalSize") as? NSValue
-            else { continue }
-            let size = value.cgSizeValue
-            if size.width > 0, size.height > 0 {
-                if videoSize != size { videoSize = size }
-                return
+        // naturalSize 是 MediaPlayback 协议公开属性（双引擎
+        // 均实现），此前走 KVC responds 守卫探不到（Swift
+        // 属性非 @objc），分辨率恒 0 X 0。直接读协议面。
+        let size = layer.player.naturalSize
+        if size.width > 0, size.height > 0 {
+            if videoSize != size { videoSize = size }
+            return
+        }
+        if let track = layer.player.tracks(mediaType: .video).first,
+           let format = track.formatDescription {
+            let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+            if dimensions.width > 0, dimensions.height > 0 {
+                let trackSize = CGSize(width: CGFloat(dimensions.width),
+                                       height: CGFloat(dimensions.height))
+                if videoSize != trackSize { videoSize = trackSize }
             }
         }
     }
@@ -456,12 +465,9 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         let audioTracks = layer.player.tracks(mediaType: .audio)
         if let video = videoTracks.first(where: { $0.isEnabled })
             ?? videoTracks.first {
-            facts.videoBitrate = Self.probeInt(video, keys: ["bitRate"])
-            facts.frameRate = Self.probeDouble(
-                video, keys: ["frameRate", "fps", "nominalFrameRate",
-                              "avgFrameRate", "rFrameRate"])
-            facts.bitDepth = Self.probeInt(
-                video, keys: ["bitDepth", "bitsPerComponent", "depth"])
+            facts.videoBitrate = Int(video.bitRate)
+            facts.frameRate = Double(video.nominalFrameRate)
+            facts.bitDepth = Int(video.bitDepth)
             facts.videoCodecRaw = Self.probeString(
                 video, keys: ["codecName", "codec", "codecs", "formatName",
                               "codecId", "pixelFormat"])
@@ -474,7 +480,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         }
         if let audio = audioTracks.first(where: { $0.isEnabled })
             ?? audioTracks.first {
-            facts.audioBitrate = Self.probeInt(audio, keys: ["bitRate"])
+            facts.audioBitrate = Int(audio.bitRate)
             facts.sampleRate = Self.probeInt(
                 audio, keys: ["sampleRate", "samplingRate"])
             facts.channels = Self.probeInt(
@@ -541,12 +547,8 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     /// 采样；缓冲不增长时为 0B/s。码率取不到保持 0B/s。
     private func updateNetSpeed(layer: KSPlayerLayer) {
         let now = Date()
-        guard let playerObject = (layer.player as AnyObject) as? NSObject,
-              playerObject.responds(to: Selector("playableTime")),
-              let playable = (playerObject.value(forKey: "playableTime")
-                              as? NSNumber)?.doubleValue,
-              playable.isFinite
-        else { return }
+        let playable = layer.player.playableTime
+        guard playable.isFinite else { return }
         guard let lastDate = lastSpeedSampleDate else {
             lastSpeedSampleDate = now
             lastPlayableTime = playable
@@ -559,13 +561,8 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         lastPlayableTime = playable
         var bitRate: Double = 0
         for track in layer.player.tracks(mediaType: .video)
-            + layer.player.tracks(mediaType: .audio) {
-            if let object = (track as AnyObject) as? NSObject,
-               object.responds(to: Selector("bitRate")),
-               let rate = (object.value(forKey: "bitRate") as? NSNumber)?.doubleValue,
-               rate > 0 {
-                bitRate += rate
-            }
+            + layer.player.tracks(mediaType: .audio) where track.bitRate > 0 {
+            bitRate += Double(track.bitRate)
         }
         guard bufferedGrowth > 0, bitRate > 0 else {
             netSpeedText = "0B/s"
@@ -652,6 +649,12 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
             + "\n[\(stage) · \(scheme)://\(masked)\(pathSuffix)"
             + " · \(headerNote)]"
             + "\n[梯队 \(ladder)]"
+        AppDiagnosticStore.shared.playbackSection = """
+        地址 \(AppDiagnosticStore.maskedURL(urlString))
+        阶段 \(stage) · 头 \(headerNote) · 键 \(originalHeaders.keys.sorted().joined(separator: ","))
+        梯队 \(ladder)
+        KSOptions userAgent=\(currentHeaders.keys.contains { $0.lowercased() == "user-agent" } ? "源站" : "浏览器兜底") referer属性=未用(双前缀bug规避) allowed_extensions=ALL prebuffer=\(AppSettings.prebufferToFile)
+        """
         probeHTTPStatus(urlString: urlString)
         guard !didReportFailure else { return }
         didReportFailure = true
@@ -709,6 +712,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
                 guard let self, self.playbackError == baseError
                 else { return }
                 self.playbackError = baseError + "\n[\(note)]"
+                AppDiagnosticStore.shared.playbackSection += "\n探活 \(note)"
             }
         }
     }
@@ -965,6 +969,10 @@ struct KSPlayerContentView: View {
         .onChange(of: danmakuOn) { _, on in
             if on { loadDanmaku() }
         }
+        // 切集时地址先变、片名/集名后到（或反之）：任一变化都重拉，
+        // Loader 按 key 去重，同集不重复请求。
+        .onChange(of: danmakuTitle) { _, _ in loadDanmaku() }
+        .onChange(of: danmakuEpisode) { _, _ in loadDanmaku() }
         .onAppear {
             #if os(iOS)
             if isFullScreen { PlayerOrientation.allowLandscape() }
@@ -1028,7 +1036,10 @@ struct KSPlayerContentView: View {
         model.bufferingText = nil
         model.errorMessage = controller.playbackError
         model.danmakuOn = danmakuOn
-        model.danmakuStatusText = danmakuSiteEnabled ? danmakuLoader.status.text : nil
+        model.danmakuStatusText = danmakuSiteEnabled
+            ? danmakuLoader.status.text : "本站配置已关闭弹幕"
+        model.danmakuStatusPersistent = danmakuSiteEnabled
+            && danmakuLoader.status.isProblem
         model.videoSizeLine = VideoSizeLine.format(controller.videoSize)
         model.netSpeedText = controller.netSpeedText
         model.badgeRuntimeSources = controller.badgeRuntimeSources

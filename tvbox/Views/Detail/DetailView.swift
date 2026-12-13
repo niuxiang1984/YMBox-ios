@@ -145,13 +145,6 @@ struct DetailView: View {
         ApiConfig.shared.getSource(key: effectiveVideo.sourceKey)?.name ?? ""
     }
 
-    /// 弹幕匹配集名（当前集名，空则第N集）。
-    private var danmakuEpisodeName: String {
-        let name = viewModel.vodInfo?.currentEpisode?.name
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? "第\(viewModel.selectedEpisodeIndex + 1)集" : name
-    }
-
     /// 站点配置 danmaku=0 时关该站弹幕。
     private var danmakuSiteEnabled: Bool {
         ApiConfig.shared.getSource(key: effectiveVideo.sourceKey)?.isDanmakuEnabled ?? true

@@ -308,8 +308,10 @@ struct PlayerChromeModel {
     var bufferingText: String? = nil
     var errorMessage: String? = nil
     var danmakuOn = false
-    /// 弹幕加载状态文案（加载中/已加载 N 条/暂无弹幕/加载失败），nil 不显示。
+    /// 弹幕加载状态文案（分型：无匹配/解析 0 条/HTTP 码/反爬拦截…），nil 不显示。
     var danmakuStatusText: String? = nil
+    /// 问题态状态常显（不随控制栏隐藏），便于定位断在哪一环。
+    var danmakuStatusPersistent = false
     /// 标题第二行分辨率（对齐 YMBox PlayerTopBar sizeLine：
     /// 「宽 X 高 · 质量档」，未知「0 X 0」不拼质量档）。
     var videoSizeLine: String = VideoSizeLine.unknown
@@ -424,8 +426,10 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     errorLayer(message: error)
                 }
                 if model.danmakuOn, let danmakuStatus = model.danmakuStatusText,
-                   state.showControls, !state.locked, isFullScreen {
-                    // 弹幕状态如实提示：只在控制栏可见时显示。
+                   state.showControls || model.danmakuStatusPersistent,
+                   !state.locked, isFullScreen {
+                    // 弹幕状态如实提示：常规态随控制栏显隐，
+                    // 问题态（失败分型/无匹配）常显。
                     VStack {
                         Text(danmakuStatus)
                             .font(.system(size: 12, weight: .medium))
@@ -1098,6 +1102,19 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 // 换线路走选集弹窗（内含线路 chip）。
                 if let onShowEpisodes = context?.onShowEpisodes {
                     errorButton("换线路") { onShowEpisodes() }
+                }
+            }
+            HStack(spacing: 10) {
+                errorButton("复制诊断") {
+                    AppDiagnosticStore.shared.copyToPasteboard()
+                }
+                ShareLink(item: AppDiagnosticStore.shared.report()) {
+                    Text("分享诊断")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 9)
+                        .background(Color.white.opacity(0.16), in: Capsule())
                 }
             }
             .padding(.top, 4)

@@ -138,13 +138,7 @@ struct DanmakuSettingsSheet: View {
     ]
 
     private var statusText: String {
-        switch loader.status {
-        case .idle: return "未加载"
-        case .loading: return "加载中…"
-        case .loaded(let count): return "已加载 \(count) 条"
-        case .empty: return "暂无弹幕"
-        case .failed: return "加载失败"
-        }
+        loader.status.text ?? "未加载"
     }
 
     /// 重置回默认（不清开关与 API，对齐 Android reset）。

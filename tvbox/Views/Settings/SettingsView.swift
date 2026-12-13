@@ -40,6 +40,7 @@ struct SettingsView: View {
     @State private var editingApiType: ApiInputType = .vod
     @State private var originalApiValue = ""
     @State private var showAbout = false
+    @State private var showDiagnostic = false
     @State private var sourceSearchText = ""
     @State private var configSwitchMessage: String?
     /// 配置管理页签：0 点播 / 1 TMDB / 2 直播（对齐 YMBox）。
@@ -233,6 +234,15 @@ struct SettingsView: View {
                     // 组3：关于
                     SectionCard(title: "") {
                         SettingsRow(
+                            icon: "stethoscope",
+                            title: "诊断导出",
+                            subtitle: "复制播放/弹幕/徽章诊断发给开发者",
+                            value: ""
+                        ) {
+                            showDiagnostic = true
+                        }
+                        Divider().background(Color.primary.opacity(0.1))
+                        SettingsRow(
                             icon: "info.circle",
                             title: "关于",
                             subtitle: "查看详细信息",
@@ -266,6 +276,30 @@ struct SettingsView: View {
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("将清除图片与网络缓存（当前 \(viewModel.cacheSizeString)），不影响配置、收藏与播放历史。")
+            }
+            .sheet(isPresented: $showDiagnostic) {
+                NavigationStack {
+                    ScrollView {
+                        Text(AppDiagnosticStore.shared.report())
+                            .font(.system(size: 12, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(20)
+                    }
+                    .navigationTitle("诊断导出")
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("复制") {
+                                AppDiagnosticStore.shared.copyToPasteboard()
+                            }
+                        }
+                        ToolbarItem(placement: .cancellationAction) {
+                            ShareLink(item: AppDiagnosticStore.shared.report()) {
+                                Text("分享")
+                            }
+                        }
+                    }
+                }
             }
             .sheet(isPresented: $showAbout) {
                 aboutSheet
@@ -1246,7 +1280,7 @@ struct SettingsView: View {
                     )
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsHelpRow(
-                        text: "弹幕按片名与集数自动匹配。颜色/花式/图标/透明/字号/速度/行数在播放器内长按弹幕键调整。API 优先级：此处手填 > 配置接口顶层 danmaku 字段 > 内置默认；站点配置 danmaku=0 时该站不显示弹幕。"
+                        text: "弹幕按片名与集数自动匹配。颜色/花式/图标/透明/字号/速度/行数在播放器内长按弹幕键调整。API 优先级：此处手填 > 配置接口顶层 danmaku 字段 > 内置多源（逐个兜底）；手填/配置接口失败或无匹配时也会继续走内置源。站点配置 danmaku=0 时该站不显示弹幕。播放页会显示弹幕状态（无匹配/接口被拦截/HTTP 错误码等）。"
                     )
                 }
 
