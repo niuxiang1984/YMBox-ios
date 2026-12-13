@@ -31,7 +31,7 @@ struct DetailView: View {
     @StateObject private var viewModel = DetailViewModel()
     @StateObject private var sharedSystemController = SystemPlayerSessionController()
     @StateObject private var sharedMPVController = MPVPlayerController()
-    @StateObject private var sharedKSController = KSPlayerSessionController()
+    @StateObject private var sharedAetherController = AetherPlayerSessionController()
     @ObservedObject private var followStore = FollowStore.shared
     @EnvironmentObject var appState: AppState
     @Environment(\.modelContext) private var modelContext
@@ -548,7 +548,7 @@ struct DetailView: View {
         .onChange(of: viewModel.selectedEpisodeIndex) { _, _ in
             if !showFullScreen { viewModel.scheduleDetailPreload() }
         }
-        .onChange(of: sharedKSController.isAudioOnly) { _, audioOnly in
+        .onChange(of: sharedAetherController.isAudioOnly) { _, audioOnly in
             if audioOnly {
                 maybeAutoOpenAudioMode(url: viewModel.playUrl)
             }
@@ -565,7 +565,7 @@ struct DetailView: View {
                   !showDownloadSelection, !showSourceSwitch else { return }
             sharedSystemController.stop()
             sharedMPVController.stop()
-            sharedKSController.stop()
+            sharedAetherController.stop()
             #if os(macOS)
             pendingMacWindowFullScreen = false
             appState.exitPlayerFullScreen()
@@ -580,7 +580,7 @@ struct DetailView: View {
                 persistHistoryIfNeeded(force: true)
                 sharedSystemController.stop()
                 sharedMPVController.stop()
-                sharedKSController.stop()
+                sharedAetherController.stop()
                 viewModel.stopPlayback()
                 // 关闭播放器时清空视频缓存（对齐 Rex，默认开）：
                 // 只清预缓冲目录，下载/净化文件不受影响。
@@ -603,7 +603,7 @@ struct DetailView: View {
                     onPlayNext: playNextEpisodeIfNeeded,
                     systemController: sharedSystemController,
                     mpvController: sharedMPVController,
-                    ksController: sharedKSController,
+                    aetherController: sharedAetherController,
                     onCloseRequested: closeMacFullScreenOverlay,
                     hostContext: fullScreenHostContext,
                     danmakuSiteEnabled: danmakuSiteEnabled,
@@ -670,7 +670,7 @@ struct DetailView: View {
                     onPlayNext: playNextEpisodeIfNeeded,
                     systemController: sharedSystemController,
                     mpvController: sharedMPVController,
-                    ksController: sharedKSController,
+                    aetherController: sharedAetherController,
                     onCloseRequested: { startDiscExit() },
                     hostContext: fullScreenHostContext,
                     danmakuSiteEnabled: danmakuSiteEnabled,
@@ -2182,7 +2182,7 @@ struct DetailView: View {
         persistHistoryIfNeeded(force: true)
         sharedSystemController.stop()
         sharedMPVController.stop()
-        sharedKSController.stop()
+        sharedAetherController.stop()
         posterColor = nil
         switchedVideo = newVideo
     }
@@ -2380,7 +2380,7 @@ struct DetailView: View {
         let audioExtensions = ["mp3", "m4a", "aac", "flac", "wav",
                                "ogg", "oga", "opus", "wma"]
         guard audioExtensions.contains(ext)
-                || sharedKSController.isAudioOnly else { return }
+                || sharedAetherController.isAudioOnly else { return }
         autoAudioOpenedURL = url
         audioReturnToDetail = true
         audioMode = true
@@ -2418,7 +2418,7 @@ struct DetailView: View {
     }
 
     private func handlePlaybackProgress(_ seconds: Double, _ duration: Double?) {
-        viewModel.observePlaybackEvidence(seconds: seconds, playing: sharedSystemController.isActuallyPlaying || sharedMPVController.isActuallyPlaying || sharedKSController.isActuallyPlaying)
+        viewModel.observePlaybackEvidence(seconds: seconds, playing: sharedSystemController.isActuallyPlaying || sharedMPVController.isActuallyPlaying || sharedAetherController.isActuallyPlaying)
         viewModel.updatePlaybackProgress(seconds: seconds, duration: duration)
         persistHistoryIfNeeded(force: false, currentProgress: seconds)
     }
@@ -2731,7 +2731,7 @@ struct FullScreenPlayerView: View {
     var onPlayNext: (() -> Void)? = nil
     var systemController: SystemPlayerSessionController? = nil
     var mpvController: MPVPlayerController? = nil
-    var ksController: KSPlayerSessionController? = nil
+    var aetherController: AetherPlayerSessionController? = nil
     var onCloseRequested: (() -> Void)? = nil
     var hostContext: FullScreenHostContext? = nil
     /// 无宿主（下载页）徽章候选标题；地址候选由内核模型补。
@@ -2849,7 +2849,7 @@ struct FullScreenPlayerView: View {
                 onPlayNext: onPlayNext,
                 systemController: systemController,
                 mpvController: mpvController,
-                ksController: ksController,
+                aetherController: aetherController,
                 chromeContext: chromeContext,
                 danmakuTitle: hostContext?.title ?? "",
                 danmakuEpisode: hostContext?.episodeName ?? "",

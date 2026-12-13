@@ -122,11 +122,11 @@ class SettingsViewModel: ObservableObject {
         // 一次性迁移：旧版把默认系统等内核写进了存储，与用户手动
         // 选择无法区分；iOS 单内核下统一切 KSPlayer 并落盘，
         // 之后 fromStoredValue 对旧值也恒迁移到 KSPlayer。
-        if PlayerEngine.isKSAvailable,
+        if PlayerEngine.isAetherAvailable,
            !defaults.bool(forKey: HawkConfig.PLAY_KS_DEFAULT_MIGRATED) {
             defaults.set(true, forKey: HawkConfig.PLAY_KS_DEFAULT_MIGRATED)
-            defaults.set(PlayerEngine.ksplayer.rawValue, forKey: HawkConfig.PLAY_TYPE_VOD)
-            defaults.set(PlayerEngine.ksplayer.rawValue, forKey: HawkConfig.PLAY_TYPE_LIVE)
+            defaults.set(PlayerEngine.aether.rawValue, forKey: HawkConfig.PLAY_TYPE_VOD)
+            defaults.set(PlayerEngine.aether.rawValue, forKey: HawkConfig.PLAY_TYPE_LIVE)
         }
         if defaults.object(forKey: HawkConfig.PLAY_TYPE_VOD) == nil {
             defaults.set(hasLegacyPlayer ? legacyPlayerRaw : defaultVodRaw, forKey: HawkConfig.PLAY_TYPE_VOD)

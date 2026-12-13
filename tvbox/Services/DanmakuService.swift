@@ -156,10 +156,18 @@ final class DanmakuLoader: ObservableObject {
         task?.cancel()
         items = []
         status = .loading
-        task = Task { [weak self] in
+        // 完全异步不阻塞播放：延迟 1.5s 让起播先占带宽/主线程，
+        // 抓取+匹配+解析在 detached utility 任务里跑（旧版 Task
+        // 继承 MainActor，解析与多源串行请求挤占主线程与带宽，
+        // 真机表现为弹幕加载期间画面卡死、成功/失败后才继续）。
+        task = Task.detached(priority: .utility) { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
             let outcome = await DanmakuService.fetch(
                 primary: primary, name: name, episode: episode)
-            guard !Task.isCancelled, let self, self.loadedKey == key else { return }
+            guard !Task.isCancelled, let self else { return }
+            await MainActor.run {
+            guard self.loadedKey == key else { return }
             switch outcome {
             case .loaded(let loaded):
                 self.items = loaded
@@ -173,6 +181,7 @@ final class DanmakuLoader: ObservableObject {
             case .failed(let failure):
                 self.items = []
                 self.status = .failed(failure)
+            }
             }
         }
     }

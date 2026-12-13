@@ -118,7 +118,7 @@ struct LivePlayerGestureLayer: View {
         case .adjustingBrightness:
             Image(systemName: "sun.max.fill")
                 .font(.title2)
-                .foregroundColor(.yellow)
+                .foregroundColor(AppTheme.primary)
         case .adjustingVolume:
             Image(systemName: "speaker.wave.2.fill")
                 .font(.title2)

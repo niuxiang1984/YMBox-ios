@@ -48,9 +48,9 @@ struct LiveView: View {
 
     private var selectedEngine: PlayerEngine {
         let defaults = UserDefaults.standard
-        if PlayerEngine.isKSAvailable,
+        if PlayerEngine.isAetherAvailable,
            !defaults.bool(forKey: HawkConfig.PLAY_KS_DEFAULT_MIGRATED) {
-            return .ksplayer
+            return .aether
         }
         let rawValue: Int
         if defaults.object(forKey: HawkConfig.PLAY_TYPE_LIVE) != nil {
@@ -290,11 +290,12 @@ struct LiveView: View {
                     .id("mpv-live-\(url)-\(viewModel.currentChannel?.id ?? "")-\(reloadToken)")
             }
             #endif
-        } else if selectedEngine == .ksplayer {
+        } else if selectedEngine == .aether {
             if !url.isEmpty {
-                KSPlayerContentView(
+                AetherPlayerContentView(
                     urlString: url,
                     headers: ["User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"],
+                    isLive: true,
                     onProgressChanged: { seconds, _ in
                         if seconds > 0 {
                             playbackStarted = true
@@ -304,7 +305,7 @@ struct LiveView: View {
                     onPlaybackFailed: { handlePlaybackFailure() },
                     interactive: false
                 )
-                .id("ks-live-\(url)-\(viewModel.currentChannel?.id ?? "")-\(reloadToken)")
+                .id("ae-live-\(url)-\(viewModel.currentChannel?.id ?? "")-\(reloadToken)")
             }
         } else if let player = avPlayer {
             PlatformVideoPlayer(player: player)
@@ -610,7 +611,7 @@ struct LiveView: View {
                     }
                 }
                 Section("播放内核") {
-                    // iOS 单内核 KSPlayer（只剩一行）；macOS 系统/mpv。
+                    // iOS 单内核 AetherEngine（只剩一行）；macOS 系统/mpv。
                     ForEach(PlayerEngine.availableEngines) { engine in
                         settingRow(title: engine.title, selected: selectedEngine == engine) {
                             livePlayTypeRaw = engine.rawValue

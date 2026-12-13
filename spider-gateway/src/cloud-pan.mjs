@@ -202,19 +202,30 @@ function updateQuarkCookie(credentials, response) {
   }
 }
 
+function quarkStepName(pathValue) {
+  const pathname = new URL(pathValue, QUARK_API_BASE).pathname;
+  return pathname.replace(/^\/1\/clouddrive\//, "") || pathname;
+}
+
 async function quarkJSON(pathValue, {
   body,
   credentials,
   fetchValue,
   method = body === undefined ? "GET" : "POST"
 }) {
-  const response = await fetchValue(new URL(pathValue, QUARK_API_BASE), {
+  const step = quarkStepName(pathValue);
+  let response;
+  try {
+    response = await fetchValue(new URL(pathValue, QUARK_API_BASE), {
     method,
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
     headers: quarkHeaders(credentials?.quarkCookie || ""),
-    ...(body === undefined ? {} : { body: JSON.stringify(body) })
-  });
+      ...(body === undefined ? {} : { body: JSON.stringify(body) })
+    });
+  } catch (error) {
+    throw new Error(`夸克${step}请求网络错误：${error?.name || "fetch"}`);
+  }
   updateQuarkCookie(credentials, response);
   const originalDownload = new URL(pathValue, QUARK_API_BASE).pathname.endsWith("/file/download");
   if (!response.ok) {
@@ -227,10 +238,17 @@ async function quarkJSON(pathValue, {
         throw new GatewayError("CLOUD_ORIGINAL_SIZE_LIMIT", "夸克限制该文件的原画地址", 422);
       }
     }
-    try { await response.body?.cancel(); } catch { /* Ignore disposal errors. */ }
-    if ([401, 403].includes(response.status)) throw new GatewayError("CLOUD_AUTH_REQUIRED", "夸克登录已失效", 401);
-    if ([429, 503].includes(response.status)) throw new GatewayError("CLOUD_BUSY", "夸克暂时繁忙", 503);
-    throw new Error(`夸克网盘返回 HTTP ${response.status}`);
+    let failureCode;
+    try {
+      const failure = await readBoundedJSON(response);
+      failureCode = failure?.code ?? failure?.status;
+    } catch { /* Keep the HTTP error. */ }
+    if ([401, 403].includes(response.status) || [31001, 32003].includes(Number(failureCode))) {
+      throw new GatewayError("CLOUD_AUTH_REQUIRED",
+        `夸克登录已失效（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}）`, 401);
+    }
+    if ([429, 503].includes(response.status)) throw new GatewayError("CLOUD_BUSY", `夸克暂时繁忙（${step} HTTP ${response.status}）`, 503);
+    throw new Error(`夸克${step}返回 HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}`);
   }
   const value = await readBoundedJSON(response);
   const apiCode = value?.code ?? value?.status;
@@ -238,7 +256,11 @@ async function quarkJSON(pathValue, {
     throw new GatewayError("CLOUD_ORIGINAL_SIZE_LIMIT", "夸克限制该文件的原画地址", 422);
   }
   if (apiCode !== undefined && ![0, 200].includes(Number(apiCode))) {
-    throw new Error(value?.message || value?.msg || `夸克网盘请求失败（${apiCode}）`);
+    if ([31001, 32003].includes(Number(apiCode))) {
+      throw new GatewayError("CLOUD_AUTH_REQUIRED",
+        `夸克登录已失效（${step} code ${apiCode}）`, 401);
+    }
+    throw new Error(`夸克${step}失败（code ${apiCode}）`);
   }
   return value;
 }

@@ -164,6 +164,7 @@ final class BadgeStore: ObservableObject {
         // 分不清没调用、候选空还是规则没编译完。
         AppDiagnosticStore.shared.badgeSection =
             "匹配中 · 候选 \(list.count) · 包 \(pack.label)"
+            + "\n候选: \(list.map { String($0.prefix(60)) }.joined(separator: " | "))"
         guard !list.isEmpty else {
             AppDiagnosticStore.shared.badgeSection =
                 "候选为空 · 包 \(pack.label)（标题/备注/运行时事实均未传入）"
@@ -185,7 +186,9 @@ final class BadgeStore: ObservableObject {
         await MainActor.run {
             AppDiagnosticStore.shared.badgeSection =
                 "规则 \(ruleCount) · 候选 \(list.count) · 命中 \(matched.count)"
+                + " · 命中项 \(matched.map(\.name).joined(separator: ","))"
                 + " · 图标 \(matched.map { URL(string: $0.imageURL)?.lastPathComponent ?? "?" }.joined(separator: ","))"
+                + "\n候选: \(list.map { String($0.prefix(60)) }.joined(separator: " | "))"
         }
         return matched
     }
@@ -489,6 +492,10 @@ enum BadgeRuntimeSources {
         if facts.sampleRate > 0 { parts.append(sampleRateText(facts.sampleRate)) }
         if facts.audioBitrate > 0 { parts.append(bitrateLabel(facts.audioBitrate)) }
         return parts.joined(separator: " ")
+    }
+
+    static func channelsLabel(_ channels: Int) -> String {
+        channelsText(channels)
     }
 
     private static func channelsText(_ channels: Int) -> String {

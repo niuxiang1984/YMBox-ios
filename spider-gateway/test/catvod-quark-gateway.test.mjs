@@ -12,14 +12,14 @@ function episode(mode = "original") {
 async function setup(t, options = {}) {
   const observed = { requests: [], sourceCalls: 0, saves: 0, folders: 0, rootPages: [], folderName: null, savedFiles: [] };
   const gateway = createGateway(loadConfig({ token: "fixture-gateway", cloudConfig: {
-    quarkCookie: options.missingCookie ? "" : "fixture-cookie"
+    quarkCookie: options.missingCookie ? "" : "__pus=fixture-cookie-value"
   } }), {
     nodeBundleCache: { resolve: async () => ({ path: "fixture", digest: "fixture" }) },
     catVod: { invoke: async () => { observed.sourceCalls += 1; return { url: "", message: "source has no cookie" }; }, close() {} },
     fetchValue: async (rawURL, request) => {
       const url = new URL(rawURL);
       assert.equal(url.hostname, "drive-pc.quark.cn", "Only Quark receives account credentials");
-      assert.equal(request.headers.cookie, "fixture-cookie");
+      assert.equal(request.headers.cookie, "__pus=fixture-cookie-value");
       observed.requests.push(url.pathname);
       if (options.expired) return new Response(null, { status: 401 });
       if (url.pathname.endsWith("/share/sharepage/detail")) return Response.json({ data: { list: options.missingFile ? [] : [{
@@ -79,7 +79,7 @@ test("CatVod Quark playback uses saved credentials in the parent instead of the 
   const result = await play();
   assert.equal(result.status, 200);
   assert.equal(result.body.url, "https://media.quark.cn/original.mp4");
-  assert.equal(result.body.header.cookie, "fixture-cookie");
+  assert.equal(result.body.header.cookie, "__pus=fixture-cookie-value");
   assert.equal(observed.sourceCalls, 0);
   assert.equal(observed.saves, 1);
 });

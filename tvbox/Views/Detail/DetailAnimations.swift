@@ -460,7 +460,7 @@ enum DiscTransitionMode {
 struct DetailDiscTransitionOverlay: View {
     /// 进/出场时长（详情页所有者计时与覆盖层共用，防两处漂移）。
     static let enterDuration: Double = 0.98
-    static let exitDuration: Double = 0.64
+    static let exitDuration: Double = 0.72
 
     let posterURL: URL?
     let mode: DiscTransitionMode
@@ -502,13 +502,16 @@ struct DetailDiscTransitionOverlay: View {
         }
     }
 
-    /// 进场 p 0→1 线性；出场两段：0~430ms p 1→0.55，430~640ms p 0.55→0。
+    /// 进场 p 0→1 线性（内部分段各自缓动）；出场整段
+    /// smoothstep：旧两段线性在 430ms 处速度突变（托盘
+    /// 突然变速）是出场不丝滑主因，现起步/落点都柔和，
+    /// 交棒帧速度趋零，与放大段 easeOut 衔接无跳帧。
     private func progress(at date: Date) -> CGFloat {
         guard !reduceMotion else { return isExit ? 0 : 1 }
         let t = max(date.timeIntervalSince(startDate), 0)
         if isExit {
-            if t < 0.43 { return 1 - 0.45 * CGFloat(t / 0.43) }
-            return max(0.55 * (1 - CGFloat((t - 0.43) / 0.21)), 0)
+            let x = CGFloat(min(max(t / duration, 0), 1))
+            return 1 - x * x * (3 - 2 * x)
         }
         return CGFloat(min(max(t / duration, 0), 1))
     }
@@ -552,7 +555,7 @@ struct DetailDiscTransitionOverlay: View {
         let fly: CGFloat = isExit
             ? min(max((q - 0.20) / 0.44, 0), 1)
             : min(max((q - 0.25) / 0.25, 0), 1)
-        let flyEase = isExit ? fly : fly * fly
+        let flyEase = fly * fly * (3 - 2 * fly)
         let introStartSize = min(unit * 1.06, (h * 0.40 - slotCenterY) * 2)
         let baseSize = isExit ? discInCard : lerp(introStartSize, discInCard, introEase)
         let baseCenterY = isExit
@@ -616,35 +619,41 @@ struct DetailDiscTransitionOverlay: View {
 struct DiscRevealOverlay: View {
     let posterURL: URL?
     let onFinished: () -> Void
-    @State private var progress: CGFloat = 0
+    /// 插入即起算 + TimelineView 逐帧驱动：旧版 async 跳一
+    /// runloop 再 withAnimation，交棒帧与放大首帧之间空一
+    /// 拍且曲线与出场末速不接，放大跟不上详情内容。
+    /// 现 420ms easeOutCubic，首帧即交棒几何，逐帧与详情
+    /// 内容同事务呈现，不露底。
+    @State private var startDate = Date()
+    private let duration: Double = 0.42
 
     var body: some View {
         GeometryReader { geometry in
-            let w = geometry.size.width
-            let h = geometry.size.height
-            let startSize = DetailDiscTransitionOverlay.handOverSize(width: w, height: h)
-            let startY = DetailDiscTransitionOverlay.handOverCenterY(width: w, height: h)
-            let size = startSize + (w - startSize) * progress
-            let centerY = startY + (w * 0.75 - startY) * progress
-            DiscCard(posterURL: posterURL, gloss: 1 - progress)
-                .frame(width: size, height: size)
-                .clipShape(RoundedRectangle(
-                    cornerRadius: size * 0.5 * (1 - progress)))
-                .position(x: w / 2, y: centerY)
-                .opacity(1 - progress * 0.85)
+            TimelineView(.animation) { context in
+                let raw = min(max(context.date.timeIntervalSince(startDate)
+                    / duration, 0), 1)
+                let progress = CGFloat(1 - pow(1 - raw, 3))
+                let w = geometry.size.width
+                let h = geometry.size.height
+                let startSize = DetailDiscTransitionOverlay
+                    .handOverSize(width: w, height: h)
+                let startY = DetailDiscTransitionOverlay
+                    .handOverCenterY(width: w, height: h)
+                let size = startSize + (w - startSize) * progress
+                let centerY = startY + (w * 0.75 - startY) * progress
+                DiscCard(posterURL: posterURL, gloss: 1 - progress)
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(
+                        cornerRadius: size * 0.5 * (1 - progress)))
+                    .position(x: w / 2, y: centerY)
+                    .opacity(1 - progress * 0.75)
+            }
         }
         .allowsHitTesting(false)
-        .onAppear {
-            // 下一 runloop 再起动画：与插入同事务置值时
-            // withAnimation 可能被吞成瞬变（光碟不放大直接消失）。
-            DispatchQueue.main.async {
-                withAnimation(.timingCurve(0.2, 0, 0, 1, duration: 0.24)) {
-                    progress = 1
-                }
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
-                onFinished()
-            }
+        .task {
+            try? await Task.sleep(
+                nanoseconds: UInt64((duration + 0.03) * 1_000_000_000))
+            onFinished()
         }
     }
 }

@@ -123,7 +123,7 @@ private struct OfflinePlaybackView: View {
     let title: String
     @StateObject private var system = SystemPlayerSessionController()
     @StateObject private var mpv = MPVPlayerController()
-    @StateObject private var ks = KSPlayerSessionController()
+    @StateObject private var ks = AetherPlayerSessionController()
     #if os(iOS)
     @Environment(\.dismiss) private var dismiss
     @State private var fullScreen = false
@@ -149,7 +149,7 @@ private struct OfflinePlaybackView: View {
                 dismiss()
             }) {
                 FullScreenPlayerView(urlString: url.absoluteString, systemController: system,
-                                     mpvController: mpv, ksController: ks,
+                                     mpvController: mpv, aetherController: ks,
                                      fallbackBadgeTitle: title)
             }
             #else
@@ -163,7 +163,7 @@ private struct OfflinePlaybackView: View {
     private var player: some View {
         PlayerView(urlString: url.absoluteString, onToggleFullScreen: {
             (NSApp.keyWindow ?? NSApp.mainWindow)?.toggleFullScreen(nil)
-        }, systemController: system, mpvController: mpv, ksController: ks)
+        }, systemController: system, mpvController: mpv, aetherController: ks)
     }
     #endif
 }

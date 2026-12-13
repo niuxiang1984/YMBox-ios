@@ -2,12 +2,12 @@
 
 TVBox-Swift uses third-party components that keep their own licenses:
 
-- **KSPlayer / FFmpegKit** — KSPlayer 2.3.4 (GPL-3.0) is the sole iOS
-  playback kernel, matching the Rex reference app. Source and license:
-  <https://github.com/kingslay/KSPlayer/tree/2.3.4>. Distributors of an
-  App/IPA are responsible for meeting the GPL requirements. The 5.x free
-  build is a binary without an iPhone-device slice, so the version is
-  pinned to the last source release.
+- **AetherEngine / FFmpeg** — AetherEngine 7.82.0 (LGPL-3.0 with an
+  App Store exception) is the playback kernel on this branch, replacing
+  KSPlayer 2.3.4. FFmpeg is embedded as a dynamic framework. Source and
+  license: <https://github.com/superuser404notfound/AetherEngine/tree/7.82.0>.
+  Distributors of an App/IPA are responsible for meeting the LGPL
+  requirements.
 - **Node.js** — the macOS packaging step embeds an official Node.js runtime.
   Its upstream `LICENSE` file is copied into the App next to the runtime by
   `scripts/prepare_embedded_gateway.sh`.

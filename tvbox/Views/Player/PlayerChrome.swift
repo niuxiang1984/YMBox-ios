@@ -321,7 +321,7 @@ struct PlayerChromeModel {
     /// 已缓冲到的秒数（AV loadedTimeRanges；无可靠值时 nil，不画缓冲段）。
     var bufferedSeconds: Double? = nil
     var rate: Float = 1
-    var rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]
+    var rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
     var isPreparing = false
     /// 缓冲层副文案：网速 / 缓冲百分比，能取才传。
     var bufferingText: String? = nil
@@ -347,6 +347,8 @@ struct PlayerChromeModel {
     var badgeVideoQualityText: String = ""
     var audioTracks: [PlayerTrackChoice] = []
     var selectedAudioTrackID: Int? = nil
+    var subtitleTracks: [PlayerTrackChoice] = []
+    var selectedSubtitleTrackID: Int? = nil
     var videoTracks: [PlayerTrackChoice] = []
     var selectedVideoTrackID: Int? = nil
     /// 当前画面适配方式档位；nil 表示该内核不支持切换。
@@ -371,6 +373,8 @@ struct PlayerChromeActions {
     /// 长按弹幕键打开弹幕设置弹窗（点按仍开关）。
     var onShowDanmakuSettings: (() -> Void)? = nil
     var onSelectAudioTrack: ((Int) -> Void)? = nil
+    /// 字幕选择（nil id = 关闭字幕）；非 nil 时字幕入口走自绘弹窗。
+    var onSelectSubtitleTrack: ((Int?) -> Void)? = nil
     var onSelectVideoTrack: ((Int) -> Void)? = nil
     var onSelectPlayScale: ((PlayScaleMode) -> Void)? = nil
     var onSelectPlayAspectRatio: ((PlayAspectRatioMode) -> Void)? = nil
@@ -393,6 +397,10 @@ struct PlayerChromeActions {
 private enum PlayerChromePopup: Equatable {
     case rate
     case video
+    case audio
+    case subtitle
+    case quality
+    case skipMark
 }
 
 struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
@@ -403,6 +411,9 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     @ViewBuilder var subtitleMenu: () -> SubtitleMenuView
     @State private var danmakuLongPressed = false
     @State private var activePopup: PlayerChromePopup?
+    /// 片头/片尾标记与音频模式、设置滑杆共用同一键。
+    @AppStorage(HawkConfig.PLAY_SKIP_INTRO) private var skipIntroSeconds = 0
+    @AppStorage(HawkConfig.PLAY_SKIP_OUTRO) private var skipOutroSeconds = 0
 
     private var isFullScreen: Bool { context?.isFullScreen == true }
     private var controlsHitTesting: Bool { state.showControls && !state.locked }
@@ -562,8 +573,23 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 .frame(width: 48, height: 48)
                 .accessibilityLabel("投屏")
             #endif
-            subtitleMenu()
-                .frame(width: 48, height: 48)
+            if actions.onSelectSubtitleTrack != nil {
+                Button {
+                    actions.onInteract()
+                    activePopup = .subtitle
+                } label: {
+                    Image(systemName: "captions.bubble")
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("字幕")
+            } else {
+                subtitleMenu()
+                    .frame(width: 48, height: 48)
+            }
             if let onToggleDanmaku = actions.onToggleDanmaku {
                 // 点按开关、长按打开弹幕设置弹窗。
                 Image(systemName: model.danmakuOn ? "text.bubble.fill" : "text.bubble")
@@ -613,24 +639,10 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
 
     @ViewBuilder
     private var audioTrackMenu: some View {
-        if let onSelect = actions.onSelectAudioTrack {
-            Menu {
-                if model.audioTracks.isEmpty {
-                    Text("暂无可选音轨")
-                } else {
-                    ForEach(model.audioTracks) { track in
-                        Button {
-                            actions.onInteract()
-                            onSelect(track.id)
-                        } label: {
-                            if track.id == model.selectedAudioTrackID {
-                                Label(track.name, systemImage: "checkmark")
-                            } else {
-                                Text(track.name)
-                            }
-                        }
-                    }
-                }
+        if actions.onSelectAudioTrack != nil {
+            Button {
+                actions.onInteract()
+                activePopup = .audio
             } label: {
                 Image(systemName: "waveform")
                     .font(.system(size: 22, weight: .medium))
@@ -869,31 +881,41 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     private var functionButtons: some View {
         if !isFullScreen {
             // 内联形态无顶栏，字幕入口保留在功能行（胶囊形态）。
-            subtitleMenu()
+            if actions.onSelectSubtitleTrack != nil {
+                Button {
+                    actions.onInteract()
+                    activePopup = .subtitle
+                } label: {
+                    functionLabel("字幕")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("字幕")
+            } else {
+                subtitleMenu()
+            }
         }
         rateMenu
+        Button {
+            actions.onInteract()
+            activePopup = .skipMark
+        } label: {
+            functionLabel("片头/片尾")
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("片头片尾标记")
         if let context, isFullScreen {
             if let onShowEpisodes = context.onShowEpisodes {
                 functionButton("选集") { onShowEpisodes() }
             }
-            if context.qualityOptions.count > 1, let onSelectQuality = context.onSelectQuality {
-                Menu {
-                    ForEach(context.qualityOptions) { option in
-                        Button {
-                            actions.onInteract()
-                            onSelectQuality(option.id)
-                        } label: {
-                            if option.id == context.selectedQualityID {
-                                Label(option.name, systemImage: "checkmark")
-                            } else {
-                                Text(option.name)
-                            }
-                        }
-                    }
+            if context.qualityOptions.count > 1, context.onSelectQuality != nil {
+                Button {
+                    actions.onInteract()
+                    activePopup = .quality
                 } label: {
                     functionLabel(qualityLabel(context: context))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("清晰度")
             }
         }
         if isFullScreen, let onShowAudioMode = actions.onShowAudioMode {
@@ -973,7 +995,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 .accessibilityLabel("关闭弹窗")
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
-                    Text(popup == .rate ? "倍速" : "画面")
+                    Text(popupTitle(popup))
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
                     Spacer(minLength: 0)
@@ -996,6 +1018,10 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                         switch popup {
                         case .rate: ratePopupRows
                         case .video: videoPopupRows
+                        case .audio: audioPopupRows
+                        case .subtitle: subtitlePopupRows
+                        case .quality: qualityPopupRows
+                        case .skipMark: skipMarkPopupRows
                         }
                     }
                     .padding(.horizontal, 8)
@@ -1005,19 +1031,8 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             .frame(width: min(320, max(width - 48, 240)),
                    height: min(popupContentHeight(popup),
                                max(min(height - insets.top - insets.bottom - 32, 480), 120)))
-            .background {
-                ZStack {
-                    Rectangle().fill(.ultraThinMaterial)
-                    Color.black.opacity(0.45)
-                }
-                .environment(\.colorScheme, .dark)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.25), lineWidth: 1)
-            }
-            .shadow(color: .black.opacity(0.4), radius: 24, x: 0, y: 8)
+            .trueGlass(in: RoundedRectangle(cornerRadius: 20,
+                                            style: .continuous))
         }
         .transition(.opacity)
     }
@@ -1031,6 +1046,14 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         switch popup {
         case .rate:
             content += CGFloat(model.rates.count) * row
+        case .audio:
+            content += CGFloat(max(model.audioTracks.count, 1)) * row
+        case .subtitle:
+            content += CGFloat(model.subtitleTracks.count + 1) * row
+        case .quality:
+            content += CGFloat(max(context?.qualityOptions.count ?? 1, 1)) * row
+        case .skipMark:
+            content += 3 * row
         case .video:
             if model.playScale != nil, actions.onSelectPlayScale != nil {
                 content += header + CGFloat(PlayScaleMode.allCases.count) * row
@@ -1047,6 +1070,100 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             }
         }
         return content
+    }
+
+    private func popupTitle(_ popup: PlayerChromePopup) -> String {
+        switch popup {
+        case .rate: return "倍速"
+        case .video: return "画面"
+        case .audio: return "音轨"
+        case .subtitle: return "字幕"
+        case .quality: return "清晰度"
+        case .skipMark: return "片头/片尾"
+        }
+    }
+
+    @ViewBuilder
+    private var audioPopupRows: some View {
+        if model.audioTracks.isEmpty {
+            Text("暂无可选音轨")
+                .font(.system(size: 14))
+                .foregroundStyle(.white.opacity(0.6))
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+        } else if let onSelect = actions.onSelectAudioTrack {
+            ForEach(model.audioTracks) { track in
+                popupRow(title: track.name,
+                         selected: track.id == model.selectedAudioTrackID) {
+                    onSelect(track.id)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var subtitlePopupRows: some View {
+        if let onSelect = actions.onSelectSubtitleTrack {
+            popupRow(title: "关闭字幕",
+                     selected: model.selectedSubtitleTrackID == nil) {
+                onSelect(nil)
+            }
+            if model.subtitleTracks.isEmpty {
+                Text("暂无可选字幕轨")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+            } else {
+                ForEach(model.subtitleTracks) { track in
+                    popupRow(title: track.name,
+                             selected: track.id == model.selectedSubtitleTrackID) {
+                        onSelect(track.id)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var qualityPopupRows: some View {
+        if let context, let onSelect = context.onSelectQuality {
+            ForEach(context.qualityOptions) { option in
+                popupRow(title: option.name,
+                         selected: option.id == context.selectedQualityID) {
+                    onSelect(option.id)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var skipMarkPopupRows: some View {
+        popupRow(title: "设为片头" + (skipIntroSeconds > 0
+                     ? "（当前 \(Self.clockText(Double(skipIntroSeconds)))）" : ""),
+                 selected: skipIntroSeconds > 0) {
+            skipIntroSeconds = min(max(Int(model.currentTime), 0), 300)
+            actions.onInteract()
+        }
+        popupRow(title: "设为片尾" + (skipOutroSeconds > 0
+                     ? "（当前距尾 \(Self.clockText(Double(skipOutroSeconds)))）" : ""),
+                 selected: skipOutroSeconds > 0) {
+            if model.duration > model.currentTime {
+                skipOutroSeconds = min(
+                    max(Int(model.duration - model.currentTime), 0), 300)
+            }
+            actions.onInteract()
+        }
+        popupRow(title: "清空片头/片尾", selected: false) {
+            skipIntroSeconds = 0
+            skipOutroSeconds = 0
+            actions.onInteract()
+        }
+    }
+
+    private static func clockText(_ seconds: Double) -> String {
+        let total = Int(seconds)
+        return String(format: "%d:%02d", total / 60, total % 60)
     }
 
     @ViewBuilder

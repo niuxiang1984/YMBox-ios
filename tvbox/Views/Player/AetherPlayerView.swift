@@ -1,0 +1,1106 @@
+import SwiftUI
+import Combine
+import AVFoundation
+#if canImport(AetherEngine)
+import AetherEngine
+#endif
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
+
+// MARK: - AetherEngine 内核（ae-trial 分支，替换 KSPlayer 2.3.4）
+//
+// AetherEngine 7.82.0：全 app 单例引擎（官方口径 one engine per
+// app），内联/全屏/直播/下载共用同一引擎，控制器以 ownership
+// 区分当前会话。失败口径：单发直连，不照搬 KS 三级重试梯队/
+// 8 秒看门狗（重复消费一次性地址）；失败明确报错 + 诊断
+// （state/errorInfo.kind/videoRoute），自动换线回调保留。
+// 倍速上限 2x（AE 视频 maxSupportedRate，长按倍速同钳）。
+
+#if canImport(AetherEngine)
+
+@MainActor
+final class AetherPlayerSessionController: ObservableObject {
+    static let supportedPlaybackRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    static let maxRate: Float = 2.0
+
+    @Published var isPlaying = false
+    @Published var isPreparing = true
+    @Published var currentTimeSeconds: Double = 0
+    @Published var durationSeconds: Double = 0
+    @Published var bufferedSeconds: Double?
+    @Published var playbackRate: Float = 1.0
+    @Published var playbackError: String?
+    @Published var audioTracks: [PlayerTrackChoice] = []
+    @Published var selectedAudioTrackID: Int?
+    @Published var subtitleTracks: [PlayerTrackChoice] = []
+    @Published var selectedSubtitleTrackID: Int?
+    @Published private(set) var subtitleCues: [SubtitleCue] = []
+    @Published var isAudioOnly = false
+    @Published var videoSize: CGSize = .zero
+    @Published var netSpeedText = "0B/s"
+    @Published var badgeRuntimeSources: [String] = []
+    @Published private(set) var surfaceRevision = 0
+
+    var isActuallyPlaying: Bool { isPlaying }
+
+    private(set) var engine: AetherEngine?
+    private var engineCreateError: String?
+    private static weak var activeController: AetherPlayerSessionController?
+    private var isOwner: Bool { Self.activeController === self }
+
+    private var cancellables: Set<AnyCancellable> = []
+    private var currentURLString: String?
+    private var currentHeaders: [String: String] = [:]
+    private var currentSubtitles: [SourceSubtitle] = []
+    private var currentIsLive = false
+    private var wantsPlay = false
+    private var didReportFailure = false
+    private var didReportEnded = false
+    private var loadGeneration = 0
+    private var liveResetCount = 0
+    private var onProgressChanged: ((Double, Double?) -> Void)?
+    private var onPlaybackEnded: (() -> Void)?
+    private var onPlaybackFailed: (() -> Void)?
+
+    static let browserUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+        + "Version/17.0 Mobile/15E148 Safari/604.1"
+
+    private static var sharedEngine: AetherEngine?
+    private static var sharedEngineError: String?
+
+    private static func makeEngine() -> (AetherEngine?, String?) {
+        if let sharedEngine { return (sharedEngine, nil) }
+        if let sharedEngineError { return (nil, sharedEngineError) }
+        do {
+            let created = try AetherEngine()
+            sharedEngine = created
+            return (created, nil)
+        } catch {
+            sharedEngineError = error.localizedDescription
+            return (nil, sharedEngineError)
+        }
+    }
+
+    init() {
+        let (created, error) = Self.makeEngine()
+        engine = created
+        engineCreateError = error
+        if let engine { subscribe(engine) }
+    }
+
+    func play(
+        url: URL,
+        startPosition: Double,
+        headers: [String: String] = [:],
+        sourceSubtitles: [SourceSubtitle] = [],
+        isLive: Bool = false,
+        onProgressChanged: ((Double, Double?) -> Void)?,
+        onPlaybackEnded: (() -> Void)?,
+        onPlaybackFailed: (() -> Void)?
+    ) {
+        PlayerAudioSession.activate()
+        self.onProgressChanged = onProgressChanged
+        self.onPlaybackEnded = onPlaybackEnded
+        self.onPlaybackFailed = onPlaybackFailed
+        wantsPlay = true
+        guard let engine else {
+            playbackError = "AetherEngine 初始化失败：\(engineCreateError ?? "未知错误")"
+            isPreparing = false
+            onPlaybackFailed?()
+            return
+        }
+        let wasOwner = isOwner
+        Self.activeController = self
+        if wasOwner, currentURLString == url.absoluteString,
+           currentHeaders == headers, currentIsLive == isLive,
+           playbackError == nil {
+            surfaceRevision += 1
+            engine.play()
+            engine.setRate(playbackRate)
+            return
+        }
+        currentURLString = url.absoluteString
+        currentHeaders = headers
+        currentSubtitles = sourceSubtitles
+        currentIsLive = isLive
+        liveResetCount = 0
+        startLoad(url: url, startPosition: startPosition)
+    }
+
+    private func startLoad(url: URL, startPosition: Double) {
+        guard let engine else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        didReportFailure = false
+        didReportEnded = false
+        playbackError = nil
+        isPreparing = true
+        isPlaying = false
+        currentTimeSeconds = max(startPosition, 0)
+        durationSeconds = 0
+        bufferedSeconds = nil
+        audioTracks = []
+        selectedAudioTrackID = nil
+        subtitleTracks = []
+        selectedSubtitleTrackID = nil
+        subtitleCues = []
+        isAudioOnly = false
+        videoSize = .zero
+        netSpeedText = "0B/s"
+        badgeRuntimeSources = []
+        surfaceRevision += 1
+
+        var options = LoadOptions()
+        options.httpHeaders = Self.effectiveHeaders(currentHeaders)
+        options.isLive = currentIsLive
+        if currentIsLive { options.dvrWindowSeconds = 3600 }
+        options.externalSubtitles = currentSubtitles.map { subtitle in
+            ExternalSubtitleTrack(
+                url: subtitle.url,
+                name: subtitle.title.isEmpty ? nil : subtitle.title,
+                language: subtitle.language,
+                httpHeaders: subtitle.headers.isEmpty ? nil : subtitle.headers)
+        }
+        options.preferredSubtitleLanguages = ["zh-Hans", "zh", "chi", "en"]
+        // 秒播口径：立即起播（autoplay 默认开）、向前缓冲收紧到
+        // 6 段（默认 10 段约 40s，起播期生产者抢带宽）、关后台
+        // 拖动预览预生成、跳过 MKV 附件（字体）读取，首帧优先。
+        options.forwardBufferSegments = 6
+        options.generatesBackgroundScrubPreviews = false
+        options.skipsContainerAttachments = true
+        let audioExtensions = ["mp3", "m4a", "aac", "flac", "wav",
+                               "ogg", "oga", "opus", "wma"]
+        if audioExtensions.contains(url.pathExtension.lowercased()) {
+            options.audioOnly = true
+        }
+        let rate = playbackRate
+        Task { @MainActor [weak self] in
+            do {
+                _ = try await engine.load(
+                    url: url,
+                    startPosition: startPosition > 0 ? startPosition : nil,
+                    options: options)
+                guard let self, self.loadGeneration == generation,
+                      self.isOwner else { return }
+                engine.setRate(rate)
+                self.refreshTracksAndFacts()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, self.loadGeneration == generation,
+                      self.isOwner else { return }
+                self.reportFailure(message: error.localizedDescription)
+            }
+        }
+    }
+
+    private static func effectiveHeaders(
+        _ headers: [String: String]
+    ) -> [String: String] {
+        var result = headers
+        if !result.keys.contains(where: { $0.lowercased() == "user-agent" }) {
+            result["User-Agent"] = browserUserAgent
+        }
+        return result
+    }
+
+    func stop() {
+        wantsPlay = false
+        onProgressChanged = nil
+        onPlaybackEnded = nil
+        onPlaybackFailed = nil
+        loadGeneration += 1
+        if isOwner {
+            engine?.stop()
+            Self.activeController = nil
+        }
+        currentURLString = nil
+        currentHeaders = [:]
+        currentSubtitles = []
+        currentIsLive = false
+        videoSize = .zero
+        netSpeedText = "0B/s"
+        badgeRuntimeSources = []
+        subtitleCues = []
+        isAudioOnly = false
+        isPlaying = false
+        isPreparing = false
+    }
+
+    func refreshSurface() {
+        surfaceRevision += 1
+        if wantsPlay, isOwner { engine?.play() }
+    }
+
+    func togglePlayback() {
+        guard let engine, isOwner else { return }
+        if isPlaying {
+            wantsPlay = false
+            engine.pause()
+        } else {
+            wantsPlay = true
+            if case .ended = engine.state {
+                reloadAt(0)
+            } else {
+                engine.play()
+            }
+        }
+    }
+
+    func seek(to seconds: Double) {
+        guard let engine, isOwner else { return }
+        let target = max(seconds, 0)
+        currentTimeSeconds = target
+        if case .ended = engine.state {
+            reloadAt(target)
+            return
+        }
+        Task { @MainActor in await engine.seek(to: target) }
+    }
+
+    func seek(by offset: Double) { seek(to: currentTimeSeconds + offset) }
+
+    private func reloadAt(_ position: Double) {
+        guard let urlString = currentURLString,
+              let url = URL(string: urlString) else { return }
+        startLoad(url: url, startPosition: position)
+    }
+
+    func setPlaybackRate(_ rate: Float) {
+        // 视频档位上限 2x；纯音频/音频模式上限 3x。
+        let rates = isAudioOnly
+            ? Self.supportedPlaybackRates + [3.0]
+            : Self.supportedPlaybackRates
+        let normalized = rates
+            .min(by: { abs($0 - rate) < abs($1 - rate) }) ?? 1.0
+        playbackRate = normalized
+        if isOwner { engine?.setRate(normalized) }
+        UserDefaults.standard.set(Double(normalized), forKey: HawkConfig.PLAY_SPEED)
+    }
+
+    func setRateTransient(_ rate: Float) {
+        guard isOwner else { return }
+        engine?.setRate(min(max(rate, 0.5), Self.maxRate))
+    }
+
+    func restorePlaybackRate() {
+        if isOwner { engine?.setRate(playbackRate) }
+    }
+
+    func selectAudioTrack(id: Int) {
+        guard isOwner else { return }
+        engine?.selectAudioTrack(index: id)
+        selectedAudioTrackID = id
+    }
+
+    func selectSubtitleTrack(id: Int?) {
+        guard isOwner, let engine else { return }
+        if let id {
+            engine.selectSubtitleTrack(index: id)
+        } else {
+            engine.clearSubtitle()
+        }
+        selectedSubtitleTrackID = id
+    }
+
+    func scrubPreviewImage(seconds: Double) async -> PlatformImage? {
+        guard let engine, isOwner, engine.supportsCacheBackedStills,
+              let cgImage = await engine.scrubThumbnail(atSeconds: seconds)
+        else { return nil }
+        #if os(iOS)
+        return UIImage(cgImage: cgImage)
+        #else
+        return NSImage(cgImage: cgImage,
+                       size: NSSize(width: cgImage.width,
+                                    height: cgImage.height))
+        #endif
+    }
+
+    func applyPlayScale(_ mode: PlayScaleMode) {
+        guard isOwner else { return }
+        switch mode {
+        case .fit: engine?.videoGravity = .resizeAspect
+        case .fill: engine?.videoGravity = .resizeAspectFill
+        case .stretch: engine?.videoGravity = .resize
+        }
+    }
+
+    private func subscribe(_ engine: AetherEngine) {
+        engine.$state
+            .sink { [weak self] state in
+                guard let self, self.isOwner else { return }
+                switch state {
+                case .idle:
+                    self.isPlaying = false
+                case .loading, .seeking:
+                    self.isPreparing = true
+                case .playing:
+                    self.isPlaying = true
+                    self.isPreparing = false
+                    self.playbackError = nil
+                case .paused:
+                    self.isPlaying = false
+                    self.isPreparing = false
+                case .ended:
+                    self.isPlaying = false
+                    self.isPreparing = false
+                    if !self.didReportEnded {
+                        self.didReportEnded = true
+                        self.onPlaybackEnded?()
+                    }
+                case .error(let message):
+                    self.isPlaying = false
+                    self.isPreparing = false
+                    self.reportFailure(message: message)
+                }
+            }
+            .store(in: &cancellables)
+        engine.$playbackPhase
+            .sink { [weak self] phase in
+                guard let self, self.isOwner else { return }
+                switch phase {
+                case .loading, .rebuffering, .stalled, .seeking:
+                    self.isPreparing = true
+                case .playing:
+                    self.isPlaying = true
+                    self.isPreparing = false
+                case .paused, .ended, .error, .idle:
+                    self.isPreparing = false
+                }
+            }
+            .store(in: &cancellables)
+        engine.clock.$currentTime
+            .sink { [weak self] time in
+                guard let self, self.isOwner, time.isFinite, time >= 0
+                else { return }
+                if abs(time - self.currentTimeSeconds) > 0.01 {
+                    self.currentTimeSeconds = time
+                }
+                self.onProgressChanged?(
+                    time, self.durationSeconds > 0 ? self.durationSeconds : nil)
+            }
+            .store(in: &cancellables)
+        engine.clock.$bufferedPosition
+            .sink { [weak self] buffered in
+                guard let self, self.isOwner else { return }
+                self.bufferedSeconds = buffered > 0 ? buffered : nil
+            }
+            .store(in: &cancellables)
+        engine.$duration
+            .sink { [weak self] duration in
+                guard let self, self.isOwner, duration.isFinite, duration > 0
+                else { return }
+                self.durationSeconds = duration
+            }
+            .store(in: &cancellables)
+        engine.$audioTracks
+            .sink { [weak self] _ in
+                guard let self, self.isOwner else { return }
+                self.refreshTracksAndFacts()
+            }
+            .store(in: &cancellables)
+        engine.$subtitleTracks
+            .sink { [weak self] _ in
+                guard let self, self.isOwner else { return }
+                self.refreshTracksAndFacts()
+            }
+            .store(in: &cancellables)
+        engine.$activeAudioTrackIndex
+            .sink { [weak self] index in
+                guard let self, self.isOwner else { return }
+                self.selectedAudioTrackID = index
+            }
+            .store(in: &cancellables)
+        engine.$activeSubtitleTrackIndex
+            .sink { [weak self] index in
+                guard let self, self.isOwner else { return }
+                self.selectedSubtitleTrackID = index
+            }
+            .store(in: &cancellables)
+        engine.$subtitleCues
+            .sink { [weak self] cues in
+                guard let self, self.isOwner else { return }
+                self.subtitleCues = cues
+            }
+            .store(in: &cancellables)
+        engine.$sourceVideoWidth
+            .combineLatest(engine.$sourceVideoHeight)
+            .sink { [weak self] width, height in
+                guard let self, self.isOwner else { return }
+                if width > 0, height > 0 {
+                    let size = CGSize(width: CGFloat(width),
+                                      height: CGFloat(height))
+                    if self.videoSize != size { self.videoSize = size }
+                }
+                self.refreshTracksAndFacts()
+            }
+            .store(in: &cancellables)
+        engine.$videoFormat
+            .sink { [weak self] _ in
+                guard let self, self.isOwner else { return }
+                self.refreshTracksAndFacts()
+            }
+            .store(in: &cancellables)
+        engine.$videoRoute
+            .sink { [weak self] route in
+                guard let self, self.isOwner else { return }
+                if route == .audio { self.isAudioOnly = true }
+                self.refreshTracksAndFacts()
+            }
+            .store(in: &cancellables)
+        engine.diagnostics.$liveTelemetry
+            .sink { [weak self] telemetry in
+                guard let self, self.isOwner else { return }
+                if let mbps = telemetry?.networkThroughputMbps, mbps > 0 {
+                    self.netSpeedText = NetSpeedFormat.display(
+                        bytesPerSecond: mbps * 1_000_000 / 8)
+                } else if self.isPlaying {
+                    self.netSpeedText = "0B/s"
+                }
+                self.refreshBadgeFacts(telemetry: telemetry)
+            }
+            .store(in: &cancellables)
+        // 首帧信号撤黑幕/转圈：hasFirstFrameReadyForDisplay 为
+        // 真即有画，不等 transport 完全滚动。
+        engine.$hasFirstFrameReadyForDisplay
+            .sink { [weak self] ready in
+                guard let self, self.isOwner, ready else { return }
+                if self.playbackError == nil { self.isPreparing = false }
+            }
+            .store(in: &cancellables)
+        engine.liveSourceReset
+            .sink { [weak self] in
+                guard let self, self.isOwner, self.currentIsLive,
+                      self.wantsPlay else { return }
+                self.liveResetCount += 1
+                if self.liveResetCount <= 3 {
+                    self.reloadAt(0)
+                } else {
+                    self.reportFailure(message: "直播源多次重置，播放失败，请换台或重试")
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func refreshTracksAndFacts() {
+        guard let engine else { return }
+        audioTracks = engine.audioTracks.map {
+            PlayerTrackChoice(id: $0.id, name: Self.trackName($0))
+        }
+        selectedAudioTrackID = engine.activeAudioTrackIndex
+        subtitleTracks = engine.subtitleTracks.map {
+            PlayerTrackChoice(id: $0.id, name: Self.trackName($0))
+        }
+        selectedSubtitleTrackID = engine.activeSubtitleTrackIndex
+        if engine.sourceVideoWidth == 0, !engine.audioTracks.isEmpty,
+           isPlaying || !isPreparing {
+            isAudioOnly = true
+        } else if engine.sourceVideoWidth > 0 {
+            isAudioOnly = false
+        }
+        refreshBadgeFacts(telemetry: engine.liveTelemetry)
+    }
+
+    private static func trackName(_ track: TrackInfo) -> String {
+        var parts: [String] = []
+        let name = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { parts.append(name) }
+        if !track.codec.isEmpty,
+           !name.lowercased().contains(track.codec.lowercased()) {
+            parts.append(track.codec.uppercased())
+        }
+        if track.isAtmos { parts.append("Atmos") }
+        if track.channels > 0 {
+            parts.append(BadgeRuntimeSources.channelsLabel(track.channels))
+        }
+        return parts.isEmpty ? "轨 \(track.id)" : parts.joined(separator: " · ")
+    }
+
+    private func refreshBadgeFacts(telemetry: LiveTelemetry?) {
+        guard let engine else { return }
+        var facts = BadgeRuntimeFacts()
+        facts.width = Int(engine.sourceVideoWidth)
+        facts.height = Int(engine.sourceVideoHeight)
+        switch engine.videoFormat {
+        case .dolbyVision: facts.dynamicRangeRaw = "Dolby Vision"
+        case .hdr10: facts.dynamicRangeRaw = "HDR10"
+        case .hdr10Plus: facts.dynamicRangeRaw = "HDR10+"
+        case .hlg: facts.dynamicRangeRaw = "HLG"
+        case .sdr: facts.dynamicRangeRaw = ""
+        }
+        if let mbps = telemetry?.instantBitrateMbps
+            ?? telemetry?.averageBitrateMbps, mbps > 0 {
+            facts.videoBitrate = Int(mbps * 1_000_000)
+        }
+        if let fps = telemetry?.observedFps, fps > 0 {
+            facts.frameRate = fps
+        }
+        let activeAudio = engine.audioTracks.first {
+            $0.id == engine.activeAudioTrackIndex
+        } ?? engine.audioTracks.first
+        if let audio = activeAudio {
+            facts.audioCodecRaw = [audio.codec, audio.profile ?? "",
+                                   audio.name,
+                                   audio.isAtmos ? "Atmos" : ""]
+                .filter { !$0.isEmpty }.joined(separator: " ")
+            facts.channels = audio.channels
+            facts.sampleRate = audio.sampleRate
+            facts.audioBitrate = Int(audio.bitrate)
+        }
+        let sources = BadgeRuntimeSources.candidates(
+            facts: facts, urlString: currentURLString ?? "")
+        if sources != badgeRuntimeSources {
+            badgeRuntimeSources = sources
+        }
+    }
+
+    private func reportFailure(message: String) {
+        guard !didReportFailure else { return }
+        didReportFailure = true
+        isPlaying = false
+        isPreparing = false
+        let urlString = currentURLString ?? ""
+        let stage = urlString.contains("127.0.0.1")
+            ? "预缓冲代理"
+            : (urlString.contains("://localhost") ? "引擎代理"
+               : (urlString.hasPrefix("file://") ? "本地/净化" : "直连"))
+        let headerKeys = currentHeaders.keys.map { $0.lowercased() }
+        let headerNote = "UA\(headerKeys.contains("user-agent") ? "有" : "无")"
+            + "/Ref\(headerKeys.contains("referer") ? "有" : "无")"
+            + "/Cookie\(headerKeys.contains("cookie") ? "有" : "无")"
+            + "/头数\(currentHeaders.count)"
+        let kind = engine?.errorInfo.map { "\($0.kind)" } ?? "无"
+        let route = engine.map { "\($0.videoRoute.rawValue)" } ?? "无"
+        playbackError = message
+            + "\n[\(stage) · \(AppDiagnosticStore.maskedURL(urlString))"
+            + " · \(headerNote) · AE kind=\(kind) route=\(route)]"
+        AppDiagnosticStore.shared.playbackSection = """
+        地址 \(AppDiagnosticStore.maskedURL(urlString))
+        阶段 \(stage) · 头 \(headerNote) · 键 \(currentHeaders.keys.sorted().joined(separator: ","))
+        AetherEngine 7.82.0 · state=\(engine.map { "\($0.state)" } ?? "无") · errorInfo.kind=\(kind) · videoRoute=\(route) · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无")
+        尺寸 \(Int(videoSize.width))x\(Int(videoSize.height)) · 音轨 \(audioTracks.count) · 字幕轨 \(subtitleTracks.count) · 倍速 \(playbackRate)x · prebuffer=\(AppSettings.prebufferToFile)
+        单发直连（无重试梯队/看门狗，防重复消费一次性地址）
+        """
+        onPlaybackFailed?()
+    }
+}
+
+#else
+
+@MainActor
+final class AetherPlayerSessionController: ObservableObject {
+    static let supportedPlaybackRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    static let maxRate: Float = 2.0
+    @Published var isPlaying = false
+    @Published var isPreparing = false
+    @Published var currentTimeSeconds: Double = 0
+    @Published var durationSeconds: Double = 0
+    @Published var bufferedSeconds: Double?
+    @Published var playbackRate: Float = 1.0
+    @Published var playbackError: String? = "当前构建不含 AetherEngine 内核"
+    @Published var audioTracks: [PlayerTrackChoice] = []
+    @Published var selectedAudioTrackID: Int?
+    @Published var subtitleTracks: [PlayerTrackChoice] = []
+    @Published var selectedSubtitleTrackID: Int?
+    @Published var isAudioOnly = false
+    @Published var videoSize: CGSize = .zero
+    @Published var netSpeedText = "0B/s"
+    @Published var badgeRuntimeSources: [String] = []
+    @Published private(set) var surfaceRevision = 0
+    var isActuallyPlaying: Bool { false }
+
+    func play(url: URL, startPosition: Double, headers: [String: String] = [:],
+              sourceSubtitles: [SourceSubtitle] = [], isLive: Bool = false,
+              onProgressChanged: ((Double, Double?) -> Void)?,
+              onPlaybackEnded: (() -> Void)?,
+              onPlaybackFailed: (() -> Void)?) {
+        onPlaybackFailed?()
+    }
+    func stop() {}
+    func refreshSurface() { surfaceRevision += 1 }
+    func togglePlayback() {}
+    func seek(to seconds: Double) {}
+    func seek(by offset: Double) {}
+    func setPlaybackRate(_ rate: Float) { playbackRate = rate }
+    func setRateTransient(_ rate: Float) {}
+    func restorePlaybackRate() {}
+    func selectAudioTrack(id: Int) {}
+    func selectSubtitleTrack(id: Int?) {}
+    func scrubPreviewImage(seconds: Double) async -> PlatformImage? { nil }
+    func applyPlayScale(_ mode: PlayScaleMode) {}
+}
+
+#endif
+
+// MARK: - 字幕自绘 overlay（AE subtitleCues 宿主自绘）
+
+#if canImport(AetherEngine)
+private struct AetherSubtitleOverlay: View {
+    let cues: [SubtitleCue]
+
+    var body: some View {
+        VStack {
+            Spacer()
+            ForEach(cues) { cue in
+                cueView(cue)
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.bottom, 72)
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private func cueView(_ cue: SubtitleCue) -> some View {
+        switch cue.body {
+        case .text, .richText:
+            if let text = cue.text, !text.isEmpty {
+                Text(text)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .shadow(color: .black.opacity(0.9), radius: 2, x: 0, y: 1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.35),
+                                in: RoundedRectangle(cornerRadius: 6))
+            }
+        case .image(let image):
+            #if os(iOS)
+            Image(uiImage: UIImage(cgImage: image.cgImage))
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(maxWidth: 720, maxHeight: 160)
+            #else
+            Image(nsImage: NSImage(
+                cgImage: image.cgImage,
+                size: NSSize(width: image.cgImage.width,
+                             height: image.cgImage.height)))
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(maxWidth: 720, maxHeight: 160)
+            #endif
+        }
+    }
+}
+#endif
+
+/// AetherEngine 点播/直播视图：共享 Chrome/手势/弹幕/音频模式
+/// 与旧 KS 形态一致，只换解码内核。
+struct AetherPlayerContentView: View {
+    let urlString: String
+    var headers: [String: String] = [:]
+    var sourceSubtitles: [SourceSubtitle] = []
+    var startPosition: Double = 0
+    var isLive: Bool = false
+    var onProgressChanged: ((Double, Double?) -> Void)? = nil
+    var onPlaybackEnded: (() -> Void)? = nil
+    var onToggleFullScreen: (() -> Void)? = nil
+    var canPlayNext: Bool = false
+    var onPlayNext: (() -> Void)? = nil
+    var sharedController: AetherPlayerSessionController? = nil
+    var chromeContext: PlayerChromeContext? = nil
+    var danmakuTitle: String = ""
+    var danmakuEpisode: String = ""
+    var danmakuSiteEnabled: Bool = true
+    var audioMode: Binding<Bool>? = nil
+    var audioInfo: AudioModeInfo? = nil
+    var onShowAudioMode: (() -> Void)? = nil
+    var onPlaybackFailed: (() -> Void)? = nil
+    var onSwitchEngine: (() -> Void)? = nil
+    var onRetry: (() -> Void)? = nil
+    var interactive: Bool = true
+
+    @StateObject private var ownedController = AetherPlayerSessionController()
+    @StateObject private var chrome = PlayerChromeState()
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(HawkConfig.DANMAKU_ON) private var danmakuOn = true
+    @AppStorage(HawkConfig.SEEK_PREVIEW_THUMBNAIL)
+    private var seekPreviewThumbnail = true
+    @StateObject private var danmakuLoader = DanmakuLoader()
+    @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
+    @AppStorage(HawkConfig.PLAY_ASPECT_RATIO) private var playAspectRatioRaw = 0
+    @State private var scrubPreviewSeconds: Double?
+    @State private var scrubPreviewImage: PlatformImage?
+    @State private var scrubTask: Task<Void, Never>?
+    @State private var sleepPreventionOwner = UUID()
+    @State private var videoZoomScale: CGFloat = 1.0
+    @State private var isBoosting = false
+    @State private var showDanmakuSettings = false
+
+    private var controller: AetherPlayerSessionController {
+        sharedController ?? ownedController
+    }
+
+    private var isFullScreen: Bool { chromeContext?.isFullScreen == true }
+    private var playScale: PlayScaleMode { PlayScaleMode.from(raw: playScaleRaw) }
+    private var playAspectRatio: PlayAspectRatioMode {
+        PlayAspectRatioMode.from(raw: playAspectRatioRaw)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black
+            #if canImport(AetherEngine)
+            if let engine = controller.engine {
+                AetherPlayerSurface(engine: engine)
+                    .id(controller.surfaceRevision)
+                    .playAspectRatioFrame(interactive ? playAspectRatio : .original)
+                    .scaleEffect(videoZoomScale)
+            } else {
+                Text(controller.playbackError ?? "AetherEngine 内核不可用")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+            #else
+            Text(controller.playbackError ?? "AetherEngine 内核不可用")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.white.opacity(0.85))
+            #endif
+        }
+        .overlay {
+            #if canImport(AetherEngine)
+            if interactive, audioMode?.wrappedValue != true {
+                AetherSubtitleOverlay(cues: controller.subtitleCues)
+            }
+            #endif
+        }
+        .overlay {
+            if interactive, danmakuOn, danmakuSiteEnabled,
+               audioMode?.wrappedValue != true {
+                DanmakuOverlay(
+                    items: danmakuLoader.items,
+                    currentTime: controller.currentTimeSeconds,
+                    isPlaying: controller.isPlaying,
+                    playbackRate: Double(controller.playbackRate))
+            }
+        }
+        .overlay {
+            if audioMode?.wrappedValue == true, let audioInfo {
+                AudioModeView(info: audioInfo, playback: AudioModePlayback(
+                    isPlaying: controller.isPlaying,
+                    isPreparing: controller.isPreparing,
+                    currentTime: controller.currentTimeSeconds,
+                    duration: controller.durationSeconds,
+                    rate: controller.playbackRate,
+                    onTogglePlayPause: { controller.togglePlayback() },
+                    onSeekTo: { controller.seek(to: $0) },
+                    onSelectRate: { controller.setPlaybackRate($0) }))
+            }
+        }
+        #if os(iOS)
+        .overlay {
+            if interactive, audioMode?.wrappedValue != true {
+                PlayerGestureLayer(
+                    onSeekPreview: { seconds in
+                        scrubPreviewSeconds = seconds
+                        requestScrubPreview(seconds: seconds)
+                    },
+                    onSeekCommit: { controller.seek(to: $0) },
+                    onDoubleTap: handleDoubleTap,
+                    onToggleControls: { chrome.toggleControls() },
+                    onZoomChanged: { scale in
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            videoZoomScale = scale
+                        }
+                    },
+                    onLongPressStart: startBoost,
+                    onLongPressEnd: endBoost,
+                    isLocked: chrome.locked,
+                    seekPreviewImage: scrubPreviewImage,
+                    controlsVisible: chrome.showControls,
+                    popupPresented: chrome.popupPresented,
+                    isFullScreen: isFullScreen,
+                    currentTime: controller.currentTimeSeconds,
+                    duration: controller.durationSeconds
+                )
+            }
+        }
+        #endif
+        .overlay {
+            if interactive, audioMode?.wrappedValue != true {
+                PlayerChromeOverlay(
+                    state: chrome,
+                    context: chromeContext,
+                    model: chromeModel,
+                    actions: chromeActions
+                ) {
+                    EmptyView()
+                }
+            }
+        }
+        .sheet(isPresented: $showDanmakuSettings) {
+            DanmakuSettingsSheet(loader: danmakuLoader, title: danmakuTitle,
+                                 episode: danmakuEpisode, danmakuOn: $danmakuOn)
+        }
+        .onChange(of: danmakuOn) { _, on in
+            if on { loadDanmaku() }
+        }
+        .onChange(of: danmakuTitle) { _, _ in loadDanmaku() }
+        .onChange(of: danmakuEpisode) { _, _ in loadDanmaku() }
+        .onAppear {
+            #if os(iOS)
+            if isFullScreen { PlayerOrientation.allowLandscape() }
+            #endif
+            startPlayback()
+            loadDanmaku()
+            chrome.wake()
+            chrome.setPlaying(controller.isPlaying)
+            if interactive { beginNowPlaying() }
+        }
+        .onChange(of: urlString) { _, _ in
+            endBoost()
+            scrubPreviewImage = nil
+            startPlayback()
+            loadDanmaku()
+            chrome.wake()
+            if interactive { beginNowPlaying() }
+        }
+        .onChange(of: headers) { _, _ in
+            startPlayback()
+            chrome.wake()
+        }
+        .onChange(of: controller.isPlaying) { _, playing in
+            chrome.setPlaying(playing)
+            PlayerIdleTimer.shared.setActive(playing, owner: sleepPreventionOwner)
+            updateNowPlaying()
+        }
+        .onChange(of: controller.currentTimeSeconds) { _, _ in
+            updateNowPlaying()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { controller.refreshSurface() }
+        }
+        .onDisappear {
+            endBoost()
+            scrubTask?.cancel()
+            danmakuLoader.cancel()
+            PlayerIdleTimer.shared.end(owner: sleepPreventionOwner)
+            PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
+            #if os(iOS)
+            if isFullScreen { PlayerOrientation.restore() }
+            #endif
+            if sharedController == nil { controller.stop() }
+        }
+    }
+
+    private var chromeModel: PlayerChromeModel {
+        var model = PlayerChromeModel()
+        model.isPlaying = controller.isPlaying
+        model.currentTime = scrubPreviewSeconds ?? controller.currentTimeSeconds
+        model.duration = controller.durationSeconds
+        model.bufferedSeconds = controller.bufferedSeconds
+        model.rate = controller.playbackRate
+        model.rates = AetherPlayerSessionController.supportedPlaybackRates
+        model.isPreparing = controller.isPreparing
+        model.errorMessage = controller.playbackError
+        model.danmakuOn = danmakuOn
+        model.danmakuStatusText = danmakuSiteEnabled
+            ? danmakuLoader.status.text : "本站配置已关闭弹幕"
+        model.danmakuStatusPersistent = danmakuSiteEnabled
+            && danmakuLoader.status.isProblem
+        model.videoSizeLine = VideoSizeLine.format(controller.videoSize)
+        model.netSpeedText = controller.netSpeedText
+        model.badgeRuntimeSources = controller.badgeRuntimeSources
+        model.badgeMediaURL = urlString
+        if controller.videoSize.width > 0, controller.videoSize.height > 0 {
+            model.badgeVideoSizeText =
+                "\(Int(controller.videoSize.width.rounded()))x\(Int(controller.videoSize.height.rounded()))"
+            model.badgeVideoQualityText = VideoSizeLine.qualityTag(
+                shortSide: Int(min(controller.videoSize.width,
+                                   controller.videoSize.height).rounded()))
+        }
+        model.audioTracks = controller.audioTracks
+        model.selectedAudioTrackID = controller.selectedAudioTrackID
+        model.subtitleTracks = controller.subtitleTracks
+        model.selectedSubtitleTrackID = controller.selectedSubtitleTrackID
+        model.playScale = playScale
+        model.playAspectRatio = playAspectRatio
+        #if os(iOS)
+        model.screenshotAvailable = false
+        #endif
+        model.seekPreviewImage = scrubPreviewImage
+        return model
+    }
+
+    private var chromeActions: PlayerChromeActions {
+        var actions = PlayerChromeActions()
+        actions.onTogglePlayPause = { togglePlaybackWithOSD() }
+        actions.onSeekBy = { offset in
+            controller.seek(by: offset)
+            chrome.showOSD(icon: offset < 0 ? "gobackward.10" : "goforward.10",
+                           text: offset < 0 ? "-10s" : "+10s")
+        }
+        actions.onSeekTo = { controller.seek(to: $0) }
+        actions.onScrubbing = { seconds in
+            scrubPreviewSeconds = seconds
+            requestScrubPreview(seconds: seconds)
+        }
+        actions.onSelectRate = { controller.setPlaybackRate($0) }
+        actions.onToggleFullScreen = onToggleFullScreen
+        actions.onToggleDanmaku = {
+            danmakuOn.toggle()
+            if danmakuOn { loadDanmaku() }
+            chrome.showOSD(icon: danmakuOn ? "text.bubble.fill" : "text.bubble",
+                           text: danmakuOn
+                               ? (danmakuLoader.status.text ?? "弹幕已开启")
+                               : "弹幕已关闭")
+        }
+        actions.onShowDanmakuSettings = { showDanmakuSettings = true }
+        actions.onSelectAudioTrack = { id in
+            controller.selectAudioTrack(id: id)
+            if let name = controller.audioTracks.first(where: { $0.id == id })?.name {
+                chrome.showOSD(icon: "waveform", text: name)
+            }
+        }
+        actions.onSelectSubtitleTrack = { id in
+            controller.selectSubtitleTrack(id: id)
+            let name = id.flatMap { selected in
+                controller.subtitleTracks.first(where: { $0.id == selected })?.name
+            } ?? "关闭字幕"
+            chrome.showOSD(icon: "captions.bubble", text: name)
+        }
+        actions.onSelectPlayScale = { mode in
+            playScaleRaw = mode.rawValue
+            controller.applyPlayScale(mode)
+            chrome.showOSD(text: "画面适配：\(mode.title)")
+        }
+        actions.onSelectPlayAspectRatio = { mode in
+            playAspectRatioRaw = mode.rawValue
+            chrome.showOSD(text: "画面比例：\(mode.title)")
+        }
+        #if os(iOS)
+        actions.onRotate = { PlayerOrientation.rotate() }
+        #endif
+        actions.onRetry = onRetry
+        actions.onSwitchEngine = onSwitchEngine
+        actions.onShowAudioMode = audioInfo == nil ? nil : onShowAudioMode
+        actions.onInteract = { chrome.wake() }
+        return actions
+    }
+
+    private func loadDanmaku() {
+        danmakuLoader.load(title: danmakuTitle, episode: danmakuEpisode,
+                           enabled: interactive && danmakuSiteEnabled)
+    }
+
+    private func requestScrubPreview(seconds: Double?) {
+        scrubTask?.cancel()
+        guard seekPreviewThumbnail, let seconds,
+              controller.durationSeconds > 0 else {
+            if seconds == nil { scrubPreviewImage = nil }
+            return
+        }
+        scrubTask = Task { @MainActor in
+            let image = await controller.scrubPreviewImage(seconds: seconds)
+            guard !Task.isCancelled else { return }
+            scrubPreviewImage = image
+        }
+    }
+
+    private func handleDoubleTap(_ zone: PlayerDoubleTapZone) {
+        switch zone {
+        case .left:
+            controller.seek(by: -10)
+            chrome.showOSD(icon: "gobackward.10", text: "-10s")
+        case .right:
+            controller.seek(by: 10)
+            chrome.showOSD(icon: "goforward.10", text: "+10s")
+        case .center:
+            togglePlaybackWithOSD()
+        }
+    }
+
+    private func startBoost() {
+        guard controller.isPlaying, !isBoosting else { return }
+        isBoosting = true
+        let speed = min(Float(AppSettings.longPressSpeed),
+                        AetherPlayerSessionController.maxRate)
+        controller.setRateTransient(speed)
+        chrome.showOSD(icon: "forward.fill",
+                       text: String(format: "%.1fx", speed), persistent: true)
+    }
+
+    private func endBoost() {
+        guard isBoosting else { return }
+        isBoosting = false
+        chrome.clearOSD()
+        controller.restorePlaybackRate()
+    }
+
+    private func togglePlaybackWithOSD() {
+        let willPlay = !controller.isPlaying
+        controller.togglePlayback()
+        chrome.showOSD(icon: willPlay ? "play.fill" : "pause.fill")
+    }
+
+    private func startPlayback() {
+        guard let url = Self.sanitizedURL(from: urlString) else {
+            controller.playbackError = "播放地址无效"
+            onPlaybackFailed?()
+            return
+        }
+        let savedRate = UserDefaults.standard.object(forKey: HawkConfig.PLAY_SPEED)
+            .map { _ in Float(UserDefaults.standard.double(forKey: HawkConfig.PLAY_SPEED)) } ?? 1.0
+        if savedRate > 0 {
+            controller.playbackRate =
+                AetherPlayerSessionController.supportedPlaybackRates
+                    .min(by: { abs($0 - savedRate) < abs($1 - savedRate) }) ?? 1.0
+        }
+        controller.play(
+            url: url,
+            startPosition: max(startPosition, 0),
+            headers: headers,
+            sourceSubtitles: sourceSubtitles,
+            isLive: isLive,
+            onProgressChanged: onProgressChanged,
+            onPlaybackEnded: onPlaybackEnded,
+            onPlaybackFailed: onPlaybackFailed
+        )
+        controller.applyPlayScale(playScale)
+    }
+
+    private func beginNowPlaying() {
+        PlayerNowPlaying.shared.begin(
+            owner: sleepPreventionOwner,
+            title: chromeContext?.title ?? "",
+            subtitle: audioInfo?.episode ?? chromeContext?.subtitle ?? "",
+            artworkURL: audioInfo?.posterURL,
+            actions: PlayerRemoteActions(
+                onPlay: { if !controller.isPlaying { controller.togglePlayback() } },
+                onPause: { if controller.isPlaying { controller.togglePlayback() } },
+                onToggle: { controller.togglePlayback() },
+                onSeekBy: { controller.seek(by: $0) },
+                onSeekTo: { controller.seek(to: $0) },
+                onNext: onPlayNext,
+                onPrevious: chromeContext?.onPlayPrevious
+            )
+        )
+        updateNowPlaying()
+    }
+
+    private func updateNowPlaying() {
+        PlayerNowPlaying.shared.update(
+            owner: sleepPreventionOwner,
+            isPlaying: controller.isPlaying,
+            elapsed: controller.currentTimeSeconds,
+            duration: controller.durationSeconds,
+            rate: controller.playbackRate
+        )
+    }
+
+    private static func sanitizedURL(from urlString: String) -> URL? {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: trimmed), url.scheme != nil { return url }
+        if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let url = URL(string: encoded), url.scheme != nil {
+            return url
+        }
+        return nil
+    }
+}

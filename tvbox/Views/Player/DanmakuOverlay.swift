@@ -28,6 +28,8 @@ struct DanmakuOverlay: View {
     /// 当前播放时间（秒）。
     let currentTime: Double
     let isPlaying: Bool
+    /// 播放倍速：容器图层 speed 跟随，2x 时弹幕不靠漂移重锚跳动。
+    var playbackRate: Double = 1
 
     @AppStorage(HawkConfig.DANMAKU_ALPHA) private var alpha = 1.0
     @AppStorage(HawkConfig.DANMAKU_SIZE) private var sizeScale = 0.8
@@ -42,12 +44,14 @@ struct DanmakuOverlay: View {
         GeometryReader { geometry in
             DanmakuRepresentable(
                 items: items, currentTime: currentTime, isPlaying: isPlaying,
+                playbackRate: playbackRate,
                 config: DanmakuConfig(
                     width: geometry.size.width, height: geometry.size.height,
                     alpha: min(max(alpha, 0.1), 1), sizeScale: sizeScale,
                     speed: speed, maxLine: maxLine, randomColor: randomColor,
                     fancy: fancy, icon: icon, reduceMotion: reduceMotion))
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(false)
         .clipped()
     }
@@ -92,6 +96,7 @@ private struct DanmakuRepresentable: UIViewRepresentable {
     let items: [DanmakuItem]
     let currentTime: Double
     let isPlaying: Bool
+    let playbackRate: Double
     let config: DanmakuConfig
 
     func makeUIView(context: Context) -> DanmakuHostView { DanmakuHostView() }
@@ -101,7 +106,8 @@ private struct DanmakuRepresentable: UIViewRepresentable {
             ? view.traitCollection.displayScale : UIScreen.main.scale
         view.engine.attach(to: view.layer)
         view.engine.update(items: items, currentTime: currentTime,
-                           isPlaying: isPlaying, config: config, scale: scale)
+                           isPlaying: isPlaying, playbackRate: playbackRate,
+                           config: config, scale: scale)
     }
 
     static func dismantleUIView(_ view: DanmakuHostView, coordinator: ()) {
@@ -127,6 +133,7 @@ private struct DanmakuRepresentable: NSViewRepresentable {
     let items: [DanmakuItem]
     let currentTime: Double
     let isPlaying: Bool
+    let playbackRate: Double
     let config: DanmakuConfig
 
     func makeNSView(context: Context) -> DanmakuHostView { DanmakuHostView() }
@@ -136,7 +143,8 @@ private struct DanmakuRepresentable: NSViewRepresentable {
             ?? NSScreen.main?.backingScaleFactor ?? 2
         if let layer = view.layer { view.engine.attach(to: layer) }
         view.engine.update(items: items, currentTime: currentTime,
-                           isPlaying: isPlaying, config: config, scale: scale)
+                           isPlaying: isPlaying, playbackRate: playbackRate,
+                           config: config, scale: scale)
     }
 
     static func dismantleNSView(_ view: DanmakuHostView, coordinator: ()) {
@@ -184,7 +192,9 @@ private final class DanmakuEngine {
     private var config: DanmakuConfig?
     private var scale: CGFloat = 2
     private var playing = false
+    private var playbackRate: Double = 1
     private var alpha: Float = 1
+    private var diagnosedFingerprint = ""
 
     // 轨道分配（增量游标 + 当前轮次起点）
     private var lanes: [Int: Int] = [:]
@@ -231,7 +241,8 @@ private final class DanmakuEngine {
     }
 
     func update(items: [DanmakuItem], currentTime: Double, isPlaying: Bool,
-                config: DanmakuConfig, scale: CGFloat) {
+                playbackRate: Double, config: DanmakuConfig, scale: CGFloat) {
+        self.playbackRate = max(playbackRate, 0.1)
         var reset = false
         var itemsChanged = false
         let fp = Self.fingerprint(of: items)
@@ -299,7 +310,8 @@ private final class DanmakuEngine {
         // 播放中漂移超 0.35s（拖动/校准/倍速）才重锚，避免跳动；
         // 暂停时精确冻结在 currentTime（拖动 scrub 即时跟随）。
         let drift = abs(local - currentTime)
-        if isPlaying != playing || drift > 0.35 || (!isPlaying && drift > 0.01) {
+        if isPlaying != playing || drift > 0.35 || (!isPlaying && drift > 0.01)
+            || (isPlaying && abs(container.speed - Float(playbackRate)) > 0.01) {
             setLocalTime(currentTime, playing: isPlaying)
         }
         playing = isPlaying
@@ -311,7 +323,7 @@ private final class DanmakuEngine {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if playing {
-            container.speed = 1
+            container.speed = Float(playbackRate)
             container.timeOffset = 0
             container.beginTime = parentNow - time
         } else {
@@ -362,7 +374,8 @@ private final class DanmakuEngine {
             resetEpoch(now: now, config: config, traverse: traverse)
             clearActive()
         }
-        extendLanes(until: now + Self.lookahead, config: config)
+        extendLanes(until: now + Self.lookahead, config: config,
+                    limit: playing ? 160 : Int.max)
 
         let windowStart = now - traverse - 1
         let windowEnd = now + Self.lookahead
@@ -373,6 +386,7 @@ private final class DanmakuEngine {
             entry.root.removeFromSuperlayer()
             active[id] = nil
         }
+        var addedThisTick = 0
         var index = lowerBound(windowStart)
         while index < items.count, items[index].time <= windowEnd {
             let item = items[index]
@@ -387,8 +401,18 @@ private final class DanmakuEngine {
                 dropped.insert(item.id)
                 continue
             }
+            // 每 tick 限量预渲染（主线程栅格化摊开），剩余下个
+            // tick 补；暂停时不限（冻结帧需立即齐全）。
+            if playing, addedThisTick >= 8 { break }
+            addedThisTick += 1
             addLayer(item: item, layout: layout, lane: lane, end: end,
                      config: config)
+        }
+        if diagnosedFingerprint != fingerprint, !items.isEmpty {
+            diagnosedFingerprint = fingerprint
+            AppDiagnosticStore.shared.danmakuSection +=
+                " · 渲染 活跃\(active.count) 容器\(Int(config.width))x\(Int(config.height))"
+                + " 本地时\(String(format: "%.1f", now)) 条数\(items.count)"
         }
         if dropped.count > 4000 { dropped.removeAll() }
     }
@@ -518,8 +542,12 @@ private final class DanmakuEngine {
 
     /// 同轨上一条完全入屏（尾部离开右边缘）后才放下一条，
     /// 跨度含图标与装饰额外宽（口径同旧版）。
-    private func extendLanes(until time: Double, config: DanmakuConfig) {
-        while cursor < items.count, items[cursor].time <= time {
+    private func extendLanes(until time: Double, config: DanmakuConfig,
+                             limit: Int) {
+        var processed = 0
+        while cursor < items.count, items[cursor].time <= time,
+              processed < limit {
+            processed += 1
             let item = items[cursor]
             cursor += 1
             processedUntil = item.time

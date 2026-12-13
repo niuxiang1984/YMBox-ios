@@ -276,27 +276,7 @@ struct DetailEpisodeSheet: View {
         return content(slideFromEnd: slideFromEnd, insets: insets,
                        trailingPad: trailingPad,
                        panelWidth: panelWidth, panelHeight: panelHeight)
-        .background {
-            if overPlayer {
-                // 玻璃底（Android glass + glassTintAlpha 0.08）：
-                // 超薄材质模糊 + 白 0.08 微染 + 黑 0.15 压亮画面保白字可读。
-                ZStack {
-                    shape.fill(.ultraThinMaterial)
-                    shape.fill(Color.white.opacity(0.08))
-                    shape.fill(Color.black.opacity(0.15))
-                }
-                .environment(\.colorScheme, .dark)
-            } else {
-                FlowingLightBackground()
-            }
-        }
-        .clipShape(shape)
-        .overlay {
-            shape.strokeBorder(
-                overPlayer ? Color.white.opacity(0.14) : Color.primary.opacity(0.10),
-                lineWidth: 0.5
-            )
-        }
+        .modifier(EpisodePanelGlass(shape: shape, overPlayer: overPlayer))
         .shadow(color: Color.black.opacity(0.25), radius: 24,
                 x: slideFromEnd ? -8 : 0, y: slideFromEnd ? 0 : -8)
     }
@@ -683,6 +663,28 @@ struct DetailEpisodeSheet: View {
         }
         let digits = text.filter { $0.isNumber }
         return digits.isEmpty ? nil : Int(digits)
+    }
+}
+
+/// 选集抽屉液态玻璃：播放器上与倍速/音轨/字幕/弹幕弹窗同一
+/// trueGlass 口径；详情页（非播放器上）保持流光壁纸底。
+private struct EpisodePanelGlass: ViewModifier {
+    let shape: UnevenRoundedRectangle
+    let overPlayer: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if overPlayer {
+            content.trueGlass(in: shape)
+        } else {
+            content
+                .background { FlowingLightBackground() }
+                .clipShape(shape)
+                .overlay {
+                    shape.strokeBorder(Color.primary.opacity(0.10),
+                                       lineWidth: 0.5)
+                }
+        }
     }
 }
 

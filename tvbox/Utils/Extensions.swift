@@ -252,11 +252,11 @@ enum AppSettings {
         UserDefaults.standard.bool(forKey: HawkConfig.PREF_HIDE_LIVE_TAB)
     }
 
-    /// 长按倍速（默认 3，钳制 2...4）。
+    /// 长按倍速（AE 视频上限 2x：默认 2，钳制 1...2，不显示假 3x/4x）。
     static var longPressSpeed: Double {
         let defaults = UserDefaults.standard
-        guard defaults.object(forKey: HawkConfig.PLAY_LONG_PRESS_SPEED) != nil else { return 3 }
-        return min(max(defaults.double(forKey: HawkConfig.PLAY_LONG_PRESS_SPEED), 2), 4)
+        guard defaults.object(forKey: HawkConfig.PLAY_LONG_PRESS_SPEED) != nil else { return 2 }
+        return min(max(defaults.double(forKey: HawkConfig.PLAY_LONG_PRESS_SPEED), 1), 2)
     }
 }
 

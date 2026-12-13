@@ -78,5 +78,17 @@ struct BadgeRowView: View {
             }
         }
         finishedLoading = true
+        // 渲染结果进诊断：命中几枚、图标来源本地/网络、成败。
+        let localCount = matched.filter { badge in
+            BadgeSVGRenderer.localIconFileName(from: badge.imageURL)
+                .map { BadgeSVGRenderer.bundledIconData(fileName: $0) != nil }
+                ?? false
+        }.count
+        AppDiagnosticStore.shared.badgeSection +=
+            "\n渲染 \(images.count)/\(matched.count) · 本地图标 \(localCount)"
+            + " · 网络图标 \(matched.count - localCount)"
+            + (images.count < matched.count
+               ? " · 失败 \(matched.filter { images[$0.id] == nil }.map(\.name).joined(separator: ","))"
+               : "")
     }
 }

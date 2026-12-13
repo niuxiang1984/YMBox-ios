@@ -124,7 +124,7 @@ final class SystemPlayerSessionController: ObservableObject {
 }
 
 /// 视频播放器组件 - 对应 Android 版 PlayFragment。
-/// iOS 单内核 KSPlayer（对齐 Rex），失败不跳内核，停在可见错误层
+/// iOS 单内核 AetherEngine（对齐 Rex），失败不跳内核，停在可见错误层
 /// 重试/换源；macOS 保留系统/mpv 互回退。
 struct PlayerView: View {
     let urlString: String
@@ -138,7 +138,7 @@ struct PlayerView: View {
     var onPlayNext: (() -> Void)? = nil
     var systemController: SystemPlayerSessionController? = nil
     var mpvController: MPVPlayerController? = nil
-    var ksController: KSPlayerSessionController? = nil
+    var aetherController: AetherPlayerSessionController? = nil
     /// 全屏宿主上下文（标题/集名/线路/选集入口等）；nil 为内联紧凑形态。
     var chromeContext: PlayerChromeContext? = nil
     /// 弹幕匹配用片名/集名（空则不拉弹幕，如下载本地播放）。
@@ -173,11 +173,11 @@ struct PlayerView: View {
 
     private var preferredEngine: PlayerEngine {
         let defaults = UserDefaults.standard
-        // KSPlayer 默认内核迁移未跑时（没进过设置页）也直接用 KS，
+        // AetherEngine 默认内核迁移未跑时（没进过设置页）也直接用 KS，
         // 不等 SettingsViewModel 落盘。
-        if PlayerEngine.isKSAvailable,
+        if PlayerEngine.isAetherAvailable,
            !defaults.bool(forKey: HawkConfig.PLAY_KS_DEFAULT_MIGRATED) {
-            return OfflinePlaybackPolicy.engine(for: URL(string: urlString), preferred: .ksplayer)
+            return OfflinePlaybackPolicy.engine(for: URL(string: urlString), preferred: .aether)
         }
         let rawValue: Int
         if defaults.object(forKey: HawkConfig.PLAY_TYPE_VOD) != nil {
@@ -240,7 +240,7 @@ struct PlayerView: View {
     }
 
     /// 内核报告播放失败/起播超时：有回退链时逐个试（仅 macOS
-    /// 系统↔mpv）；iOS 单内核 KSPlayer 直接停在可见错误态，
+    /// 系统↔mpv）；iOS 单内核 AetherEngine 直接停在可见错误态，
     /// 错误层可重试/换源，不再跳内核。
     private func handleEngineFailure() {
         // 播放中断报错（已起播）：直接请求宿主自动换线，
@@ -274,7 +274,7 @@ struct PlayerView: View {
     private func retryCurrentEngine() {
         // 先停共享会话，避免复用已失败的 item/media，再重建子视图。
         systemController?.stop()
-        ksController?.stop()
+        aetherController?.stop()
         playbackStarted = false
         allEnginesFailed = false
         triedEngines = []
@@ -315,17 +315,18 @@ struct PlayerView: View {
                 #else
                 Text("当前平台暂不支持 mpv")
                 #endif
-            case .ksplayer:
-                KSPlayerContentView(
+            case .aether:
+                AetherPlayerContentView(
                     urlString: urlString,
                     headers: headers,
+                    sourceSubtitles: sourceSubtitles,
                     startPosition: childStartPosition,
                     onProgressChanged: handleProgress,
                     onPlaybackEnded: onPlaybackEnded,
                     onToggleFullScreen: onToggleFullScreen,
                     canPlayNext: canPlayNext,
                     onPlayNext: onPlayNext,
-                    sharedController: ksController,
+                    sharedController: aetherController,
                     chromeContext: chromeContext,
                     danmakuTitle: danmakuTitle,
                     danmakuEpisode: danmakuEpisode,
@@ -393,8 +394,8 @@ struct PlayerView: View {
             systemController?.stop()
         }
         if selectedEngine != .mpv { mpvController?.stop() }
-        if selectedEngine != .ksplayer {
-            ksController?.stop()
+        if selectedEngine != .aether {
+            aetherController?.stop()
         }
     }
 }
@@ -492,7 +493,8 @@ struct AVPlayerContentView: View {
         .overlay {
             if danmakuOn, danmakuSiteEnabled, audioMode?.wrappedValue != true {
                 DanmakuOverlay(items: danmakuLoader.items,
-                               currentTime: currentTime, isPlaying: isPlaying)
+                               currentTime: currentTime, isPlaying: isPlaying,
+                               playbackRate: Double(rate))
             }
         }
         .overlay {

@@ -226,7 +226,7 @@ struct FavoritesView: View {
                         .padding(.vertical, 2)
                         .background(
                             RoundedRectangle(cornerRadius: 8)
-                                .fill(Color.red.opacity(0.85))
+                                .fill(AppTheme.primary.opacity(0.85))
                         )
                         .padding(8)
                 }

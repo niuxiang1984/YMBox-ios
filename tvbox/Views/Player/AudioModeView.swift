@@ -386,11 +386,11 @@ struct AudioModeView: View {
         .frame(width: width, height: 82 * scale)
     }
 
-    /// 倍速圆钮口径照 YMBox：1.0→1.5→2.0→3.0→1.0 循环，
+    /// 倍速圆钮：1.0→1.5→2.0→3.0→1.0 循环（纯音频上限 3x），
     /// >1 种子色高亮；与播放器同一会话速度，切回视频不丢。
     private func speedButton(width: CGFloat, scale: CGFloat) -> some View {
         Button {
-            let cycle: [Float] = [1.0, 1.5, 2.0, 3.0]
+            let cycle: [Float] = [1.0, 1.5, 2.0, 3.0] // 纯音频上限 3x
             let next = cycle.first { $0 > playback.rate + 0.01 } ?? 1.0
             playback.onSelectRate(next)
         } label: {

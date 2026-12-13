@@ -70,7 +70,7 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.PLAY_SKIP_INTRO) private var skipIntroSeconds = 0
     @AppStorage(HawkConfig.PLAY_SKIP_OUTRO) private var skipOutroSeconds = 0
     /// 长按倍速（默认 3，最高 4 倍对齐 Rex）。
-    @AppStorage(HawkConfig.PLAY_LONG_PRESS_SPEED) private var longPressSpeed = 3.0
+    @AppStorage(HawkConfig.PLAY_LONG_PRESS_SPEED) private var longPressSpeed = 2.0
     /// 滑杆草稿：拖动中只改草稿，松手才落盘（见 SettingsSliderRow）。
     /// 无痕模式（默认关）：开启不写播放历史。
     @AppStorage(HawkConfig.PREF_INCOGNITO) private var incognitoMode = false
@@ -102,7 +102,7 @@ struct SettingsView: View {
     @AppStorage(TmdbSettings.enableKey) private var tmdbEnabled = true
     @State private var skipIntroDraft: Double = 0
     @State private var skipOutroDraft: Double = 0
-    @State private var longPressSpeedDraft: Double = 3
+    @State private var longPressSpeedDraft: Double = 2
 
     enum PickerType {
         case none
@@ -1091,7 +1091,7 @@ struct SettingsView: View {
                         title: "长按倍速",
                         valueText: String(format: "%.1fx", longPressSpeedDraft),
                         draft: $longPressSpeedDraft,
-                        range: 2...4,
+                        range: 1...2,
                         step: 0.5
                     ) {
                         longPressSpeed = longPressSpeedDraft
@@ -1188,7 +1188,7 @@ struct SettingsView: View {
         .onAppear {
             skipIntroDraft = Double(skipIntroSeconds)
             skipOutroDraft = Double(skipOutroSeconds)
-            longPressSpeedDraft = min(max(longPressSpeed, 2), 4)
+            longPressSpeedDraft = min(max(longPressSpeed, 1), 2)
             longPressSpeed = longPressSpeedDraft
         }
         #if os(iOS)

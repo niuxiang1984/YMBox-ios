@@ -46,17 +46,76 @@ enum CloudDriveCredentialStore {
     /// 配置目录扫描补齐（夸克/百度/UC/115/天翼/迅雷/阿里）。
     static var gatewayValues: [String: String] {
         let storedValues = fileStore.values()
+        let scanned = engineConfigValues()
         var values: [String: String] = [:]
         for provider in CloudDriveProvider.allCases {
-            guard let credential = provider.credential,
-                  let value = storedValues[credential.rawValue],
-                  !value.isEmpty else { continue }
-            values[provider.gatewayKey] = value
+            let native = provider.credential
+                .flatMap { storedValues[$0.rawValue] }
+            let engine = scanned[provider.gatewayKey]
+            // 原生优先，但原生值缺关键键（占位/截断/错键）而引擎
+            // 扫描值完整时用扫描值，避免坏值顶替好值判登录失效。
+            let candidates = [native, engine].compactMap { $0 }
+                .filter { !$0.isEmpty && !isPlaceholderCredential($0) }
+            if let best = candidates.max(by: {
+                credentialScore($0, for: provider.gatewayKey)
+                    < credentialScore($1, for: provider.gatewayKey)
+            }) {
+                values[provider.gatewayKey] = best
+            }
         }
-        for (key, value) in engineConfigValues() where values[key] == nil {
+        for (key, value) in scanned where values[key] == nil
+            && !isPlaceholderCredential(value) {
             values[key] = value
         }
         return values
+    }
+
+    /// 各网盘 Cookie 的关键键：缺了必判未登录。扫描/原生值
+    /// 完整性按此评分，诊断只报键名与长度、不报值。
+    static let essentialCookieKeys: [String: [String]] = [
+        "quarkCookie": ["__pus", "__puus"],
+        "ucCookie": ["__pus", "__puus"],
+        "baiduCookie": ["BDUSS"],
+        "pan115Cookie": ["UID", "CID"],
+        "tianyiCookie": ["COOKIE_LOGIN_USER"],
+        "pan123Cookie": ["session", "token"]
+    ]
+
+    static func cookieKeys(in value: String) -> [String] {
+        value.split(separator: ";").compactMap { part in
+            let key = part.split(separator: "=", maxSplits: 1).first
+                .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+            return key.isEmpty ? nil : key
+        }
+    }
+
+    static func missingEssentialKeys(
+        in value: String, for gatewayKey: String
+    ) -> [String] {
+        guard let essential = essentialCookieKeys[gatewayKey] else { return [] }
+        let keys = Set(cookieKeys(in: value))
+        // 关键键任一存在即可（夸克 __pus/__puus 二选一）。
+        if essential.contains(where: keys.contains) { return [] }
+        return essential
+    }
+
+    static func isPlaceholderCredential(_ value: String) -> Bool {
+        let lower = value.lowercased()
+        let markers = ["your_cookie", "your-cookie", "请填写", "请输入",
+                       "占位", "placeholder", "xxxxxx", "cookie_here",
+                       "填入", "示例"]
+        return markers.contains(where: lower.contains)
+    }
+
+    private static func credentialScore(
+        _ value: String, for gatewayKey: String
+    ) -> Int {
+        var score = min(value.count, 4000)
+        if missingEssentialKeys(in: value, for: gatewayKey).isEmpty {
+            score += 100_000
+        }
+        score += cookieKeys(in: value).count * 10
+        return score
     }
 
     /// 诊断用凭据有无+来源（不含值）：区分原生设置保存与
@@ -64,12 +123,24 @@ enum CloudDriveCredentialStore {
     static var presenceSummary: String {
         let stored = fileStore.values()
         let engine = engineConfigValues()
+        let merged = gatewayValues
         return CloudDriveProvider.allCases.map { provider in
             let native = provider.credential
-                .flatMap { stored[$0.rawValue] }?.isEmpty == false
-            let scanned = engine[provider.gatewayKey]?.isEmpty == false
-            let source = native ? "有(原生)" : (scanned ? "有(引擎扫描)" : "无")
-            return "\(provider.title)=\(source)"
+                .flatMap { stored[$0.rawValue] }
+            let scanned = engine[provider.gatewayKey]
+            let source = (native?.isEmpty == false) ? "原生"
+                : ((scanned?.isEmpty == false) ? "引擎扫描" : "无")
+            guard let value = merged[provider.gatewayKey],
+                  !value.isEmpty else {
+                return "\(provider.title)=无"
+            }
+            let missing = missingEssentialKeys(
+                in: value, for: provider.gatewayKey)
+            let keys = cookieKeys(in: value)
+            return "\(provider.title)=有(\(source),长\(value.count)"
+                + ",键\(keys.count)"
+                + (missing.isEmpty ? "" : ",缺关键键\(missing.joined(separator: "/"))")
+                + ")"
         }.joined(separator: " ")
     }
 
@@ -207,7 +278,7 @@ enum CloudDriveCredentialStore {
                 else { continue }
                 let value = unescapeJSONString(String(text[range]))
                 if isPlausibleCredential(value, for: canonical) {
-                    found[canonical] = value
+                    keepBest(value, for: canonical, into: &found)
                     break
                 }
             }
@@ -226,11 +297,26 @@ enum CloudDriveCredentialStore {
     private static func isPlausibleCredential(
         _ value: String, for canonical: String
     ) -> Bool {
-        guard !value.isEmpty, value.count <= 32 * 1024 else { return false }
+        guard !value.isEmpty, value.count <= 32 * 1024,
+              !isPlaceholderCredential(value) else { return false }
         if value.contains("=") { return true }
         // token 形态（阿里/迅雷 refresh token 无等号）。
         return ["aliToken", "xunleiToken"].contains(canonical)
             && value.count >= 16 && !value.contains(" ")
+    }
+
+    /// 同键多候选（新旧 digest/嵌套配置）保留完整性评分最高者，
+    /// 不让后遍历到的短值/错键值顶替完整 Cookie。
+    private static func keepBest(
+        _ value: String, for canonical: String,
+        into found: inout [String: String]
+    ) {
+        if let existing = found[canonical],
+           credentialScore(existing, for: canonical)
+               >= credentialScore(value, for: canonical) {
+            return
+        }
+        found[canonical] = value
     }
 
     private static func collectEngineValues(
@@ -244,7 +330,7 @@ enum CloudDriveCredentialStore {
                 where aliases.contains(normalized) {
                     if let value = credentialString(from: raw),
                        isPlausibleCredential(value, for: canonical) {
-                        found[canonical] = value
+                        keepBest(value, for: canonical, into: &found)
                     }
                 }
                 collectEngineValues(fromJSON: raw, into: &found,

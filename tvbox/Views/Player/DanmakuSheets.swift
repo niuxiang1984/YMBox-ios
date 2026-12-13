@@ -32,25 +32,9 @@ private struct DanmakuPanelDetent: CustomPresentationDetent {
     }
 }
 
-/// 深色玻璃底：真实材质模糊 + 压暗 + 白雾渐变，近似 Android
-/// liquidGlassPanel（黑压底、白 20%→11%→7% 竖向雾、斜向
-/// 反光、白 30% 细描边）。
-private struct DanmakuPanelBackground: View {
-    var body: some View {
-        ZStack {
-            Rectangle().fill(.ultraThinMaterial)
-            Color.black.opacity(0.38)
-            LinearGradient(
-                colors: [.white.opacity(0.20), .white.opacity(0.11),
-                         .white.opacity(0.07)],
-                startPoint: .top, endPoint: .bottom)
-            LinearGradient(
-                colors: [.white.opacity(0.14), .clear],
-                startPoint: .topLeading, endPoint: .bottomTrailing)
-        }
-        .environment(\.colorScheme, .dark)
-    }
-}
+/// 液态玻璃底：与播放器其它弹窗（倍速/比例/音轨/字幕/选集）
+/// 同一 trueGlass 口径（iOS 26 系统 Liquid Glass，低版本材质
+/// 回退），不再用深色玻璃面板。
 
 /// 浮动玻璃面板容器：限宽、圆角 32（Android
 /// ContinuousPlayerPanel）、描边、投影。
@@ -61,17 +45,9 @@ private struct DanmakuGlassPanel<Content: View>: View {
     var body: some View {
         content
             .frame(maxWidth: maxWidth)
-            .background { DanmakuPanelBackground() }
-            .clipShape(RoundedRectangle(
+            .trueGlass(in: RoundedRectangle(
                 cornerRadius: DanmakuPanelStyle.cornerRadius,
                 style: .continuous))
-            .overlay {
-                RoundedRectangle(
-                    cornerRadius: DanmakuPanelStyle.cornerRadius,
-                    style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.30), lineWidth: 1)
-            }
-            .shadow(color: .black.opacity(0.35), radius: 24, x: 0, y: 8)
     }
 }
 

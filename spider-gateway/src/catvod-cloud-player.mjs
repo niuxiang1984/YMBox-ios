@@ -103,11 +103,16 @@ async function playBaiduEpisode(file, credentials, fetchValue) {
       "百度播放地址解析失败（剧集缺少分享短链），请重新打开资源详情", 502);
   }
   let cookie = baiduCookieHeader(credentials.baiduCookie);
+  if (!/(?:^|;\s*)BDUSS=[^;\s]{8,}/.test(cookie)) {
+    throw new GatewayError("CLOUD_AUTH_REQUIRED",
+      `百度 Cookie 不完整（缺 BDUSS 或过短，长 ${cookie.length}，键 ${cookie.split(";").map(part => part.split("=")[0].trim()).filter(Boolean).join(",") || "无"}），请重新保存完整 Cookie`, 401);
+  }
   const referer = file.surl
     ? `https://pan.baidu.com/s/1${file.surl}` : "https://pan.baidu.com/";
   const headers = () => ({ cookie, referer,
     "user-agent": BAIDU_UA, accept: "application/json, text/plain, */*" });
 
+  let verifyNote = "";
   // 带提取码且 Cookie 无 BDCLND 时先 verify 换 sekey，
   // 否则 tplconfig/sharedownload 会以未验证分享拒绝。
   if (file.pwd && file.surl && !/(?:^|;\s*)BDCLND=/.test(cookie)) {
@@ -121,8 +126,13 @@ async function playBaiduEpisode(file, credentials, fetchValue) {
           body: new URLSearchParams({ pwd: file.pwd, vcode: "", vcode_str: "" }),
           signal: AbortSignal.timeout(15_000) });
       cookie = mergeSetCookie(cookie, verify);
+      const verifyBody = await verify.clone().json().catch(() => null);
+      verifyNote = `verify HTTP ${verify.status}`
+        + `${verifyBody?.errno !== undefined ? ` errno ${verifyBody.errno}` : ""}`;
       await verify.body?.cancel().catch(() => {});
-    } catch { /* verify 失败继续走 tplconfig，错误在签名步报 */ }
+    } catch (error) {
+      verifyNote = `verify 网络错误 ${error?.name || "fetch"}`;
+    }
   }
 
   const surl = file.surl || file.shareId.replace(/^1(?=[A-Za-z])/, "");
@@ -148,7 +158,7 @@ async function playBaiduEpisode(file, credentials, fetchValue) {
     const auth = errno === -6 || errno === 2 || tplStatus === 401;
     throw new GatewayError(auth ? "CLOUD_AUTH_REQUIRED" : "CLOUD_PLAYBACK_FAILED",
       auth ? "百度登录已失效，请更新百度网盘 Cookie"
-        : `百度播放地址解析失败（分享签名未取到：HTTP ${tplStatus}`
+        : `百度播放地址解析失败（分享签名未取到：HTTP ${tplStatus}${verifyNote ? `，${verifyNote}` : ""}`
           + `${errno !== undefined ? `，errno ${errno}` : ""}`
           + `${file.surl ? "" : "，剧集无短链仅有 shareId"}），请重新打开资源详情`,
       auth ? 401 : 502);
@@ -197,14 +207,27 @@ export async function resolveCatVodCloudPlayer(argumentsValue, credentials, fetc
   if (!credentials.quarkCookie) {
     throw new GatewayError("CLOUD_AUTH_REQUIRED", "请先在配置页或设置→网盘设置保存夸克 Cookie", 401);
   }
+  if (!/(?:^|;\s*)__(?:pus|puus)=[^;\s]{8,}/.test(credentials.quarkCookie)) {
+    const keys = credentials.quarkCookie.split(";")
+      .map(part => part.split("=")[0].trim()).filter(Boolean).join(",");
+    throw new GatewayError("CLOUD_AUTH_REQUIRED",
+      `夸克 Cookie 不完整（缺 __pus/__puus 或过短，长 ${credentials.quarkCookie.length}，键 ${keys || "无"}），请重新保存完整 Cookie`, 401);
+  }
   // Prefer the source's requested mode. Original-file size restrictions may
   // use a transcode with a UI notice. Credentials stay in the trusted parent.
   try {
     return await playQuarkSourceEpisode(episode.file, credentials, fetchValue, episode.mode === "original");
   } catch (error) {
     const authentication = error?.code === "CLOUD_AUTH_REQUIRED";
+    const rawDetail = String(error?.message || "").slice(0, 120);
+    // 只透传步骤/HTTP/code 类诊断，防上游 message 夹带地址/凭据。
+    const detail = /HTTP \d+|code \d+|网络错误|没有找到|播放缓存|原画地址无效|目录过多/
+      .test(rawDetail) && !/https?:|cookie|token/i.test(rawDetail)
+      ? rawDetail : "";
     throw new GatewayError(authentication ? "CLOUD_AUTH_REQUIRED" : "CLOUD_PLAYBACK_FAILED",
-      authentication ? "夸克登录已失效，请在 TVBox 网盘设置中更新 Cookie"
-        : "夸克播放地址解析失败，请重新打开资源详情或稍后重试", authentication ? 401 : 502);
+      authentication
+        ? `夸克登录已失效，请在 TVBox 网盘设置中更新 Cookie${detail ? `（${detail}）` : ""}`
+        : `夸克播放地址解析失败${detail ? `（${detail}）` : ""}，请重新打开资源详情或稍后重试`,
+      authentication ? 401 : 502);
   }
 }

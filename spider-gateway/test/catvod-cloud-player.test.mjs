@@ -40,7 +40,7 @@ test("CatVod Quark contract rejects malformed and inconsistent episodes before n
     descriptor({ playToken: JSON.stringify({ ...token, fid: "x".repeat(257) }) })]) {
     const id = encode(value);
     assert.throws(() => parseCatVodQuarkEpisode(id), { code: "INVALID_CLOUD_EPISODE" });
-    await assert.rejects(resolveCatVodCloudPlayer({ id }, { quarkCookie: "fixture-cookie" },
+    await assert.rejects(resolveCatVodCloudPlayer({ id }, { quarkCookie: "__pus=fixture-cookie-value" },
       () => assert.fail("Unexpected fetch")), { code: "INVALID_CLOUD_EPISODE" });
   }
 });
@@ -52,16 +52,16 @@ test("Missing Quark Cookie produces an actionable authentication error without e
 
 test("Expired Quark Cookie is distinguished from missing credentials", async () => {
   await assert.rejects(resolveCatVodCloudPlayer({ id: encode(descriptor()) },
-    { quarkCookie: "fixture-expired-cookie" }, async (url, options) => {
+    { quarkCookie: "__pus=fixture-expired-value" }, async (url, options) => {
       assert.equal(new URL(url).hostname, "drive-pc.quark.cn");
-      assert.equal(options.headers.cookie, "fixture-expired-cookie");
+      assert.equal(options.headers.cookie, "__pus=fixture-expired-value");
       return new Response(null, { status: 401 });
-    }), { code: "CLOUD_AUTH_REQUIRED", message: "夸克登录已失效，请在 TVBox 网盘设置中更新 Cookie" });
+    }), { code: "CLOUD_AUTH_REQUIRED", message: /夸克登录已失效，请在 TVBox 网盘设置中更新 Cookie/ });
 });
 
 test("Quark playback failures do not return upstream private diagnostics", async () => {
   await assert.rejects(resolveCatVodCloudPlayer({ id: encode(descriptor()) },
-    { quarkCookie: "fixture-cookie" }, async () => {
+    { quarkCookie: "__pus=fixture-cookie-value" }, async () => {
       throw new Error("https://private.example.test/?token=fixture-private Cookie=fixture-secret");
     }), (error) => {
       assert.equal(error.code, "CLOUD_PLAYBACK_FAILED");
@@ -79,16 +79,16 @@ test("Baidu episodes require Baidu cookie and resolve via sharedownload", async 
     { code: "CLOUD_AUTH_REQUIRED", status: 401 });
   const calls = [];
   const result = await resolveCatVodCloudPlayer({ id },
-    { baiduCookie: "BDUSS=fixture" }, async (url, options) => {
+    { baiduCookie: "BDUSS=fixture-value-long" }, async (url, options) => {
       calls.push(String(url));
-      assert.equal(options.headers.cookie, "BDUSS=fixture");
+      assert.equal(options.headers.cookie, "BDUSS=fixture-value-long");
       if (String(url).includes("tplconfig")) {
         return Response.json({ data: { sign: "s", timestamp: 1, shareid: 9, uk: 8 } });
       }
       return Response.json({ list: [{ dlink: "https://d.pcs.baidu.com/file/x" }] });
     });
   assert.equal(result.url, "https://d.pcs.baidu.com/file/x");
-  assert.equal(result.header.Cookie, "BDUSS=fixture");
+  assert.equal(result.header.Cookie, "BDUSS=fixture-value-long");
   assert.equal(calls.length, 2);
 });
 
@@ -97,7 +97,7 @@ test("Baidu tplconfig uses surl from token, not numeric shareId, and reports err
     playToken: JSON.stringify({ fsId: "42", surl: "abcXYZ", uk: "7", pwd: "" }) });
   const calls = [];
   await assert.rejects(resolveCatVodCloudPlayer({ id },
-    { baiduCookie: "BDUSS=fixture" }, async (url) => {
+    { baiduCookie: "BDUSS=fixture-value-long" }, async (url) => {
       calls.push(String(url));
       return Response.json({ errno: -9, data: {} });
     }), { code: "CLOUD_PLAYBACK_FAILED",
@@ -109,7 +109,7 @@ test("Baidu missing fsId is not misreported as missing signature", async () => {
   const id = encode({ providerId: "baidu", shareId: "s", fileId: "",
     playToken: JSON.stringify({ surl: "abc" }) });
   await assert.rejects(resolveCatVodCloudPlayer({ id },
-    { baiduCookie: "BDUSS=fixture" },
+    { baiduCookie: "BDUSS=fixture-value-long" },
     () => assert.fail("no fetch without fsId")),
     { message: /缺少文件 id/ });
 });
