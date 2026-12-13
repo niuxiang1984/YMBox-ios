@@ -40,6 +40,9 @@ struct LiveView: View {
     @State private var nowText = ""
     @State private var overlayVisible = true
     @State private var autoSwitchCount = 0
+    /// 原生分页换台当前页（0/1/2，1 为中间页）：滑到边页触发换台后复位。
+    @State private var livePage = 1
+    @State private var livePageResetting = false
     private let clockTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
     @State private var playerTimeControlObserver: NSKeyValueObservation?
     #if os(macOS)
@@ -88,6 +91,7 @@ struct LiveView: View {
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         #endif
+        .enableSwipeBack()
         .onAppear {
             viewModel.loadChannels()
             updateClock()
@@ -210,6 +214,35 @@ struct LiveView: View {
             Color.black
             playerSurface
                 .modifier(LiveScaleModifier(scale: liveScale))
+            #if os(iOS)
+            // 原生分页滚动换台（用户 2026-12-13 原生化 6）：
+            // 三页透明 TabView .page 盖在画面上、控件之下，
+            // 跟手滑动/惯性/吸附全系统；右滑到左页=下一台、
+            // 左滑到右页=上一台（保持 Android fling 方向口径），
+            // 触发后无动画复位中间页，播放面不参与分页不重建。
+            TabView(selection: $livePage) {
+                Color.clear.tag(0)
+                Color.clear.tag(1)
+                Color.clear.tag(2)
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .onChange(of: livePage) { _, page in
+                guard page != 1, !livePageResetting else { return }
+                HapticManager.shared.lightImpact()
+                if page == 0 {
+                    viewModel.nextChannel(crossGroup: crossGroup)
+                } else {
+                    viewModel.previousChannel(crossGroup: crossGroup)
+                }
+                livePageResetting = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { livePage = 1 }
+                    livePageResetting = false
+                }
+            }
+            #endif
             if allSourcesFailed {
                 VStack(spacing: 12) {
                     Text("播放失败")
@@ -261,7 +294,9 @@ struct LiveView: View {
             .padding(8)
         }
         .clipped()
+        #if os(macOS)
         .simultaneousGesture(channelSwipeGesture)
+        #endif
         .onTapGesture {
             // 非全屏单击进全屏；全屏单击切换 OSD（对齐 Android）。
             withAnimation(.easeInOut(duration: 0.2)) {
@@ -312,7 +347,9 @@ struct LiveView: View {
         }
     }
 
+    #if os(macOS)
     /// 横滑换台（Android onHorizontalFling；换台反转取反方向）。
+    /// iOS 已换原生分页滚动（见 playerArea），此手势仅 macOS。
     private var channelSwipeGesture: some Gesture {
         DragGesture(minimumDistance: 60)
             .onEnded { value in
@@ -329,6 +366,7 @@ struct LiveView: View {
                 }
             }
     }
+    #endif
 
     private var backButton: some View {
         Button {

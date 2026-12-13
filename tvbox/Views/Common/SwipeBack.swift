@@ -58,6 +58,15 @@ private struct SwipeBackProbe: UIViewControllerRepresentable {
             }
             delegate.navigationController = nav
             gesture.delegate = delegate
+            // iOS 26 原生全屏侧滑返回（interactiveContentPopGestureRecognizer）：
+            // 不限左边缘，任意位置右滑跟手 pop，与系统 App 一致；
+            // 同一 delegate 把关（栈深 >1 且无转场）。低版本只有边缘手势。
+            if #available(iOS 26.0, *) {
+                if let contentGesture = nav.interactiveContentPopGestureRecognizer {
+                    contentGesture.isEnabled = true
+                    contentGesture.delegate = delegate
+                }
+            }
         }
     }
 

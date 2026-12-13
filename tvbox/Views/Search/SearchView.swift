@@ -632,24 +632,26 @@ struct SearchView: View {
         let visibleSites = derived.visibleSites
         let rows = derived.rows
         return HStack(alignment: .top, spacing: 0) {
-            ScrollView {
-                LazyVStack(spacing: 4) {
-                    railFilterField
-                    railItem(name: "全部", icon: "square.grid.2x2", isSelected: selectedSource == nil) {
-                        selectedSource = nil
-                    }
-                    ForEach(visibleSites) { section in
-                        railItem(name: section.name, icon: section.isCloud ? "externaldrive" : nil,
-                                 isSelected: selectedSource == section.key) {
-                            selectedSource = section.key
-                        }
-                    }
+            // 原生 List（用户 2026-12-13 原生化 4）：系统复用/滚动
+            // 性能，样式调回现样（无分隔线、无底色、行距 4）。
+            List {
+                railFilterField
+                    .modifier(RailRowStyle())
+                railItem(name: "全部", icon: "square.grid.2x2", isSelected: selectedSource == nil) {
+                    selectedSource = nil
                 }
-                .padding(.leading, 12)
-                .padding(.trailing, 10)
-                .padding(.top, 8)
-                .padding(.bottom, 12)
+                .modifier(RailRowStyle())
+                ForEach(visibleSites) { section in
+                    railItem(name: section.name, icon: section.isCloud ? "externaldrive" : nil,
+                             isSelected: selectedSource == section.key) {
+                        selectedSource = section.key
+                    }
+                    .modifier(RailRowStyle())
+                }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 0)
             .frame(width: 140)
             Divider().padding(.top, 8).padding(.bottom, 12)
             ScrollView {
@@ -809,6 +811,17 @@ struct SearchView: View {
         .buttonStyle(.plain)
     }
 
+}
+
+/// 搜索来源栏原生 List 行样式：去分隔线/底色，边距对齐旧自绘栏
+/// （左 12 右 10、行距 4 由上下各 2 拼）。
+private struct RailRowStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 10))
+    }
 }
 
 /// 流式布局（历史/建议词芯片换行）。
