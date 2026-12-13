@@ -260,7 +260,7 @@ struct DetailView: View {
                 // 屏幕中线时直接切换，不随底色插值（见
                 // pageTextColor）。
                 AnimatedMistBackground(heroColor: backdropTintColor,
-                                       heroProgress: scrollProgress(size: containerSize),
+                                       heroProgress: (scrollProgress(size: containerSize) * 48).rounded() / 48,
                                        // 上滑后终点背景上加 YMMusic 两团雾随进度淡入（同首页，用户 2026-12-12）。
                                        scrollMists: true)
                     .ignoresSafeArea()
@@ -813,9 +813,7 @@ struct DetailView: View {
                 // 上滑偏移 UIKit KVO 直读（同首页，PreferenceKey 真机
                 // 读数停在 0 导致变色不生效）；macOS 保留下方偏好读数。
                 .trackScrollOffset { offset in
-                    if abs(offset - scrollOffset) > 2 || (offset <= 0 && scrollOffset != 0) {
-                        scrollOffset = offset
-                    }
+                    updateScrollOffset(offset)
                 }
                 .background(
                     GeometryReader { proxy in
@@ -829,17 +827,29 @@ struct DetailView: View {
             .coordinateSpace(name: "detailScroll")
             .ignoresSafeArea(.container, edges: .top)
             .onPreferenceChange(DetailScrollOffsetKey.self) { minY in
-                let offset = -minY
-                // 只在变化足够大时更新，避免滚动逐帧重绘整页。
-                if abs(offset - scrollOffset) > 2 || (offset <= 0 && scrollOffset != 0) {
-                    scrollOffset = offset
-                }
+                updateScrollOffset(-minY)
             }
         }
     }
 
     /// 底 padding 32（详情页 dock 已隐藏，不再留底栏避让）。
     private var bottomPadding: CGFloat { 32 }
+
+    /// 滚动量更新节流（上滑卡帧优化）：scrollOffset 一变整页
+    /// body 重算（非 Lazy 的全部分区 + 背景雾 + 海报模糊）。
+    /// 依赖滚动量的只有顶遮罩(300)/底色进度(终点≤585)/
+    /// 文字切换量，故封顶 640 深滚不再触发重绘；步进 4pt，
+    /// 文字切换点跨越单独放行保切换时机。
+    private func updateScrollOffset(_ offset: CGFloat) {
+        let capped = min(offset, 640)
+        let switchOffset = pageTextSwitchOffset
+        let crossedSwitch = (capped - switchOffset) * (scrollOffset - switchOffset) <= 0
+            && capped != scrollOffset
+        if abs(capped - scrollOffset) > 4 || crossedSwitch
+            || (capped <= 0 && scrollOffset != 0) {
+            scrollOffset = capped
+        }
+    }
 
     // MARK: - Hero
 
@@ -913,7 +923,7 @@ struct DetailView: View {
             ZStack(alignment: .bottom) {
                 heroPoster(width: size.width, height: posterHeight)
                     .opacity(1 - scrollProgress(size: size) * 0.85)
-                    .blur(radius: scrollProgress(size: size) * 10)
+                    .blur(radius: (scrollProgress(size: size) * 5).rounded() * 2)
 
                 VStack(spacing: 10) {
                     if let logoURL = tmdbMatch?.logoURL {

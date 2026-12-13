@@ -610,62 +610,36 @@ struct VinylArtworkView: View {
     let isPlaying: Bool
     let progressFraction: Double
 
-    @State private var accumulatedAngle: Double = 0
-    @State private var playingSince: Date?
-
+    // 封面旋转走 Core Animation 图层动画（SpinningCoverView），
+    // 不再 TimelineView 60fps 逐帧重建整个唱片 ZStack——旧实现
+    // 每帧重绘阴影模糊/碟图/封面裁剪/唱臂，是旋转卡帧根因。
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0,
-                                paused: !isPlaying || reduceMotion)) { timeline in
-            GeometryReader { geometry in
-                let size = min(geometry.size.width, geometry.size.height)
-                let discSize = size * 0.80
-                let center = CGPoint(x: geometry.size.width / 2,
-                                     y: geometry.size.height / 2 + size * 0.06)
-                ZStack {
-                    Ellipse()
-                        .fill(Color.black.opacity(0.8))
-                        .frame(width: discSize * 0.94, height: discSize * 0.94)
-                        .blur(radius: discSize * 0.045)
-                        .position(x: center.x, y: center.y + discSize * 0.04)
-                    Image("VinylDisc")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: discSize, height: discSize)
-                        .position(x: center.x, y: center.y)
-                    cover(size: discSize)
-                        .rotationEffect(.degrees(spinAngle(at: timeline.date)))
-                        .position(x: center.x, y: center.y)
-                    Circle()
-                        .fill(Color.black.opacity(0.85))
-                        .overlay(Circle().stroke(Color.white.opacity(0.7), lineWidth: 1.5))
-                        .frame(width: discSize * 0.045, height: discSize * 0.045)
-                        .position(x: center.x, y: center.y)
-                    tonearm(size: discSize, center: center)
-                }
-                .frame(width: geometry.size.width, height: geometry.size.height)
+        GeometryReader { geometry in
+            let size = min(geometry.size.width, geometry.size.height)
+            let discSize = size * 0.80
+            let center = CGPoint(x: geometry.size.width / 2,
+                                 y: geometry.size.height / 2 + size * 0.06)
+            ZStack {
+                Ellipse()
+                    .fill(Color.black.opacity(0.8))
+                    .frame(width: discSize * 0.94, height: discSize * 0.94)
+                    .blur(radius: discSize * 0.045)
+                    .position(x: center.x, y: center.y + discSize * 0.04)
+                Image("VinylDisc")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: discSize, height: discSize)
+                    .position(x: center.x, y: center.y)
+                cover(size: discSize)
+                    .position(x: center.x, y: center.y)
+                Circle()
+                    .fill(Color.black.opacity(0.85))
+                    .overlay(Circle().stroke(Color.white.opacity(0.7), lineWidth: 1.5))
+                    .frame(width: discSize * 0.045, height: discSize * 0.045)
+                    .position(x: center.x, y: center.y)
+                tonearm(size: discSize, center: center)
             }
-        }
-        .onAppear { updateSpinClock(playing: isPlaying && !reduceMotion) }
-        .onChange(of: isPlaying) { _, playing in
-            updateSpinClock(playing: playing && !reduceMotion)
-        }
-        .onChange(of: reduceMotion) { _, reduced in
-            updateSpinClock(playing: isPlaying && !reduced)
-        }
-    }
-
-    private func spinAngle(at date: Date) -> Double {
-        guard let playingSince else { return accumulatedAngle }
-        return accumulatedAngle + date.timeIntervalSince(playingSince) * 36
-    }
-
-    private func updateSpinClock(playing: Bool) {
-        let now = Date()
-        if playing {
-            if playingSince == nil { playingSince = now }
-        } else {
-            accumulatedAngle = spinAngle(at: now)
-            playingSince = nil
+            .frame(width: geometry.size.width, height: geometry.size.height)
         }
     }
 
@@ -675,15 +649,8 @@ struct VinylArtworkView: View {
         ZStack {
             Circle().fill(Color.white.opacity(0.08))
             if let image {
-                #if os(macOS)
-                Image(nsImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                #else
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                #endif
+                SpinningCoverView(image: image,
+                                  spinning: isPlaying && !reduceMotion)
             } else {
                 Image(systemName: "music.note")
                     .font(.system(size: size * 0.12, weight: .light))
@@ -718,6 +685,154 @@ struct VinylArtworkView: View {
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.7), value: angle)
     }
 }
+
+/// 封面旋转：CA 图层动画 36°/s（10s 一圈），暂停冻结当前角度、
+/// 恢复续转；渲染在合成器完成，SwiftUI 不逐帧参与。
+#if os(macOS)
+private struct SpinningCoverView: NSViewRepresentable {
+    let image: PlatformImage
+    let spinning: Bool
+
+    func makeNSView(context: Context) -> SpinningCoverNSView {
+        let view = SpinningCoverNSView()
+        view.update(image: image, spinning: spinning)
+        return view
+    }
+
+    func updateNSView(_ view: SpinningCoverNSView, context: Context) {
+        view.update(image: image, spinning: spinning)
+    }
+}
+
+private final class SpinningCoverNSView: NSView {
+    private let coverLayer = CALayer()
+    private var currentImage: PlatformImage?
+    private var spinning = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        coverLayer.contentsGravity = .resizeAspectFill
+        coverLayer.masksToBounds = true
+        layer?.addSublayer(coverLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        coverLayer.frame = bounds
+        coverLayer.cornerRadius = min(bounds.width, bounds.height) / 2
+    }
+
+    func update(image: PlatformImage, spinning: Bool) {
+        if currentImage !== image {
+            currentImage = image
+            coverLayer.contents = image
+        }
+        setSpinning(spinning)
+    }
+
+    private func setSpinning(_ on: Bool) {
+        guard on != spinning else { return }
+        spinning = on
+        if on {
+            if coverLayer.animation(forKey: "spin") == nil {
+                let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+                anim.fromValue = 0
+                anim.toValue = Double.pi * 2
+                anim.duration = 10
+                anim.repeatCount = .infinity
+                anim.isRemovedOnCompletion = false
+                coverLayer.add(anim, forKey: "spin")
+            }
+            let pausedTime = coverLayer.timeOffset
+            coverLayer.speed = 1
+            coverLayer.timeOffset = 0
+            coverLayer.beginTime = 0
+            let timeSincePause = coverLayer.convertTime(CACurrentMediaTime(), from: nil) - pausedTime
+            coverLayer.beginTime = timeSincePause
+        } else {
+            let pausedTime = coverLayer.convertTime(CACurrentMediaTime(), from: nil)
+            coverLayer.speed = 0
+            coverLayer.timeOffset = pausedTime
+        }
+    }
+}
+#else
+private struct SpinningCoverView: UIViewRepresentable {
+    let image: PlatformImage
+    let spinning: Bool
+
+    func makeUIView(context: Context) -> SpinningCoverUIView {
+        let view = SpinningCoverUIView()
+        view.update(image: image, spinning: spinning)
+        return view
+    }
+
+    func updateUIView(_ view: SpinningCoverUIView, context: Context) {
+        view.update(image: image, spinning: spinning)
+    }
+}
+
+private final class SpinningCoverUIView: UIView {
+    private let coverLayer = CALayer()
+    private var currentImage: PlatformImage?
+    private var spinning = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        coverLayer.contentsGravity = .resizeAspectFill
+        coverLayer.masksToBounds = true
+        layer.addSublayer(coverLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        coverLayer.frame = bounds
+        coverLayer.cornerRadius = min(bounds.width, bounds.height) / 2
+    }
+
+    func update(image: PlatformImage, spinning: Bool) {
+        if currentImage !== image {
+            currentImage = image
+            coverLayer.contents = image.cgImage
+        }
+        setSpinning(spinning)
+    }
+
+    private func setSpinning(_ on: Bool) {
+        guard on != spinning else { return }
+        spinning = on
+        if on {
+            if coverLayer.animation(forKey: "spin") == nil {
+                let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+                anim.fromValue = 0
+                anim.toValue = Double.pi * 2
+                anim.duration = 10
+                anim.repeatCount = .infinity
+                anim.isRemovedOnCompletion = false
+                coverLayer.add(anim, forKey: "spin")
+            }
+            let pausedTime = coverLayer.timeOffset
+            coverLayer.speed = 1
+            coverLayer.timeOffset = 0
+            coverLayer.beginTime = 0
+            let timeSincePause = coverLayer.convertTime(CACurrentMediaTime(), from: nil) - pausedTime
+            coverLayer.beginTime = timeSincePause
+        } else {
+            let pausedTime = coverLayer.convertTime(CACurrentMediaTime(), from: nil)
+            coverLayer.speed = 0
+            coverLayer.timeOffset = pausedTime
+        }
+    }
+}
+#endif
 
 /// 模糊背景上的白色流光（Yimi Music WhiteFlowingLight 照搬）。
 private struct AudioWhiteFlowingLight: View {
