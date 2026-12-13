@@ -560,7 +560,8 @@ class DetailViewModel: ObservableObject {
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
         guard preparedPlaybacks[key] == nil else { return }
         var resolvedURL = episodeID
-        var headers: [String: String] = [:]
+        var headers: [String: String] = vodInfo?.sourceKey
+            .flatMap { ApiConfig.shared.getSource(key: $0)?.header } ?? [:]
         var subtitles: [SourceSubtitle] = []
         var notice: SpiderPlaybackNotice?
         var spiderQuality: [SpiderPlaybackQualityOption] = []
@@ -691,7 +692,10 @@ class DetailViewModel: ObservableObject {
         }
 
         if source.type != 3 {
-            playbackHeaders = [:]
+            // 采集站（CMS）此前请求头恒空：配置站点 header
+            // 不透传，防盗链 CDN 无 UA/Referer 直接拒（网盘
+            // 走引擎带头可播、采集直连双引擎失败即此差异）。
+            playbackHeaders = source.header
             publishPlayUrl(selectedPlayableURL(fallback: episodeID))
             return
         }

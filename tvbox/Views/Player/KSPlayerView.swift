@@ -581,7 +581,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         // 1) FFmpeg 首选 + 浏览器 UA（去源站 UA/Referer，
         //    防防盗链按头拒）；2) 系统引擎 + 原请求头。
         // 每地址最多两轮，仍失败才上报自动换线。
-        if wantsPlay, openRetryCount < 2,
+        if wantsPlay, openRetryCount < 3,
            let urlString = currentURLString,
            let url = URL(string: urlString),
            !url.isFileURL {
@@ -589,6 +589,17 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
                 "\(usingFFmpegFirst ? "FFmpeg" : "系统→FFmpeg")失败:\(message.prefix(60))")
             openRetryCount += 1
             if openRetryCount == 1 {
+                // 采集 CDN 常按 UA 白名单放行：安卓无头时发
+                // okhttp UA，iOS 此前补浏览器 UA 被拒。先换
+                // okhttp UA（保留源站 Referer/Cookie）。
+                var headers = originalHeaders.filter {
+                    $0.key.lowercased() != "user-agent"
+                }
+                headers["User-Agent"] = "okhttp/5.5.1"
+                startLayer(url: url,
+                           startPosition: playStartPosition,
+                           headers: headers, ffmpegFirst: true)
+            } else if openRetryCount == 2 {
                 var headers = originalHeaders.filter {
                     !["user-agent", "referer", "referrer"]
                         .contains($0.key.lowercased())
