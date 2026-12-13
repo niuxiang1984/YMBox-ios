@@ -172,15 +172,10 @@ struct ContentView: View {
         // + role .search 独立圆钮共五项，不再溢出英文
         // Search/More（用户 2026-12-13 口径）；iOS 26 原生
         // 上滑收缩左侧圆钮、搜索圆钮右侧，低版本自绘同形态。
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            nativeTabView
-        } else {
-            legacyTabView
-        }
-        #else
+        // 系统 role .search 标签恒英文 Search（用户 2026-12-13
+        // 要求中文「搜索」），全版本自绘 dock：四槽中文 +
+        // 右侧搜索圆钮带「搜索」字，上滑收缩左侧圆钮。
         legacyTabView
-        #endif
     }
 
     #if compiler(>=6.2)
@@ -308,12 +303,16 @@ struct ContentView: View {
                         floatingTabBar
                     }
                     Button { selectedTab = 5 } label: {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(selectedTab == 5 ? AppTheme.primary
-                                             : (colorScheme == .dark ? .white : .black))
-                            .frame(width: 64, height: 64)
-                            .contentShape(Circle())
+                        VStack(spacing: 2) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 20, weight: .semibold))
+                            Text("搜索")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(selectedTab == 5 ? AppTheme.primary
+                                         : (colorScheme == .dark ? .white : .black))
+                        .frame(width: 64, height: 64)
+                        .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .glassCapsule(interactive: true, clear: true)
