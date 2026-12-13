@@ -76,6 +76,10 @@ struct HawkConfig {
     static let PREF_DISABLE_GESTURES = "pref_disable_gesture_control"
     /// 双击两侧快进快退（默认开）：关则双击任意位置暂停/播放。
     static let PLAY_DOUBLE_TAP_SEEK = "play_double_tap_seek"
+    /// 上滑进后台自动画中画（默认开）。
+    static let PLAY_AUTO_PIP_BACKGROUND = "play_auto_pip_background"
+    /// 暂停进后台回播放界面自动播放（默认开）。
+    static let PLAY_AUTO_RESUME_FOREGROUND = "play_auto_resume_foreground"
     /// 导航栏隐藏直播（默认关）：底栏/侧栏直播入口隐藏。
     static let PREF_HIDE_LIVE_TAB = "pref_hide_live_tab"
     /// 收藏页布局列数：2 双列 / 3 三列（默认三列，对齐 Android）。
@@ -226,6 +230,16 @@ enum AppSettings {
     static var prebufferCellularLimitMB: Int {
         let stored = UserDefaults.standard.integer(forKey: HawkConfig.PREBUFFER_CELLULAR_LIMIT_MB)
         return prebufferLimitOptionsMB.contains(stored) ? stored : 1024
+    }
+
+    /// 上滑进后台自动画中画（默认开）。
+    static var autoPiPOnBackground: Bool {
+        boolDefaultTrue(HawkConfig.PLAY_AUTO_PIP_BACKGROUND)
+    }
+
+    /// 暂停进后台回播放界面自动播放（默认开）。
+    static var autoResumeOnForeground: Bool {
+        boolDefaultTrue(HawkConfig.PLAY_AUTO_RESUME_FOREGROUND)
     }
 
     /// 拖动时预览画面（默认开）。

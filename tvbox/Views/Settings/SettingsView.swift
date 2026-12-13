@@ -78,6 +78,10 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.PREF_DISABLE_GESTURES) private var disableGestures = false
     /// 双击两侧快进快退（默认开）：关则双击任意位置暂停/播放。
     @AppStorage(HawkConfig.PLAY_DOUBLE_TAP_SEEK) private var doubleTapSeek = true
+    /// 上滑进后台自动画中画（默认开）。
+    @AppStorage(HawkConfig.PLAY_AUTO_PIP_BACKGROUND) private var autoPiPBackground = true
+    /// 暂停进后台回播放界面自动播放（默认开）。
+    @AppStorage(HawkConfig.PLAY_AUTO_RESUME_FOREGROUND) private var autoResumeForeground = true
     /// 导航栏隐藏直播（默认关）。
     @AppStorage(HawkConfig.PREF_HIDE_LIVE_TAB) private var hideLiveTab = false
     /// 收藏页布局列数：2 双列 / 3 三列（默认三列）。
@@ -1246,6 +1250,20 @@ struct SettingsView: View {
                         title: "双击两侧快进快退",
                         subtitle: "关闭后双击任意位置暂停/播放",
                         isOn: $doubleTapSeek
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsToggleRow(
+                        icon: "pip.enter",
+                        title: "上滑进后台自动画中画",
+                        subtitle: "播放中切到后台自动进入画中画",
+                        isOn: $autoPiPBackground
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
+                    SettingsToggleRow(
+                        icon: "play.circle",
+                        title: "回播放界面自动播放",
+                        subtitle: "暂停进后台后回到播放界面自动续播",
+                        isOn: $autoResumeForeground
                     )
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsToggleRow(

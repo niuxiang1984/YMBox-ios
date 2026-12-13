@@ -520,6 +520,37 @@ final class AetherPlayerSessionController: ObservableObject {
         #endif
     }
 
+    /// 上滑进后台自动画中画（播放设置，默认开）：播放中
+    /// 切后台（scenePhase inactive/background）时启动；
+    /// canStartAutomaticallyFromInline 同步绑同一开关，
+    /// 系统自动路径与此处显式启动双保险。暂停/音频模式
+    /// 不进 PiP（调用方过滤音频模式）。
+    func startPictureInPictureForBackground() {
+        #if os(iOS)
+        guard isOwner, AppSettings.autoPiPOnBackground,
+              isPlaying || wantsPlay else { return }
+        if pictureInPictureController?.isPictureInPictureActive == true {
+            return
+        }
+        rebuildPictureInPictureController()
+        guard let pip = pictureInPictureController,
+              pip.isPictureInPicturePossible else { return }
+        PlayerAudioSession.activate()
+        pip.startPictureInPicture()
+        #endif
+    }
+
+    /// 暂停进后台回播放界面自动播放（播放设置，默认开）：
+    /// 回前台时若处于暂停且有当前资源则续播；已播完/
+    /// 报错不自动重播。
+    func resumePlaybackOnForeground() {
+        guard isOwner, AppSettings.autoResumeOnForeground,
+              !isPlaying, currentURLString != nil,
+              playbackError == nil else { return }
+        if let engine, case .ended = engine.state { return }
+        togglePlayback()
+    }
+
     /// 按当前路线重建 PiP 控制器（AE 宿主契约）：原生
     /// 路线绕引擎 nativePlayerLayer 建，软件路线用
     /// softwarePiPSource.makePictureInPictureController()，
@@ -550,7 +581,8 @@ final class AetherPlayerSessionController: ObservableObject {
         let delegate = AetherPiPDelegate(engine: engine)
         pictureInPictureDelegate = delegate
         pip.delegate = delegate
-        pip.canStartPictureInPictureAutomaticallyFromInline = true
+        pip.canStartPictureInPictureAutomaticallyFromInline =
+            AppSettings.autoPiPOnBackground
         pictureInPictureController = pip
         pictureInPictureAvailable = true
         #endif
@@ -1107,6 +1139,9 @@ struct AetherPlayerContentView: View {
     @State private var isBoosting = false
     @State private var showDanmakuSettings = false
     @State private var danmakuPending = false
+    /// 本次是否真正进过后台（scenePhase .background）：
+    /// 回前台自动续播只认真后台，控制中心等 inactive 不算。
+    @State private var wentToBackground = false
     @State private var danmakuDelayTask: Task<Void, Never>?
 
     private var controller: AetherPlayerSessionController {
@@ -1292,9 +1327,23 @@ struct AetherPlayerContentView: View {
                 controller.refreshSurface()
                 // 回前台清除灵动岛（视频/音频前台均不显示）。
                 PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
+                // 暂停进后台回播放界面自动播放（设置开关）。
+                if interactive, wentToBackground {
+                    wentToBackground = false
+                    controller.resumePlaybackOnForeground()
+                }
             } else if interactive {
                 // 切后台才写 Now Playing，灵动岛/锁屏显示。
                 beginNowPlaying()
+                if phase == .background {
+                    wentToBackground = true
+                }
+                // 上滑进后台自动画中画（设置开关，音频模式不进）。
+                #if os(iOS)
+                if audioMode?.wrappedValue != true {
+                    controller.startPictureInPictureForBackground()
+                }
+                #endif
             }
         }
         .onDisappear {
