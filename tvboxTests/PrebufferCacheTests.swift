@@ -108,6 +108,16 @@ final class PrebufferCacheTests: XCTestCase {
             "http://localhost:18080/playlist.m3u8?u=abc"))
         XCTAssertFalse(PrebufferCacheService.isValidProxyURL(
             "https://cdn.example.com/playlist.m3u8?u=abc"))
+        // 百度直链本地代理路由（保留扩展名）。
+        XCTAssertTrue(PrebufferCacheService.isValidProxyURL(
+            "http://127.0.0.1:18080/direct.mkv?u=abc&t=tok",
+            expectedPort: 18080))
+        XCTAssertTrue(PrebufferCacheService.isValidProxyURL(
+            "http://127.0.0.1:18080/direct?u=abc&t=tok",
+            expectedPort: 18080))
+        XCTAssertFalse(PrebufferCacheService.isValidProxyURL(
+            "http://127.0.0.1:18080/directx.mkv?u=abc",
+            expectedPort: 18080))
     }
 
     func testRewriteLeavesLocalAndDataURIsDirect() {

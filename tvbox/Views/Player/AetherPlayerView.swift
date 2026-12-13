@@ -758,9 +758,12 @@ final class AetherPlayerSessionController: ObservableObject {
         isPreparing = false
         let urlString = currentURLString ?? ""
         let stage = urlString.contains("127.0.0.1")
+            && urlString.contains("/direct")
+            ? "本地直链代理"
+            : (urlString.contains("127.0.0.1")
             ? "预缓冲代理"
             : (urlString.contains("://localhost") ? "引擎代理"
-               : (urlString.hasPrefix("file://") ? "本地/净化" : "直连"))
+               : (urlString.hasPrefix("file://") ? "本地/净化" : "直连")))
         let headerKeys = currentHeaders.keys.map { $0.lowercased() }
         let headerNote = "UA\(headerKeys.contains("user-agent") ? "有" : "无")"
             + "/Ref\(headerKeys.contains("referer") ? "有" : "无")"
@@ -902,6 +905,10 @@ struct AetherPlayerContentView: View {
     var chromeContext: PlayerChromeContext? = nil
     var danmakuTitle: String = ""
     var danmakuEpisode: String = ""
+    /// 弹幕 TMDB 校正标题与季/集映射（空/0 = 无 TMDB 匹配）。
+    var danmakuCorrectedTitle: String = ""
+    var danmakuSeason: Int = 0
+    var danmakuEpisodeNumber: Int = 0
     var danmakuSiteEnabled: Bool = true
     var audioMode: Binding<Bool>? = nil
     var audioInfo: AudioModeInfo? = nil
@@ -1034,8 +1041,13 @@ struct AetherPlayerContentView: View {
         // overlay 单层轻 scrim 下播放画面保留可见。
         .danmakuSettingsOverlay(
             isPresented: $showDanmakuSettings,
-            loader: danmakuLoader, title: danmakuTitle,
-            episode: danmakuEpisode, danmakuOn: $danmakuOn,
+            loader: danmakuLoader,
+            // 在线搜索预填优先 TMDB 校正标题/映射集号。
+            title: danmakuCorrectedTitle.isEmpty
+                ? danmakuTitle : danmakuCorrectedTitle,
+            episode: danmakuEpisodeNumber > 0
+                ? "第\(danmakuEpisodeNumber)集" : danmakuEpisode,
+            danmakuOn: $danmakuOn,
             onPresentedChange: { chrome.setPopupPresented($0) })
         .onChange(of: danmakuOn) { _, on in
             if on { loadDanmaku() }
@@ -1052,6 +1064,10 @@ struct AetherPlayerContentView: View {
         #endif
         .onChange(of: danmakuTitle) { _, _ in loadDanmaku() }
         .onChange(of: danmakuEpisode) { _, _ in loadDanmaku() }
+        // TMDB 匹配迟到/集映射补齐：以校正档重拉（旧弹幕保留
+        // 至新结果落地，Loader key 含校正信息防同 key 吞掉）。
+        .onChange(of: danmakuCorrectedTitle) { _, _ in loadDanmaku() }
+        .onChange(of: danmakuEpisodeNumber) { _, _ in loadDanmaku() }
         .onAppear {
             #if os(iOS)
             if isFullScreen {
@@ -1210,6 +1226,9 @@ struct AetherPlayerContentView: View {
 
     private func loadDanmaku() {
         danmakuLoader.load(title: danmakuTitle, episode: danmakuEpisode,
+                           correctedTitle: danmakuCorrectedTitle,
+                           season: danmakuSeason,
+                           episodeNumber: danmakuEpisodeNumber,
                            enabled: interactive && danmakuSiteEnabled)
     }
 

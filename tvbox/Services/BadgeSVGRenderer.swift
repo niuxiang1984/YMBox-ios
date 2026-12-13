@@ -12,10 +12,13 @@ import UIKit
 /// 内存 + 磁盘（Caches/BadgeSVG）缓存。下载/渲染失败重试一次，
 /// 仍失败返回 nil，调用方隐藏该枚（不显文字徽章）。
 ///
-/// 本地优先（对齐 YMBox-TV MediaBadgeIconLoader）：27 枚最常用
-/// 图标随包内置 Resources/BadgeIcons，按 URL 文件名命中直接读
-/// 本地 SVG 渲染、不联网（心悦包 97% 图标在不可达的 agentos
-/// 服务器上，常用徽章不能陪葬）；未命中才联网 + 磁盘缓存。
+/// 本地优先（对齐 YMBox-TV MediaBadgeIconLoader）：通用徽章
+/// 78 枚（心悦包前 78 条：分辨率/来源/动态范围/编码/音频/
+/// 字幕语言/容器）全随包内置 Resources/BadgeIcons，按 URL
+/// 文件名命中直接读本地 SVG 渲染、不联网（心悦包 97% 图标在
+/// 不可达的 agentos 服务器上，常用徽章不能陪葬；原缺的 51 枚
+/// 如简中 zhcn/3D three/MP4 mp4 为同风格自绘白框字徽章）；
+/// 发布组等长尾未命中才联网 + 磁盘缓存。
 /// 下载在串行渲染链之外并发进行，死服务器的超时不再堵住后面
 /// 的徽章；空白快照判失败且不入缓存（旧版离屏快照若产出空白
 /// 图会被磁盘缓存永久保存，徽章永远不显）。
@@ -55,7 +58,7 @@ final class BadgeSVGRenderer {
             return nil
         }
 
-        // 本地优先：文件名命中内置 27 枚直接读本地，不联网、
+        // 本地优先：文件名命中内置 78 枚直接读本地，不联网、
         // 不读旧磁盘缓存（旧缓存可能是空白图）。缓存键带
         // local: 前缀，与联网图分开，避免旧空白 PNG 顶替。
         if let fileName = Self.localIconFileName(from: key),
@@ -92,17 +95,13 @@ final class BadgeSVGRenderer {
             lastOutcomes[key] = "失败: 60秒失败冷却中"
             return nil
         }
-        // 下载在渲染链外并发：死服务器一枚超时 15s×2 不再
-        // 堵住其余徽章的渲染。
+        // 下载在渲染链外并发且只试一次、4s 超时：旧版 8s×2
+        // 一枚死链图标拖住整行完成与诊断导出十几秒，本地图标
+        // 早已上屏却等不到汇总。失败有 60s 冷却，下次匹配再试。
         guard let url = URL(string: key) else { return nil }
-        var data: Data?
-        var downloadNote = "下载失败"
-        for _ in 0..<2 {
-            let result = await Self.download(url: url)
-            data = result.data
-            downloadNote = result.note
-            if data != nil { break }
-        }
+        let result = await Self.download(url: url)
+        let data = result.data
+        let downloadNote = result.note
         guard let data else {
             failedAt[key] = Date()
             lastOutcomes[key] = "失败: 远程" + downloadNote
@@ -173,17 +172,30 @@ final class BadgeSVGRenderer {
         return decoded
     }
 
-    /// 随包 27 枚常用图标文件名（诊断逐枚验可读，定位打包
-    /// 方式变化导致整批失效）。
+    /// 随包 78 枚通用图标文件名（诊断逐枚验可读，定位打包
+    /// 方式变化导致整批失效；与 Resources/BadgeIcons 一一对应）。
     nonisolated static let bundledIconNames = [
         "1080p-a.svg", "480p-b.svg", "4Kx-1.svg", "5.1-d.svg",
-        "7.1-d.svg", "720p-b.svg", "avc-1.svg", "blu-raydisc.svg",
+        "7.1-d.svg", "720p-b.svg", "8k.svg", "aac.svg",
+        "av1.svg", "avc-1.svg", "bdrip.svg", "bit10.svg",
+        "bit12.svg", "bit8.svg", "blu-raydisc.svg", "ch512.svg",
+        "ch514.svg", "ch714.svg", "complete.svg", "director.svg",
         "dolby-atmos-x.svg", "dolby-digital-x.svg",
         "dolby-digitalplus-x.svg", "dolby-vision-x.svg",
         "dts-hd-ma.svg", "dts-hd.svg", "dts-x.svg", "dts.svg",
-        "dvd.svg", "hdr-x.svg", "hdr10-c.svg", "hdr10p-c.svg",
-        "hdtv.svg", "hevc-1.svg", "imax-e.svg", "imax.svg",
-        "sdr-a.svg", "true-hd-1.svg", "u-hd-blu-ray.svg",
+        "dual.svg", "dvd.svg", "en.svg", "flac.svg",
+        "guopei.svg", "hdr-x.svg", "hdr10-c.svg", "hdr10p-c.svg",
+        "hdrvivid.svg", "hdrip.svg", "hdtv.svg", "hevc-1.svg",
+        "hfr.svg", "highbit.svg", "hlg.svg", "hot.svg",
+        "imax-e.svg", "imax.svg", "iso.svg", "jp.svg",
+        "kr.svg", "lossless.svg", "lpcm.svg", "mkv.svg",
+        "mp4.svg", "nosub.svg", "P5-b.svg", "P7-b.svg",
+        "P8-b.svg", "remux.svg", "sdr-a.svg", "subemb.svg",
+        "subeng.svg", "subext.svg", "subfx.svg", "subin.svg",
+        "taipei.svg", "three.svg", "true-hd-1.svg", "u-hd-blu-ray.svg",
+        "uncut.svg", "vvc.svg", "webdl.svg", "webrip.svg",
+        "yue.svg", "zhcn.svg", "zhencai.svg", "zhsub.svg",
+        "zhsuben.svg", "zhtw.svg",
     ]
 
     private nonisolated static let bundledLock = NSLock()
@@ -192,7 +204,7 @@ final class BadgeSVGRenderer {
     private nonisolated(unsafe) static var bundledCache: [String: Data] = [:]
     private nonisolated(unsafe) static var bundledCountCache: Int?
 
-    /// 27 枚中实际可读数（诊断用，结果缓存）。
+    /// 78 枚中实际可读数（诊断用，结果缓存）。
     nonisolated static var bundledIconCount: Int {
         bundledLock.lock()
         let cached = bundledCountCache
@@ -291,9 +303,18 @@ final class BadgeSVGRenderer {
                              height: Self.renderHeight)
         config.snapshotWidth = NSNumber(value: Double(width))
         config.afterScreenUpdates = true
+        // 快照加 3s 超时：takeSnapshot 回调偶发不回时旧版
+        // continuation 永挂，串行渲染链被一枚徽章堵死、后面
+        // 全部徽章与诊断汇总永远等不到。超时判失败并弃用
+        // WebView（迟到回调由 ResumeOnce 吞掉，不重复 resume）。
         let image: PlatformImage? = await withCheckedContinuation { continuation in
+            let once = BadgeResumeOnce(continuation)
             webView.takeSnapshot(with: config) { image, _ in
-                continuation.resume(returning: image)
+                once.resume(image)
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                once.resume(nil)
             }
         }
         // 空白（全透明）快照判失败：不缓存、不显示，重试/联网
@@ -400,8 +421,8 @@ final class BadgeSVGRenderer {
         url: URL
     ) async -> (data: Data?, note: String) {
         var request = URLRequest(url: url)
-        // 死服务器快速失败：旧 15s×2 一枚堵住整行半分钟。
-        request.timeoutInterval = 8
+        // 死服务器快速失败：4s 单次（见 image(for:)）。
+        request.timeoutInterval = 4
         request.setValue(BadgeStore.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("image/svg+xml,image/*,*/*;q=0.8",
                          forHTTPHeaderField: "Accept")
@@ -521,7 +542,7 @@ private final class BadgeSVGNavDelegate: NSObject, WKNavigationDelegate {
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
             timeoutTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
                 self?.finish(false)
             }
             webView.load(data, mimeType: mimeType,
@@ -552,5 +573,23 @@ private final class BadgeSVGNavDelegate: NSObject, WKNavigationDelegate {
                              didFailProvisionalNavigation navigation: WKNavigation!,
                              withError error: Error) {
         Task { @MainActor in self.finish(false) }
+    }
+}
+
+/// 快照回调/超时二选一恢复 continuation（锁保护，只回一次）。
+private final class BadgeResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<PlatformImage?, Never>?
+
+    init(_ continuation: CheckedContinuation<PlatformImage?, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ image: PlatformImage?) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: image)
     }
 }

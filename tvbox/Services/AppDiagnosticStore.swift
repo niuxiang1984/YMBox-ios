@@ -11,6 +11,10 @@ import UIKit
 final class AppDiagnosticStore: ObservableObject {
     static let shared = AppDiagnosticStore()
     @Published var playbackSection = "（暂无播放失败记录）"
+    /// 解析侧诊断（百度直链探活形态/胜出/本地代理转发）：
+    /// 独立字段拼进播放段，播放器首帧/失败覆写 playbackSection
+    /// 时不被冲掉。
+    @Published var resolveNote = ""
     @Published var configSection = "（未查询）"
     @Published var danmakuSection = "（未请求）"
     @Published var badgeSection = "（未匹配：徽章匹配未被调用，播放页未挂载或未进全屏）"
@@ -105,7 +109,7 @@ final class AppDiagnosticStore: ObservableObject {
         时间 \(ISO8601DateFormatter().string(from: Date()))
 
         [播放]
-        \(playbackSection)
+        \(playbackSection)\(resolveNote.isEmpty ? "" : "\n解析 \(resolveNote)")
 
         [配置服务]
         \(configSection)

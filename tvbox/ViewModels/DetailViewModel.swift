@@ -116,6 +116,7 @@ class DetailViewModel: ObservableObject {
         var notice: SpiderPlaybackNotice?
         var spiderQualityOptions: [SpiderPlaybackQualityOption]
         var qualityBaseURL: String
+        var diagnostic: String?
     }
     private var preparedPlaybacks: [String: PreparedPlayback] = [:]
     private var detailPreloadTask: Task<Void, Never>?
@@ -286,7 +287,12 @@ class DetailViewModel: ObservableObject {
     /// 发布播放地址：m3u8 且去广告开时先净化（短超时，
     /// 失败回退原地址），其余直连零开销。净化期间 playUrl
     /// 保持 nil 全屏占位，最长约 3 秒不阻塞更久。
-    private func publishPlayUrl(_ url: String) {
+    private func publishPlayUrl(_ url: String,
+                                localProxy: Bool = false,
+                                diagnostic: String? = nil) {
+        if let diagnostic {
+            AppDiagnosticStore.shared.resolveNote = diagnostic
+        }
         if rawPlayURL != url, !failOpenRetryInFlight {
             rawRetryTried = false
         }
@@ -301,7 +307,11 @@ class DetailViewModel: ObservableObject {
             && M3u8Purifier.shouldPurify(url, flag: selectedFlag)
         let needsProxy = !bypass && AppSettings.prebufferToFile
             && PrebufferCacheService.isHLS(url)
-        guard needsPurify || needsProxy else {
+        // 百度探活全拒的本地直链代理不随 fail-open bypass 跳过：
+        // 直连已被探活+真机双证被拒，跳过等于必失败。
+        let needsDirectProxy = localProxy
+            && !PrebufferCacheService.isHLS(url)
+        guard needsPurify || needsProxy || needsDirectProxy else {
             playbackDiagnostic = Self.diagnostic(
                 stage: bypass ? "直连重试" : "直连", urlString: url)
             playUrl = url
@@ -336,13 +346,30 @@ class DetailViewModel: ObservableObject {
                                                    headers: headers) {
                 finalURL = proxied
             }
+            var directProxied = false
+            if needsDirectProxy,
+               !PrebufferCacheService.isHLS(finalURL) {
+                if let proxied = await PrebufferCacheService.shared
+                    .proxiedDirectURL(for: finalURL, headers: headers) {
+                    finalURL = proxied
+                    directProxied = true
+                }
+                let proxyNote = directProxied
+                    ? "｜本地代理转发已启用（127.0.0.1）"
+                    : "｜本地代理启动失败，回退直连"
+                await MainActor.run {
+                    AppDiagnosticStore.shared.resolveNote += proxyNote
+                }
+            }
             _ = flag
             guard let self, !Task.isCancelled,
                   self.purifyToken == token else { return }
-            let stage = finalURL.contains("127.0.0.1")
+            let stage = directProxied
+                ? "本地直链代理"
+                : (finalURL.contains("127.0.0.1")
                 ? "预缓冲代理"
                 : (finalURL.contains("://localhost") ? "引擎代理"
-                   : (finalURL.hasPrefix("file://") ? "净化" : "直连"))
+                   : (finalURL.hasPrefix("file://") ? "净化" : "直连")))
             self.playbackDiagnostic = Self.diagnostic(
                 stage: stage, urlString: finalURL)
             self.playUrl = finalURL
@@ -570,6 +597,8 @@ class DetailViewModel: ObservableObject {
         var subtitles: [SourceSubtitle] = []
         var notice: SpiderPlaybackNotice?
         var spiderQuality: [SpiderPlaybackQualityOption] = []
+        var diagnostic: String?
+        var localProxy = false
         if let sourceKey = vodInfo?.sourceKey,
            let source = ApiConfig.shared.getSource(key: sourceKey),
            source.type == 3 {
@@ -581,6 +610,8 @@ class DetailViewModel: ObservableObject {
             subtitles = result.subtitles
             notice = result.notice
             spiderQuality = result.qualityOptions
+            diagnostic = result.diagnostic
+            localProxy = result.localProxy
         }
         var finalURL = resolvedURL
         if M3u8Purifier.shouldPurify(finalURL, flag: flag) {
@@ -599,6 +630,17 @@ class DetailViewModel: ObservableObject {
                                                headers: headers) {
             finalURL = proxied
         }
+        if localProxy, !PrebufferCacheService.isHLS(finalURL) {
+            if let proxied = await PrebufferCacheService.shared
+                .proxiedDirectURL(for: finalURL, headers: headers) {
+                finalURL = proxied
+                diagnostic = (diagnostic ?? "")
+                    + "｜本地代理转发已启用（127.0.0.1）"
+            } else {
+                diagnostic = (diagnostic ?? "")
+                    + "｜本地代理启动失败，回退直连"
+            }
+        }
         guard !Task.isCancelled else { return }
         // 片头预拉会提前消费播放地址（一次性 token 源站正式
         // 起播即失效）：仅预缓冲开时才预拉，关时只备地址。
@@ -611,7 +653,7 @@ class DetailViewModel: ObservableObject {
             flag: flag, index: index, episodeID: episodeID,
             playURL: finalURL, headers: headers, subtitles: subtitles,
             notice: notice, spiderQualityOptions: spiderQuality,
-            qualityBaseURL: resolvedURL)
+            qualityBaseURL: resolvedURL, diagnostic: diagnostic)
         if preparedPlaybacks.count > 4 {
             preparedPlaybacks.removeValue(
                 forKey: preparedPlaybacks.keys.sorted().first ?? key)
@@ -662,6 +704,7 @@ class DetailViewModel: ObservableObject {
         sourceSubtitles = []
         errorMessage = nil
         playbackNotice = nil
+        AppDiagnosticStore.shared.resolveNote = ""
 
         // 预载命中：地址已解析/净化/代理改写、片头已落盘，
         // 直接起播不重复解析（详情预加载/预载下一集）。
@@ -683,6 +726,8 @@ class DetailViewModel: ObservableObject {
             purifyToken = UUID()
             if rawPlayURL != prepared.qualityBaseURL { rawRetryTried = false }
             rawPlayURL = prepared.qualityBaseURL
+            AppDiagnosticStore.shared.resolveNote =
+                prepared.diagnostic ?? ""
             playbackDiagnostic = Self.diagnostic(
                 stage: "预载", urlString: prepared.playURL)
             playUrl = prepared.playURL
@@ -721,7 +766,9 @@ class DetailViewModel: ObservableObject {
                 } else {
                     updateQualityOptions(for: result.url, resetSelection: true)
                 }
-                publishPlayUrl(result.url)
+                publishPlayUrl(result.url,
+                               localProxy: result.localProxy,
+                               diagnostic: result.diagnostic)
             } catch {
                 guard !Task.isCancelled, playbackResolveToken == token else { return }
                 playbackHeaders = [:]

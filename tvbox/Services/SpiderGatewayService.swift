@@ -68,6 +68,12 @@ struct SpiderPlaybackResult: Equatable {
     let qualityOptions: [SpiderPlaybackQualityOption]
     var subtitles: [SourceSubtitle] = []
     var notice: SpiderPlaybackNotice? = nil
+    /// 解析侧诊断（如百度直链探活每形态状态/胜出形态），
+    /// 进 AppDiagnosticStore 播放段；不含凭据（网关侧已打码）。
+    var diagnostic: String? = nil
+    /// 解析侧要求本地代理转发（百度探活全拒：AE 直连被拒，
+    /// 改 127.0.0.1 代理带头+Range 转发）。
+    var localProxy: Bool = false
 }
 
 /// type=3 的远程执行客户端。响应体使用 Spider 标准 JSON。
@@ -237,7 +243,9 @@ final class SpiderGatewayService {
             qualityOptions: Self.playbackQualityOptions(from: object),
             subtitles: SourceSubtitleParser.parse(from: object, mediaURL: URL(string: url),
                                             mediaHeaders: headers),
-            notice: Self.playbackNotice(from: object)
+            notice: Self.playbackNotice(from: object),
+            diagnostic: Self.playbackDiagnostic(from: object),
+            localProxy: Self.playbackLocalProxy(from: object)
         )
     }
 
@@ -320,6 +328,26 @@ final class SpiderGatewayService {
     static func playbackNotice(from object: [String: Any]) -> SpiderPlaybackNotice? {
         guard let value = object["playbackNotice"] as? String else { return nil }
         return SpiderPlaybackNotice(rawValue: value)
+    }
+
+    /// 解析诊断透传：限长、去控制字符（防任意蜘蛛塞长串/
+    /// 换行伪造诊断段）；网关侧已保证不含 token/Cookie。
+    static func playbackDiagnostic(from object: [String: Any]) -> String? {
+        guard let value = object["diagnostic"] as? String else { return nil }
+        let cleaned = value.unicodeScalars
+            .filter { !CharacterSet.controlCharacters.contains($0) }
+            .map(String.init).joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        return String(cleaned.prefix(600))
+    }
+
+    static func playbackLocalProxy(from object: [String: Any]) -> Bool {
+        if let value = object["localProxy"] as? Bool { return value }
+        if let value = object["localProxy"] as? NSNumber {
+            return value.boolValue
+        }
+        return false
     }
 
     static func playbackQualityOptions(from object: [String: Any]) -> [SpiderPlaybackQualityOption] {

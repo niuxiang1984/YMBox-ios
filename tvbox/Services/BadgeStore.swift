@@ -230,7 +230,8 @@ final class BadgeStore: ObservableObject {
                     + "分辨率/编码类徽章必然未命中；标题类也未命中"
                     + "说明候选串无对应关键词）"
                 : "断点: 待渲染 · \(factNote) · 本地图标可读 "
-                    + "\(BadgeSVGRenderer.bundledIconCount)/27"
+                    + "\(BadgeSVGRenderer.bundledIconCount)"
+                    + "/\(BadgeSVGRenderer.bundledIconNames.count)"
             AppDiagnosticStore.shared.badgeSection =
                 "代次 \(generation) · 规则 \(ruleCount)"
                 + (compileFailed > 0 ? "（编译失败 \(compileFailed)）" : "")
@@ -244,10 +245,21 @@ final class BadgeStore: ObservableObject {
                                 candidateCount: list.count)
     }
 
-    /// 渲染结果续写诊断（仅最新代次，防旧任务覆盖）。
-    func appendRenderDiagnostic(generation: Int, text: String) {
-        guard generation == matchGeneration else { return }
+    /// 渲染结果续写诊断（仅最新代次，防旧任务覆盖）；逐枚
+    /// 开始/完成/失败即时调用，不等全部跑完才汇总——旧版
+    /// 远程死链 8s×2 期间导出诊断只见「待渲染」，分不清
+    /// 卡在哪枚。返回 false 表示已被新一代匹配取代。
+    @discardableResult
+    func appendRenderDiagnostic(generation: Int, text: String) -> Bool {
+        guard generation == matchGeneration else { return false }
         AppDiagnosticStore.shared.badgeSection += "\n" + text
+        return true
+    }
+
+    /// 该代次是否仍是最新匹配（旧渲染任务据此停手，不再
+    /// 覆盖新一轮徽章行的图片与诊断）。
+    func isCurrentGeneration(_ generation: Int) -> Bool {
+        generation == matchGeneration
     }
 
     // MARK: - 切包 / 导入

@@ -2333,6 +2333,11 @@ struct DetailView: View {
             title: displayName,
             episodeName: episodeName.isEmpty
                 ? "第\(viewModel.selectedEpisodeIndex + 1)集" : episodeName,
+            danmakuCorrectedTitle: tmdbMatch?.title ?? "",
+            danmakuSeason: tmdbEpisodeByIndex[viewModel.selectedEpisodeIndex]?
+                .seasonNumber ?? 0,
+            danmakuEpisodeNumber: tmdbEpisodeByIndex[
+                viewModel.selectedEpisodeIndex]?.episodeNumber ?? 0,
             flagName: viewModel.selectedFlag,
             flags: viewModel.flags,
             episodes: viewModel.currentEpisodes,
@@ -2727,6 +2732,11 @@ private struct DetailFlowLayout: Layout {
 struct FullScreenHostContext {
     var title: String
     var episodeName: String
+    /// 弹幕 TMDB 校正标题与季/集映射（无 TMDB 匹配时空/0，
+    /// 弹幕只走站内标题档；TMDB 迟到后播放器自动重拉校正档）。
+    var danmakuCorrectedTitle: String = ""
+    var danmakuSeason: Int = 0
+    var danmakuEpisodeNumber: Int = 0
     var flagName: String
     var flags: [String]
     var episodes: [VodInfo.Episode]
@@ -2889,6 +2899,9 @@ struct FullScreenPlayerView: View {
                 chromeContext: chromeContext,
                 danmakuTitle: hostContext?.title ?? "",
                 danmakuEpisode: hostContext?.episodeName ?? "",
+                danmakuCorrectedTitle: hostContext?.danmakuCorrectedTitle ?? "",
+                danmakuSeason: hostContext?.danmakuSeason ?? 0,
+                danmakuEpisodeNumber: hostContext?.danmakuEpisodeNumber ?? 0,
                 danmakuSiteEnabled: danmakuSiteEnabled,
                 audioMode: audioMode,
                 audioInfo: audioInfo,

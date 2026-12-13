@@ -104,6 +104,23 @@ final class SpiderGatewayTests: XCTestCase {
         XCTAssertNil(SpiderGatewayService.playbackNotice(from: ["playbackNotice": "remote-secret"]))
     }
 
+    func testPlaybackDiagnosticAndLocalProxyParsing() {
+        // 百度探活诊断透传：去控制字符、限长；localProxy 布尔/数字。
+        XCTAssertEqual(SpiderGatewayService.playbackDiagnostic(from: [
+            "diagnostic": "百度直链探活 胜出=无\n伪造段"
+        ]), "百度直链探活 胜出=无伪造段")
+        XCTAssertNil(SpiderGatewayService.playbackDiagnostic(from: [:]))
+        XCTAssertEqual(
+            SpiderGatewayService.playbackDiagnostic(from: [
+                "diagnostic": String(repeating: "x", count: 900)
+            ])?.count, 600)
+        XCTAssertTrue(SpiderGatewayService.playbackLocalProxy(from: [
+            "localProxy": true]))
+        XCTAssertTrue(SpiderGatewayService.playbackLocalProxy(from: [
+            "localProxy": NSNumber(value: 1)]))
+        XCTAssertFalse(SpiderGatewayService.playbackLocalProxy(from: [:]))
+    }
+
     func testSpiderPlaybackQualityOptionsAreParsedAndDeduplicated() {
         let options = SpiderGatewayService.playbackQualityOptions(from: [
             "qualityOptions": [

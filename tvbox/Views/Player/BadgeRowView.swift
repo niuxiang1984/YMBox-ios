@@ -86,6 +86,9 @@ struct BadgeRowView: View {
     private func reload(sources: [String]) async {
         finishedLoading = false
         let result = await BadgeStore.shared.match(candidates: sources)
+        // 匹配期间已有更新一轮：旧结果不碰行状态。
+        guard BadgeStore.shared.isCurrentGeneration(result.generation)
+        else { return }
         let matched = result.badges
         badges = matched
         // 已缓存图先出，缺的并发取图：渲染器内部串行渲染，
@@ -98,6 +101,22 @@ struct BadgeRowView: View {
             }
         }
         images = loaded
+        // 逐枚诊断即时写：开始即报清单（本地/远程/已缓存），
+        // 每枚完成/失败立刻续写，不等全部跑完——远程死链
+        // 期间导出诊断也能看清卡在哪枚、本地是否已上屏。
+        if !matched.isEmpty {
+            let plan = matched.map { badge -> String in
+                let file = URL(string: badge.imageURL)?.lastPathComponent ?? "?"
+                let kind = loaded[badge.id] != nil ? "已缓存"
+                    : (BadgeSVGRenderer.localIconFileName(from: badge.imageURL)
+                        .map { BadgeSVGRenderer.bundledIconData(fileName: $0) != nil }
+                        ?? false) ? "本地" : "远程"
+                return "\(badge.name)[\(file)·\(kind)]"
+            }.joined(separator: " ")
+            BadgeStore.shared.appendRenderDiagnostic(
+                generation: result.generation,
+                text: "渲染开始 \(matched.count) 枚: \(plan)")
+        }
         // 本地图标优先渲染上屏，远程死服务器图标不堵本地。
         let missing = matched.filter { loaded[$0.id] == nil }
             .sorted { a, b in
@@ -112,33 +131,49 @@ struct BadgeRowView: View {
             await withTaskGroup(of: Void.self) { group in
                 for badge in missing {
                     group.addTask {
-                        if let image = await BadgeSVGRenderer.shared
-                            .image(for: badge.imageURL) {
-                            box.store(image, id: badge.id)
-                            box.markReady(badge.id)
-                        } else {
-                            box.markFailed()
-                        }
+                        let image = await BadgeSVGRenderer.shared
+                            .image(for: badge.imageURL)
+                        box.finish(id: badge.id, image: image)
                     }
                 }
-                // 合并已就绪图（取图并发、合并在主线程）。
+                // 合并已就绪图（取图并发、合并在主线程）：每枚
+                // 一完成就上屏并即时写诊断，不等其余枚。
                 var drained = 0
                 while drained < missing.count {
-                    // 不因视图卸载取消：渲染跑完写诊断。
-                    let ready = box.drain()
-                    for (id, image) in ready {
+                    // 不因视图卸载取消：渲染跑完写诊断；但已被
+                    // 新一代匹配取代时停手，不覆盖新行图片。
+                    guard BadgeStore.shared
+                        .isCurrentGeneration(result.generation)
+                    else { break }
+                    for (id, image) in box.drain() {
+                        drained += 1
                         if let image { images[id] = image }
+                        if let badge = matched.first(where: { $0.id == id }) {
+                            BadgeStore.shared.appendRenderDiagnostic(
+                                generation: result.generation,
+                                text: (image != nil ? "✓ " : "✗ ")
+                                    + badge.name + " "
+                                    + (URL(string: badge.imageURL)?
+                                        .lastPathComponent ?? "?")
+                                    + " · " + BadgeSVGRenderer.shared
+                                        .outcome(for: badge.imageURL))
+                        }
                     }
-                    drained += ready.count
                     if drained < missing.count {
                         try? await Task.sleep(nanoseconds: 50_000_000)
                     }
                 }
             }
-            for (id, image) in box.drain() {
-                if let image { images[id] = image }
+            if BadgeStore.shared.isCurrentGeneration(result.generation) {
+                for (id, image) in box.drain() {
+                    if let image { images[id] = image }
+                }
             }
         }
+        // 已被新一代匹配取代：汇总与行状态都归新任务，旧任务
+        // 到此停手（逐枚诊断已即时写过，代次守卫会丢弃迟到行）。
+        guard BadgeStore.shared.isCurrentGeneration(result.generation)
+        else { return }
         finishedLoading = true
         // 渲染结果进诊断：命中/渲染/行显示数、本地图标、
         // 失败名与断点（按代次续写，不被旧任务覆盖）。
@@ -170,7 +205,8 @@ struct BadgeRowView: View {
             text: "渲染 \(images.count)/\(matched.count)"
                 + " · 行显示 \(images.count)"
                 + " · 本地图标 \(localCount)"
-                + "（可读 \(BadgeSVGRenderer.bundledIconCount)/27）"
+                + "（可读 \(BadgeSVGRenderer.bundledIconCount)"
+                + "/\(BadgeSVGRenderer.bundledIconNames.count)）"
                 + " · 网络图标 \(matched.count - localCount)"
                 + (failed.isEmpty ? ""
                    : " · 失败 \(failed.map(\.name).joined(separator: ","))")
@@ -180,43 +216,23 @@ struct BadgeRowView: View {
 }
 
 /// 并发取图结果盒（PlatformImage 非 Sendable，任务组只回 Void，
-/// 图经锁盒回主线程合并）。
+/// 图经锁盒回主线程合并；成败都带徽章 id，逐枚诊断要认人）。
 private final class BadgeImageBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var storage: [String: PlatformImage] = [:]
-    private var ready: [String] = []
-    private var failed = 0
+    private var finished: [(String, PlatformImage?)] = []
 
-    func store(_ image: PlatformImage, id: String) {
+    func finish(id: String, image: PlatformImage?) {
         lock.lock()
-        storage[id] = image
+        finished.append((id, image))
         lock.unlock()
     }
 
-    func markReady(_ id: String) {
-        lock.lock()
-        ready.append(id)
-        lock.unlock()
-    }
-
-    func markFailed() {
-        lock.lock()
-        failed += 1
-        lock.unlock()
-    }
-
-    /// 取走已就绪图；失败计数以空图占位计入完成数。
+    /// 取走已完成结果（成功带图、失败图为 nil）。
     func drain() -> [(String, PlatformImage?)] {
         lock.lock()
         defer { lock.unlock() }
-        var out: [(String, PlatformImage?)] = ready.map {
-            ($0, storage[$0])
-        }
-        ready.removeAll()
-        while failed > 0 {
-            failed -= 1
-            out.append(("", nil))
-        }
+        let out = finished
+        finished.removeAll()
         return out
     }
 }

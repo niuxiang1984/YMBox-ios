@@ -106,6 +106,57 @@ final class DanmakuServiceTests: XCTestCase {
             "弹幕请求失败 HTTP 404（example.com）")
     }
 
+    func testQueriesPreferTMDBCorrectedTitleAndEpisodeMapping() {
+        let queries = DanmakuService.queries(
+            title: "某剧 第二季", episode: "第01集",
+            correctedTitle: "某剧", season: 2, episodeNumber: 5)
+        XCTAssertEqual(queries.map(\.name),
+                       ["某剧 第二季", "某剧", "某剧", "某剧 第二季"])
+        XCTAssertEqual(queries.map(\.episode),
+                       ["第5集", "第5集", "第01集", "第01集"])
+        XCTAssertEqual(queries.first?.label, "TMDB校正·季集映射")
+    }
+
+    func testQueriesWithoutTMDBFallBackToSiteTitle() {
+        let queries = DanmakuService.queries(
+            title: "狂飙 (2023)", episode: "第5集",
+            correctedTitle: "", season: 0, episodeNumber: 0)
+        XCTAssertEqual(queries.map(\.name), ["狂飙", "狂飙 (2023)"])
+        XCTAssertTrue(queries.allSatisfy { $0.episode == "第5集" })
+    }
+
+    func testCleanTitleAndSeasonSuffix() {
+        XCTAssertEqual(DanmakuService.cleanTitle("某剧 第2季【更新至5集】"),
+                       "某剧")
+        XCTAssertEqual(DanmakuService.cleanTitle("Show Season 3"), "Show")
+        XCTAssertEqual(DanmakuService.cleanTitle("电影 2024"), "电影")
+        XCTAssertEqual(DanmakuService.seasonSuffix(2), "第二季")
+        XCTAssertEqual(DanmakuService.seasonSuffix(12), "第十二季")
+        XCTAssertEqual(DanmakuService.seasonSuffix(21), "第二十一季")
+    }
+
+    func testMatchEpisodeContainsTitleGroup() {
+        // 查询带季后缀、源内番名只到片名：包含档应排在无关番前。
+        let body = """
+        {"animes":[
+          {"animeTitle":"无关剧","episodes":[
+            {"episodeId":1,"episodeTitle":"第5集"}]},
+          {"animeTitle":"某剧","episodes":[
+            {"episodeId":205,"episodeTitle":"第5集"}]}
+        ]}
+        """
+        XCTAssertEqual(
+            DanmakuService.matchEpisode(
+                inSearchBody: body, name: "某剧 第二季", episode: "第5集"),
+            "205")
+    }
+
+    func testDescribeOutcomeForTrace() {
+        XCTAssertEqual(DanmakuService.describe(.noMatch), "无匹配")
+        XCTAssertTrue(DanmakuService.describe(
+            .failed(.http(status: 404, host: "h"))).contains("404"))
+    }
+
     func testValidAPIURL() {
         XCTAssertTrue(DanmakuService.isValidAPIURL("https://example.com/87654321"))
         XCTAssertTrue(DanmakuService.isValidAPIURL("http://43.143.108.212/87654321"))

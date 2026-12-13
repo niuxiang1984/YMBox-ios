@@ -144,6 +144,10 @@ struct PlayerView: View {
     /// 弹幕匹配用片名/集名（空则不拉弹幕，如下载本地播放）。
     var danmakuTitle: String = ""
     var danmakuEpisode: String = ""
+    /// 弹幕 TMDB 校正标题与季/集映射（空/0 = 无 TMDB 匹配）。
+    var danmakuCorrectedTitle: String = ""
+    var danmakuSeason: Int = 0
+    var danmakuEpisodeNumber: Int = 0
     /// 站点配置 danmaku=0 时关该站弹幕。
     var danmakuSiteEnabled: Bool = true
     /// 音频模式（唱片页）开关与宿主信息；nil 无音频入口（下载等）。
@@ -298,6 +302,9 @@ struct PlayerView: View {
                     chromeContext: chromeContext,
                     danmakuTitle: danmakuTitle,
                     danmakuEpisode: danmakuEpisode,
+                    danmakuCorrectedTitle: danmakuCorrectedTitle,
+                    danmakuSeason: danmakuSeason,
+                    danmakuEpisodeNumber: danmakuEpisodeNumber,
                     danmakuSiteEnabled: danmakuSiteEnabled,
                     audioMode: audioMode,
                     audioInfo: audioInfo,
@@ -330,6 +337,9 @@ struct PlayerView: View {
                     chromeContext: chromeContext,
                     danmakuTitle: danmakuTitle,
                     danmakuEpisode: danmakuEpisode,
+                    danmakuCorrectedTitle: danmakuCorrectedTitle,
+                    danmakuSeason: danmakuSeason,
+                    danmakuEpisodeNumber: danmakuEpisodeNumber,
                     danmakuSiteEnabled: danmakuSiteEnabled,
                     audioMode: audioMode,
                     audioInfo: audioInfo,
@@ -416,6 +426,10 @@ struct AVPlayerContentView: View {
     /// 弹幕匹配用片名/集名与站点开关。
     var danmakuTitle: String = ""
     var danmakuEpisode: String = ""
+    /// 弹幕 TMDB 校正标题与季/集映射（空/0 = 无 TMDB 匹配）。
+    var danmakuCorrectedTitle: String = ""
+    var danmakuSeason: Int = 0
+    var danmakuEpisodeNumber: Int = 0
     var danmakuSiteEnabled: Bool = true
     var audioMode: Binding<Bool>? = nil
     var audioInfo: AudioModeInfo? = nil
@@ -580,8 +594,13 @@ struct AVPlayerContentView: View {
         // overlay 单层轻 scrim 下播放画面保留可见。
         .danmakuSettingsOverlay(
             isPresented: $showDanmakuSettings,
-            loader: danmakuLoader, title: danmakuTitle,
-            episode: danmakuEpisode, danmakuOn: $danmakuOn,
+            loader: danmakuLoader,
+            // 在线搜索预填优先 TMDB 校正标题/映射集号。
+            title: danmakuCorrectedTitle.isEmpty
+                ? danmakuTitle : danmakuCorrectedTitle,
+            episode: danmakuEpisodeNumber > 0
+                ? "第\(danmakuEpisodeNumber)集" : danmakuEpisode,
+            danmakuOn: $danmakuOn,
             onPresentedChange: { chrome.setPopupPresented($0) })
         .onChange(of: danmakuOn) { _, on in
             if on { loadDanmaku() }
@@ -600,6 +619,10 @@ struct AVPlayerContentView: View {
         // Loader 按 key 去重，同集不重复请求。
         .onChange(of: danmakuTitle) { _, _ in loadDanmaku() }
         .onChange(of: danmakuEpisode) { _, _ in loadDanmaku() }
+        // TMDB 匹配迟到/集映射补齐：以校正档重拉（旧弹幕保留
+        // 至新结果落地，Loader key 含校正信息防同 key 吞掉）。
+        .onChange(of: danmakuCorrectedTitle) { _, _ in loadDanmaku() }
+        .onChange(of: danmakuEpisodeNumber) { _, _ in loadDanmaku() }
         .onContinuousHover { phase in
             switch phase {
             case .active(_): chrome.wake()
@@ -683,6 +706,9 @@ struct AVPlayerContentView: View {
 
     private func loadDanmaku() {
         danmakuLoader.load(title: danmakuTitle, episode: danmakuEpisode,
+                           correctedTitle: danmakuCorrectedTitle,
+                           season: danmakuSeason,
+                           episodeNumber: danmakuEpisodeNumber,
                            enabled: danmakuSiteEnabled)
     }
 

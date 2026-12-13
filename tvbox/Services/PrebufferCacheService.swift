@@ -157,7 +157,7 @@ final class PrebufferCacheService {
     }
 
     /// 改写结果校验：必须是自家回环代理形态
-    /// http://127.0.0.1:<合法端口>/playlist.m3u8|localplaylist.m3u8|seg，
+    /// http://127.0.0.1:<合法端口>/playlist.m3u8|localplaylist.m3u8|seg|direct[.ext]，
     /// 端口与监听端口一致（给了 expectedPort 时）。
     nonisolated static func isValidProxyURL(_ urlString: String,
                                             expectedPort: UInt16? = nil) -> Bool {
@@ -166,7 +166,9 @@ final class PrebufferCacheService {
               url.host == "127.0.0.1",
               let port = url.port, (1...65535).contains(port),
               ["/playlist.m3u8", "/localplaylist.m3u8", "/seg"]
-                .contains(url.path) else { return false }
+                .contains(url.path)
+                || url.path == "/direct"
+                || url.path.hasPrefix("/direct.") else { return false }
         if let expectedPort {
             return port == Int(expectedPort)
         }
@@ -220,6 +222,21 @@ final class PrebufferCacheService {
               text.hasPrefix("#EXTM3U") else { return nil }
         guard let proxied = await proxy.localPlaylistURL(
             content: text, headers: headers),
+              Self.isValidProxyURL(proxied) else { return nil }
+        return proxied
+    }
+
+    /// 直链文件本地代理转发（百度 dlink 探活全拒时）：AE 只连
+    /// 127.0.0.1，代理带胜出/默认头 + Range 透传 + 重定向跟随
+    /// （重定向保留头）流式转发，不落盘、不受预缓冲开关限制
+    /// （这是可播性修复不是缓存）。代理起不来返回 nil 回退直连。
+    func proxiedDirectURL(for urlString: String,
+                          headers: [String: String]) async -> String? {
+        guard Self.validatedHTTPURL(urlString) != nil,
+              !Self.isLoopbackHost(URL(string: urlString)?.host),
+              !Self.isHLS(urlString) else { return nil }
+        guard let proxied = await proxy.directURL(
+            upstream: urlString, headers: headers),
               Self.isValidProxyURL(proxied) else { return nil }
         return proxied
     }
@@ -318,21 +335,30 @@ final class PrebufferProxyServer: @unchecked Sendable {
     private var sessions: [String: [String: String]] = [:]
     private var sessionOrder: [String] = []
     private var localPlaylists: [String: String] = [:]
+    private var directStreams: [UUID: DirectProxyStream] = [:]
 
-    func localPlaylistURL(content: String,
-                          headers: [String: String]) async -> String? {
-        guard let port = await ensureStarted() else { return nil }
+    private func registerSession(headers: [String: String],
+                                 localContent: String? = nil) -> String {
         let token = UUID().uuidString
         queue.sync {
             sessions[token] = headers
             sessionOrder.append(token)
-            localPlaylists[token] = content
+            if let localContent {
+                localPlaylists[token] = localContent
+            }
             while sessionOrder.count > 32 {
                 let old = sessionOrder.removeFirst()
                 sessions.removeValue(forKey: old)
                 localPlaylists.removeValue(forKey: old)
             }
         }
+        return token
+    }
+
+    func localPlaylistURL(content: String,
+                          headers: [String: String]) async -> String? {
+        guard let port = await ensureStarted() else { return nil }
+        let token = registerSession(headers: headers, localContent: content)
         let result = "http://127.0.0.1:\(port)/localplaylist.m3u8?t=\(token)"
         return PrebufferCacheService.isValidProxyURL(
             result, expectedPort: port) ? result : nil
@@ -343,16 +369,27 @@ final class PrebufferProxyServer: @unchecked Sendable {
               !PrebufferCacheService.isLoopbackHost(
                 URL(string: upstream)?.host),
               let port = await ensureStarted() else { return nil }
-        let token = UUID().uuidString
-        queue.sync {
-            sessions[token] = headers
-            sessionOrder.append(token)
-            while sessionOrder.count > 32 {
-                sessions.removeValue(forKey: sessionOrder.removeFirst())
-            }
-        }
+        let token = registerSession(headers: headers)
         let encoded = Self.base64URL(Data(upstream.utf8))
         let result = "http://127.0.0.1:\(port)/playlist.m3u8?u=\(encoded)&t=\(token)"
+        return PrebufferCacheService.isValidProxyURL(
+            result, expectedPort: port) ? result : nil
+    }
+
+    /// 直链转发地址：保留上游扩展名（.mkv/.mp4 等）供引擎
+    /// 判容器；扩展名只留字母数字防路径注入。
+    func directURL(upstream: String, headers: [String: String]) async -> String? {
+        guard let upstreamURL = PrebufferCacheService
+                .validatedHTTPURL(upstream),
+              !PrebufferCacheService.isLoopbackHost(upstreamURL.host),
+              let port = await ensureStarted() else { return nil }
+        let token = registerSession(headers: headers)
+        let ext = upstreamURL.pathExtension.lowercased()
+            .filter { $0.isLetter || $0.isNumber }
+        let route = ext.isEmpty || ext.count > 5
+            ? "direct" : "direct.\(ext)"
+        let encoded = Self.base64URL(Data(upstream.utf8))
+        let result = "http://127.0.0.1:\(port)/\(route)?u=\(encoded)&t=\(token)"
         return PrebufferCacheService.isValidProxyURL(
             result, expectedPort: port) ? result : nil
     }
@@ -417,6 +454,12 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 connection.cancel()
                 return
             }
+            // 直链转发流式进行（整文件不能进内存走 respond）。
+            if request.path == "/direct"
+                || request.path.hasPrefix("/direct.") {
+                self.streamDirect(connection: connection, request: request)
+                return
+            }
             Task {
                 let response = await self.respond(to: request)
                 connection.send(content: response,
@@ -461,6 +504,32 @@ final class PrebufferProxyServer: @unchecked Sendable {
         return Request(method: String(parts[0]),
                        path: String(pathQuery[0]),
                        query: query, range: range)
+    }
+
+    private func streamDirect(connection: NWConnection, request: Request) {
+        guard let encoded = request.query["u"],
+              let upstreamData = Self.base64URLDecode(encoded),
+              let upstream = String(data: upstreamData, encoding: .utf8),
+              let upstreamURL = PrebufferCacheService
+                .validatedHTTPURL(upstream),
+              !PrebufferCacheService.isLoopbackHost(upstreamURL.host)
+        else {
+            connection.send(
+                content: Self.httpResponse(status: 400, body: Data(),
+                                           contentType: "text/plain"),
+                completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+        let headers = queue.sync { sessions[request.query["t"] ?? ""] ?? [:] }
+        let id = UUID()
+        let stream = DirectProxyStream(
+            connection: connection, upstream: upstreamURL,
+            headers: headers, range: request.range,
+            headOnly: request.method == "HEAD") { [weak self] in
+            self?.queue.async { self?.directStreams.removeValue(forKey: id) }
+        }
+        queue.sync { directStreams[id] = stream }
+        stream.start()
     }
 
     private func respond(to request: Request) async -> Data {
@@ -629,7 +698,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
         }
     }
 
-    private static func httpResponse(status: Int, body: Data,
+    static func httpResponse(status: Int, body: Data,
                                      contentType: String,
                                      range: String? = nil,
                                      headOnly: Bool = false) -> Data {
@@ -680,5 +749,179 @@ final class PrebufferProxyServer: @unchecked Sendable {
             .replacingOccurrences(of: "_", with: "/")
         while base64.count % 4 != 0 { base64 += "=" }
         return Data(base64Encoded: base64)
+    }
+}
+
+// MARK: - 直链流式转发（百度 dlink 本地代理）
+
+/// 上游直链 → 本机连接的流式转发：带会话头（UA/Cookie/
+/// Referer）+ 播放器 Range 透传，重定向时把头重新带上
+/// （URLSession 默认可能丢手工 Cookie，d.pcs 302 到 CDN 后
+/// 无头即拒，疑似 AE sourceRefused 一因）。状态/长度/
+/// Content-Range 原样回给引擎，引擎只连 127.0.0.1。
+final class DirectProxyStream: NSObject, URLSessionDataDelegate,
+    @unchecked Sendable {
+    private let connection: NWConnection
+    private let upstream: URL
+    private let headers: [String: String]
+    private let range: String?
+    private let headOnly: Bool
+    private let onFinish: () -> Void
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var sentHead = false
+    private var finished = false
+    private let lock = NSLock()
+    private var pendingBytes = 0
+    private var suspended = false
+
+    init(connection: NWConnection, upstream: URL,
+         headers: [String: String], range: String?,
+         headOnly: Bool, onFinish: @escaping () -> Void) {
+        self.connection = connection
+        self.upstream = upstream
+        self.headers = headers
+        self.range = range
+        self.headOnly = headOnly
+        self.onFinish = onFinish
+    }
+
+    func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .cancelled, .failed:
+                self?.task?.cancel()
+            default:
+                break
+            }
+        }
+        var request = URLRequest(url: upstream)
+        request.httpMethod = headOnly ? "HEAD" : "GET"
+        request.timeoutInterval = 30
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        applyHeaders(to: &request)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 86_400
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let session = URLSession(configuration: config,
+                                 delegate: self, delegateQueue: queue)
+        self.session = session
+        let task = session.dataTask(with: request)
+        self.task = task
+        task.resume()
+    }
+
+    private func applyHeaders(to request: inout URLRequest) {
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        if let range {
+            request.setValue(range, forHTTPHeaderField: "Range")
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        // 重定向落到本机不跟随（防代理环/消费引擎地址）。
+        guard !PrebufferCacheService.isLoopbackHost(request.url?.host)
+        else {
+            completionHandler(nil)
+            return
+        }
+        var redirected = request
+        applyHeaders(to: &redirected)
+        completionHandler(redirected)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        sentHead = true
+        connection.send(content: Self.responseHead(http),
+                        completion: .contentProcessed { _ in })
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        guard !headOnly else { return }
+        lock.lock()
+        pendingBytes += data.count
+        let shouldSuspend = pendingBytes > 8 * 1024 * 1024 && !suspended
+        if shouldSuspend { suspended = true }
+        lock.unlock()
+        if shouldSuspend { dataTask.suspend() }
+        connection.send(content: data,
+                        completion: .contentProcessed { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            self.pendingBytes -= data.count
+            let shouldResume = self.suspended
+                && self.pendingBytes < 2 * 1024 * 1024
+            if shouldResume { self.suspended = false }
+            self.lock.unlock()
+            if shouldResume { self.task?.resume() }
+        })
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        lock.lock()
+        let already = finished
+        finished = true
+        lock.unlock()
+        guard !already else { return }
+        session.finishTasksAndInvalidate()
+        if !sentHead {
+            // 上游连响应头都没给（证书/连接/重定向环）：502
+            // 明示代理已转发但上游拒，与直连 sourceRefused 区分。
+            let body = Data("upstream refused".utf8)
+            connection.send(
+                content: PrebufferProxyServer.httpResponse(
+                    status: 502, body: body, contentType: "text/plain"),
+                completion: .contentProcessed { [weak self] _ in
+                    self?.connection.cancel()
+                    self?.onFinish()
+                })
+            return
+        }
+        connection.send(content: nil, contentContext: .finalMessage,
+                        isComplete: true,
+                        completion: .contentProcessed { [weak self] _ in
+                            self?.connection.cancel()
+                            self?.onFinish()
+                        })
+    }
+
+    private static func responseHead(_ http: HTTPURLResponse) -> Data {
+        let reason = HTTPURLResponse.localizedString(
+            forStatusCode: http.statusCode)
+        var head = "HTTP/1.1 \(http.statusCode) \(reason)\r\n"
+        let passthrough = ["content-type", "content-length",
+                           "content-range", "accept-ranges",
+                           "etag", "last-modified"]
+        var seen = Set<String>()
+        for (key, value) in http.allHeaderFields {
+            let name = String(describing: key)
+            let lower = name.lowercased()
+            guard passthrough.contains(lower),
+                  seen.insert(lower).inserted else { continue }
+            let cleaned = String(describing: value)
+                .components(separatedBy: .newlines).joined(separator: " ")
+            head += "\(name): \(cleaned)\r\n"
+        }
+        if !seen.contains("accept-ranges") {
+            head += "Accept-Ranges: bytes\r\n"
+        }
+        head += "Connection: close\r\n\r\n"
+        return Data(head.utf8)
     }
 }

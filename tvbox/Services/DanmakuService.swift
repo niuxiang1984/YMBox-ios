@@ -1,7 +1,7 @@
 import Foundation
 
 /// 一条弹幕（B 站 XML / dandanplay JSON 统一形态）。
-struct DanmakuItem: Identifiable, Equatable {
+struct DanmakuItem: Identifiable, Equatable, Sendable {
     let id: Int
     /// 出现时间（秒）。
     let time: Double
@@ -23,7 +23,7 @@ struct DanmuSearchResult: Identifiable, Equatable {
 
 /// 弹幕请求失败分型：播放页状态文案据此如实显示，不把
 /// 反爬网页/HTTP 错误误报成「暂无弹幕」。
-enum DanmakuFailure: Equatable, Error {
+enum DanmakuFailure: Equatable, Error, Sendable {
     /// 没有任何可用 API（手填/配置为空且内置源表为空时）。
     case noAPI
     /// API 地址本身无效（非 http/https 或无 host）。
@@ -92,11 +92,36 @@ enum DanmakuLoadStatus: Equatable {
 }
 
 /// 一次弹幕抓取的结局（多源兜底时按此聚合最终状态）。
-enum DanmakuFetchOutcome: Equatable {
+enum DanmakuFetchOutcome: Equatable, Sendable {
     case loaded([DanmakuItem])
     case noMatch
     case parseZero
     case failed(DanmakuFailure)
+}
+
+/// 一档弹幕查询（借鉴 Arcane：TMDB 校正标题 + 季/集号映射
+/// 优先，站内原题兜底；逐档试，命中即停）。
+struct DanmakuQuery: Equatable, Sendable {
+    let name: String
+    let episode: String
+    /// 诊断标注（哪一档）。
+    let label: String
+}
+
+/// 一次自动匹配的完整报告：结局 + 逐源溯源（诊断导出用：
+/// 每源请求结果/响应条数/失败原因/耗时、重试、缓存命中、
+/// 最终来源）+ 最终来源标注。
+struct DanmakuFetchReport: Sendable {
+    let outcome: DanmakuFetchOutcome
+    let trace: [String]
+    let source: String
+}
+
+/// 单源一次请求结果（并行竞速/主接口形态共用）。
+struct DanmakuSourceResult: Sendable {
+    let label: String
+    let outcome: DanmakuFetchOutcome
+    let elapsed: TimeInterval
 }
 
 /// 弹幕服务：对齐 Android DanmakuApi + DandanplayApi 口径。
@@ -138,7 +163,12 @@ final class DanmakuLoader: ObservableObject {
     }
 
     /// 按片名/集名加载；同 key 重复调用不重拉，切集自动重拉。
-    func load(title: String, episode: String, enabled: Bool) {
+    /// correctedTitle/season/episodeNumber 为 TMDB 校正标题与
+    /// 季集映射（详情页传入，TMDB 迟到时 key 变化自动以校正
+    /// 档重拉）；取不到传空/0，只走站内标题档。
+    func load(title: String, episode: String,
+              correctedTitle: String = "", season: Int = 0,
+              episodeNumber: Int = 0, enabled: Bool) {
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard enabled, !name.isEmpty else {
             task?.cancel()
@@ -150,38 +180,82 @@ final class DanmakuLoader: ObservableObject {
         }
         let primary = Self.primaryAPIURL()
         let key = "\(primary ?? "builtin")|\(name)|\(episode)"
+            + "|\(correctedTitle)|\(season)|\(episodeNumber)"
         guard key != loadedKey else { return }
+        // 手动选中的弹幕不被同集的 TMDB 校正档迟到重拉覆盖；
+        // 切集/换片（片名或集名变）才恢复自动匹配。
+        if manualOverride {
+            let parts = loadedKey.split(separator: "|",
+                                        omittingEmptySubsequences: false)
+            if parts.count >= 3, String(parts[1]) == name,
+               String(parts[2]) == episode {
+                return
+            }
+        }
         loadedKey = key
         manualOverride = false
         task?.cancel()
-        items = []
+        // 不清空旧弹幕：新一集/校正档加载中与失败时保留旧
+        // 弹幕继续显示（借鉴 Arcane），成功才整批替换；旧版
+        // 起手清空+失败清空，一次接口抖动整集没弹幕。
         status = .loading
-        // 完全异步不阻塞播放：延迟 1.5s 让起播先占带宽/主线程，
-        // 抓取+匹配+解析在 detached utility 任务里跑（旧版 Task
-        // 继承 MainActor，解析与多源串行请求挤占主线程与带宽，
-        // 真机表现为弹幕加载期间画面卡死、成功/失败后才继续）。
+        let queries = DanmakuService.queries(
+            title: name, episode: episode,
+            correctedTitle: correctedTitle, season: season,
+            episodeNumber: episodeNumber)
+        // 请求开始即写诊断档序：中途导出也能看清在查什么。
+        AppDiagnosticStore.shared.danmakuSection +=
+            " · 查询档 " + queries.map {
+                "\($0.label)[\($0.name)/\($0.episode)]"
+            }.joined(separator: " > ")
+        // 完全异步不阻塞播放：首拉延迟 1.5s 让起播先占带宽/
+        // 主线程（缓存命中不延迟，见 fetch），抓取+匹配+解析
+        // 在 detached utility 任务里跑。接口失败自动重试 2 次
+        // （4s/8s 间隔）：旧版失败后 loadedKey 占位，同集再无
+        // 重试入口，一次抖动整集没弹幕（时好时不好主因之一）。
         task = Task.detached(priority: .utility) { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard !Task.isCancelled else { return }
-            let outcome = await DanmakuService.fetch(
-                primary: primary, name: name, episode: episode)
-            guard !Task.isCancelled, let self else { return }
+            var traces: [String] = []
+            var report: DanmakuFetchReport?
+            for attempt in 0...2 {
+                let current = await DanmakuService.fetch(
+                    primary: primary, queries: queries,
+                    initialDelay: attempt == 0 ? 1.5 : 0)
+                traces += current.trace
+                report = current
+                guard case .failed = current.outcome, attempt < 2,
+                      !Task.isCancelled else { break }
+                let wait = 4 * (attempt + 1)
+                traces.append("接口失败，\(wait)s 后自动重试 \(attempt + 1)/2")
+                try? await Task.sleep(
+                    nanoseconds: UInt64(wait) * 1_000_000_000)
+                if Task.isCancelled { return }
+            }
+            guard !Task.isCancelled, let self, let report else { return }
+            let outcome = report.outcome
             await MainActor.run {
             guard self.loadedKey == key else { return }
+            // 失败/无匹配/解析 0 条都保留旧弹幕不清空，状态
+            // 如实上报，诊断注明保留条数与查询档序。
             switch outcome {
             case .loaded(let loaded):
                 self.items = loaded
                 self.status = .loaded(loaded.count)
             case .noMatch:
-                self.items = []
                 self.status = .noMatch
             case .parseZero:
-                self.items = []
                 self.status = .parseZero
             case .failed(let failure):
-                self.items = []
                 self.status = .failed(failure)
             }
+            // 匹配过程全量进诊断：每源请求结果/条数/失败原因/
+            // 重试/缓存命中/最终来源，导出即可定位断点。
+            AppDiagnosticStore.shared.danmakuSection +=
+                " · 查询档 " + queries.map {
+                    "\($0.label)[\($0.name)/\($0.episode)]"
+                }.joined(separator: " > ")
+                + (self.items.isEmpty ? ""
+                   : " · 当前弹幕 \(self.items.count) 条")
+                + "\n" + traces.joined(separator: "\n")
             }
         }
     }
@@ -215,7 +289,7 @@ enum DanmakuService {
         ("内置", "https://logvardanmu.konfan.cn/87654321"),
     ]
 
-    /// 内置多源总预算（对齐 Android TOTAL_BUDGET_MS）。
+    /// 内置多源总预算（在线搜索串行口径；自动匹配已并行竞速）。
     private static let builtinBudget: TimeInterval = 15
     private static let primaryTimeout: TimeInterval = 8
     private static let commentTimeout: TimeInterval = 10
@@ -230,63 +304,290 @@ enum DanmakuService {
 
     // MARK: 自动匹配（手填/配置优先，内置多源兜底）
 
-    static func fetch(primary: String?, name: String,
-                      episode: String) async -> DanmakuFetchOutcome {
+    /// 逐档查询（TMDB 校正档在前）：先查成功缓存（命中免
+    /// 请求免延迟），每档先手填/配置接口、再内置多源并行
+    /// 竞速，任一档命中即停。已确认失败的源（网络/HTTP/拦截）
+    /// 后续档跳过，不逐档重复耗超时；无匹配的源保留（可能
+    /// 只是该档标题不对）。全程逐源记溯源进诊断。
+    static func fetch(primary: String?, queries: [DanmakuQuery],
+                      initialDelay: TimeInterval = 0)
+        async -> DanmakuFetchReport {
+        var trace: [String] = []
+        // 成功缓存：切集往返/换内核/重进播放页免重复请求
+        // （旧版无缓存，每次全源重查，源站抖动即时好时不好）。
+        for query in queries {
+            if let hit = cache.get(cacheKey(primary: primary, query: query)) {
+                trace.append("缓存命中 \(query.label)[\(query.name)/"
+                    + "\(query.episode)] \(hit.items.count) 条"
+                    + " · 原来源 \(hit.source)")
+                trace.append("最终来源: 缓存（\(hit.source)）")
+                return DanmakuFetchReport(outcome: .loaded(hit.items),
+                                          trace: trace,
+                                          source: "缓存·\(hit.source)")
+            }
+        }
+        if initialDelay > 0 {
+            try? await Task.sleep(
+                nanoseconds: UInt64(initialDelay * 1_000_000_000))
+        }
         var sawParseZero = false
         var sawNoMatch = false
         var lastFailure: DanmakuFailure?
+        var primaryDead = false
+        var deadSources: Set<String> = []
 
         func record(_ outcome: DanmakuFetchOutcome) -> [DanmakuItem]? {
             switch outcome {
             case .loaded(let items): return items
             case .parseZero: sawParseZero = true
             case .noMatch: sawNoMatch = true
-            case .failed(let failure): lastFailure = failure
+            case .failed(let failure):
+                if failure != .network("已取消") { lastFailure = failure }
             }
             return nil
         }
+        func note(_ result: DanmakuSourceResult) {
+            trace.append("\(result.label): \(describe(result.outcome))"
+                + " · \(String(format: "%.1f", result.elapsed))s")
+        }
+        func finish(_ items: [DanmakuItem], source: String,
+                    query: DanmakuQuery) -> DanmakuFetchReport {
+            cache.put(cacheKey(primary: primary, query: query),
+                      items: items, source: source)
+            trace.append("最终来源: \(source)（\(query.label)）")
+            return DanmakuFetchReport(outcome: .loaded(items),
+                                      trace: trace, source: source)
+        }
 
-        if let primary {
-            for outcome in await fetchPrimary(api: primary, name: name, episode: episode) {
-                if Task.isCancelled { return .failed(.network("已取消")) }
-                if let items = record(outcome) { return .loaded(items) }
+        for (index, query) in queries.enumerated() {
+            if Task.isCancelled {
+                trace.append("最终: 已取消")
+                return DanmakuFetchReport(
+                    outcome: .failed(.network("已取消")),
+                    trace: trace, source: "无")
+            }
+            trace.append("档\(index + 1) \(query.label)"
+                + "[\(query.name)/\(query.episode)]")
+            if let primary {
+                if primaryDead {
+                    trace.append("主接口已失败，后续档跳过")
+                } else {
+                    let results = await fetchPrimary(
+                        api: primary, name: query.name,
+                        episode: query.episode)
+                    // 两种形态都失败才判主接口死（一种形态
+                    // 无匹配说明接口活着，后续档还要试）。
+                    if results.allSatisfy({
+                        if case .failed = $0.outcome { return true }
+                        return false
+                    }) {
+                        primaryDead = true
+                    }
+                    for result in results {
+                        note(result)
+                        if let items = record(result.outcome) {
+                            return finish(items, source: result.label,
+                                          query: query)
+                        }
+                    }
+                }
+            }
+            // 内置多源并行竞速：先命中者胜、其余取消，不再
+            // 串行逐源等死源超时（单源搜索 6s、评论 6s）。
+            let sources = builtinSources.filter {
+                $0.base != primary && !deadSources.contains($0.label)
+            }
+            if sources.isEmpty {
+                trace.append("内置源全部已失败，跳过")
+                continue
+            }
+            let race = await raceBuiltin(sources: sources, query: query)
+            for result in race.results {
+                note(result)
+                if case .failed = result.outcome {
+                    deadSources.insert(result.label)
+                }
+                _ = record(result.outcome)
+            }
+            if race.cancelledCount > 0 {
+                trace.append("其余 \(race.cancelledCount) 源竞速落败已取消")
+            }
+            if let winner = race.winner {
+                return finish(winner.items,
+                              source: "内置·\(winner.label)", query: query)
             }
         }
 
-        // 内置多源逐个试：单源被拦/超时只跳过该源。
-        let deadline = Date().addingTimeInterval(builtinBudget)
-        for source in builtinSources where source.base != primary {
-            let remaining = deadline.timeIntervalSinceNow
-            if remaining <= 0.5 { break }
-            let outcome = await fetchDandanplay(
-                base: source.base, name: name, episode: episode,
-                timeout: min(5, remaining), richFallback: false)
-            if Task.isCancelled { return .failed(.network("已取消")) }
-            if let items = record(outcome) { return .loaded(items) }
+        let outcome: DanmakuFetchOutcome
+        if sawParseZero {
+            outcome = .parseZero
+        } else if sawNoMatch {
+            outcome = .noMatch
+        } else if let lastFailure {
+            outcome = .failed(lastFailure)
+        } else {
+            outcome = .failed(.noAPI)
         }
+        trace.append("最终: \(describe(outcome))")
+        return DanmakuFetchReport(outcome: outcome, trace: trace,
+                                  source: "无")
+    }
 
-        if sawParseZero { return .parseZero }
-        if sawNoMatch { return .noMatch }
-        if let lastFailure { return .failed(lastFailure) }
-        return .failed(.noAPI)
+    /// 内置源并行竞速一轮：逐源记结果，首个命中即取消其余。
+    private static func raceBuiltin(
+        sources: [(label: String, base: String)], query: DanmakuQuery
+    ) async -> (winner: (label: String, items: [DanmakuItem])?,
+                results: [DanmakuSourceResult], cancelledCount: Int) {
+        await withTaskGroup(of: DanmakuSourceResult.self) { group in
+            for source in sources {
+                group.addTask {
+                    let start = Date()
+                    let outcome = await fetchDandanplay(
+                        base: source.base, name: query.name,
+                        episode: query.episode, timeout: 6,
+                        richFallback: false, commentLimit: 6)
+                    return DanmakuSourceResult(
+                        label: source.label, outcome: outcome,
+                        elapsed: Date().timeIntervalSince(start))
+                }
+            }
+            var results: [DanmakuSourceResult] = []
+            var winner: (label: String, items: [DanmakuItem])?
+            for await result in group {
+                results.append(result)
+                if case .loaded(let items) = result.outcome {
+                    winner = (result.label, items)
+                    group.cancelAll()
+                    break
+                }
+            }
+            return (winner, results, sources.count - results.count)
+        }
+    }
+
+    /// 结局一句话（溯源行用）：命中带条数、失败带原因。
+    static func describe(_ outcome: DanmakuFetchOutcome) -> String {
+        switch outcome {
+        case .loaded(let items): return "命中 \(items.count) 条"
+        case .noMatch: return "无匹配"
+        case .parseZero: return "匹配到集但解析 0 条"
+        case .failed(let failure): return "失败（\(failure.text)）"
+        }
+    }
+
+    // MARK: 成功缓存（内存，30 分钟，上限 24 集）
+
+    private static let cache = DanmakuCache()
+
+    private static func cacheKey(primary: String?,
+                                 query: DanmakuQuery) -> String {
+        "\(primary ?? "builtin")|\(query.name)|\(query.episode)"
+    }
+
+    /// 清缓存（测试/换接口后）。
+    static func resetCache() { cache.clear() }
+
+    /// 查询分级（借鉴 Arcane）：TMDB 校正标题 + 季/集号映射
+    /// 优先——弹幕源多按「片名 第二季」分番、集号以 TMDB
+    /// 映射为准（站内集名常带偏移/番外/更新标记）；校正档
+    /// 无命中再退站内清洗题、原题。无 TMDB 信息时只剩后两档，
+    /// 与旧行为一致。
+    static func queries(title: String, episode: String,
+                        correctedTitle: String, season: Int,
+                        episodeNumber: Int) -> [DanmakuQuery] {
+        let corrected = cleanTitle(correctedTitle)
+        let mappedEpisode = episodeNumber > 0
+            ? "第\(episodeNumber)集" : episode
+        var out: [DanmakuQuery] = []
+        func add(_ name: String, _ episode: String, _ label: String) {
+            let trimmed = name.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !out.contains(where: {
+                      $0.name == trimmed && $0.episode == episode
+                  }) else { return }
+            out.append(DanmakuQuery(name: trimmed, episode: episode,
+                                    label: label))
+        }
+        if season >= 2 {
+            add(corrected + " " + seasonSuffix(season), mappedEpisode,
+                "TMDB校正·季集映射")
+        }
+        add(corrected, mappedEpisode, "TMDB校正·集号映射")
+        add(corrected, episode, "TMDB校正")
+        add(cleanTitle(title), episode, "站内清洗题")
+        add(title, episode, "站内原题")
+        return out
+    }
+
+    /// 标题清洗：去尾部括号组（年份/更新标记）、季/集后缀与
+    /// 尾部年份，弹幕源番剧名通常不带这些。
+    static func cleanTitle(_ title: String) -> String {
+        var value = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        for pattern in [
+            #"[\[【(（][^\]】)）]*[\]】)）]\s*$"#,
+            #"\s*第[一二三四五六七八九十百\d]+季.*$"#,
+            #"(?i)\s*Season\s*\d+.*$"#,
+            #"(?i)\s*S\d{1,2}E\d+.*$"#,
+            #"\s*第[一二三四五六七八九十\d]+[集话期].*$"#,
+            #"\s*(?:19|20)\d{2}\s*$"#,
+        ] {
+            value = value.replacingOccurrences(
+                of: pattern, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return value
+    }
+
+    /// 季号后缀（第二季/第十二季），与弹幕源分番命名对齐。
+    static func seasonSuffix(_ season: Int) -> String {
+        let digits = ["零", "一", "二", "三", "四",
+                      "五", "六", "七", "八", "九"]
+        let numeral: String
+        switch season {
+        case 1...9: numeral = digits[season]
+        case 10: numeral = "十"
+        case 11...19: numeral = "十" + digits[season - 10]
+        case 20...99:
+            numeral = digits[season / 10] + "十"
+                + (season % 10 == 0 ? "" : digits[season % 10])
+        default: numeral = "\(season)"
+        }
+        return "第\(numeral)季"
     }
 
     /// 手填/配置接口按形态试：占位//danmaku 只走远程搜索；
     /// 其余先 dandanplay、失败或无匹配再远程搜索补 /danmaku。
     private static func fetchPrimary(api: String, name: String,
-                                     episode: String) async -> [DanmakuFetchOutcome] {
-        if api.contains("{name}") || api.contains("{episode}") || isSearchAPI(api) {
-            return [await fetchRemote(api: api, name: name, episode: episode,
-                                      timeout: primaryTimeout)]
+                                     episode: String)
+        async -> [DanmakuSourceResult] {
+        func timed(_ label: String,
+                   _ work: () async -> DanmakuFetchOutcome)
+            async -> DanmakuSourceResult {
+            let start = Date()
+            let outcome = await work()
+            return DanmakuSourceResult(
+                label: label, outcome: outcome,
+                elapsed: Date().timeIntervalSince(start))
         }
-        let dandanplay = await fetchDandanplay(
-            base: api, name: name, episode: episode,
-            timeout: primaryTimeout, richFallback: true)
-        if case .loaded = dandanplay { return [dandanplay] }
+        if api.contains("{name}") || api.contains("{episode}") || isSearchAPI(api) {
+            return [await timed("主接口·远程搜索") {
+                await fetchRemote(api: api, name: name, episode: episode,
+                                  timeout: primaryTimeout)
+            }]
+        }
+        let dandanplay = await timed("主接口·dandanplay") {
+            await fetchDandanplay(
+                base: api, name: name, episode: episode,
+                timeout: primaryTimeout, richFallback: true)
+        }
+        if case .loaded = dandanplay.outcome { return [dandanplay] }
         if Task.isCancelled { return [dandanplay] }
-        let remote = await fetchRemote(
-            api: searchURL(api), name: name, episode: episode,
-            timeout: primaryTimeout)
+        let remote = await timed("主接口·远程补试") {
+            await fetchRemote(
+                api: searchURL(api), name: name, episode: episode,
+                timeout: primaryTimeout)
+        }
         return [dandanplay, remote]
     }
 
@@ -377,7 +678,9 @@ enum DanmakuService {
 
     private static func fetchDandanplay(base rawBase: String, name: String,
                                         episode: String, timeout: TimeInterval,
-                                        richFallback: Bool) async -> DanmakuFetchOutcome {
+                                        richFallback: Bool,
+                                        commentLimit: TimeInterval = commentTimeout)
+        async -> DanmakuFetchOutcome {
         var base = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base.removeLast() }
         do {
@@ -388,7 +691,8 @@ enum DanmakuService {
                 return .failed(.badBody(host: host(of: base)))
             }
             if let match = matchEpisode(inSearchBody: body, name: name, episode: episode) {
-                return try await loadComment(base: base, episodeID: match)
+                return try await loadComment(base: base, episodeID: match,
+                                             limit: commentLimit)
             }
             guard richFallback else { return .noMatch }
             // 手填/配置接口的 anime→bangumi 兜底（内置源不走，省预算）。
@@ -401,7 +705,8 @@ enum DanmakuService {
             guard let match = matchEpisode(inSearchBody: bangumiBody,
                                            name: name, episode: episode)
             else { return .noMatch }
-            return try await loadComment(base: base, episodeID: match)
+            return try await loadComment(base: base, episodeID: match,
+                                             limit: commentLimit)
         } catch is CancellationError {
             return .failed(.network("已取消"))
         } catch let failure as DanmakuFailure {
@@ -411,17 +716,18 @@ enum DanmakuService {
         }
     }
 
-    private static func loadComment(base: String,
-                                    episodeID: String) async throws -> DanmakuFetchOutcome {
+    private static func loadComment(base: String, episodeID: String,
+                                    limit: TimeInterval = commentTimeout)
+        async throws -> DanmakuFetchOutcome {
         let body = try await requestText(
             urlString: "\(base)/api/v2/comment/\(episodeID)?format=json",
-            timeout: commentTimeout)
+            timeout: limit)
         var items = parse(body)
         if items.isEmpty {
             // 个别 token 源只认 XML：json 解析 0 条再试 xml 一次。
             let xml = try await requestText(
                 urlString: "\(base)/api/v2/comment/\(episodeID)?format=xml",
-                timeout: commentTimeout)
+                timeout: limit)
             items = parse(xml)
         }
         return items.isEmpty ? .parseZero
@@ -466,10 +772,20 @@ enum DanmakuService {
         }
         guard !groups.isEmpty else { return nil }
         let wanted = normalizeTitle(name)
-        let ordered = groups.sorted { lhs, rhs in
-            let lhsExact = !wanted.isEmpty && normalizeTitle(lhs.title) == wanted
-            let rhsExact = !wanted.isEmpty && normalizeTitle(rhs.title) == wanted
-            return lhsExact && !rhsExact
+        // 番剧排序：归一化完全相同 > 互为包含（如查询带
+        // 「第二季」而源内番名只到片名，或反之）> 其余；
+        // 同档保持源内顺序（sorted 稳定），不跨番乱抓同号集。
+        func titleScore(_ title: String) -> Int {
+            let candidate = normalizeTitle(title)
+            guard !wanted.isEmpty, !candidate.isEmpty else { return 0 }
+            if candidate == wanted { return 2 }
+            if candidate.contains(wanted) || wanted.contains(candidate) {
+                return 1
+            }
+            return 0
+        }
+        let ordered = groups.sorted {
+            titleScore($0.title) > titleScore($1.title)
         }
         let target = extractNumber(episode)
         for group in ordered {
@@ -970,5 +1286,41 @@ enum DanmakuService {
             if let value = dict[key] as? String, let number = Double(value) { return number }
         }
         return nil
+    }
+}
+
+/// 弹幕成功缓存（内存）：键含接口+查询名+集名，30 分钟过期，
+/// 上限 24 集淘汰最旧。只缓存成功，不缓存失败/无匹配——
+/// 源站恢复后下一次加载即可命中，不被负缓存挡住。
+private final class DanmakuCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: (items: [DanmakuItem], source: String,
+                                   date: Date)] = [:]
+
+    func get(_ key: String) -> (items: [DanmakuItem], source: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[key] else { return nil }
+        guard Date().timeIntervalSince(entry.date) < 1_800 else {
+            entries[key] = nil
+            return nil
+        }
+        return (entry.items, entry.source)
+    }
+
+    func put(_ key: String, items: [DanmakuItem], source: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries[key] = (items, source, Date())
+        while entries.count > 24,
+              let oldest = entries.min(by: { $0.value.date < $1.value.date }) {
+            entries[oldest.key] = nil
+        }
+    }
+
+    func clear() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
     }
 }
