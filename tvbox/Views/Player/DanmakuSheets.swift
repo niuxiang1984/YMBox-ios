@@ -1,10 +1,11 @@
 import SwiftUI
 
 /// 播放器弹幕设置/在线搜索弹窗，对齐 YMBox Android
-/// DanmuSheets.kt + PlayerSheets.kt 的形态：居中浮动深色玻璃
-/// 面板（非全屏）、白字、左开关/中标题/右重置、标签在左内容
-/// 在右的整行布局。所有设置与设置页同键同步、改动立即生效
-/// 于当前弹幕。
+/// DanmuSheets.kt + PlayerSheets.kt 的形态：点按弹幕键即出
+/// （无长按入口）、居中浮动液态玻璃面板（trueGlass，非全屏）、
+/// 白字、左开关/中标题/右重置（弹幕开关在弹窗内）、标签在左
+/// 内容在右的整行布局。所有设置与设置页同键同步、改动立即
+/// 生效于当前弹幕。
 ///
 /// 旧版白底错位根因：播放器对整棵视图强制
 /// `.environment(\.colorScheme, .dark)`，sheet 继承了深色语义
@@ -13,7 +14,7 @@ import SwiftUI
 /// 系统浅色外观渲染成白底，于是白字白底、未选中项整片消失，
 /// 只剩红色选中胶囊，看起来像内容错位到左侧一列；同时固定
 /// detent 高 540 超过 iPhone 横屏屏高，sheet 被撑成全屏。
-/// 修法：弹窗自带深色玻璃面板 + 显式白字（不依赖语义色），
+/// 修法：弹窗自带液态玻璃面板 + 显式白字（不依赖语义色），
 /// sheet 背景透明、高度按屏高比例封顶，横竖屏都不全屏。
 
 /// 面板文字色（Android PlayerTextPrimary/Secondary 原值）。
@@ -361,7 +362,7 @@ struct DanmakuSettingsSheet: View {
 
 /// 在线弹幕搜索：预填片名、候选列表点选加载替换当前集弹幕；
 /// 切集后恢复自动匹配（手动只作用当前集，对齐 Android）。
-/// 形态同设置面板：居中深色玻璃浮动面板（Android 搜索面板
+/// 形态同设置面板：居中液态玻璃浮动面板（Android 搜索面板
 /// 更宽，iOS 限宽 640、高上限 480，横屏随屏高收缩）。
 struct DanmakuSearchSheet: View {
     @ObservedObject var loader: DanmakuLoader

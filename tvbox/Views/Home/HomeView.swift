@@ -21,6 +21,9 @@ struct HomeView: View {
     /// 返回自动出栈，避免值型链接激活态残留导致二次点击无反应。
     @State private var navigationPath = NavigationPath()
     @State private var heroColor: Color?
+    /// Hero 横滑/吸附滑动进行中：期间暂停背景雾气漂移，
+    /// 不与大海报跟手滑动抢帧（Hero 回调驱动）。
+    @State private var heroSliding = false
     @State private var scrollOffset: CGFloat = 0
     /// GeometryReader 实测容器高/屏高：原生 toolbar 内容在
     /// GeometryReader 外，顶栏文字/图标切换量（「继续观看」过
@@ -73,11 +76,13 @@ struct HomeView: View {
                         heroProgress: isImmersive ? heroBackdropProgress(containerHeight: containerSize.height) : 0,
                         // 上滑后终点背景上加 YMMusic 两团雾随进度淡入。
                         scrollMists: isImmersive,
-                        // 下拉/刷新保持/回弹期间暂停雾气漂移，
-                        // 不与回弹逐帧重绘抢帧（90 秒周期无感）。
+                        // 下拉/刷新保持/回弹/Hero 横滑期间暂停
+                        // 雾气漂移，不与逐帧重绘抢帧（90 秒
+                        // 周期无感）：三团大半径径向渐变 20fps
+                        // 重栅格是横滑偶发掉帧的背景开销。
                         mistPaused: isImmersive
                             && (pullDistance > 0.5 || isPullRefreshing
-                                || holdOffset > 0.5)
+                                || holdOffset > 0.5 || heroSliding)
                     )
                         // 下拉/回弹逐帧重绘时底色/进度恒定，
                         // 跳过背景层 body 重算（取色插值/柔光渐变）。
@@ -626,7 +631,12 @@ struct HomeView: View {
                         },
                         // 点大海报直接进搜索页按片名搜索（用户
                         // 2026-12-12 纠正，不进详情/跨源兜底）。
-                        onTap: searchSimilar
+                        onTap: searchSimilar,
+                        onSlideStateChange: { sliding in
+                            if heroSliding != sliding {
+                                heroSliding = sliding
+                            }
+                        }
                     )
                     // Rex 下拉：放大只作用海报图层（Hero 内部），
                     // Logo/圆点不放大只下移；松手海报随滚动回弹

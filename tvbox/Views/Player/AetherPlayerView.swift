@@ -943,14 +943,8 @@ struct AetherPlayerContentView: View {
         }
         actions.onSelectRate = { controller.setPlaybackRate($0) }
         actions.onToggleFullScreen = onToggleFullScreen
-        actions.onToggleDanmaku = {
-            danmakuOn.toggle()
-            if danmakuOn { loadDanmaku() }
-            chrome.showOSD(icon: danmakuOn ? "text.bubble.fill" : "text.bubble",
-                           text: danmakuOn
-                               ? (danmakuLoader.status.text ?? "弹幕已开启")
-                               : "弹幕已关闭")
-        }
+        // 点按弹幕键出液态玻璃设置弹窗，开关在弹窗内；
+        // 弹窗内开开关经 onChange(of: danmakuOn) 触发 loadDanmaku。
         actions.onShowDanmakuSettings = { showDanmakuSettings = true }
         actions.onSelectAudioTrack = { id in
             controller.selectAudioTrack(id: id)

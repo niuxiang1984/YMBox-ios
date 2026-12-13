@@ -36,6 +36,9 @@ struct HeroCarouselView: View {
     var onColorChange: (Color?) -> Void = { _ in }
     /// 点击当前大海报：由首页打开全屏搜索页并按片名自动搜索。
     var onTap: (Movie.Video) -> Void = { _ in }
+    /// 横滑/吸附滑动进行中通知：首页据此暂停背景雾气漂移，
+    /// 不与跟手滑动抢帧（雾气 20fps 大半径径向渐变重栅格）。
+    var onSlideStateChange: (Bool) -> Void = { _ in }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -53,6 +56,33 @@ struct HeroCarouselView: View {
     /// 滑动中已回传取色的目标下标，避免重复回传。
     @State private var colorReportedIndex: Int?
     @State private var colorCache: [String: Color] = [:]
+    /// 取色计算在途键（去重）：邻页取色提前预计算，滑动过半
+    /// 直接命中缓存回传，不在跟手途中现算/现下图。
+    @State private var colorInFlight: Set<String> = []
+    /// 是否已回传过任一底色：未命中缓存时只在首帧回传种子色
+    /// 垫底，之后保持上一张取色等新色算好，滑动途中不闪种子红。
+    @State private var hasReportedColor = false
+    /// 吸附滑动动画进行中：期间 TMDB 结果先挂起、预取延后，
+    /// 不与滑动动画抢主线程/解码。
+    @State private var isSettling = false
+    /// 滑动期间到达的 TMDB 匹配，落位后再一次性应用。
+    @State private var pendingTmdbCache: [String: TmdbMatch] = [:]
+    /// 延后预取/TMDB 代次：再次起滑即作废上一轮延后任务。
+    @State private var deferredLoadGeneration: Int = 0
+    /// 邻页取色预计算代次：起滑即作废，落位后重新排期。
+    @State private var colorPrecomputeGeneration: Int = 0
+    /// 点击抑制闸门（引用型）：整页 Equatable 跳过 body 时按钮
+    /// 闭包是旧的，靠它读最新滑动状态防松手误触进搜索。
+    @State private var dragGate = HeroDragGate()
+    /// 每页派生数据（图源/预取/Logo/年份/评分）缓存：只在
+    /// 片单/TMDB/宽度/选图设置变化时重算，跟手逐帧只查表，
+    /// 不再每帧拼 URL、跑年份正则。
+    @State private var pageDataCache: [String: HeroPageData] = [:]
+    /// 选图设置变化时刷新派生数据（设置页改完回首页即生效）。
+    @AppStorage(TmdbSettings.homeCoverStyleKey) private var homeCoverStyle = 0
+    @AppStorage(TmdbSettings.posterStyleKey) private var posterStyle = 0
+    @AppStorage(TmdbSettings.preferTextlessPosterKey) private var preferTextlessPoster = true
+    @AppStorage(TmdbSettings.posterLanguageKey) private var posterLanguage = ""
     /// TMDB 匹配缓存（resourceID → 结果），背景/Logo/评分增强，失败回退站点数据。
     @State private var tmdbCache: [String: TmdbMatch] = [:]
 
@@ -158,50 +188,33 @@ struct HeroCarouselView: View {
             // Rex 横向分页：前/当前/后三页并排，整体按 dragOffset
             // 跟手平移，松手吸附到整页；caption 随页走，圆点固定。
             ZStack {
-                ForEach(pageOffsets, id: \.self) { relative in
-                    let index = (currentIndex + relative + videos.count) % max(videos.count, 1)
-                    if videos.indices.contains(index) {
-                        let video = videos[index]
-                        let match = tmdbCache[video.resourceID]
-                        Button {
-                            guard !isDragging else { return }
-                            onTap(video)
-                        } label: {
-                            ZStack(alignment: .bottom) {
-                                page(video, width: geometry.size.width)
-                                // caption 抽 Equatable：下拉/回弹逐帧
-                                // 只有 offset 变，Logo/文字/阴影不重排。
-                                HeroCaptionView(
-                                    video: video,
-                                    logoURL: match?.logoURL,
-                                    yearText: Self.yearText(
-                                        from: video.year,
-                                        tmdbReleaseDate: match?.releaseDate),
-                                    tmdbRating: match?.ratingText,
-                                    captionColor: captionColor,
-                                    containerWidth: containerWidth,
-                                    isDark: colorScheme == .dark,
-                                    bottomPadding: videos.count > 1 ? 25 : 10
-                                )
-                                .equatable()
-                                .offset(y: contentHoldOffset)
-                                .allowsHitTesting(false)
-                            }
-                            .frame(width: geometry.size.width, height: height)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        // 页身份按片隔离：旧版身份只有相对位置，
-                        // 切张落位后中间页换片不换视图，保留旧图
-                        // 逻辑把上一张大海报顶在当前片上（用户
-                        // 2026-12-12 报告借图混淆片源）。按
-                        // 相对位置+片 id 建身份，换片即新视图，
-                        // 只同步命中本片缓存/预取图，无图空着；
-                        // Logo 同理不串。同一片内站点图→TMDB
-                        // 高清图身份不变，保留旧图垫底不闪。
-                        .id("\(relative)|\(video.resourceID)")
-                        .offset(x: CGFloat(relative) * geometry.size.width + dragOffset)
-                    }
+                // 整页 Equatable 隔离：跟手逐帧只有外层 offset
+                // 变，三页的海报/蒙版/羽化/caption 修饰链不重建、
+                // 不重 diff（旧实现每帧重建三页整棵视图树，
+                // ProMotion 下与 pan 事件抢主线程，偶发掉帧）。
+                ForEach(renderedPages) { rendered in
+                    HeroPageView(
+                        video: rendered.video,
+                        data: pageData(for: rendered.video),
+                        width: geometry.size.width,
+                        height: height,
+                        captionColor: captionColor,
+                        containerWidth: containerWidth,
+                        isDark: colorScheme == .dark,
+                        bottomPadding: videos.count > 1 ? 25 : 10,
+                        contentHoldOffset: contentHoldOffset,
+                        parallax: parallax,
+                        blurRadius: blurRadius,
+                        imageAlpha: imageAlpha,
+                        pullDistance: pullDistance,
+                        pullSafety: pullSafety,
+                        clipExtra: clipExtra,
+                        reduceMotion: reduceMotion,
+                        dragGate: dragGate,
+                        onTap: onTap
+                    )
+                    .equatable()
+                    .offset(x: CGFloat(rendered.relative) * geometry.size.width + dragOffset)
                 }
             }
             .frame(width: geometry.size.width, height: height)
@@ -217,16 +230,14 @@ struct HeroCarouselView: View {
                 // Rex 圆点：10 个等大圆点直径 5、圆心距约 14，
                 // 选中纯白（随上滑变色同 captionColor）、未选
                 // 35% 透明，不拉长变形；固定不动，选中态随滑动同步。
-                HStack(spacing: 9) {
-                    ForEach(0..<indicatorCount, id: \.self) { index in
-                        Circle()
-                            .fill(captionColor.opacity(index == selectedIndicatorIndex ? 1 : 0.35))
-                            .frame(width: 5, height: 5)
-                    }
-                }
+                // Equatable 隔离：跟手逐帧选中态不变时不重建。
+                HeroDotsView(count: indicatorCount,
+                             selectedIndex: selectedIndicatorIndex,
+                             color: captionColor,
+                             reduceMotion: reduceMotion)
+                .equatable()
                 .padding(.bottom, 10)
                 .offset(y: contentHoldOffset)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: selectedIndicatorIndex)
                 .allowsHitTesting(false)
             }
         }
@@ -261,18 +272,35 @@ struct HeroCarouselView: View {
         )
         #endif
         .onAppear {
+            refreshPageData()
             reportColor()
             loadTmdb()
+            scheduleNeighborColorPrecompute(delay: 0.8)
+        }
+        .onDisappear {
+            onSlideStateChange(false)
         }
         .onChange(of: videos.map(\.resourceID)) { _, _ in
             settleGeneration += 1
+            deferredLoadGeneration += 1
+            colorPrecomputeGeneration += 1
             currentIndex = 0
             dragOffset = 0
-            isDragging = false
+            setDragging(false)
+            isSettling = false
+            pendingTmdbCache = [:]
             colorReportedIndex = nil
+            onSlideStateChange(false)
+            refreshPageData()
             reportColor()
             loadTmdb()
+            scheduleNeighborColorPrecompute(delay: 0.8)
         }
+        .onChange(of: tmdbCache) { _, _ in refreshPageData() }
+        .onChange(of: containerWidth) { _, _ in refreshPageData() }
+        .onChange(of: [homeCoverStyle, posterStyle]) { _, _ in refreshPageData() }
+        .onChange(of: preferTextlessPoster) { _, _ in refreshPageData() }
+        .onChange(of: posterLanguage) { _, _ in refreshPageData() }
         .task { loadTmdb() }
         // 16s 自动轮播（滑动过渡同手动）；切张/松手都重启计时。
         // Reduce Motion 不自动播。
@@ -285,15 +313,55 @@ struct HeroCarouselView: View {
     }
 
     /// 并排渲染的相对页：单张只渲染当前页，多张前后各一页。
-    private var pageOffsets: [Int] { videos.count > 1 ? [-1, 0, 1] : [0] }
+    /// 页身份只按片 id（不再带相对位置）：落位时前/当前/后
+    /// 三页只是相对位置轮换，视图身份不变、图层不重建，
+    /// 只有新进入的邻页新建一页（旧实现身份含相对位置，
+    /// 落位帧三页全拆全建，海报蒙版/caption/Logo 同帧重栅格，
+    /// 是切张落位偶发卡顿的主因）。身份按片隔离仍防借图：
+    /// 换片即新视图，只命中本片缓存/预取图；同一片内站点图
+    /// →TMDB 高清图身份不变，保留旧图垫底不闪。渲染三页里
+    /// 有重复片（如只有 2 张时前后同片）才退回相对位置身份。
+    private struct RenderedPage: Identifiable {
+        let relative: Int
+        let video: Movie.Video
+        let id: String
+    }
+
+    private var renderedPages: [RenderedPage] {
+        guard !videos.isEmpty else { return [] }
+        let offsets = videos.count > 1 ? [-1, 0, 1] : [0]
+        let pages = offsets.map { relative in
+            (relative, videos[(currentIndex + relative + videos.count) % videos.count])
+        }
+        let unique = Set(pages.map { $0.1.resourceID }).count == pages.count
+        return pages.map { relative, video in
+            RenderedPage(relative: relative, video: video,
+                         id: unique ? video.resourceID
+                                    : "\(relative)|\(video.resourceID)")
+        }
+    }
+
+    /// 同步更新滑动状态与点击抑制闸门（闸门供 Equatable
+    /// 页内旧闭包读最新值）。
+    private func setDragging(_ dragging: Bool) {
+        isDragging = dragging
+        dragGate.isDragging = dragging
+    }
 
     /// 跟手滑动：偏移钳制在一页内，过半先回传目标页取色。
     private func dragChanged(_ dx: CGFloat) {
         guard videos.count > 1, pageWidth > 0 else { return }
         if !isDragging {
-            isDragging = true
+            setDragging(true)
             settleGeneration += 1
+            // 起滑作废延后预取/取色预计算，不与跟手抢解码；
+            // 中途抓回吸附动画时 isSettling 一并解除，挂起的
+            // TMDB 结果等本次落位再应用。
+            deferredLoadGeneration += 1
+            colorPrecomputeGeneration += 1
+            isSettling = false
             colorReportedIndex = nil
+            onSlideStateChange(true)
         }
         dragOffset = min(max(dx, -pageWidth), pageWidth)
         let target = displayIndex
@@ -306,8 +374,10 @@ struct HeroCarouselView: View {
     /// 松手吸附：位移过 1/4 页或甩动速度够快就切张，否则弹回。
     private func dragEnded(dx: CGFloat, velocity: CGFloat) {
         guard videos.count > 1, pageWidth > 0 else {
-            isDragging = false
+            setDragging(false)
+            isSettling = false
             dragOffset = 0
+            onSlideStateChange(false)
             return
         }
         let step: Int
@@ -320,10 +390,12 @@ struct HeroCarouselView: View {
         }
         dragEndCount += 1
         slide(by: step, duration: 0.32)
-        // 点击抑制多留一拍，防松手同帧按钮误触进搜索。
+        // 点击抑制多留一拍，防松手同帧按钮误触进搜索；
+        // 80ms 内重新抓回则不解除（代次校验）。
+        let endCount = dragEndCount
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 80_000_000)
-            isDragging = false
+            if dragEndCount == endCount { setDragging(false) }
         }
     }
 
@@ -337,11 +409,17 @@ struct HeroCarouselView: View {
         if reduceMotion || pageWidth <= 0 {
             currentIndex = next
             dragOffset = 0
+            isSettling = false
             colorReportedIndex = nil
+            onSlideStateChange(false)
+            applyPendingTmdb()
             reportColor()
-            loadTmdb()
+            loadTmdb(deferred: true)
+            scheduleNeighborColorPrecompute(delay: 0.7)
             return
         }
+        isSettling = true
+        onSlideStateChange(true)
         if step != 0 { reportColor(for: next) }
         withAnimation(.easeOut(duration: duration)) {
             dragOffset = -CGFloat(step) * pageWidth
@@ -355,9 +433,17 @@ struct HeroCarouselView: View {
                 currentIndex = next
                 dragOffset = 0
             }
+            isSettling = false
             colorReportedIndex = nil
+            onSlideStateChange(false)
+            // 落位后再应用挂起的 TMDB 结果；预取/匹配/邻页
+            // 取色全部延后到动画结束之后排期，不在落位帧
+            // 同步触发解码与网络（旧实现落位即 loadTmdb，
+            // 新邻页解码与落位重栅格同帧抢资源）。
+            applyPendingTmdb()
             reportColor()
-            loadTmdb()
+            loadTmdb(deferred: true)
+            scheduleNeighborColorPrecompute(delay: 0.7)
         }
     }
 
@@ -389,56 +475,33 @@ struct HeroCarouselView: View {
         ].compactMap { $0 }
     }
 
-    private func page(_ video: Movie.Video, width: CGFloat) -> some View {
-        ZStack {
-            // Android 口径：竖屏 Hero 用竖版海报 FULL(original)，横屏才用
-            // backdrop w1280；旧版竖屏裁 backdrop 横图必然糊。解码 1600。
-            // 图层抽 Equatable：下拉/回弹逐帧只有外层变换变，
-            // 图片视图 body 不重算（URL/预取列表不变即跳过）。
-            HeroPosterImageView(url: heroImageURL(video, width: width),
-                                previewURLs: heroPreviewURLs(video),
-                                width: width, height: height)
-            .equatable()
-            .offset(y: parallax - 40)
-            .blur(radius: blurRadius)
-            .brightness(0.03)
-            .saturation(1.08)
-            .opacity(imageAlpha)
-            // 长羽化蒙版：海报细节自盒高约 40–46% 起缓入缓出淡进取色底，
-            // 盒底完全透明，下方分区与羽化尾部同色，不露硬边（Android vc117）。
-            .mask(featherMask)
-            // 羽化蒙版/模糊先合成一层，之后放大/位移只做图层
-            // 变换由 GPU 完成，不逐帧重栅格蒙版海报（回弹卡顿）。
-            .compositingGroup()
-            // Rex 下拉：仅海报放大（顶锚），同时上移 pullDistance
-            // 抵消滚动下移，海报顶始终贴屏幕顶不露取色底/雾层；
-            // caption/圆点不在此图层，不放大只随滚动下移。
-            // 不挂单独动画：pullDistance 即滚动真实位移，松手
-            // 随 UIKit 回弹逐帧同步还原；旧版 0.25s easeOut
-            // 与回弹曲线不一致，海报先还原露出顶部底色。
-            .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 160) / 640,
-                         anchor: .top)
-            .offset(y: -pullDistance)
+    /// 单页派生数据：图源/预取候选/Logo/年份/评分一次算好
+    /// 进缓存，跟手逐帧与取色/预取都只查表。
+    private func makePageData(_ video: Movie.Video) -> HeroPageData {
+        let match = tmdbCache[video.resourceID]
+        let width = containerWidth > 0 ? containerWidth : 402
+        return HeroPageData(
+            url: heroImageURL(video, width: width),
+            previewURLs: heroPreviewURLs(video),
+            logoURL: match?.logoURL,
+            yearText: Self.yearText(from: video.year,
+                                    tmdbReleaseDate: match?.releaseDate),
+            tmdbRating: match?.ratingText)
+    }
 
-            // 顶栏可读性：仅顶部一层极淡暗渐变，不压海报主体。
-            // 同长羽化缓动曲线（原单段线性尾端有拐点横线）。
-            // 必须与海报图层同变换（顶锚放大 + 上移抵消下拉）：
-            // 旧版遮罩静止随页下移，海报却上移盖顶，遮罩上边缘
-            // 在屏幕中上部形成灰带硬线横切海报（用户截图）。
-            // 同变换后遮罩顶始终贴屏幕顶，无静止硬边。
-            Self.topShadeGradient
-                .frame(height: height / 2)
-                .frame(maxHeight: .infinity, alignment: .top)
-                .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 160) / 640,
-                             anchor: .top)
-                // 多上移 pullSafety 盖住一帧上报滞后，暗渐变
-                // 顶全程贴屏幕顶跟随海报（规格口径）。
-                .offset(y: -(pullDistance + pullSafety))
-                .allowsHitTesting(false)
+    private func pageData(for video: Movie.Video) -> HeroPageData {
+        // 首帧缓存未建时现场算一份（onAppear 即建缓存，
+        // 之后滑动逐帧只查表）。
+        pageDataCache[video.resourceID] ?? makePageData(video)
+    }
+
+    private func refreshPageData() {
+        var cache: [String: HeroPageData] = [:]
+        cache.reserveCapacity(videos.count)
+        for video in videos {
+            cache[video.resourceID] = makePageData(video)
         }
-        .frame(width: width, height: height)
-        .clipShape(TopExtendedClip(extra: clipExtra))
-        .contentShape(Rectangle())
+        if cache != pageDataCache { pageDataCache = cache }
     }
 
     /// 羽化曲线：羽化带长 320（用户 2026-12-12 要求恢复
@@ -452,20 +515,20 @@ struct HeroCarouselView: View {
     /// 仅主线程视图 body 访问。羽化带 380 口径不变。
     private static var cachedFeatherMask: (height: CGFloat,
                                            gradient: LinearGradient)?
-    private var featherMask: LinearGradient {
-        if let cached = Self.cachedFeatherMask, cached.height == height {
+    static func featherMask(height: CGFloat) -> LinearGradient {
+        if let cached = cachedFeatherMask, cached.height == height {
             return cached.gradient
         }
         // 羽化带 220→380（用户真机见硬边）：终点仍在海报
         // 底，起点上移拉长过渡，亮海报无硬边。
         let start = min(max(1 - 380 / max(height, 1), 0.20), 0.62)
-        let gradient = Self.longFeatherMask(start: start)
-        Self.cachedFeatherMask = (height, gradient)
+        let gradient = longFeatherMask(start: start)
+        cachedFeatherMask = (height, gradient)
         return gradient
     }
 
     /// 顶部暗渐变（参数恒定）：静态复用，不逐帧重算 26 档。
-    private static let topShadeGradient = longFeatherMask(
+    static let topShadeGradient = longFeatherMask(
         start: 0, color: .black, peakOpacity: 0.10, exponent: 1)
 
     /// 首页/详情共用长羽化蒙版（用户 2026-12-12：两处同口径
@@ -530,23 +593,43 @@ struct HeroCarouselView: View {
     // MARK: - TMDB 增强（当前页 + 下一页预取，失败静默回退）
 
     /// 预取当前±2 页大海报到缓存：三页并排只渲染±1，
-    /// 滑到下一张时其后一页若未预取会闪占位。
+    /// 滑到下一张时其后一页若未预取会闪占位。Logo 一并
+    /// 预取解码（800 档），邻页滑入时不现解码现上图。
+    /// 只在静止/落位后调用（滑动期间不触发，见 loadTmdb
+    /// 延后与起滑作废），解码不与跟手抢 CPU。
     private func prefetchNeighborImages() {
         guard !videos.isEmpty else { return }
-        let width = containerWidth > 0 ? containerWidth : 402
         var urls: [URL] = []
         var previewURLs: [URL] = []
+        var logoURLs: [URL] = []
         for offset in [-2, -1, 0, 1, 2] {
             let index = (currentIndex + offset + videos.count) % videos.count
-            if let url = heroImageURL(videos[index], width: width) { urls.append(url) }
+            let data = pageData(for: videos[index])
+            if let url = data.url { urls.append(url) }
+            if let logoURL = data.logoURL { logoURLs.append(logoURL) }
             // 本片预取图（站点图）一并预取低档，高清未到时垫底。
             if let site = URL.posterURL(from: videos[index].pic) { previewURLs.append(site) }
         }
         ImageLoader.shared.prefetch(urls: urls, maxPixelSize: 1600)
         ImageLoader.shared.prefetch(urls: previewURLs, maxPixelSize: 540)
+        ImageLoader.shared.prefetch(urls: logoURLs, maxPixelSize: 800)
     }
 
-    private func loadTmdb() {
+    /// TMDB 增强加载。deferred=true 时延后 450ms 再跑
+    /// （落位后调用）：吸附动画与落位重栅格先完成，预取
+    /// 解码/匹配请求不抢帧；期间起滑即作废本轮。
+    private func loadTmdb(deferred: Bool = false) {
+        if deferred {
+            deferredLoadGeneration += 1
+            let generation = deferredLoadGeneration
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                guard deferredLoadGeneration == generation,
+                      !isDragging, !isSettling else { return }
+                loadTmdb()
+            }
+            return
+        }
         prefetchNeighborImages()
         guard TmdbSettings.isActive, !videos.isEmpty else { return }
         let indices = [currentIndex, (currentIndex + 1) % videos.count,
@@ -555,47 +638,147 @@ struct HeroCarouselView: View {
                        (currentIndex - 2 + videos.count) % videos.count]
         for index in Set(indices) {
             let video = videos[index]
-            guard tmdbCache[video.resourceID] == nil else { continue }
+            guard tmdbCache[video.resourceID] == nil,
+                  pendingTmdbCache[video.resourceID] == nil else { continue }
             Task { @MainActor in
-                if let match = await TmdbService.shared.match(name: video.name, year: video.year) {
-                    tmdbCache[video.resourceID] = match
-                    prefetchNeighborImages()
-                    if currentVideo?.resourceID == video.resourceID {
-                        reportColor()
-                    }
+                guard let match = await TmdbService.shared.match(
+                    name: video.name, year: video.year) else { return }
+                // 滑动/吸附途中到达的结果先挂起：应用会触发
+                // 换图/换 Logo/整页重排，落位后再一次性应用，
+                // 跟手帧率不被网络回包时机打断。
+                if isDragging || isSettling {
+                    pendingTmdbCache[video.resourceID] = match
+                    return
                 }
+                tmdbCache[video.resourceID] = match
+                // 先同步刷新派生数据，预取/取色才用新图源
+                // （onChange 刷新在下一轮，预取会拿旧 URL）。
+                refreshPageData()
+                prefetchNeighborImages()
+                if currentVideo?.resourceID == video.resourceID {
+                    reportColor()
+                }
+                scheduleNeighborColorPrecompute(delay: 0.4)
             }
         }
     }
 
+    /// 落位后应用滑动期间挂起的 TMDB 结果（一次性合并，
+    /// 只触发一轮派生数据刷新与预取）。
+    private func applyPendingTmdb() {
+        guard !pendingTmdbCache.isEmpty else { return }
+        for (key, match) in pendingTmdbCache {
+            tmdbCache[key] = match
+        }
+        pendingTmdbCache = [:]
+        refreshPageData()
+        prefetchNeighborImages()
+    }
+
     // MARK: - 海报取色（平均色近似，失败回退种子红）
+
+    private func colorKey(for video: Movie.Video, data: HeroPageData) -> String {
+        video.resourceID + "|" + (data.url?.absoluteString ?? "")
+    }
 
     private func reportColor() { reportColor(for: currentIndex) }
 
     private func reportColor(for index: Int) {
-        guard videos.indices.contains(index) else { onColorChange(nil); return }
+        guard videos.indices.contains(index) else {
+            hasReportedColor = false
+            onColorChange(nil)
+            return
+        }
         let video = videos[index]
-        let colorKey = video.resourceID + "|" + (heroImageURL(video, width: containerWidth)?.absoluteString ?? "")
-        if let cached = colorCache[colorKey] {
+        let data = pageData(for: video)
+        if let cached = colorCache[colorKey(for: video, data: data)] {
+            hasReportedColor = true
             onColorChange(cached)
             return
         }
-        onColorChange(Self.backdropTint(of: AppTheme.primary))
-        // 取色源 = 当前展示的封面图本身（Rex 口径），不再取 backdrop 色。
-        guard let url = heroImageURL(video, width: containerWidth) else { return }
+        // 未预计算到：只在从未回传过时垫种子色，之后保持
+        // 上一张取色等新色算好再切——旧实现每到一张未缓存
+        // 页先闪种子红（整页背景动画+首页整树重绘）、算好
+        // 再切一次，滑动过半时两次打断跟手帧。
+        if !hasReportedColor {
+            hasReportedColor = true
+            onColorChange(Self.backdropTint(of: AppTheme.primary))
+        }
+        computeColor(for: video, data: data, reportIndex: index)
+    }
+
+    /// 静止期提前算好当前±2 页取色：滑动过半回传只查缓存。
+    /// 起滑作废排期，落位后重新排；逐页串行 utility 优先级，
+    /// 不与滑动/落位抢资源。
+    private func scheduleNeighborColorPrecompute(delay: Double) {
+        colorPrecomputeGeneration += 1
+        let generation = colorPrecomputeGeneration
         Task { @MainActor in
-            let image: PlatformImage?
-            if let cached = ImageCache.shared.get(forKey: url.absoluteString + "|420") {
-                image = cached
-            } else {
-                image = try? await ImageLoader.shared.load(url: url)
-            }
-            guard let image, let color = Self.averageColor(of: image) else { return }
-            colorCache[colorKey] = color
-            if displayIndex == index {
-                onColorChange(color)
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard colorPrecomputeGeneration == generation,
+                  !isDragging, !isSettling, !videos.isEmpty else { return }
+            for offset in [-1, 1, -2, 2, 0] {
+                guard colorPrecomputeGeneration == generation,
+                      !isDragging, !isSettling else { return }
+                let index = (currentIndex + offset + videos.count) % videos.count
+                let video = videos[index]
+                await computeColorAndWait(for: video,
+                                          data: pageData(for: video),
+                                          reportIndex: index)
             }
         }
+    }
+
+    private func computeColor(for video: Movie.Video, data: HeroPageData,
+                              reportIndex: Int) {
+        Task { @MainActor in
+            await computeColorAndWait(for: video, data: data,
+                                      reportIndex: reportIndex)
+        }
+    }
+
+    /// 取色计算：优先用已解码缓存图（任一档位），没有才下
+    /// 420 档；24×24 鲜艳色采样在后台线程做（旧实现在
+    /// MainActor 上对 1600px 图做 CGContext 缩放绘制，
+    /// 正落在滑动过半/落位帧上）。
+    @MainActor
+    private func computeColorAndWait(for video: Movie.Video, data: HeroPageData,
+                                     reportIndex: Int) async {
+        let key = colorKey(for: video, data: data)
+        guard colorCache[key] == nil, !colorInFlight.contains(key),
+              let url = data.url else { return }
+        colorInFlight.insert(key)
+        defer { colorInFlight.remove(key) }
+        let image: PlatformImage?
+        if let cached = CachedAsyncImage<EmptyView, EmptyView>.cachedImage(
+            url: url, maxPixelSize: 1600) {
+            image = cached
+        } else {
+            image = try? await ImageLoader.shared.load(url: url)
+        }
+        guard let image, let cgImage = Self.cgImage(of: image) else { return }
+        let box = HeroCGImageBox(image: cgImage)
+        let rgb = await Task.detached(priority: .utility) {
+            Self.vividRGB(cgImage: box.image).map {
+                Self.backdropTintRGB(red: $0.0, green: $0.1, blue: $0.2)
+            }
+        }.value
+        guard let rgb else { return }
+        let color = Color(.sRGB, red: rgb.0, green: rgb.1, blue: rgb.2, opacity: 1)
+        colorCache[key] = color
+        if displayIndex == reportIndex {
+            hasReportedColor = true
+            onColorChange(color)
+        }
+    }
+
+    private static func cgImage(of image: PlatformImage) -> CGImage? {
+        #if os(macOS)
+        var rect = CGRect(x: 0, y: 0, width: image.size.width, height: image.size.height)
+        return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+        #else
+        return image.cgImage
+        #endif
     }
 
     /// 海报主色 → 整页底色（Rex 口径）：海报取色的深色版——保色相、
@@ -609,6 +792,14 @@ struct HeroCarouselView: View {
     }
 
     static func backdropTint(red r: Double, green g: Double, blue b: Double) -> Color {
+        let rgb = backdropTintRGB(red: r, green: g, blue: b)
+        return Color(.sRGB, red: rgb.0, green: rgb.1, blue: rgb.2, opacity: 1)
+    }
+
+    /// backdropTint 的 RGB 核心：取色在后台线程算时只回传
+    /// 数值，Color 在主线程构造。
+    static func backdropTintRGB(red r: Double, green g: Double,
+                                blue b: Double) -> (Double, Double, Double) {
         let maxC = max(r, g, b), minC = min(r, g, b), delta = maxC - minC
         var hue = 0.0
         if delta > 0 {
@@ -636,18 +827,20 @@ struct HeroCarouselView: View {
         case ..<300: (rr, gg, bb) = (x, 0, c)
         default: (rr, gg, bb) = (c, 0, x)
         }
-        return Color(.sRGB, red: rr + m, green: gg + m, blue: bb + m, opacity: 1)
+        return (rr + m, gg + m, bb + m)
     }
 
     /// 鲜艳主色提取：24×24 采样，按饱和度²×明度权重选
     /// 主导鲜艳色簇（1×1 平均把金棕/深红洗成灰棕）。
     static func vividColor(of image: PlatformImage) -> Color? {
-        #if os(macOS)
-        var rect = CGRect(x: 0, y: 0, width: image.size.width, height: image.size.height)
-        guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return nil }
-        #else
-        guard let cgImage = image.cgImage else { return nil }
-        #endif
+        guard let cgImage = cgImage(of: image),
+              let rgb = vividRGB(cgImage: cgImage) else { return nil }
+        return Color(.sRGB, red: rgb.0, green: rgb.1, blue: rgb.2, opacity: 1)
+    }
+
+    /// 鲜艳主色 RGB 核心（纯计算，可后台线程跑）：24×24
+    /// 采样缩放绘制是取色最重的一步，不上主线程。
+    static func vividRGB(cgImage: CGImage) -> (Double, Double, Double)? {
         let side = 24
         var pixels = [UInt8](repeating: 0, count: side * side * 4)
         guard let context = CGContext(
@@ -676,12 +869,188 @@ struct HeroCarouselView: View {
         let r = (sumR / sumW) * 0.55 + best.r * 0.45
         let g = (sumG / sumW) * 0.55 + best.g * 0.45
         let b = (sumB / sumW) * 0.55 + best.b * 0.45
-        return Color(.sRGB, red: r, green: g, blue: b, opacity: 1)
+        return (r, g, b)
+    }
+}
+
+/// 单页派生数据（图源/预取候选/Logo/年份/评分）：片单、
+/// TMDB 匹配、宽度或选图设置变化时整表重算，滑动逐帧只查表。
+private struct HeroPageData: Equatable {
+    let url: URL?
+    let previewURLs: [URL]
+    let logoURL: URL?
+    let yearText: String
+    let tmdbRating: String?
+}
+
+/// 点击抑制闸门：整页 Equatable 跳过 body 后按钮闭包仍是
+/// 旧的，滑动状态放引用型盒子读最新值，松手误触照常抑制。
+private final class HeroDragGate {
+    var isDragging = false
+}
+
+/// CGImage 跨线程取色计算的 Sendable 盒子。
+private struct HeroCGImageBox: @unchecked Sendable {
+    let image: CGImage
+}
+
+/// Hero 单页（整页 Equatable 隔离）：海报+羽化+暗渐变+
+/// caption 一页一棵子树。横滑跟手逐帧只有外层 offset 变，
+/// 输入不变即整页跳过 body 重算与 diff，滑动只剩图层
+/// 平移合成；纵滚时 parallax/blur/alpha/pull 变化才重算
+/// （与旧实现同口径）。onTap 闭包与闸门不参与相等比较。
+private struct HeroPageView: View, Equatable {
+    let video: Movie.Video
+    let data: HeroPageData
+    let width: CGFloat
+    let height: CGFloat
+    let captionColor: Color
+    let containerWidth: CGFloat
+    let isDark: Bool
+    let bottomPadding: CGFloat
+    let contentHoldOffset: CGFloat
+    let parallax: CGFloat
+    let blurRadius: CGFloat
+    let imageAlpha: Double
+    let pullDistance: CGFloat
+    let pullSafety: CGFloat
+    let clipExtra: CGFloat
+    let reduceMotion: Bool
+    let dragGate: HeroDragGate
+    let onTap: (Movie.Video) -> Void
+
+    static func == (lhs: HeroPageView, rhs: HeroPageView) -> Bool {
+        lhs.video == rhs.video
+            && lhs.data == rhs.data
+            && lhs.width == rhs.width
+            && lhs.height == rhs.height
+            && lhs.captionColor == rhs.captionColor
+            && lhs.containerWidth == rhs.containerWidth
+            && lhs.isDark == rhs.isDark
+            && lhs.bottomPadding == rhs.bottomPadding
+            && lhs.contentHoldOffset == rhs.contentHoldOffset
+            && lhs.parallax == rhs.parallax
+            && lhs.blurRadius == rhs.blurRadius
+            && lhs.imageAlpha == rhs.imageAlpha
+            && lhs.pullDistance == rhs.pullDistance
+            && lhs.pullSafety == rhs.pullSafety
+            && lhs.clipExtra == rhs.clipExtra
+            && lhs.reduceMotion == rhs.reduceMotion
     }
 
-    private static func averageColor(of image: PlatformImage) -> Color? {
-        guard let vivid = vividColor(of: image) else { return nil }
-        return backdropTint(of: vivid)
+    var body: some View {
+        Button {
+            guard !dragGate.isDragging else { return }
+            onTap(video)
+        } label: {
+            ZStack(alignment: .bottom) {
+                posterLayer
+                // caption 抽 Equatable：下拉/回弹逐帧
+                // 只有 offset 变，Logo/文字/阴影不重排。
+                HeroCaptionView(
+                    video: video,
+                    logoURL: data.logoURL,
+                    yearText: data.yearText,
+                    tmdbRating: data.tmdbRating,
+                    captionColor: captionColor,
+                    containerWidth: containerWidth,
+                    isDark: isDark,
+                    bottomPadding: bottomPadding
+                )
+                .equatable()
+                .offset(y: contentHoldOffset)
+                .allowsHitTesting(false)
+            }
+            .frame(width: width, height: height)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var posterLayer: some View {
+        ZStack {
+            // Android 口径：竖屏 Hero 用竖版海报 FULL(original)，横屏才用
+            // backdrop w1280；旧版竖屏裁 backdrop 横图必然糊。解码 1600。
+            // 图层抽 Equatable：下拉/回弹逐帧只有外层变换变，
+            // 图片视图 body 不重算（URL/预取列表不变即跳过）。
+            // blur 为 0（停顶横滑常态）时不挂滤镜，避免无谓
+            // 离屏滤镜通道；opacity 放在合成组之后走图层
+            // alpha，上滑淡出不重栅格蒙版海报。
+            Group {
+                if blurRadius > 0.05 {
+                    posterImage.blur(radius: blurRadius)
+                } else {
+                    posterImage
+                }
+            }
+            .brightness(0.03)
+            .saturation(1.08)
+            // 长羽化蒙版：海报细节自盒高约 40–46% 起缓入缓出淡进取色底，
+            // 盒底完全透明，下方分区与羽化尾部同色，不露硬边（Android vc117）。
+            .mask(HeroCarouselView.featherMask(height: height))
+            // 羽化蒙版/模糊先合成一层，之后放大/位移只做图层
+            // 变换由 GPU 完成，不逐帧重栅格蒙版海报（回弹卡顿）。
+            .compositingGroup()
+            .opacity(imageAlpha)
+            // Rex 下拉：仅海报放大（顶锚），同时上移 pullDistance
+            // 抵消滚动下移，海报顶始终贴屏幕顶不露取色底/雾层；
+            // caption/圆点不在此图层，不放大只随滚动下移。
+            // 不挂单独动画：pullDistance 即滚动真实位移，松手
+            // 随 UIKit 回弹逐帧同步还原；旧版 0.25s easeOut
+            // 与回弹曲线不一致，海报先还原露出顶部底色。
+            .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 160) / 640,
+                         anchor: .top)
+            .offset(y: -pullDistance)
+
+            // 顶栏可读性：仅顶部一层极淡暗渐变，不压海报主体。
+            // 同长羽化缓动曲线（原单段线性尾端有拐点横线）。
+            // 必须与海报图层同变换（顶锚放大 + 上移抵消下拉）：
+            // 旧版遮罩静止随页下移，海报却上移盖顶，遮罩上边缘
+            // 在屏幕中上部形成灰带硬线横切海报（用户截图）。
+            // 同变换后遮罩顶始终贴屏幕顶，无静止硬边。
+            HeroCarouselView.topShadeGradient
+                .frame(height: height / 2)
+                .frame(maxHeight: .infinity, alignment: .top)
+                .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 160) / 640,
+                             anchor: .top)
+                // 多上移 pullSafety 盖住一帧上报滞后，暗渐变
+                // 顶全程贴屏幕顶跟随海报（规格口径）。
+                .offset(y: -(pullDistance + pullSafety))
+                .allowsHitTesting(false)
+        }
+        .frame(width: width, height: height)
+        .clipShape(TopExtendedClip(extra: clipExtra))
+        .contentShape(Rectangle())
+    }
+
+    private var posterImage: some View {
+        HeroPosterImageView(url: data.url,
+                            previewURLs: data.previewURLs,
+                            width: width, height: height)
+        .equatable()
+        .offset(y: parallax - 40)
+    }
+}
+
+/// Hero 圆点（Equatable 隔离）：跟手逐帧选中态不变时
+/// 不重建，选中切换动画在内部挂。
+private struct HeroDotsView: View, Equatable {
+    let count: Int
+    let selectedIndex: Int
+    let color: Color
+    let reduceMotion: Bool
+
+    var body: some View {
+        HStack(spacing: 9) {
+            ForEach(0..<count, id: \.self) { index in
+                Circle()
+                    .fill(color.opacity(index == selectedIndex ? 1 : 0.35))
+                    .frame(width: 5, height: 5)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25),
+                   value: selectedIndex)
+        .allowsHitTesting(false)
     }
 }
 

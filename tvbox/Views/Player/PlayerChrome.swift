@@ -369,8 +369,9 @@ struct PlayerChromeActions {
     var onScrubbing: ((Double?) -> Void)? = nil
     var onSelectRate: (Float) -> Void = { _ in }
     var onToggleFullScreen: (() -> Void)? = nil
-    var onToggleDanmaku: (() -> Void)? = nil
-    /// 长按弹幕键打开弹幕设置弹窗（点按仍开关）。
+    /// 点按弹幕键打开弹幕设置液态玻璃弹窗（对齐 YMBox Android
+    /// onDanmuSettingClicked）；弹幕开关在弹窗标题行内，弹幕键
+    /// 本身不再点按开关、也不长按开弹窗。
     var onShowDanmakuSettings: (() -> Void)? = nil
     var onSelectAudioTrack: ((Int) -> Void)? = nil
     /// 字幕选择（nil id = 关闭字幕）；非 nil 时字幕入口走自绘弹窗。
@@ -409,7 +410,6 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     var model: PlayerChromeModel
     var actions: PlayerChromeActions
     @ViewBuilder var subtitleMenu: () -> SubtitleMenuView
-    @State private var danmakuLongPressed = false
     @State private var activePopup: PlayerChromePopup?
     /// 片头/片尾标记与音频模式、设置滑杆共用同一键。
     @AppStorage(HawkConfig.PLAY_SKIP_INTRO) private var skipIntroSeconds = 0
@@ -590,34 +590,23 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 subtitleMenu()
                     .frame(width: 48, height: 48)
             }
-            if let onToggleDanmaku = actions.onToggleDanmaku {
-                // 点按开关、长按打开弹幕设置弹窗。
-                Image(systemName: model.danmakuOn ? "text.bubble.fill" : "text.bubble")
-                    .font(.system(size: 22, weight: .medium))
-                    .foregroundStyle(model.danmakuOn ? AppTheme.primary : .white)
-                    .frame(width: 48, height: 48)
-                    .contentShape(Rectangle())
-                    // exclusively 串联下长按 onEnded 被点按
-                    // 竞争吞掉，设置弹窗出不来。改 simultaneous
-                    // 长按 + 点按，长按触发后抑制紧随的点按。
-                    .simultaneousGesture(
-                        LongPressGesture(minimumDuration: 0.45)
-                            .onEnded { _ in
-                                danmakuLongPressed = true
-                                actions.onInteract()
-                                actions.onShowDanmakuSettings?()
-                            }
-                    )
-                    .onTapGesture {
-                        if danmakuLongPressed {
-                            danmakuLongPressed = false
-                            return
-                        }
-                        actions.onInteract()
-                        onToggleDanmaku()
-                    }
-                    .accessibilityLabel("弹幕")
-                    .accessibilityHint("点按开关，长按打开弹幕设置")
+            if let onShowDanmakuSettings = actions.onShowDanmakuSettings {
+                // 点按即出弹幕设置液态玻璃弹窗（对齐 Android），
+                // 开关在弹窗内；图标仍按开关态着色/填充。
+                Button {
+                    actions.onInteract()
+                    onShowDanmakuSettings()
+                } label: {
+                    Image(systemName: model.danmakuOn ? "text.bubble.fill" : "text.bubble")
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(model.danmakuOn ? AppTheme.primary : .white)
+                        .frame(width: 48, height: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("弹幕")
+                .accessibilityValue(model.danmakuOn ? "开" : "关")
+                .accessibilityHint("点按打开弹幕设置，开关在弹窗内")
             }
             audioTrackMenu
             videoTrackMenu
