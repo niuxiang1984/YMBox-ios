@@ -194,7 +194,9 @@ struct HeroCarouselView: View {
     /// （无跳变）、上限 18pt 盖住一帧滞后；海报图本身有
     /// 40pt 顶部余量（frame 高 +80 上移 40），无需再加。
     private var pullSafety: CGFloat { min(max(pullDistance, 0), 14) }
-    /// 顶部扩展裁剪量：下拉位移 + 安全余量 + 2。
+
+
+/// 顶部扩展裁剪量：下拉位移 + 安全余量 + 2。
     private var clipExtra: CGFloat { pullDistance + pullSafety + 2 }
 
     var body: some View {
@@ -240,6 +242,13 @@ struct HeroCarouselView: View {
             .tabViewStyle(.page(indexDisplayMode: .never))
             #endif
             .frame(width: geometry.size.width, height: height)
+            #if os(iOS)
+            // 原生分页容器默认 clipsToBounds，下拉海报上移
+            // 溢出分页盒顶会被裁（详情页无分页容器不裁）；
+            // 只放开分页 scrollView 及其子视图裁剪，分页
+            // 滚动/吸附仍全原生，海报不裁剪。
+            .background(HeroPagingClipProbe())
+            #endif
             .clipShape(TopExtendedClip(extra: clipExtra))
             .contentShape(Rectangle())
             .onAppear { pageWidth = geometry.size.width }
@@ -1013,10 +1022,10 @@ private struct HeroPageView: View, Equatable {
                 .allowsHitTesting(false)
             }
             .frame(width: width, height: height)
-            // 整页栅格化成一张纹理：横滑逐帧只做 GPU 平移，
-            // 海报羽化蒙版/亮度饱和滤镜/caption 阴影/Logo
-            // 全部烘焙进纹理，不逐帧参与合成与离屏滤镜。
-            .drawingGroup(opaque: false)
+            // 不用整页 drawingGroup：它按盒高栅格化，下拉时
+            // 海报上移盖屏顶的部分被纹理边界裁掉露出底色
+            // （详情页海报无此层、钉高+上移不露底，同口径）。
+            // 海报层已有 compositingGroup，横滑仍是图层平移。
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1465,6 +1474,48 @@ private struct HeroSwipeProbe: UIViewRepresentable {
 }
 #endif
 
+
+#if os(iOS)
+/// 放开原生分页容器裁剪：TabView .page 内部 UIScrollView
+/// 及其 cell 默认 clipsToBounds，下拉时海报上移溢出盒顶
+/// 被裁露出底色。只关裁剪，不动分页滚动本身。
+private struct HeroPagingClipProbe: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        DispatchQueue.main.async { Self.unclip(from: view) }
+        return view
+    }
+    func updateUIView(_ view: UIView, context: Context) {
+        DispatchQueue.main.async { Self.unclip(from: view) }
+    }
+    private static func unclip(from view: UIView) {
+        // 从探针向上找分页 scrollView 的祖先链容器，
+        // 再向下放开其全部子视图裁剪。
+        var root: UIView? = view
+        while let parent = root?.superview {
+            root = parent
+            if parent is UIScrollView { break }
+        }
+        guard let root else { return }
+        func walk(_ v: UIView) {
+            v.clipsToBounds = false
+            v.layer.masksToBounds = false
+            v.subviews.forEach(walk)
+        }
+        // 只处理分页 scrollView 子树，不碰首页外层滚动视图。
+        func findPaging(_ v: UIView) -> UIScrollView? {
+            if let sv = v as? UIScrollView, sv.isPagingEnabled { return sv }
+            for sub in v.subviews {
+                if let found = findPaging(sub) { return found }
+            }
+            return nil
+        }
+        if let paging = findPaging(root) { walk(paging) }
+    }
+}
+#endif
 
 /// 顶部扩展裁剪：下拉时海报上移盖屏顶，裁剪区向上扩展
 /// extra pt，避免海报被 Hero 盒顶切掉露出取色底；其余三边不变。
