@@ -157,6 +157,26 @@ enum AppSettings {
         min(max(UserDefaults.standard.integer(forKey: HawkConfig.PLAY_SKIP_OUTRO), 0), 300)
     }
 
+    // 片头片尾按剧保存（倍速全局 PLAY_SPEED）：剧名→[片头,片尾]，
+    // 未设过的剧用全局默认（设置页滑杆），换资源/换集保留。
+    private static let skipMarksKey = "play_skip_marks_by_show"
+    static func skipMarks(show: String) -> (intro: Int, outro: Int) {
+        let key = show.trimmingCharacters(in: .whitespaces)
+        if !key.isEmpty,
+           let dict = UserDefaults.standard.dictionary(forKey: skipMarksKey),
+           let pair = dict[key] as? [Int], pair.count == 2 {
+            return (min(max(pair[0], 0), 300), min(max(pair[1], 0), 300))
+        }
+        return (skipIntroSeconds, skipOutroSeconds)
+    }
+    static func setSkipMarks(show: String, intro: Int, outro: Int) {
+        let key = show.trimmingCharacters(in: .whitespaces)
+        guard !key.isEmpty else { return }
+        var dict = UserDefaults.standard.dictionary(forKey: skipMarksKey) ?? [:]
+        dict[key] = [min(max(intro, 0), 300), min(max(outro, 0), 300)]
+        UserDefaults.standard.set(dict, forKey: skipMarksKey)
+    }
+
     /// 自动连播（默认开，与接通前恒开行为一致）。
     static var autoPlayNext: Bool {
         let defaults = UserDefaults.standard

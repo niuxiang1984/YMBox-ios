@@ -196,6 +196,9 @@ struct PlayerView: View {
 
     private var selectedEngine: PlayerEngine { overrideEngine ?? preferredEngine }
 
+    private var showName: String {
+        danmakuTitle.isEmpty ? (chromeContext?.showName ?? "") : danmakuTitle
+    }
     private var childStartPosition: Double {
         if overrideEngine != nil || reloadToken > 0 {
             // 切内核/重试：已起播过续播当前位置；从未起播（起播失败
@@ -203,11 +206,11 @@ struct PlayerView: View {
             if playbackStarted {
                 return max(lastKnownPosition, 0)
             }
-            return max(lastKnownPosition, startPosition, Double(AppSettings.skipIntroSeconds))
+            return max(lastKnownPosition, startPosition, Double(AppSettings.skipMarks(show: showName).intro))
         }
         // 跳过片头（播放设置）：起播点取续播进度与片头点较大者，
         // 续播进度已过片头点时不回跳。各内核共用此分发层。
-        return max(startPosition, Double(AppSettings.skipIntroSeconds))
+        return max(startPosition, Double(AppSettings.skipMarks(show: showName).intro))
     }
 
     private func handleProgress(_ seconds: Double, _ duration: Double?) {
@@ -225,7 +228,7 @@ struct PlayerView: View {
     /// 通道切集（自动连播关闭时详情页忽略，播到自然结束）。每集只触发一次；
     /// 片尾点距片头不足 10 秒（短视频）不触发，避免起播即切集。
     private func checkSkipOutro(seconds: Double, duration: Double?) {
-        let outro = Double(AppSettings.skipOutroSeconds)
+        let outro = Double(AppSettings.skipMarks(show: showName).outro)
         guard outro > 0,
               let duration, duration.isFinite, duration - outro > 10,
               seconds >= duration - outro, seconds < duration,

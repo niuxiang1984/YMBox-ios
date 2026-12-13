@@ -99,8 +99,8 @@ struct FollowTicketOverlay: View {
 
     @ViewBuilder
     private func ticketScene(size: CGSize, progress p: CGFloat) -> some View {
-        let sizeW = size.width
-        let sizeH = size.height
+        let w = size.width
+        let h = size.height
         let unit = min(w, h)
         // 票根尺寸：宽按屏宽 68.75%，高按屏高 13% 封顶，宽高比 2.56。
         let rawTicketW = w * 0.6875
@@ -567,8 +567,8 @@ struct DetailDiscTransitionOverlay: View {
     // AccessibilityRotorContent；普通函数 + 显式 return
     // 让不透明类型只从返回表达式推断。
     private func scene(size: CGSize, time t: Double) -> some View {
-        let w = size.width
-        let h = size.height
+        let sizeW = size.width
+        let sizeH = size.height
         // 出场在横屏 cover 内起播、交棒时关 cover 回竖屏详情：
         // Android 是先转回竖屏再放倒放动画，整段竖屏几何。
         // iPhone 横屏时按竖屏参考尺寸算几何（短边/长边互换），

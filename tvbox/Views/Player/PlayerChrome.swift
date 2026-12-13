@@ -427,8 +427,8 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     /// 文案再变重新计时）。
     @State private var danmakuStatusToastText: String?
     /// 片头/片尾标记与音频模式、设置滑杆共用同一键。
-    @AppStorage(HawkConfig.PLAY_SKIP_INTRO) private var skipIntroSeconds = 0
-    @AppStorage(HawkConfig.PLAY_SKIP_OUTRO) private var skipOutroSeconds = 0
+    @State private var skipIntroSeconds = 0
+    @State private var skipOutroSeconds = 0
     @AppStorage(HawkConfig.SUBTITLE_SIZE) private var subtitleSize = 17.0
     @AppStorage(HawkConfig.SUBTITLE_BOTTOM) private var subtitleBottom = 72.0
     @AppStorage(HawkConfig.SUBTITLE_BG) private var subtitleBG = 0.35
@@ -556,6 +556,21 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 let sources = badgeSources(context: context)
                 guard !sources.isEmpty else { return }
                 _ = await BadgeStore.shared.match(candidates: sources)
+            }
+            .onAppear {
+                let marks = AppSettings.skipMarks(show: context?.showName ?? "")
+                skipIntroSeconds = marks.intro
+                skipOutroSeconds = marks.outro
+            }
+            .onChange(of: skipIntroSeconds) { _, _ in
+                AppSettings.setSkipMarks(show: context?.showName ?? "",
+                                         intro: skipIntroSeconds,
+                                         outro: skipOutroSeconds)
+            }
+            .onChange(of: skipOutroSeconds) { _, _ in
+                AppSettings.setSkipMarks(show: context?.showName ?? "",
+                                         intro: skipIntroSeconds,
+                                         outro: skipOutroSeconds)
             }
             .onChange(of: activePopup) { _, popup in
                 state.setPopupPresented(popup != nil)

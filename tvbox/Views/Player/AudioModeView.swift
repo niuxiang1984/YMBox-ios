@@ -51,8 +51,8 @@ struct AudioModeView: View {
     @State private var candidates: [LyricCandidate] = []
     @State private var candidatesSearching = false
     @State private var scrubSeconds: Double?
-    @AppStorage(HawkConfig.PLAY_SKIP_INTRO) private var skipIntroSeconds = 0
-    @AppStorage(HawkConfig.PLAY_SKIP_OUTRO) private var skipOutroSeconds = 0
+    @State private var skipIntroSeconds = 0
+    @State private var skipOutroSeconds = 0
 
     private enum LyricStatus {
         case searching
@@ -112,6 +112,21 @@ struct AudioModeView: View {
         }
         .environment(\.colorScheme, .dark)
         .task(id: info.posterURL) { await loadArtwork() }
+        .onAppear {
+            let marks = AppSettings.skipMarks(show: info.title)
+            skipIntroSeconds = marks.intro
+            skipOutroSeconds = marks.outro
+        }
+        .onChange(of: skipIntroSeconds) { _, _ in
+            AppSettings.setSkipMarks(show: info.title,
+                                     intro: skipIntroSeconds,
+                                     outro: skipOutroSeconds)
+        }
+        .onChange(of: skipOutroSeconds) { _, _ in
+            AppSettings.setSkipMarks(show: info.title,
+                                     intro: skipIntroSeconds,
+                                     outro: skipOutroSeconds)
+        }
         .task(id: lyricKey) { await loadLyrics() }
         .sheet(isPresented: $showLyricSearch) {
             lyricCandidateSheet
