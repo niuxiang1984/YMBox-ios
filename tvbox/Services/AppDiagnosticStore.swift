@@ -17,33 +17,76 @@ final class AppDiagnosticStore: ObservableObject {
 
     private init() {}
 
-    static func maskedURL(_ urlString: String) -> String {
-        guard let url = URL(string: urlString) else {
+    /// 打码必须如实保留 scheme/host/端口/路径首段，省略处
+    /// 一律用「…」标记，绝不把路径尾段直接拼到 host 后面
+    /// （旧版 host+path.suffix(32) 把引擎代理
+    /// http://localhost:9988/proxy/player/wexYueYue/3/proxy/
+    /// yueyue/m3u8 打码成 http://localhoster/wexYueYue/...，
+    /// 看起来像代理把域名截断拼到了 localhost 后）。
+    nonisolated static func maskedURL(_ urlString: String) -> String {
+        guard let components = URLComponents(string: urlString),
+              let scheme = components.scheme?.lowercased(),
+              !scheme.isEmpty else {
             return "无法解析的地址（长\(urlString.count)）"
         }
-        let host = url.host ?? "本地"
-        let labels = host.split(separator: ".").map(String.init)
-        let maskedHost = labels.enumerated().map { index, label in
-            index == labels.count - 1 || label.count <= 2
-                ? label : String(label.prefix(1)) + "***"
-        }.joined(separator: ".")
-        let queryKeys = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-            .queryItems?.map(\.name).joined(separator: ",") ?? ""
-        // 端口与路径首段必须保留：旧版只拼 host+路径尾 32 字，
-        // 引擎代理 http://localhost:9988/proxy/<uuid> 被打码成
-        // http://localhost<uuid 尾>，看起来像地址拼接丢了端口。
-        let port = url.port.map { ":\($0)" } ?? ""
-        let segments = url.path.split(separator: "/").map(String.init)
+        // data:/blob: 等无 host 地址只报 scheme+长度，不拼假路径。
+        guard scheme == "http" || scheme == "https" || scheme == "file" else {
+            return "\(scheme):（长\(urlString.count)）"
+        }
+        let rawHost = components.host ?? ""
+        if (scheme == "http" || scheme == "https"), rawHost.isEmpty {
+            return "无法解析的地址（长\(urlString.count)）"
+        }
+        let maskedHost: String
+        if rawHost.isEmpty {
+            maskedHost = ""
+        } else if PrebufferCacheService.isLoopbackHost(rawHost) {
+            // 本机地址不是秘密且是定位关键（127 预缓冲代理 vs
+            // localhost 引擎代理），原样保留不打码。
+            maskedHost = rawHost.contains(":") ? "[\(rawHost)]" : rawHost
+        } else {
+            let labels = rawHost.split(separator: ".").map(String.init)
+            maskedHost = labels.enumerated().map { index, label in
+                index == labels.count - 1 || label.count <= 2
+                    ? label : String(label.prefix(1)) + "***"
+            }.joined(separator: ".")
+        }
+        let port = components.port.map { ":\($0)" } ?? ""
+        // 用 percentEncodedPath 切段，避免 %2F 解码造出假段。
+        let segments = components.percentEncodedPath
+            .split(separator: "/").map(String.init)
         let pathNote: String
         if segments.isEmpty {
-            pathNote = url.path.isEmpty ? "" : "/"
+            pathNote = components.percentEncodedPath.isEmpty ? "" : "/"
         } else if segments.count == 1 {
-            pathNote = "/\(segments[0].prefix(24))"
+            let first = segments[0]
+            pathNote = "/" + (first.count > 24
+                ? String(first.prefix(24)) + "…" : first)
         } else {
-            pathNote = "/\(segments[0])/…\(segments.last!.suffix(12))"
+            let first = segments[0]
+            let firstNote = first.count > 24
+                ? String(first.prefix(24)) + "…" : first
+            let last = segments[segments.count - 1]
+            let lastNote = last.count > 12
+                ? "…" + String(last.suffix(12)) : last
+            pathNote = "/\(firstNote)/…/\(lastNote)"
         }
-        return "\(url.scheme ?? "?")://\(maskedHost)\(port)\(pathNote)"
-            + (queryKeys.isEmpty ? "" : "?键:\(queryKeys)")
+        let queryKeys = components.queryItems?
+            .map(\.name).joined(separator: ",") ?? ""
+        var result = maskedHost.isEmpty
+            ? "\(scheme):\(pathNote)"
+            : "\(scheme)://\(maskedHost)\(port)\(pathNote)"
+        if !queryKeys.isEmpty {
+            result += "?键:\(queryKeys)"
+        }
+        if components.user != nil {
+            result += "·含用户信息"
+        }
+        if let portValue = components.port,
+           !(1...65535).contains(portValue) {
+            result += "·端口无效"
+        }
+        return result
     }
 
     func report() -> String {

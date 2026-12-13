@@ -92,6 +92,9 @@ struct DetailView: View {
     @State private var discEntering = false
     @State private var discExiting = false
     @State private var discRevealing = false
+    /// 光碟出场播完但界面还没转回竖屏时，关 cover 前的
+    /// 已等待次数（封顶防方向请求被拒时死等，见 finishDiscExit）。
+    @State private var discExitOrientationWaits = 0
     /// TMDB 匹配（背景/Logo/评分/演职员头像增强，失败回退站点数据）。
     @State private var tmdbMatch: TmdbMatch?
     /// 详情头图轮播下标（海报样式=轮播时 4 秒轮换 TMDB 海报组，
@@ -630,6 +633,7 @@ struct DetailView: View {
             isFullScreenDismissing = false
             let wasDiscExit = discExiting
             discExiting = false
+            discExitOrientationWaits = 0
             // 光碟变详情页后段恢复（只动光碟覆盖层放大变
             // 海报），详情内容不整页缩放、无跳动。
             if wasDiscExit, !reduceMotion {
@@ -673,6 +677,10 @@ struct DetailView: View {
                     audioMode: $audioMode,
                     audioReturnToDetail: $audioReturnToDetail
                 )
+                // 光碟出场期间播放器已被不透明覆盖层盖住：
+                // 关触摸，防盲点旋转钮把刚恢复的竖屏又切回
+                // 横屏（覆盖层本身不吃触摸，会穿透到播放器）。
+                .allowsHitTesting(!discExiting)
             } else {
                 // Spider 解析中先全屏占位，地址到达后自动切到播放器；
                 // 解析失败必须在全屏内可见（底层 Toast 被盖住等于静默失败），
@@ -699,8 +707,7 @@ struct DetailView: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                                 Button("关闭") {
-                                    isFullScreenDismissing = true
-                                    showFullScreen = false
+                                    closeFullScreenCoverAfterPortraitRestore()
                                 }
                                 .buttonStyle(.bordered)
                                 .tint(.white)
@@ -717,8 +724,7 @@ struct DetailView: View {
                     VStack {
                         HStack {
                             Button {
-                                isFullScreenDismissing = true
-                                showFullScreen = false
+                                closeFullScreenCoverAfterPortraitRestore()
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.title2)
@@ -2013,14 +2019,21 @@ struct DetailView: View {
     /// 出场：先在全屏内放光碟倒放（托盘带碟滑出→落到交棒点），再无动画关 cover。
     /// 完成计时归所有者（DispatchQueue）：覆盖层 .task 被取消
     /// 不再提前关 cover 吞掉出场动画（同入场修复）。
+    /// 方向时序（iPhone 不管横/竖屏播放，退出一律回竖屏
+    /// 详情页；iPad 不限）：出场一开始就恢复竖屏掩码+几何，
+    /// 旋转在不透明光碟覆盖层下与托盘滑出（0.64s）重叠
+    /// 完成，关 cover 时已是竖屏，交棒点/放大变详情页都按
+    /// 竖屏几何衔接；旧版等播放器 onDisappear 才恢复，
+    /// cover 先关、详情页横屏闪一秒再转竖屏。
     private func startDiscExit() {
         #if os(iOS)
+        guard !discExiting else { return }
         if reduceMotion {
-            isFullScreenDismissing = true
-            showFullScreen = false
+            closeFullScreenCoverAfterPortraitRestore()
             return
         }
-        guard !discExiting else { return }
+        PlayerOrientation.restore()
+        discExitOrientationWaits = 0
         discExiting = true
         DispatchQueue.main.asyncAfter(
             deadline: .now() + DetailDiscTransitionOverlay.exitDuration
@@ -2035,12 +2048,44 @@ struct DetailView: View {
 
     /// 出场播完（覆盖层兜底与所有者计时谁先到谁执行，状态位防双发）：
     /// 无动画关 cover，onDismiss 凭 discExiting 接光碟放大变详情页。
+    /// 若旋转还没完成（慢设备/几何请求延迟），覆盖层停在
+    /// 交棒帧多等几拍再关，详情页不以横屏露面；封顶
+    /// 3×0.12s，方向请求真被拒时不死等黑屏。
     private func finishDiscExit() {
         guard discExiting, showFullScreen else { return }
+        #if os(iOS)
+        if PlayerOrientation.isPhoneLandscape, discExitOrientationWaits < 3 {
+            discExitOrientationWaits += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                finishDiscExit()
+            }
+            return
+        }
+        #endif
         isFullScreenDismissing = true
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) { showFullScreen = false }
+    }
+
+    /// 无光碟动画的关 cover（减动效退出、解析占位关闭）：
+    /// 同样先恢复竖屏掩码+几何，界面转回竖屏后才关，
+    /// 详情页不闪横屏；已竖屏/iPad 立即关。等待封顶
+    /// 3×0.12s 防方向请求被拒时卡死。
+    private func closeFullScreenCoverAfterPortraitRestore(attempt: Int = 0) {
+        #if os(iOS)
+        if attempt == 0 {
+            PlayerOrientation.restore()
+        }
+        if PlayerOrientation.isPhoneLandscape, attempt < 3 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                closeFullScreenCoverAfterPortraitRestore(attempt: attempt + 1)
+            }
+            return
+        }
+        #endif
+        isFullScreenDismissing = true
+        showFullScreen = false
     }
 
     // MARK: - 动作
@@ -2700,12 +2745,40 @@ struct FullScreenPlayerView: View {
     @State private var showEpisodeSheet = false
 
     private func close() {
+        #if os(iOS)
+        // 关播放前先恢复竖屏掩码+几何（iPhone 一律回竖屏，
+        // iPad 不限）：详情页路径随后走光碟出场，旋转与
+        // 托盘滑出重叠；无宿主路径（下载页）等转回竖屏
+        // 再 dismiss，底层页不闪横屏。播放器 onDisappear
+        // 的恢复只作兜底。
+        PlayerOrientation.restore()
+        if let onCloseRequested {
+            onCloseRequested()
+        } else {
+            dismissAfterPortraitRestore()
+        }
+        #else
         if let onCloseRequested {
             onCloseRequested()
         } else {
             dismiss()
         }
+        #endif
     }
+
+    #if os(iOS)
+    /// 无宿主关闭：界面转回竖屏后才 dismiss（已竖屏/iPad
+    /// 立即关；封顶 3×0.12s 防方向请求被拒时卡死）。
+    private func dismissAfterPortraitRestore(attempt: Int = 0) {
+        if PlayerOrientation.isPhoneLandscape, attempt < 3 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                dismissAfterPortraitRestore(attempt: attempt + 1)
+            }
+            return
+        }
+        dismiss()
+    }
+    #endif
 
     private var chromeContext: PlayerChromeContext {
         var context = PlayerChromeContext()

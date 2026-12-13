@@ -13,7 +13,11 @@ import UIKit
 // - 防息屏：UIApplication.isIdleTimerDisabled，owner 引用计数（内联/全屏短暂并存）。
 // - 方向：AppDelegate.supportedInterfaceOrientations 返回 PlayerOrientation.mask。
 //   iPhone 除播放页外锁定竖屏（默认 mask=.portrait），全屏播放页放开
-//   横屏、旋转按钮切换，退出恢复竖屏；iPad 全方向。
+//   横屏、旋转按钮切换；iPad 全方向。退出时序：不管横/竖屏播放，
+//   关 cover 前先 restore() 恢复竖屏掩码+几何（光碟出场动画期间
+//   完成旋转），详情页只以竖屏露面，不闪横屏；播放器 onDisappear
+//   的 restore() 仅作兜底（旧版只靠它，cover 先关、详情页横屏
+//   露一秒才转竖屏）。
 // - 系统音量：MPVolumeView 隐藏滑杆（Apple 无公开 setter，这是通行做法）；
 //   读数走 AVAudioSession.outputVolume。注：改的是系统音量，不是 player.volume。
 
@@ -75,25 +79,45 @@ enum PlayerOrientation {
 
     @MainActor
     private static func apply(_ target: UIInterfaceOrientationMask) {
+        // 先改掩码再通知+请求几何：顺序反了几何请求会因
+        // 掩码仍是旧方向被系统拒绝/忽略。
         mask = target
         let scene = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }.first
-        scene?.keyWindow?.rootViewController?
-            .setNeedsUpdateOfSupportedInterfaceOrientations()
+        // root 与呈现链逐级通知：全屏 cover 呈现时系统查的
+        // 是最上层呈现 VC 的方向，只通知 root 可能不触发
+        // 重查，旋转要等 cover 关闭后才开始（退出闪横屏
+        // 详情页的成因之一）。退出恢复必须在 cover 还盖着
+        // 时就真正转回竖屏。
+        var controller = scene?.keyWindow?.rootViewController
+        while let current = controller {
+            current.setNeedsUpdateOfSupportedInterfaceOrientations()
+            controller = current.presentedViewController
+        }
         scene?.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
     }
 
+    /// 退出播放：iPhone 一律先恢复竖屏掩码并请求竖屏几何
+    /// （调用方在关 cover 前调，见文件头时序）；iPad 不限，
+    /// 只恢复全方向掩码、不强制几何。
     @MainActor
     static func restore() {
-        mask = UIDevice.current.userInterfaceIdiom == .phone
-            ? .portrait : .allButUpsideDown
         if UIDevice.current.userInterfaceIdiom == .phone {
-            let scene = UIApplication.shared.connectedScenes
-                .compactMap { $0 as? UIWindowScene }.first
-            scene?.keyWindow?.rootViewController?
-                .setNeedsUpdateOfSupportedInterfaceOrientations()
-            scene?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            apply(.portrait)
+        } else {
+            mask = .allButUpsideDown
         }
+    }
+
+    /// iPhone 界面当前是否仍横屏：退出关 cover 前的等待
+    /// 判定（旋转未完成先不露详情页）。iPad 恒 false，
+    /// 不受竖屏口径限制。
+    @MainActor
+    static var isPhoneLandscape: Bool {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return false }
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first
+        return scene?.interfaceOrientation.isLandscape ?? false
     }
 }
 

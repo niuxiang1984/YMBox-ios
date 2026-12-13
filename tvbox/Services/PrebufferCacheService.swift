@@ -110,30 +110,104 @@ final class PrebufferCacheService {
 
     // MARK: - HLS 缓存代理入口
 
-    nonisolated static func isHLS(_ urlString: String) -> Bool {
-        let lower = urlString.lowercased()
-        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else {
-            return false
+    /// 地址完整性校验：scheme 必须 http/https、host 非空、
+    /// 端口（如有）在 1...65535、整串无空白/控制字符。
+    /// 不合格一律视为坏地址，调用方回退原地址直连，绝不
+    /// 把坏地址包进本地代理再以 502 形式失败（掩盖真因）。
+    nonisolated static func validatedHTTPURL(_ urlString: String) -> URL? {
+        guard !urlString.isEmpty,
+              urlString.rangeOfCharacter(
+                from: .whitespacesAndNewlines) == nil,
+              urlString.rangeOfCharacter(
+                from: .controlCharacters) == nil,
+              let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty,
+              !host.contains("..") else { return nil }
+        if let port = url.port, !(1...65535).contains(port) {
+            return nil
         }
+        return url
+    }
+
+    /// 本机 host 精确判定（按解析出的 host，不做子串匹配：
+    /// 子串 "://localhost" 会把 localhoster.example.com /
+    /// localhost.evil.com 误判本机，路径/query 里含
+    /// "127.0.0.1" 的远端地址也会被误排除）。
+    nonisolated static func isLoopbackHost(_ host: String?) -> Bool {
+        guard let host else { return false }
+        var normalized = host.lowercased()
+        if normalized.hasPrefix("[") && normalized.hasSuffix("]") {
+            normalized = String(normalized.dropFirst().dropLast())
+        }
+        if normalized.hasSuffix(".") {
+            normalized = String(normalized.dropLast())
+        }
+        if normalized == "localhost"
+            || normalized.hasSuffix(".localhost")
+            || normalized == "::1" || normalized == "::"
+            || normalized == "0.0.0.0" {
+            return true
+        }
+        // 127.0.0.0/8 全段回环。
+        let labels = normalized.split(separator: ".")
+        return labels.count == 4 && labels[0] == "127"
+            && labels.allSatisfy { Int($0).map { (0...255).contains($0) } ?? false }
+    }
+
+    /// 改写结果校验：必须是自家回环代理形态
+    /// http://127.0.0.1:<合法端口>/playlist.m3u8|localplaylist.m3u8|seg，
+    /// 端口与监听端口一致（给了 expectedPort 时）。
+    nonisolated static func isValidProxyURL(_ urlString: String,
+                                            expectedPort: UInt16? = nil) -> Bool {
+        guard let url = validatedHTTPURL(urlString),
+              url.scheme?.lowercased() == "http",
+              url.host == "127.0.0.1",
+              let port = url.port, (1...65535).contains(port),
+              ["/playlist.m3u8", "/localplaylist.m3u8", "/seg"]
+                .contains(url.path) else { return false }
+        if let expectedPort {
+            return port == Int(expectedPort)
+        }
+        return true
+    }
+
+    nonisolated static func isHLS(_ urlString: String) -> Bool {
+        guard let url = validatedHTTPURL(urlString) else { return false }
         // 本机地址一律不二次代理：127 是自家预缓冲代理，
         // localhost:9988 是猫源引擎网盘代理（UC 等），
         // 再套一层会消费一次性 pst/token 且端口对不上。
-        if lower.contains("127.0.0.1") || lower.contains("://localhost")
-            || lower.contains("://[::1]") { return false }
-        return lower.contains(".m3u8") || lower.contains(".m3u")
-            || lower.contains("/m3u8/") || lower.contains("getm3u8")
-            || lower.contains("type=hls") || lower.contains("format=hls")
-            || lower.contains("type=m3u8") || lower.contains("format=m3u8")
+        // 按 host 精确判定，localhoster 之类远端 host 不误伤。
+        if isLoopbackHost(url.host) { return false }
+        let path = url.path.lowercased()
+        let query = (url.query ?? "").lowercased()
+        let pathQuery = path + "?" + query
+        return path.hasSuffix(".m3u8") || path.hasSuffix(".m3u")
+            || pathQuery.contains(".m3u8/") || pathQuery.contains("/m3u8/")
+            || pathQuery.contains("getm3u8") || query.contains(".m3u8")
+            || pathQuery.contains("type=hls")
+            || pathQuery.contains("format=hls")
+            || pathQuery.contains("type=m3u8")
+            || pathQuery.contains("format=m3u8")
     }
 
     /// HLS 地址改写为本地缓存代理地址；开关关/非 HLS/代理
     /// 起不来返回 nil，调用方回退原地址（绝不阻塞起播）。
     func proxiedPlaylistURL(for urlString: String,
                             headers: [String: String]) async -> String? {
-        guard AppSettings.prebufferToFile, Self.isHLS(urlString) else {
+        guard AppSettings.prebufferToFile,
+              Self.validatedHTTPURL(urlString) != nil,
+              Self.isHLS(urlString) else {
             return nil
         }
-        return await proxy.playlistURL(upstream: urlString, headers: headers)
+        guard let proxied = await proxy.playlistURL(
+            upstream: urlString, headers: headers),
+              Self.isValidProxyURL(proxied) else {
+            // 改写结果不合格（host/port 异常）回退原地址直连。
+            return nil
+        }
+        return proxied
     }
 
     /// 本地 playlist 文件（去广告净化产物）改写为缓存代理
@@ -144,7 +218,10 @@ final class PrebufferCacheService {
               let fileURL = URL(string: fileURLString), fileURL.isFileURL,
               let text = try? String(contentsOf: fileURL, encoding: .utf8),
               text.hasPrefix("#EXTM3U") else { return nil }
-        return await proxy.localPlaylistURL(content: text, headers: headers)
+        guard let proxied = await proxy.localPlaylistURL(
+            content: text, headers: headers),
+              Self.isValidProxyURL(proxied) else { return nil }
+        return proxied
     }
 
     // MARK: - 片头预拉（详情预加载 / 预载下一集共用）
@@ -161,8 +238,7 @@ final class PrebufferCacheService {
             await prefetchSegments(playlistURL: playlistURL, byteLimit: byteLimit)
             return
         }
-        guard let url = URL(string: urlString),
-              url.scheme == "http" || url.scheme == "https" else { return }
+        guard let url = Self.validatedHTTPURL(urlString) else { return }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.setValue("bytes=0-\(max(byteLimit - 1, 0))",
@@ -257,11 +333,16 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 localPlaylists.removeValue(forKey: old)
             }
         }
-        return "http://127.0.0.1:\(port)/localplaylist.m3u8?t=\(token)"
+        let result = "http://127.0.0.1:\(port)/localplaylist.m3u8?t=\(token)"
+        return PrebufferCacheService.isValidProxyURL(
+            result, expectedPort: port) ? result : nil
     }
 
     func playlistURL(upstream: String, headers: [String: String]) async -> String? {
-        guard let port = await ensureStarted() else { return nil }
+        guard PrebufferCacheService.validatedHTTPURL(upstream) != nil,
+              !PrebufferCacheService.isLoopbackHost(
+                URL(string: upstream)?.host),
+              let port = await ensureStarted() else { return nil }
         let token = UUID().uuidString
         queue.sync {
             sessions[token] = headers
@@ -271,7 +352,9 @@ final class PrebufferProxyServer: @unchecked Sendable {
             }
         }
         let encoded = Self.base64URL(Data(upstream.utf8))
-        return "http://127.0.0.1:\(port)/playlist.m3u8?u=\(encoded)&t=\(token)"
+        let result = "http://127.0.0.1:\(port)/playlist.m3u8?u=\(encoded)&t=\(token)"
+        return PrebufferCacheService.isValidProxyURL(
+            result, expectedPort: port) ? result : nil
     }
 
     private func ensureStarted() async -> UInt16? {
@@ -285,7 +368,12 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 self.startWaiters.append { continuation.resume(returning: $0) }
                 guard self.listener == nil else { return }
                 do {
-                    let listener = try NWListener(using: .tcp, on: .any)
+                    // 只监听回环：旧版 .any 绑全部接口，局域网
+                    // 可达此代理（与类注释「只监听回环」不符）。
+                    let parameters = NWParameters.tcp
+                    parameters.requiredLocalEndpoint = .hostPort(
+                        host: .ipv4(.loopback), port: .any)
+                    let listener = try NWListener(using: parameters)
                     self.listener = listener
                     listener.stateUpdateHandler = { [weak self] state in
                         guard let self else { return }
@@ -394,7 +482,10 @@ final class PrebufferProxyServer: @unchecked Sendable {
         guard let encoded = request.query["u"],
               let upstreamData = Self.base64URLDecode(encoded),
               let upstream = String(data: upstreamData, encoding: .utf8),
-              let upstreamURL = URL(string: upstream) else {
+              let upstreamURL = PrebufferCacheService
+                .validatedHTTPURL(upstream),
+              !PrebufferCacheService.isLoopbackHost(upstreamURL.host)
+        else {
             return Self.httpResponse(status: 400, body: Data(),
                                      contentType: "text/plain")
         }
@@ -455,13 +546,35 @@ final class PrebufferProxyServer: @unchecked Sendable {
     /// 指向代理；变体 playlist 走 /playlist，分片/key/map 走 /seg。
     static func rewritePlaylist(_ text: String, base: URL,
                                 port: UInt16, token: String) -> String {
+        // 端口非法时整表不改写，分片按原地址直连，
+        // 绝不产出 http://127.0.0.1:0/... 之类坏地址。
+        guard port != 0 else { return text }
         func proxied(_ uri: String) -> String {
-            let absolute = URL(string: uri, relativeTo: base)?
-                .absoluteURL.absoluteString ?? uri
+            let trimmed = uri.trimmingCharacters(in: .whitespaces)
+            let lower = trimmed.lowercased()
+            // data:/blob:/file: 等非 http URI（如内嵌 key）
+            // 原样保留，包进代理必然拉不到。
+            if lower.hasPrefix("data:") || lower.hasPrefix("blob:")
+                || lower.hasPrefix("file:") || lower.hasPrefix("about:") {
+                return uri
+            }
+            guard let absolute = URL(string: trimmed, relativeTo: base)?
+                    .absoluteURL.absoluteString,
+                  PrebufferCacheService.validatedHTTPURL(absolute) != nil,
+                  // 本机分片（引擎代理）直连不二次代理：
+                  // 旧版 isHLS 对 localhost 返回 false 后走
+                  // /seg 路由，变体 playlist 也被当分片，
+                  // 其相对分片再解析到代理 /seg 必坏。
+                  !PrebufferCacheService.isLoopbackHost(
+                    URL(string: absolute)?.host) else {
+                return uri
+            }
             let route = PrebufferCacheService.isHLS(absolute)
                 ? "playlist.m3u8" : "seg"
             let encoded = base64URL(Data(absolute.utf8))
-            return "http://127.0.0.1:\(port)/\(route)?u=\(encoded)&t=\(token)"
+            let result = "http://127.0.0.1:\(port)/\(route)?u=\(encoded)&t=\(token)"
+            return PrebufferCacheService.isValidProxyURL(
+                result, expectedPort: port) ? result : uri
         }
         var out: [String] = []
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -499,7 +612,10 @@ final class PrebufferProxyServer: @unchecked Sendable {
         defer { session.invalidateAndCancel() }
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode) else { return nil }
+              (200..<300).contains(http.statusCode),
+              // 重定向落到本机（引擎/自家代理）不跟随消费。
+              !PrebufferCacheService.isLoopbackHost(http.url?.host)
+        else { return nil }
         return (data, http)
     }
 

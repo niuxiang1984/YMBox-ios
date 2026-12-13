@@ -634,6 +634,8 @@ struct AVPlayerContentView: View {
             PlayerIdleTimer.shared.end(owner: sleepPreventionOwner)
             PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
             #if os(iOS)
+            // 兜底恢复：正常退出已在关 cover 前恢复竖屏
+            // （见 DetailView 出场时序），此处防异常消失漏恢复。
             if isFullScreen { PlayerOrientation.restore() }
             #endif
             seekPreview.cancel()

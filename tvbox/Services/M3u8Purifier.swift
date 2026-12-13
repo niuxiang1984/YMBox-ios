@@ -65,16 +65,20 @@ enum M3u8Purifier {
         if noAdFlagKeywords.contains(where: { flag.contains($0) }) {
             return false
         }
-        let lower = urlString.lowercased()
-        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return false }
-        let isHLS = lower.contains(".m3u8") || lower.contains(".m3u")
-            || lower.contains("/m3u8/") || lower.contains("getm3u8")
-            || lower.contains("type=hls") || lower.contains("format=hls")
-            || lower.contains("type=m3u8") || lower.contains("format=m3u8")
-        guard isHLS else { return false }
-        guard !lower.contains("127.0.0.1"),
-              !lower.contains("://localhost"),
-              !urlString.contains("url=") else { return false }
+        // 按解析结果判定（与预缓冲共用校验）：坏地址
+        // （无 host/端口越界/含空白）与本机地址（引擎代理
+        // localhost:9988、自家 127 代理）不净化、直连；
+        // 子串判定会误伤 localhoster 等远端 host 与路径里
+        // 含 127.0.0.1/url= 的正常地址。
+        guard let url = PrebufferCacheService
+                .validatedHTTPURL(urlString),
+              !PrebufferCacheService.isLoopbackHost(url.host),
+              PrebufferCacheService.isHLS(urlString) else { return false }
+        // 解析转发地址（query 带 url= 参数）不净化。
+        let queryNames = URLComponents(url: url,
+                                       resolvingAgainstBaseURL: false)?
+            .queryItems?.map { $0.name.lowercased() } ?? []
+        guard !queryNames.contains("url") else { return false }
         return true
     }
 
@@ -82,7 +86,9 @@ enum M3u8Purifier {
     /// 否则返回原地址（失败回退不阻塞）。
     static func purify(urlString: String,
                        headers: [String: String]) async -> (url: String, removed: Int) {
-        guard shouldPurify(urlString), let url = URL(string: urlString) else {
+        guard shouldPurify(urlString),
+              let url = PrebufferCacheService
+                .validatedHTTPURL(urlString) else {
             return (urlString, 0)
         }
         guard let content = await fetch(url: url, headers: headers),
@@ -91,7 +97,9 @@ enum M3u8Purifier {
         }
         // 主 playlist（多码率）：跟随第一个变体净化（对齐安卓
         // extractForwardUrl）；变体拉取失败回退原主地址。
-        if let variant = firstVariantURL(base: url, content: content) {
+        if content.contains("#EXT-X-STREAM-INF") {
+            guard let variant = firstVariantURL(base: url, content: content)
+            else { return (urlString, 0) }
             guard let variantContent = await fetch(url: variant, headers: headers),
                   variantContent.hasPrefix("#EXTM3U") else {
                 return (urlString, 0)
@@ -131,7 +139,15 @@ enum M3u8Purifier {
                 if target.isEmpty { continue }
                 guard !target.hasPrefix("#"),
                       target.contains(".m3u8") else { break }
-                return URL(string: target, relativeTo: base)?.absoluteURL
+                // 变体地址完整性校验：无 host/端口越界/本机
+                // 地址不跟随，回退原主地址直连。
+                guard let absolute = URL(string: target, relativeTo: base)?
+                        .absoluteURL.absoluteString,
+                      let variant = PrebufferCacheService
+                        .validatedHTTPURL(absolute),
+                      !PrebufferCacheService
+                        .isLoopbackHost(variant.host) else { return nil }
+                return variant
             }
         }
         return nil
@@ -158,9 +174,14 @@ enum M3u8Purifier {
             .appendingPathComponent("M3u8Purify", isDirectory: true)
         guard let dir else { return (fallback, 0) }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let name = "\(abs(url.absoluteString.hashValue)).m3u8"
+        // 文件名用地址 SHA256：hashValue 每进程随机且可撞，
+        // 撞名会把别的集的净化 playlist 喂给本集。
+        let name = PrebufferCacheService.cacheKey(
+            for: url.absoluteString) + ".m3u8"
         let file = dir.appendingPathComponent(name)
-        guard (try? purified.write(to: file, atomically: true, encoding: .utf8)) != nil else {
+        guard (try? purified.write(to: file, atomically: true, encoding: .utf8)) != nil,
+              let written = try? String(contentsOf: file, encoding: .utf8),
+              written.hasPrefix("#EXTM3U") else {
             return (fallback, 0)
         }
         return (file.absoluteString, removed)
@@ -712,7 +733,7 @@ private final class Engine {
                 let item = raw.trimmingCharacters(in: .whitespaces)
                 if item.isEmpty { return raw }
                 if hasURIAttribute(item) { return resolveURILine(raw) }
-                if !item.hasPrefix("#"), !item.hasPrefix("http") {
+                if !item.hasPrefix("#") {
                     return absoluteURL(item)
                 }
                 return raw
@@ -722,10 +743,18 @@ private final class Engine {
 
     private func absoluteURL(_ line: String) -> String {
         let item = line.trimmingCharacters(in: .whitespaces)
-        if item.isEmpty || item.hasPrefix("http://") || item.hasPrefix("https://") {
+        if item.isEmpty { return item }
+        let lower = item.lowercased()
+        // 非 http scheme（data: 内嵌 key 等）原样保留。
+        if lower.hasPrefix("data:") || lower.hasPrefix("blob:")
+            || lower.hasPrefix("file:") {
             return item
         }
-        return URL(string: item, relativeTo: baseURL)?.absoluteURL.absoluteString ?? item
+        guard let absolute = URL(string: item, relativeTo: baseURL)?
+                .absoluteURL.absoluteString,
+              PrebufferCacheService.validatedHTTPURL(absolute) != nil
+        else { return item }
+        return absolute
     }
 
     private func hasURIAttribute(_ line: String) -> Bool {

@@ -38,7 +38,7 @@ final class PrebufferCacheTests: XCTestCase {
         """
         let rewritten = PrebufferProxyServer.rewritePlaylist(
             content, base: base, port: 18080, token: "tok")
-        XCTAssertTrue(rewritten.contains("/playlist?u="))
+        XCTAssertTrue(rewritten.contains("/playlist.m3u8?u="))
     }
 
     func testIsHLSDetection() {
@@ -47,12 +47,114 @@ final class PrebufferCacheTests: XCTestCase {
         XCTAssertFalse(PrebufferCacheService.isHLS(
             "https://cdn.example.com/movie.mp4"))
         XCTAssertFalse(PrebufferCacheService.isHLS(
-            "http://127.0.0.1:18080/playlist?u=abc"))
+            "http://127.0.0.1:18080/playlist.m3u8?u=abc"))
         XCTAssertFalse(PrebufferCacheService.isHLS("file:///tmp/a.m3u8"))
     }
 
     func testLimitTitles() {
         XCTAssertEqual(AppSettings.prebufferLimitTitle(256), "256 MB")
         XCTAssertEqual(AppSettings.prebufferLimitTitle(2048), "2 GB")
+    }
+
+    func testLoopbackHostExactMatchNotSubstring() {
+        // 引擎代理本机地址不二次代理/不净化。
+        XCTAssertFalse(PrebufferCacheService.isHLS(
+            "http://localhost:9988/proxy/player/wexYueYue/3/proxy/yueyue/m3u8?domain=a&path=b&ck=c&type=1"))
+        XCTAssertFalse(PrebufferCacheService.isHLS(
+            "http://[::1]:9988/a.m3u8"))
+        XCTAssertFalse(PrebufferCacheService.isHLS(
+            "http://127.5.0.1:8080/a.m3u8"))
+        // localhost 打头的远端 host 不是本机，正常走代理判定。
+        XCTAssertTrue(PrebufferCacheService.isHLS(
+            "https://localhoster.example.com/vod/index.m3u8"))
+        XCTAssertTrue(PrebufferCacheService.isHLS(
+            "https://localhost.example.com/vod/index.m3u8"))
+        // 路径/query 含 127.0.0.1 的远端地址不误排除。
+        XCTAssertTrue(PrebufferCacheService.isHLS(
+            "https://cdn.example.com/127.0.0.1/index.m3u8"))
+        // userinfo 里的 localhost 不是 host。
+        XCTAssertTrue(PrebufferCacheService.isHLS(
+            "https://localhost@cdn.example.com/index.m3u8"))
+    }
+
+    func testValidatedHTTPURLRejectsBadAddresses() {
+        XCTAssertNil(PrebufferCacheService.validatedHTTPURL(
+            "https://cdn.example.com:99999/index.m3u8"))
+        XCTAssertNil(PrebufferCacheService.validatedHTTPURL(
+            "https://cdn.example.com:0/index.m3u8"))
+        XCTAssertNil(PrebufferCacheService.validatedHTTPURL(
+            "https:///index.m3u8"))
+        XCTAssertNil(PrebufferCacheService.validatedHTTPURL(
+            "file:///tmp/index.m3u8"))
+        XCTAssertNil(PrebufferCacheService.validatedHTTPURL(
+            "https://cdn.example.com/index .m3u8"))
+        XCTAssertNotNil(PrebufferCacheService.validatedHTTPURL(
+            "http://localhost:9988/proxy/a.m3u8"))
+        // 坏地址不进代理改写（调用方回退原地址直连）。
+        XCTAssertFalse(PrebufferCacheService.isHLS(
+            "https://cdn.example.com:99999/index.m3u8"))
+    }
+
+    func testProxyURLValidation() {
+        XCTAssertTrue(PrebufferCacheService.isValidProxyURL(
+            "http://127.0.0.1:18080/playlist.m3u8?u=abc&t=tok",
+            expectedPort: 18080))
+        XCTAssertFalse(PrebufferCacheService.isValidProxyURL(
+            "http://127.0.0.1:18081/playlist.m3u8?u=abc",
+            expectedPort: 18080))
+        XCTAssertFalse(PrebufferCacheService.isValidProxyURL(
+            "http://127.0.0.1:0/playlist.m3u8?u=abc"))
+        XCTAssertFalse(PrebufferCacheService.isValidProxyURL(
+            "http://localhost:18080/playlist.m3u8?u=abc"))
+        XCTAssertFalse(PrebufferCacheService.isValidProxyURL(
+            "https://cdn.example.com/playlist.m3u8?u=abc"))
+    }
+
+    func testRewriteLeavesLocalAndDataURIsDirect() {
+        let base = URL(string: "https://cdn.example.com/vod/index.m3u8")!
+        let content = """
+        #EXTM3U
+        #EXT-X-KEY:METHOD=AES-128,URI="data:text/plain;base64,AAAA"
+        #EXTINF:10.000,
+        http://localhost:9988/proxy/seg1.ts
+        #EXTINF:10.000,
+        seg2.ts
+        #EXT-X-ENDLIST
+        """
+        let rewritten = PrebufferProxyServer.rewritePlaylist(
+            content, base: base, port: 18080, token: "tok")
+        XCTAssertTrue(rewritten.contains(
+            "URI=\"data:text/plain;base64,AAAA\""))
+        XCTAssertTrue(rewritten.contains(
+            "\nhttp://localhost:9988/proxy/seg1.ts\n"))
+        XCTAssertTrue(rewritten.contains("http://127.0.0.1:18080/seg?u="))
+        // 端口非法整表不改写，不产出 127.0.0.1:0 坏地址。
+        XCTAssertEqual(PrebufferProxyServer.rewritePlaylist(
+            content, base: base, port: 0, token: "tok"), content)
+    }
+
+    func testMaskedURLKeepsHostPortAndFirstSegment() {
+        // 回归：旧版打码成 http://localhoster/wexYueYue/...
+        let masked = AppDiagnosticStore.maskedURL(
+            "http://localhost:9988/proxy/player/wexYueYue/3/proxy/yueyue/m3u8?domain=a&path=b&ck=c&type=1")
+        XCTAssertEqual(masked,
+            "http://localhost:9988/proxy/…/m3u8?键:domain,path,ck,type")
+        XCTAssertFalse(masked.contains("localhoster"))
+        // 预缓冲代理与引擎代理可区分（127 不打码）。
+        XCTAssertEqual(AppDiagnosticStore.maskedURL(
+            "http://127.0.0.1:18080/playlist.m3u8?u=abc&t=tok"),
+            "http://127.0.0.1:18080/playlist.m3u8?键:u,t")
+        // 远端 host 打码但保留端口/首段。
+        XCTAssertEqual(AppDiagnosticStore.maskedURL(
+            "https://cdn.example.com:8443/vod/seg1.ts?token=x"),
+            "https://c***.e***.com:8443/vod/…/seg1.ts?键:token")
+        // IPv6 带括号、file 不拼假 host、data 只报长度。
+        XCTAssertTrue(AppDiagnosticStore.maskedURL(
+            "http://[::1]:9988/proxy/a.m3u8")
+            .hasPrefix("http://[::1]:9988/proxy/"))
+        XCTAssertTrue(AppDiagnosticStore.maskedURL(
+            "file:///tmp/M3u8Purify/abc.m3u8").hasPrefix("file:/tmp/"))
+        XCTAssertTrue(AppDiagnosticStore.maskedURL(
+            "data:text/plain;base64,AAAA").hasPrefix("data:（长"))
     }
 }

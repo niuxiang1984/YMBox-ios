@@ -89,6 +89,16 @@ final class M3u8PurifierTests: XCTestCase {
         XCTAssertFalse(M3u8Purifier.shouldPurify("https://cdn.example.com/a.mp4"))
         XCTAssertFalse(M3u8Purifier.shouldPurify("http://127.0.0.1:8080/a.m3u8"))
         XCTAssertFalse(M3u8Purifier.shouldPurify("https://cdn.example.com/a.m3u8?url=x"))
+        // 引擎代理不净化；localhost 打头的远端 host 正常净化；
+        // 路径含 url= 不是解析转发；坏端口不净化直连。
+        XCTAssertFalse(M3u8Purifier.shouldPurify(
+            "http://localhost:9988/proxy/player/wexYueYue/3/proxy/yueyue/m3u8?domain=a"))
+        XCTAssertTrue(M3u8Purifier.shouldPurify(
+            "https://localhoster.example.com/a.m3u8"))
+        XCTAssertTrue(M3u8Purifier.shouldPurify(
+            "https://cdn.example.com/url=abc/a.m3u8"))
+        XCTAssertFalse(M3u8Purifier.shouldPurify(
+            "https://cdn.example.com:99999/a.m3u8"))
         defaults.set(false, forKey: HawkConfig.M3U8_PURIFY)
         XCTAssertFalse(M3u8Purifier.shouldPurify("https://cdn.example.com/a.m3u8"))
     }
