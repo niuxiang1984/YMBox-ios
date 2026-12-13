@@ -12,6 +12,8 @@ struct ContinueWatchingRow: View {
     var containerWidth: CGFloat = 390
     @Query(sort: \VodRecord.updateTime, order: .reverse)
     private var records: [VodRecord]
+    /// 当前集剧照（元数据）：vodId → still URL，缺失回退海报。
+    @State private var stillURLs: [String: URL] = [:]
 
     var body: some View {
         let items = Array(records.prefix(12))
@@ -36,6 +38,25 @@ struct ContinueWatchingRow: View {
                 }
             }
         }
+        .task(id: records.prefix(12).map(\.vodId).joined(separator: ",")) {
+            await loadStills()
+        }
+    }
+
+    private func loadStills() async {
+        for item in records.prefix(12) where stillURLs[item.vodId] == nil {
+            guard let match = await TmdbService.shared.match(
+                name: item.vodName, year: "") else { continue }
+            let episode = (playbackState(from: item)?.episodeIndex ?? 0) + 1
+            let episodes = await TmdbService.shared.seasonEpisodes(
+                match: match, season: 1)
+            if let still = episodes.first(where: {
+                $0.episodeNumber == episode
+            })?.stillPath,
+               let url = TmdbSettings.imageURL(path: still, size: "w500") {
+                stillURLs[item.vodId] = url
+            }
+        }
     }
 
     /// 竖屏约半屏一张（两列），宽屏上限 260。
@@ -47,7 +68,7 @@ struct ContinueWatchingRow: View {
         let state = playbackState(from: item)
         return VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottomLeading) {
-                CachedAsyncImage(url: URL.posterURL(from: item.vodPic)) { image in
+                CachedAsyncImage(url: stillURLs[item.vodId] ?? URL.posterURL(from: item.vodPic)) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: {
                     Rectangle().fill(Color.primary.opacity(0.08))
