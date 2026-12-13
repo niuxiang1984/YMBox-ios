@@ -820,11 +820,11 @@ struct DetailSourceSwitchSheet: View {
             let searchable = ApiConfig.shared.getSearchableSources()
                 .filter { $0.isSupportedInSwift }
             sources = searchable
-            // 默认勾选与全局搜索相同的优先站源（上限 12），其余可手动勾选后重搜。
-            let prioritized = SourceService.prioritizedSearchSources(
-                searchable, homeSource: ApiConfig.shared.homeSourceBean
-            )
-            checkedKeys = Set(prioritized.map(\.key))
+            // 用户选定：默认全选所有可搜站并自动搜索（不再
+            // 只优先 12 个）；取消勾选后点搜索按勾选范围。
+            // searchAll 并发限流+单站超时+流式 partial，
+            // 全选不卡死、结果先到先出。
+            checkedKeys = Set(searchable.map(\.key))
             startSearch()
         }
         .onDisappear {
