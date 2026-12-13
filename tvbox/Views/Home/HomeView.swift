@@ -455,9 +455,6 @@ struct HomeView: View {
                 topBarIconButton(systemName: "ellipsis", rotated: true, label: "搜索设置", chrome: chrome) {
                     activeSheet = .searchSettings
                 }
-                topBarIconButton(systemName: "magnifyingglass", rotated: false, label: "搜索", chrome: chrome) {
-                    activeSheet = .search(HomeSearchRequest(keyword: "", searchOnAppear: false))
-                }
             }
             .frame(height: 44)
             .glassCapsule(interactive: true, clear: true)
@@ -540,14 +537,6 @@ struct HomeView: View {
                     .rotationEffect(.degrees(90))
             }
             .accessibilityLabel("搜索设置")
-            Button {
-                activeSheet = .search(HomeSearchRequest(keyword: "", searchOnAppear: false))
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(chrome)
-            }
-            .accessibilityLabel("搜索")
         }
     }
     #endif

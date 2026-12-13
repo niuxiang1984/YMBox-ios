@@ -214,8 +214,16 @@ struct ContentView: View {
                         Color.clear.frame(height: DockLayout.bottomInset(legacy: 96))
                     }
             }
+            // 搜索独立成 dock 右侧单独圆钮（role .search 系统
+            // 分离呈现，dock 本体随之缩短，Rex/YimiMusic 形态）；
+            // 右上只留三点按钮。
+            Tab(value: 5, role: .search) {
+                configurationContent { SearchView() }
+            }
         }
-        .tabBarMinimizeBehavior(.never)
+        // 上滑收缩：滚动时 dock 缩到左边成一个圆钮（系统
+        // minimize，YimiMusic 同口径），回顶/点按恢复展开。
+        .tabBarMinimizeBehavior(.onScrollDown)
         .tint(AppTheme.primary)
         .onChange(of: selectedTab) { _, _ in
             HapticManager.shared.selection()
@@ -253,13 +261,29 @@ struct ContentView: View {
                 }
                 .tag(4)
                 .toolbar(.hidden, for: .tabBar)
+            configurationContent { SearchView() }
+                .tag(5)
+                .toolbar(.hidden, for: .tabBar)
         }
         .onPreferenceChange(DockHiddenPreferenceKey.self) { hidden in
             dockHiddenByPage = hidden
         }
         .overlay(alignment: .bottom) {
             if selectedTab != 2 && !dockHiddenByPage && !dockVisibility.isHidden {
-                floatingTabBar
+                HStack(spacing: 8) {
+                    floatingTabBar
+                    Button { selectedTab = 5 } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(selectedTab == 5 ? AppTheme.primary
+                                             : (colorScheme == .dark ? .white : .black))
+                            .frame(width: 64, height: 64)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .glassCapsule(interactive: true, clear: true)
+                    .accessibilityLabel("搜索")
+                }
                     // YMMusic FloatingChrome 口径：左右边距 12、底距 6。
                     .padding(.horizontal, 12)
                     .padding(.bottom, 6)
