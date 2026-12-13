@@ -20,7 +20,10 @@ struct HomeView: View {
     /// 程序化导航路径：继续观看/分类卡/全部按钮每次点击真实入栈，
     /// 返回自动出栈，避免值型链接激活态残留导致二次点击无反应。
     @State private var navigationPath = NavigationPath()
-    @State private var heroColor: Color?
+    /// Hero 底色放独立 ObservableObject：跟手滑动逐帧回传
+    /// 插值色时只有背景层观察重绘，整首页 body 不逐帧重算
+    /// （旧 @State 逐帧变更是横滑卡帧主因之一）。
+    @StateObject private var heroBackdrop = HeroBackdropModel()
     /// Hero 横滑/吸附滑动进行中：期间暂停背景雾气漂移，
     /// 不与大海报跟手滑动抢帧（Hero 回调驱动）。
     @State private var heroSliding = false
@@ -78,28 +81,23 @@ struct HomeView: View {
                 let screenHeight = geometry.frame(in: .global).maxY
                     + geometry.safeAreaInsets.bottom
                 ZStack(alignment: .top) {
-                    AnimatedMistBackground(
-                        heroColor: isImmersive ? heroColor : nil,
-                        heroProgress: isImmersive ? heroBackdropProgress(containerHeight: containerSize.height) : 0,
-                        // 上滑后终点背景上加 YMMusic 两团雾随进度淡入。
-                        scrollMists: isImmersive,
+                    HeroBackdropBackground(
+                        model: heroBackdrop,
+                        immersive: isImmersive,
+                        hasHero: !viewModel.heroVideos.isEmpty,
+                        progress: isImmersive ? heroBackdropProgress(containerHeight: containerSize.height) : 0,
                         // 下拉/刷新保持/回弹/Hero 横滑期间暂停
                         // 雾气漂移，不与逐帧重绘抢帧（90 秒
                         // 周期无感）：三团大半径径向渐变 20fps
                         // 重栅格是横滑偶发掉帧的背景开销。
                         mistPaused: isImmersive
                             && (pullDistance > 0.5 || isPullRefreshing
-                                || holdOffset > 0.5 || heroSliding)
+                                || holdOffset > 0.5 || heroSliding),
+                        dark: colorScheme == .dark
                     )
-                        // 下拉/回弹逐帧重绘时底色/进度恒定，
-                        // 跳过背景层 body 重算（取色插值/柔光渐变）。
-                        .equatable()
                         .ignoresSafeArea()
                         .id(seedColorHex)
                     content(containerSize: containerSize)
-                        // 当前整页底色上行，dock 玻璃 tint 同步海报色。
-                        .preference(key: HomeHeroTintPreferenceKey.self,
-                                    value: heroTint(containerHeight: containerSize.height))
                         // 无 Hero 时底色是浅色主题底，分区文字不能再用白色，
                         // 否则浅色模式下标题白底白字看不见。
                         .environment(\.homeHeroTextColor,
@@ -352,20 +350,6 @@ struct HomeView: View {
             // 未达阈值松手（含拉过又推回）：不刷新，重置提示标记。
             pullTriggered = false
         }
-    }
-
-    /// 当前整页实际底色（取色底按上滑进度插值到 Yimi Music
-    /// 原色终点），经 preference 上行给 dock 做玻璃 tint；
-    /// 无 Hero 时 nil。
-    private func heroTint(containerHeight: CGFloat) -> HomeHeroTint? {
-        guard isImmersive, !viewModel.heroVideos.isEmpty, let heroColor else { return nil }
-        let endpoint = AnimatedMistBackground.heroEndpointColor(
-            dark: colorScheme == .dark)
-        let resolved = AnimatedMistBackground.blend(
-            heroColor, endpoint,
-            fraction: heroBackdropProgress(containerHeight: containerHeight))
-        let (r, g, b) = AnimatedMistBackground.components(of: resolved)
-        return HomeHeroTint(red: r, green: g, blue: b)
     }
 
     /// 文字/图标色切换滚动量：「继续观看」标题中心过屏幕中线
@@ -631,14 +615,11 @@ struct HomeView: View {
                         contentHoldOffset: contentHoldOffset,
                         textSwitchOffset: textSwitchOffset(
                             containerHeight: containerSize.height),
-                        onColorChange: { color in
-                            // 不带 withAnimation：动画化 heroColor
-                            // 状态会让整首页 body 在 0.45s 内逐帧
-                            // 重算，与横滑吸附同帧抢主线程（卡帧
-                            // 主因）。底色过渡由 AnimatedMistBackground
-                            // 内部对 resolvedBaseColor 的动画承担，
-                            // 只重绘背景层。
-                            if heroColor != color { heroColor = color }
+                        onColorChange: { color, duration in
+                            // 只写独立模型：背景层单独观察重绘，
+                            // 整首页 body 不随跟手逐帧重算。
+                            heroBackdrop.update(color: color,
+                                                animationDuration: duration)
                         },
                         // 首页推荐站大海报按片名搜索；资源站
                         // 大海报直接进该资源详情（2026-12-13）。
@@ -1118,3 +1099,54 @@ extension View {
     }
 }
 #endif
+
+
+/// Hero 底色模型（独立观察域）：跟手滑动逐帧插值色只
+/// 触发背景层重绘，不进 HomeView 的 @State 逐帧重算整页。
+final class HeroBackdropModel: ObservableObject {
+    @Published private(set) var color: Color?
+    @Published private(set) var animationDuration: Double = 0.42
+
+    func update(color: Color?, animationDuration: Double) {
+        if self.animationDuration != animationDuration {
+            self.animationDuration = animationDuration
+        }
+        if self.color != color { self.color = color }
+    }
+}
+
+/// 首页背景层（单独观察 HeroBackdropModel）：底色 + 上滑
+/// 进度插值 + dock tint preference 都在此层算，逐帧变色
+/// 只重绘这一层。
+private struct HeroBackdropBackground: View {
+    @ObservedObject var model: HeroBackdropModel
+    let immersive: Bool
+    let hasHero: Bool
+    let progress: Double
+    let mistPaused: Bool
+    let dark: Bool
+
+    var body: some View {
+        AnimatedMistBackground(
+            heroColor: immersive ? model.color : nil,
+            heroProgress: progress,
+            // 上滑后终点背景上加 YMMusic 两团雾随进度淡入。
+            scrollMists: immersive,
+            mistPaused: mistPaused,
+            heroColorAnimationDuration: model.animationDuration
+        )
+        .equatable()
+        // 当前整页底色上行，dock 玻璃 tint 同步海报色。
+        .preference(key: HomeHeroTintPreferenceKey.self, value: tint)
+    }
+
+    private var tint: HomeHeroTint? {
+        guard immersive, hasHero, let color = model.color else { return nil }
+        let resolved = AnimatedMistBackground.blend(
+            color,
+            AnimatedMistBackground.heroEndpointColor(dark: dark),
+            fraction: progress)
+        let (r, g, b) = AnimatedMistBackground.components(of: resolved)
+        return HomeHeroTint(red: r, green: g, blue: b)
+    }
+}

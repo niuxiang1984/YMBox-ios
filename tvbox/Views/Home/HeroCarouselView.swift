@@ -7,7 +7,7 @@ import UIKit
 
 /// Hero 轮播（对齐 Rex，用户 2026-12-12 视频实证）：
 /// 全宽、高 = 屏高×0.58 钳制 360–560 + 178 底部信息块，16s 自动无限循环；
-/// 切换为横向分页滑动——前/当前/后三页并排，手动左右滑跟手推入、
+/// 切换为层叠滑入——当前页静止垫底、进场页压上层跟手滑入覆盖、
 /// 松手按位移/速度吸附切张，自动轮播同样滑动过渡（原交叉淡入
 /// 太不明显，用户要求改 Rex 同款）；Logo/年份/评分随页滑动，
 /// 圆点固定同步选中态，取色底随切张过渡；点击进
@@ -33,7 +33,11 @@ struct HeroCarouselView: View {
     /// 文字/图标色切换滚动量（「继续观看」过屏幕中线，首页按
     /// 实测屏高算后传入，见 homeTextSwitchOffset）。
     var textSwitchOffset: CGFloat = .infinity
-    var onColorChange: (Color?) -> Void = { _ in }
+    /// 底色回传：(颜色, 动画时长)。跟手滑动逐帧传当前/进场页
+    /// 按滑动进度插值的颜色、时长 0（Rex 口径，录屏逐帧实测：
+    /// 背景随进度连续渐变，非过半切换）；吸附/弹回/自动轮播传
+    /// 目标色 + 与滑动同长动画，背景与海报同步到位。
+    var onColorChange: (Color?, Double) -> Void = { _, _ in }
     /// 点击当前大海报：由首页打开全屏搜索页并按片名自动搜索。
     var onTap: (Movie.Video) -> Void = { _ in }
     /// 横滑/吸附滑动进行中通知：首页据此暂停背景雾气漂移，
@@ -53,8 +57,6 @@ struct HeroCarouselView: View {
     /// 横滑进行中：抑制点击进搜索，并让自动轮播计时在松手后重启。
     @State private var isDragging = false
     @State private var dragEndCount: Int = 0
-    /// 滑动中已回传取色的目标下标，避免重复回传。
-    @State private var colorReportedIndex: Int?
     @State private var colorCache: [String: Color] = [:]
     /// 取色计算在途键（去重）：邻页取色提前预计算，滑动过半
     /// 直接命中缓存回传，不在跟手途中现算/现下图。
@@ -188,15 +190,17 @@ struct HeroCarouselView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            // Rex 横向分页：前/当前/后三页并排，整体按 dragOffset
-            // 跟手平移，松手吸附到整页；caption 随页走，圆点固定。
+            // Rex 层叠滑入（2026-12-13 录屏逐帧实测，用户纠正）：
+            // 不是整页平移推挤——当前页静止垫底，进场页压在上层
+            // 从一侧滑入覆盖（左滑下一张自右入、右滑上一张自左
+            // 入），两页交界是进场页的硬边；caption 随进场页走、
+            // 旧 caption 被覆盖，圆点/下方内容不动，整页底色随
+            // 滑动进度在两页取色间连续插值。
             ZStack {
-                // 整页 Equatable 隔离：跟手逐帧只有外层 offset
-                // 变，三页的海报/蒙版/羽化/caption 修饰链不重建、
-                // 不重 diff（旧实现每帧重建三页整棵视图树，
-                // ProMotion 下与 pan 事件抢主线程，偶发掉帧）。
-                ForEach(renderedPagesCache.isEmpty
-                        ? makeRenderedPages() : renderedPagesCache) { rendered in
+                // 整页 Equatable 隔离：跟手逐帧只有进场页外层
+                // offset 变，当前/进场两页的海报/蒙版/羽化/
+                // caption 修饰链不重建、不重 diff。
+                ForEach(stackedPages(width: geometry.size.width)) { rendered in
                     HeroPageView(
                         video: rendered.video,
                         data: pageData(for: rendered.video),
@@ -218,7 +222,8 @@ struct HeroCarouselView: View {
                         onTap: onTap
                     )
                     .equatable()
-                    .offset(x: CGFloat(rendered.relative) * geometry.size.width + dragOffset)
+                    .offset(x: rendered.offset)
+                    .zIndex(rendered.relative == 0 ? 0 : 1)
                 }
             }
             .frame(width: geometry.size.width, height: height)
@@ -294,7 +299,6 @@ struct HeroCarouselView: View {
             setDragging(false)
             isSettling = false
             pendingTmdbCache = [:]
-            colorReportedIndex = nil
             onSlideStateChange(false)
             refreshRenderedPages()
             refreshPageData()
@@ -332,6 +336,29 @@ struct HeroCarouselView: View {
         let relative: Int
         let video: Movie.Video
         let id: String
+        /// 层叠偏移：当前页恒 0（静止垫底），进场页按
+        /// dragOffset 自屏外滑入覆盖。
+        var offset: CGFloat = 0
+    }
+
+    /// 层叠渲染页：当前页 + 进场页（滑动方向决定前/后页）。
+    /// 进场页偏移 = dragOffset ∓ 页宽：左滑（dragOffset<0）
+    /// 下一张自右入，右滑上一张自左入；静止时只渲染当前页。
+    private func stackedPages(width: CGFloat) -> [RenderedPage] {
+        let pages = renderedPagesCache.isEmpty
+            ? makeRenderedPages() : renderedPagesCache
+        guard videos.count > 1, width > 0, dragOffset != 0 else {
+            return pages.filter { $0.relative == 0 }
+        }
+        let incomingRelative = dragOffset < 0 ? 1 : -1
+        return pages.compactMap { page in
+            if page.relative == 0 { return page }
+            guard page.relative == incomingRelative else { return nil }
+            var incoming = page
+            incoming.offset = dragOffset
+                - CGFloat(incomingRelative) * width
+            return incoming
+        }
     }
 
     private func refreshRenderedPages() {
@@ -371,16 +398,11 @@ struct HeroCarouselView: View {
             deferredLoadGeneration += 1
             colorPrecomputeGeneration += 1
             isSettling = false
-            colorReportedIndex = nil
             onSlideStateChange(true)
         }
         let clamped = min(max(dx, -pageWidth), pageWidth)
         if abs(clamped - dragOffset) > 0.01 { dragOffset = clamped }
-        let target = displayIndex
-        if target != currentIndex, colorReportedIndex != target {
-            colorReportedIndex = target
-            reportColor(for: target)
-        }
+        reportBlendedColor()
     }
 
     /// 松手吸附：位移过 1/4 页或甩动速度够快就切张，否则弹回。
@@ -422,7 +444,6 @@ struct HeroCarouselView: View {
             currentIndex = next
             dragOffset = 0
             isSettling = false
-            colorReportedIndex = nil
             onSlideStateChange(false)
             applyPendingTmdb()
             reportColor()
@@ -432,7 +453,9 @@ struct HeroCarouselView: View {
         }
         isSettling = true
         onSlideStateChange(true)
-        if step != 0 { reportColor(for: next) }
+        // 吸附/弹回/自动：底色动画到目标页取色，时长与滑动
+        // 同步（跟手段已按进度插值到中途色，动画从中途色续走）。
+        reportColor(for: next, animationDuration: duration)
         withAnimation(.easeOut(duration: duration)) {
             dragOffset = -CGFloat(step) * pageWidth
         }
@@ -446,7 +469,6 @@ struct HeroCarouselView: View {
                 dragOffset = 0
             }
             isSettling = false
-            colorReportedIndex = nil
             onSlideStateChange(false)
             // 落位后再应用挂起的 TMDB 结果；预取/匹配/邻页
             // 取色全部延后到动画结束之后排期，不在落位帧
@@ -695,17 +717,52 @@ struct HeroCarouselView: View {
 
     private func reportColor() { reportColor(for: currentIndex) }
 
-    private func reportColor(for index: Int) {
+    private func cachedColor(for index: Int) -> Color? {
+        guard videos.indices.contains(index) else { return nil }
+        let video = videos[index]
+        return colorCache[colorKey(for: video, data: pageData(for: video))]
+    }
+
+    /// 跟手底色：当前页与进场页取色按滑动进度
+    /// |dragOffset|/页宽 线性插值逐帧回传（时长 0 不带动画），
+    /// Rex 录屏实测背景随进度连续渐变。任一页取色未算好时
+    /// 先用另一页颜色并触发补算，算好后按当时进度续报。
+    private func reportBlendedColor() {
+        guard videos.count > 1, pageWidth > 0, dragOffset != 0 else {
+            reportColor()
+            return
+        }
+        let incoming = (currentIndex + (dragOffset < 0 ? 1 : -1)
+                        + videos.count) % videos.count
+        let progress = Double(min(abs(dragOffset) / pageWidth, 1))
+        let from = cachedColor(for: currentIndex)
+        let to = cachedColor(for: incoming)
+        for index in [currentIndex, incoming]
+        where cachedColor(for: index) == nil {
+            let video = videos[index]
+            let data = pageData(for: video)
+            if !colorInFlight.contains(colorKey(for: video, data: data)) {
+                computeColor(for: video, data: data, reportIndex: index)
+            }
+        }
+        guard let base = from ?? to else { return }
+        hasReportedColor = true
+        onColorChange(AnimatedMistBackground.blend(
+            base, to ?? base, fraction: from == nil ? 0 : progress), 0)
+    }
+
+    private func reportColor(for index: Int,
+                             animationDuration: Double = 0.42) {
         guard videos.indices.contains(index) else {
             hasReportedColor = false
-            onColorChange(nil)
+            onColorChange(nil, animationDuration)
             return
         }
         let video = videos[index]
         let data = pageData(for: video)
         if let cached = colorCache[colorKey(for: video, data: data)] {
             hasReportedColor = true
-            onColorChange(cached)
+            onColorChange(cached, animationDuration)
             return
         }
         // 未预计算到：只在从未回传过时垫种子色，之后保持
@@ -714,7 +771,8 @@ struct HeroCarouselView: View {
         // 再切一次，滑动过半时两次打断跟手帧。
         if !hasReportedColor {
             hasReportedColor = true
-            onColorChange(Self.backdropTint(of: AppTheme.primary))
+            onColorChange(Self.backdropTint(of: AppTheme.primary),
+                          animationDuration)
         }
         computeColor(for: video, data: data, reportIndex: index)
     }
@@ -778,9 +836,12 @@ struct HeroCarouselView: View {
         guard let rgb else { return }
         let color = Color(.sRGB, red: rgb.0, green: rgb.1, blue: rgb.2, opacity: 1)
         colorCache[key] = color
-        if displayIndex == reportIndex {
+        if isDragging {
+            // 跟手途中补算到达：按当时进度插值续报，不跳变。
+            reportBlendedColor()
+        } else if displayIndex == reportIndex {
             hasReportedColor = true
-            onColorChange(color)
+            onColorChange(color, 0.42)
         }
     }
 

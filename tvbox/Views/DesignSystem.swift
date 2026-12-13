@@ -40,6 +40,10 @@ struct AnimatedMistBackground: View, Equatable {
     /// 渐变 20fps 重栅格与回弹逐帧重绘抢主线程/ GPU，90 秒
     /// 漂移周期暂停一两秒肉眼无感，恢复时相位只前进暂停时长。
     var mistPaused: Bool = false
+    /// Hero 底色切换动画时长：跟手逐帧插值回传时为 0
+    /// （颜色已按滑动进度算好，不再叠时间动画滞后）；
+    /// 吸附/静止换色传与滑动同步的时长。
+    var heroColorAnimationDuration: Double = 0.42
 
     /// 只比输入值（@Environment 不参与）：首页下拉/回弹逐帧
     /// 重绘时底色/进度不变，配合 .equatable() 跳过整层重算；
@@ -50,6 +54,8 @@ struct AnimatedMistBackground: View, Equatable {
             && lhs.heroProgress == rhs.heroProgress
             && lhs.scrollMists == rhs.scrollMists
             && lhs.mistPaused == rhs.mistPaused
+            && lhs.heroColorAnimationDuration
+                == rhs.heroColorAnimationDuration
     }
 
     @Environment(\.colorScheme) private var colorScheme
@@ -61,11 +67,13 @@ struct AnimatedMistBackground: View, Equatable {
     private static let heroGlowPeriod: Double = 90
 
     init(heroColor: Color? = nil, heroProgress: Double = 0,
-         scrollMists: Bool = false, mistPaused: Bool = false) {
+         scrollMists: Bool = false, mistPaused: Bool = false,
+         heroColorAnimationDuration: Double = 0.42) {
         self.heroColor = heroColor
         self.heroProgress = min(max(heroProgress, 0), 1)
         self.scrollMists = scrollMists
         self.mistPaused = mistPaused
+        self.heroColorAnimationDuration = heroColorAnimationDuration
     }
 
     var body: some View {
@@ -74,7 +82,10 @@ struct AnimatedMistBackground: View, Equatable {
                 if heroColor != nil {
                     // 单层底色：取色底随上滑插值到主题底，换页时颜色平滑转过去。
                     resolvedBaseColor
-                        .animation(.easeInOut(duration: 0.42), value: heroColorKey)
+                        .animation(heroColorAnimationDuration > 0
+                                       ? .easeOut(duration: heroColorAnimationDuration)
+                                       : nil,
+                                   value: heroColorKey)
                 } else {
                     themeGradient
                 }
