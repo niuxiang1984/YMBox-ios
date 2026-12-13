@@ -89,6 +89,50 @@ function mergeSetCookie(cookie, response) {
 
 const BAIDU_COMMON_QUERY = "channel=chunlei&web=1&app_id=250528&clienttype=0";
 
+// d.pcs 直链对请求头形态挑剔且两种来源口径不同：sharedownload
+// 的 dlink 认 pan.baidu.com UA，转存 filemetas 的 dlink 真机
+// sourceRefused（pan UA+Referer+全量 Cookie）。猫源实现分歧在
+// netdisk 客户端 UA / 只带 BDUSS / 不带 Cookie。逐形态 Range
+// 探针 1KB，选首个 200/206 的头返回播放器，不再盲猜；
+// 全拒时退 netdisk+BDUSS（own-drive dlink 最常见口径）。
+async function baiduDlinkHeader(link, cookie, fetchValue) {
+  const bduss = cookie.match(/(?:^|;\s*)(BDUSS=[^;]+)/)?.[1].trim() || "";
+  const candidates = [
+    { label: "netdisk+BDUSS",
+      header: { "User-Agent": "netdisk;13.0.0;PC;PC-Windows;10.0.19045;WindowsBaiduYunGuanJia",
+                ...(bduss ? { Cookie: bduss } : {}) } },
+    { label: "pan+全量Cookie",
+      header: { "User-Agent": "pan.baidu.com",
+                Referer: "https://pan.baidu.com/", Cookie: cookie } },
+    { label: "netdisk+全量Cookie",
+      header: { "User-Agent": "netdisk;13.0.0;PC;PC-Windows;10.0.19045;WindowsBaiduYunGuanJia",
+                Cookie: cookie } },
+    { label: "浏览器+全量Cookie",
+      header: { "User-Agent": BAIDU_UA,
+                Referer: "https://pan.baidu.com/", Cookie: cookie } },
+    { label: "netdisk无Cookie",
+      header: { "User-Agent": "netdisk;13.0.0;PC;PC-Windows;10.0.19045;WindowsBaiduYunGuanJia" } }
+  ];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const key = JSON.stringify(candidate.header);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      const probe = await fetchValue(link, {
+        headers: { ...candidate.header, Range: "bytes=0-1023" },
+        signal: AbortSignal.timeout(10_000) });
+      const type = probe.headers.get("content-type") || "";
+      await probe.body?.cancel().catch(() => {});
+      if ([200, 206].includes(probe.status)
+          && !/json|html/i.test(type)) {
+        return candidate.header;
+      }
+    } catch { /* 探针失败试下一形态 */ }
+  }
+  return candidates[0].header;
+}
+
 // sharedownload 118/113/加密 list 兜底：转存到自己网盘根目录
 // （ondup=newcopy 不覆盖已有），再 filemetas 取 dlink。转存件
 // 不立即删除（删了直链 404），与参考实现同口径。
@@ -146,9 +190,7 @@ async function baiduTransferFallback({ file, shareid, uk, cookie, headers, fetch
     const link = metaBody?.list?.[0]?.dlink || metaBody?.info?.[0]?.dlink;
     if (link) {
       return { parse: 0, jx: 0, url: link,
-               header: { "User-Agent": "pan.baidu.com",
-                         Referer: "https://pan.baidu.com/",
-                         Cookie: cookie } };
+               header: await baiduDlinkHeader(link, cookie, fetchValue) };
     }
   }
   return { error: steps.join("，") };
@@ -308,9 +350,7 @@ async function playBaiduEpisode(file, credentials, fetchValue) {
         // Baidu dlinks reject browser UAs (403); spider convention is
         // the pan.baidu.com client UA for playback.
         return { parse: 0, jx: 0, url: link,
-                 header: { "User-Agent": "pan.baidu.com",
-                           Referer: "https://pan.baidu.com/",
-                           Cookie: cookie } };
+                 header: await baiduDlinkHeader(link, cookie, fetchValue) };
       }
       errno = result?.errno;
       // New share page: sharedownload may return errno 118/113
@@ -373,7 +413,7 @@ export async function resolveCatVodCloudPlayer(argumentsValue, credentials, fetc
     const detail = /HTTP \d+|code \d+|网络错误|没有找到|播放缓存|原画地址无效|目录过多|超时|无法保存|没有返回可播放地址|缓存内容|暂时繁忙|限制该文件/
       .test(rawDetail) && !/https?:|cookie|token/i.test(rawDetail)
       ? rawDetail : "未知步骤失败";
-    const diag = `${detail.replace(/^夸克登录已失效（(.*)）$/, "$1")}`
+    const diag = `${detail.replace(/^夸克登录已失效，请重新登录更新凭据（(.*)）$/, "$1")}`
       + `，${credentialDiagnostic(credentials.quarkCookie)}`;
     throw new GatewayError(authentication ? "CLOUD_AUTH_REQUIRED" : "CLOUD_PLAYBACK_FAILED",
       authentication

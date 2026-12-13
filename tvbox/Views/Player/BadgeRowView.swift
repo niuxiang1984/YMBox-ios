@@ -53,7 +53,14 @@ struct BadgeRowView: View {
             }
         }
         .task(id: taskKey) {
-            await reload()
+            // 独立任务渲染：控制栏隐藏/播放失败使本行卸载时
+            // .task 取消曾把渲染与诊断一起杀掉，诊断永远停在
+            // 「待渲染」、本地图标也上不了屏。命中即渲染，
+            // 不随视图生命周期取消。
+            let sources = sources
+            Task { @MainActor in
+                await reload(sources: sources)
+            }
         }
     }
 
@@ -76,10 +83,9 @@ struct BadgeRowView: View {
         #endif
     }
 
-    private func reload() async {
+    private func reload(sources: [String]) async {
         finishedLoading = false
         let result = await BadgeStore.shared.match(candidates: sources)
-        guard !Task.isCancelled else { return }
         let matched = result.badges
         badges = matched
         // 已缓存图先出，缺的并发取图：渲染器内部串行渲染，
@@ -92,7 +98,15 @@ struct BadgeRowView: View {
             }
         }
         images = loaded
+        // 本地图标优先渲染上屏，远程死服务器图标不堵本地。
         let missing = matched.filter { loaded[$0.id] == nil }
+            .sorted { a, b in
+                let la = BadgeSVGRenderer.localIconFileName(from: a.imageURL)
+                    .map { BadgeSVGRenderer.bundledIconData(fileName: $0) != nil } ?? false
+                let lb = BadgeSVGRenderer.localIconFileName(from: b.imageURL)
+                    .map { BadgeSVGRenderer.bundledIconData(fileName: $0) != nil } ?? false
+                return la && !lb
+            }
         if !missing.isEmpty {
             let box = BadgeImageBox()
             await withTaskGroup(of: Void.self) { group in
@@ -110,10 +124,7 @@ struct BadgeRowView: View {
                 // 合并已就绪图（取图并发、合并在主线程）。
                 var drained = 0
                 while drained < missing.count {
-                    if Task.isCancelled {
-                        group.cancelAll()
-                        break
-                    }
+                    // 不因视图卸载取消：渲染跑完写诊断。
                     let ready = box.drain()
                     for (id, image) in ready {
                         if let image { images[id] = image }
@@ -124,7 +135,6 @@ struct BadgeRowView: View {
                     }
                 }
             }
-            guard !Task.isCancelled else { return }
             for (id, image) in box.drain() {
                 if let image { images[id] = image }
             }

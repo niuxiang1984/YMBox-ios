@@ -289,18 +289,12 @@ async function quarkJSON(pathValue, {
   //   2. PC shape, __puus stripped
   //   3. Web shape (drive.quark.cn + browser UA), __puus stripped
   const stripped = stripQuarkPuus(cookie);
+  // 只试 PC 全量 + 去 __puus 两形态：真机四形态全 401/31004，
+  // 反复换形态只会轮换 __puus 使其失效；两形态都拒即登录
+  // 本身失效，明确提示重新登录，不再轮换。
   const forms = [{ base: QUARK_API_BASE, userAgent: QUARK_USER_AGENT, cookie, label: "PC" }];
-  if (/(?:^|;\s*)__(?:pus|puus)=/.test(cookie)) {
-    if (stripped !== cookie) {
-      forms.push({ base: QUARK_API_BASE, userAgent: QUARK_USER_AGENT, cookie: stripped, label: "去__puus" });
-    }
-    forms.push({ base: QUARK_WEB_API_BASE, userAgent: QUARK_WEB_USER_AGENT, cookie: stripped, label: "网页" });
-    // Device evidence: PC + stripped both 401/31004. AList-style
-    // web host with the full cookie and the PC UA on the web
-    // host are the remaining coherent shapes before concluding
-    // the login itself is dead.
-    forms.push({ base: QUARK_WEB_API_BASE, userAgent: QUARK_WEB_USER_AGENT, cookie, label: "网页全量" });
-    forms.push({ base: QUARK_WEB_API_BASE, userAgent: QUARK_USER_AGENT, cookie, label: "网页PC-UA" });
+  if (stripped !== cookie) {
+    forms.push({ base: QUARK_API_BASE, userAgent: QUARK_USER_AGENT, cookie: stripped, label: "去__puus" });
   }
   const tried = [];
   for (let formIndex = 0; formIndex < forms.length; formIndex += 1) {
@@ -344,7 +338,7 @@ async function quarkJSON(pathValue, {
     if (!response.ok) {
       if (authRejected) {
         throw new GatewayError("CLOUD_AUTH_REQUIRED",
-          `夸克登录已失效（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}）`, 401);
+          `夸克登录已失效，请重新登录更新凭据（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}）`, 401);
       }
       if ([429, 503].includes(response.status)) throw new GatewayError("CLOUD_BUSY", `夸克暂时繁忙（${step} HTTP ${response.status}）`, 503);
       throw new Error(`夸克${step}返回 HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}`);
@@ -352,7 +346,7 @@ async function quarkJSON(pathValue, {
     if (failureCode !== undefined && ![0, 200].includes(Number(failureCode))) {
       if (authRejected) {
         throw new GatewayError("CLOUD_AUTH_REQUIRED",
-          `夸克登录已失效（${step} HTTP ${response.status}，code ${failureCode}${triedNote}）`, 401);
+          `夸克登录已失效，请重新登录更新凭据（${step} HTTP ${response.status}，code ${failureCode}${triedNote}）`, 401);
       }
       throw new Error(`夸克${step}失败（code ${failureCode}）`);
     }

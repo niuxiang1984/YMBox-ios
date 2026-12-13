@@ -57,7 +57,7 @@ test("Expired Quark Cookie is distinguished from missing credentials", async () 
       assert.equal(options.headers.cookie, "__pus=fixture-expired-value");
       return Response.json({ code: 31004 }, { status: 401 });
     }), { code: "CLOUD_AUTH_REQUIRED",
-      message: /夸克登录已失效，请在 TVBox 网盘设置中更新 Cookie（share\/sharepage\/detail HTTP 401，code 31004，已试PC HTTP 401 code 31004/ });
+      message: /夸克登录已失效，请在 TVBox 网盘设置中更新 Cookie（share\/sharepage\/detail HTTP 401，code 31004，凭据长/ });
 });
 
 test("Quark playback failures do not return upstream private diagnostics", async () => {
@@ -82,6 +82,12 @@ test("Baidu episodes require Baidu cookie and resolve via sharedownload", async 
   const result = await resolveCatVodCloudPlayer({ id },
     { baiduCookie: "BDUSS=fixture-value-long" }, async (url, options) => {
       calls.push(String(url));
+      if (String(url).includes("d.pcs.baidu.com")) {
+        assert.match(options.headers["User-Agent"], /^netdisk;/);
+        assert.equal(options.headers.Range, "bytes=0-1023");
+        return new Response("x", { status: 206,
+          headers: { "content-type": "video/mp4" } });
+      }
       assert.equal(options.headers.cookie, "BDUSS=fixture-value-long");
       if (String(url).includes("tplconfig")) {
         return Response.json({ data: { sign: "s", timestamp: 1, shareid: 9, uk: 8 } });
@@ -90,7 +96,7 @@ test("Baidu episodes require Baidu cookie and resolve via sharedownload", async 
     });
   assert.equal(result.url, "https://d.pcs.baidu.com/file/x");
   assert.equal(result.header.Cookie, "BDUSS=fixture-value-long");
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
 });
 
 test("Baidu sharedownload errno 118 falls back to transfer + filemetas", async () => {
@@ -113,6 +119,10 @@ test("Baidu sharedownload errno 118 falls back to transfer + filemetas", async (
       if (text.includes("share/transfer")) {
         assert.match(text, /shareid=9&from=8&sekey=sekey%2Bvalue/);
         return Response.json({ errno: 0, extra: { list: [{ to_fs_id: 99 }] } });
+      }
+      if (text.includes("d.pcs.baidu.com")) {
+        return new Response("x", { status: 206,
+          headers: { "content-type": "video/mp4" } });
       }
       if (text.includes("filemetas")) {
         return Response.json({ errno: 0, list: [{ dlink: "https://d.pcs.baidu.com/file/y" }] });
@@ -157,7 +167,7 @@ test("Quark cookie wrapped by engine scan (<md5>=__pus=...) is unwrapped before 
       ].includes(options.headers.cookie));
       return new Response(null, { status: 401 });
     }), { code: "CLOUD_AUTH_REQUIRED",
-      message: /share\/sharepage\/detail HTTP 401，已试PC HTTP 401\/去__puus HTTP 401\/网页 HTTP 401\/网页全量 HTTP 401，凭据长 \d+，键 2（__pus,__puus）/ });
+      message: /share\/sharepage\/detail HTTP 401，已试PC HTTP 401，凭据长 \d+，键 2（__pus,__puus）/ });
 });
 
 test("Baidu verify runs despite stale BDCLND, errno 112 refetches sign, dlink uses client UA", async () => {
@@ -179,13 +189,17 @@ test("Baidu verify runs despite stale BDCLND, errno 112 refetches sign, dlink us
       if (text.includes("tplconfig")) {
         return Response.json({ data: { sign: "s", timestamp: 1, shareid: 9, uk: 8 } });
       }
+      if (text.includes("d.pcs.baidu.com")) {
+        return new Response("x", { status: 206,
+          headers: { "content-type": "video/mp4" } });
+      }
       downloads += 1;
       assert.match(String(options.body), /fresh-sekey/);
       if (downloads === 1) return Response.json({ errno: 112 });
       return Response.json({ list: [{ dlink: "https://d.pcs.baidu.com/file/y" }] });
     });
   assert.equal(result.url, "https://d.pcs.baidu.com/file/y");
-  assert.equal(result.header["User-Agent"], "pan.baidu.com");
+  assert.match(result.header["User-Agent"], /^netdisk;/);
   assert.equal(calls.filter(c => c.includes("/share/verify")).length, 1);
   assert.equal(calls.filter(c => c.includes("tplconfig")).length, 2);
   assert.equal(downloads, 2);

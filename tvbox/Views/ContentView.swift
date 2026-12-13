@@ -225,7 +225,7 @@ struct ContentView: View {
             // 搜索独立成 dock 右侧单独圆钮（role .search 系统
             // 分离呈现，dock 本体随之缩短，Rex/YimiMusic 形态）；
             // 右上只留三点按钮。
-            Tab("搜索", systemImage: "magnifyingglass", value: 5) {
+            Tab("搜索", systemImage: "magnifyingglass", value: 5, role: .search) {
                 configurationContent { SearchView() }
             }
         }
@@ -307,8 +307,10 @@ struct ContentView: View {
                         .glassCapsule(interactive: true, clear: true)
                         .accessibilityLabel("展开底栏")
                         Spacer()
+                        searchRoundButton
                     } else {
                         floatingTabBar
+                        searchRoundButton
                     }
                 }
                     // YMMusic FloatingChrome 口径：左右边距 12、底距 6。
@@ -338,6 +340,30 @@ struct ContentView: View {
         )
     }
 
+    /// 搜索单独圆钮（dock 右侧，不进 dock 胶囊；上滑收缩时
+    /// dock 缩左、圆钮留右）。
+    private var searchRoundButton: some View {
+        Button {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                selectedTab = 5
+            }
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 23, weight: .semibold))
+                Text("搜索")
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .foregroundStyle(selectedTab == 5 ? AppTheme.primary
+                             : (colorScheme == .dark ? Color.white : Color.black))
+            .frame(width: 64, height: 64)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .glassCapsule(interactive: true, clear: true)
+        .accessibilityLabel("搜索")
+    }
+
     private var dockItems: [YMMusicGlassTabBar.Item] {
         var items: [YMMusicGlassTabBar.Item] = [
             .init(tab: 0, title: "首页", icon: "house"),
@@ -347,7 +373,6 @@ struct ContentView: View {
             items.append(.init(tab: 2, title: "直播", icon: "tv"))
         }
         items.append(.init(tab: 4, title: "我的", icon: "person"))
-        items.append(.init(tab: 5, title: "搜索", icon: "magnifyingglass"))
         return items
     }
     #endif
