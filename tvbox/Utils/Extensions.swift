@@ -102,6 +102,14 @@ struct HawkConfig {
     static let DANMAKU_FANCY = "player_danmaku_fancy"
     /// 弹幕图标（默认开，对齐 Android DANMAKU_ICON；花式关时不生效）。
     static let DANMAKU_ICON = "player_danmaku_icon"
+    /// 字幕样式（借鉴 Arcane 字幕设置形态）：字号档/底距/背景浓度。
+    static let SUBTITLE_SIZE = "player_subtitle_size"
+    static let SUBTITLE_BOTTOM = "player_subtitle_bottom"
+    static let SUBTITLE_BG = "player_subtitle_bg"
+    /// 第二字幕延迟（秒）。
+    static let SUBTITLE_DELAY = "player_subtitle_delay"
+    /// assrt 在线字幕 token（用户自填，空则只查迅雷）。
+    static let ASSRT_TOKEN = "player_assrt_token"
     /// 直播显示时间（默认关，对齐 Android 偏好设置）。
     static let LIVE_SHOW_TIME = "live_show_time"
     /// 直播显示网速（默认关；网速采样未接通时仅存开关）。

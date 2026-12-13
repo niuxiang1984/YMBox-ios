@@ -1,5 +1,6 @@
 import SwiftUI
 import Combine
+import UniformTypeIdentifiers
 import AVFoundation
 #if canImport(AetherEngine)
 import AetherEngine
@@ -474,6 +475,19 @@ final class AetherPlayerSessionController: ObservableObject {
             engine.clearSubtitle()
         }
         selectedSubtitleTrackID = id
+    }
+
+    /// 导入/在线下载的外挂字幕：追加外挂轨并同地址同进度
+    /// 重载（AE 外挂字幕在 LoadOptions 声明，无中途添加 API
+    /// 线索）；重载后自动优先中文选中新轨。
+    func addExternalSubtitle(url: URL, title: String) {
+        guard isOwner, let currentURLString,
+              let mediaURL = URL(string: currentURLString) else { return }
+        currentSubtitles.removeAll { $0.url == url }
+        currentSubtitles.append(SourceSubtitle(
+            title: title, url: url, language: "zh", headers: [:]))
+        startLoad(url: mediaURL,
+                  startPosition: max(currentTimeSeconds, 0))
     }
 
     func scrubPreviewImage(seconds: Double) async -> PlatformImage? {
@@ -1044,16 +1058,34 @@ private final class AetherPiPDelegate: NSObject,
 #if canImport(AetherEngine)
 private struct AetherSubtitleOverlay: View {
     let cues: [SubtitleCue]
+    var secondaryText: String? = nil
+    @AppStorage(HawkConfig.SUBTITLE_SIZE) private var subtitleSize = 17.0
+    @AppStorage(HawkConfig.SUBTITLE_BOTTOM)
+    private var subtitleBottom = 72.0
+    @AppStorage(HawkConfig.SUBTITLE_BG) private var subtitleBG = 0.35
 
     var body: some View {
-        VStack {
+        VStack(spacing: 4) {
             Spacer()
             ForEach(cues) { cue in
                 cueView(cue)
             }
+            if let secondaryText, !secondaryText.isEmpty {
+                Text(secondaryText)
+                    .font(.system(size: max(subtitleSize - 3, 12),
+                                  weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .multilineTextAlignment(.center)
+                    .shadow(color: .black.opacity(0.9),
+                            radius: 2, x: 0, y: 1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(Color.black.opacity(subtitleBG),
+                                in: RoundedRectangle(cornerRadius: 6))
+            }
         }
         .padding(.horizontal, 24)
-        .padding(.bottom, 72)
+        .padding(.bottom, subtitleBottom)
         .allowsHitTesting(false)
     }
 
@@ -1063,13 +1095,13 @@ private struct AetherSubtitleOverlay: View {
         case .text, .richText:
             if let text = cue.text, !text.isEmpty {
                 Text(text)
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: subtitleSize, weight: .semibold))
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                     .shadow(color: .black.opacity(0.9), radius: 2, x: 0, y: 1)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.35),
+                    .background(Color.black.opacity(subtitleBG),
                                 in: RoundedRectangle(cornerRadius: 6))
             }
         case .image(let image):
@@ -1138,6 +1170,12 @@ struct AetherPlayerContentView: View {
     @State private var videoZoomScale: CGFloat = 1.0
     @State private var isBoosting = false
     @State private var showDanmakuSettings = false
+    @State private var showSubtitleImporter = false
+    @State private var importAsSecondary = false
+    @State private var showOnlineSubtitle = false
+    @State private var secondaryCues: [ExternalSubtitleParser.Cue] = []
+    @AppStorage(HawkConfig.SUBTITLE_DELAY)
+    private var subtitleDelay = 0.0
     @State private var danmakuPending = false
     /// 本次是否真正进过后台（scenePhase .background）：
     /// 回前台自动续播只认真后台，控制中心等 inactive 不算。
@@ -1177,7 +1215,12 @@ struct AetherPlayerContentView: View {
         .overlay {
             #if canImport(AetherEngine)
             if interactive, audioMode?.wrappedValue != true {
-                AetherSubtitleOverlay(cues: controller.subtitleCues)
+                AetherSubtitleOverlay(
+                    cues: controller.subtitleCues,
+                    secondaryText: ExternalSubtitleParser.activeText(
+                        in: secondaryCues,
+                        at: controller.currentTimeSeconds,
+                        delay: subtitleDelay))
             }
             #endif
         }
@@ -1258,6 +1301,24 @@ struct AetherPlayerContentView: View {
                 ? "第\(danmakuEpisodeNumber)集" : danmakuEpisode,
             danmakuOn: $danmakuOn,
             onPresentedChange: { chrome.setPopupPresented($0) })
+        .fileImporter(
+            isPresented: $showSubtitleImporter,
+            allowedContentTypes: [.data],
+            allowsMultipleSelection: false
+        ) { result in
+            handleSubtitleImport(result)
+        }
+        .sheet(isPresented: $showOnlineSubtitle) {
+            OnlineSubtitlePanel(
+                initialQuery: (danmakuCorrectedTitle.isEmpty
+                    ? danmakuTitle : danmakuCorrectedTitle)
+                    + (danmakuEpisode.isEmpty ? "" : " " + danmakuEpisode)
+            ) { fileURL, title in
+                controller.addExternalSubtitle(url: fileURL, title: title)
+                chrome.showOSD(icon: "captions.bubble",
+                               text: "字幕已加载：\(title)")
+            }
+        }
         .onChange(of: danmakuOn) { _, on in
             if on { loadDanmaku() }
         }
@@ -1434,6 +1495,11 @@ struct AetherPlayerContentView: View {
             } ?? "关闭字幕"
             chrome.showOSD(icon: "captions.bubble", text: name)
         }
+        actions.onImportSubtitle = { secondary in
+            importAsSecondary = secondary
+            showSubtitleImporter = true
+        }
+        actions.onSearchOnlineSubtitle = { showOnlineSubtitle = true }
         actions.onSelectPlayScale = { mode in
             playScaleRaw = mode.rawValue
             controller.applyPlayScale(mode)
@@ -1463,6 +1529,47 @@ struct AetherPlayerContentView: View {
     /// +固定延迟 1.5s，慢起播时仍在首帧窗口内竞争）；
     /// 8s 未起播（失败/暂停）兜底照常拉，状态文案不缺席。
     /// 已在播（切集/TMDB 校正迟到）立即拉。
+    private func handleSubtitleImport(
+        _ result: Result<[URL], Error>
+    ) {
+        guard case .success(let urls) = result,
+              let picked = urls.first else { return }
+        let ext = picked.pathExtension.lowercased()
+        guard OnlineSubtitleService.supportedExtensions.contains(ext)
+        else {
+            chrome.showOSD(text: "暂不支持该字幕格式（SRT/ASS/SSA/VTT）")
+            return
+        }
+        let accessed = picked.startAccessingSecurityScopedResource()
+        defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: picked),
+              data.count <= OnlineSubtitleService.maxBytes else {
+            chrome.showOSD(text: "字幕文件过大或读取失败")
+            return
+        }
+        let cues = ExternalSubtitleParser.parse(data: data)
+        guard !cues.isEmpty else {
+            chrome.showOSD(text: "字幕解析为 0 条")
+            return
+        }
+        if importAsSecondary {
+            secondaryCues = cues
+            chrome.showOSD(icon: "captions.bubble",
+                           text: "第二字幕已加载 \(cues.count) 条")
+            return
+        }
+        guard let directory = try? OnlineSubtitleService
+            .subtitleDirectory() else { return }
+        let file = directory.appendingPathComponent(
+            picked.lastPathComponent)
+        guard (try? data.write(to: file, options: .atomic)) != nil
+        else { return }
+        controller.addExternalSubtitle(
+            url: file,
+            title: picked.deletingPathExtension().lastPathComponent)
+        chrome.showOSD(icon: "captions.bubble", text: "外挂字幕已加载")
+    }
+
     private func scheduleDanmaku() {
         // 立即加载：详情预载缓存命中即上屏，未命中并行竞速
         // 不阻塞起播。旧版等 isPlaying 或 8s 超时才查，起播

@@ -60,7 +60,8 @@ private struct DanmakuGlassPanel<Content: View>: View {
                 style: .continuous))
             .trueGlass(in: RoundedRectangle(
                 cornerRadius: DanmakuPanelStyle.cornerRadius,
-                style: .continuous), clear: true)
+                style: .continuous),
+                tint: Color(white: 0.18, opacity: 0.55))
     }
 }
 

@@ -378,6 +378,10 @@ struct PlayerChromeActions {
     var onSelectAudioTrack: ((Int) -> Void)? = nil
     /// 字幕选择（nil id = 关闭字幕）；非 nil 时字幕入口走自绘弹窗。
     var onSelectSubtitleTrack: ((Int?) -> Void)? = nil
+    /// 导入外挂字幕（主/第二字幕）；nil 不渲染（借鉴 Arcane）。
+    var onImportSubtitle: ((Bool) -> Void)? = nil
+    /// 在线搜索字幕（迅雷/assrt）；nil 不渲染。
+    var onSearchOnlineSubtitle: (() -> Void)? = nil
     var onSelectVideoTrack: ((Int) -> Void)? = nil
     var onSelectPlayScale: ((PlayScaleMode) -> Void)? = nil
     var onSelectPlayAspectRatio: ((PlayAspectRatioMode) -> Void)? = nil
@@ -425,6 +429,10 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     /// 片头/片尾标记与音频模式、设置滑杆共用同一键。
     @AppStorage(HawkConfig.PLAY_SKIP_INTRO) private var skipIntroSeconds = 0
     @AppStorage(HawkConfig.PLAY_SKIP_OUTRO) private var skipOutroSeconds = 0
+    @AppStorage(HawkConfig.SUBTITLE_SIZE) private var subtitleSize = 17.0
+    @AppStorage(HawkConfig.SUBTITLE_BOTTOM) private var subtitleBottom = 72.0
+    @AppStorage(HawkConfig.SUBTITLE_BG) private var subtitleBG = 0.35
+    @AppStorage(HawkConfig.SUBTITLE_DELAY) private var subtitleDelay = 0.0
 
     private var isFullScreen: Bool { context?.isFullScreen == true }
     private var controlsHitTesting: Bool { state.showControls && !state.locked }
@@ -1030,7 +1038,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     private func popupLayer(_ popup: PlayerChromePopup, width: CGFloat,
                             height: CGFloat, insets: EdgeInsets) -> some View {
         ZStack {
-            Color.black.opacity(0.35)
+            Color.black.opacity(0.18)
                 .contentShape(Rectangle())
                 .onTapGesture { activePopup = nil }
                 .accessibilityLabel("关闭弹窗")
@@ -1072,8 +1080,11 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             .frame(width: min(320, max(width - 48, 240)),
                    height: min(popupContentHeight(popup),
                                max(min(height - insets.top - insets.bottom - 32, 480), 120)))
-            .trueGlass(in: RoundedRectangle(cornerRadius: 20,
-                                            style: .continuous))
+            // 真液态玻璃：iOS 26 glassEffect + 灰雾 tint 降透明，
+            // 低版本 ultraThinMaterial + 灰雾兜底（trueGlass 分流）。
+            .trueGlass(in: RoundedRectangle(cornerRadius: 24,
+                                            style: .continuous),
+                       tint: Color(white: 0.18, opacity: 0.55))
         }
         .transition(.opacity)
     }
@@ -1090,7 +1101,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         case .audio:
             content += CGFloat(max(model.audioTracks.count, 1)) * row
         case .subtitle:
-            content += CGFloat(model.subtitleTracks.count + 1) * row
+            content += CGFloat(model.subtitleTracks.count + 8) * row
         case .quality:
             content += CGFloat(max(context?.qualityOptions.count ?? 1, 1)) * row
         case .skipMark:
@@ -1162,6 +1173,43 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                         onSelect(track.id)
                     }
                 }
+            }
+            Divider().overlay(Color.white.opacity(0.15))
+            if let onImport = actions.onImportSubtitle {
+                popupRow(title: "导入外挂字幕", selected: false) {
+                    onImport(false)
+                }
+                popupRow(title: "导入第二字幕", selected: false) {
+                    onImport(true)
+                }
+            }
+            if let onSearch = actions.onSearchOnlineSubtitle {
+                popupRow(title: "在线搜索字幕", selected: false) {
+                    onSearch()
+                }
+            }
+            popupRow(title: "字号 \(Int(subtitleSize))（点按切换）",
+                     selected: false) {
+                subtitleSize = subtitleSize >= 24 ? 14 : subtitleSize + 2
+                actions.onInteract()
+            }
+            popupRow(title: "位置 \(Int(subtitleBottom))（点按切换）",
+                     selected: false) {
+                subtitleBottom = subtitleBottom >= 140 ? 48
+                    : subtitleBottom + 24
+                actions.onInteract()
+            }
+            popupRow(title: "背景 \(Int(subtitleBG * 100))%（点按切换）",
+                     selected: false) {
+                subtitleBG = subtitleBG >= 0.7 ? 0 : subtitleBG + 0.175
+                actions.onInteract()
+            }
+            popupRow(title: "第二字幕延迟 "
+                     + String(format: "%+.1fs", subtitleDelay)
+                     + "（点按 +0.5）", selected: false) {
+                subtitleDelay = subtitleDelay >= 5 ? -5
+                    : subtitleDelay + 0.5
+                actions.onInteract()
             }
         }
     }
