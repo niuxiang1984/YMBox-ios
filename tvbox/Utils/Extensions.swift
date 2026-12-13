@@ -167,7 +167,26 @@ enum AppSettings {
            let pair = dict[key] as? [Int], pair.count == 2 {
             return (min(max(pair[0], 0), 300), min(max(pair[1], 0), 300))
         }
-        return (skipIntroSeconds, skipOutroSeconds)
+        return (0, 0)
+    }
+    // 倍速：设置页 PLAY_SPEED 为全局默认，播放页按剧覆盖。
+    private static let rateByShowKey = "play_rate_by_show"
+    static func playbackRate(show: String) -> Double {
+        let key = show.trimmingCharacters(in: .whitespaces)
+        if !key.isEmpty,
+           let dict = UserDefaults.standard.dictionary(forKey: rateByShowKey),
+           let value = dict[key] as? Double, value > 0 {
+            return value
+        }
+        let global = UserDefaults.standard.double(forKey: HawkConfig.PLAY_SPEED)
+        return global > 0 ? global : 1
+    }
+    static func setPlaybackRate(show: String, rate: Double) {
+        let key = show.trimmingCharacters(in: .whitespaces)
+        guard !key.isEmpty, rate > 0 else { return }
+        var dict = UserDefaults.standard.dictionary(forKey: rateByShowKey) ?? [:]
+        dict[key] = rate
+        UserDefaults.standard.set(dict, forKey: rateByShowKey)
     }
     static func setSkipMarks(show: String, intro: Int, outro: Int) {
         let key = show.trimmingCharacters(in: .whitespaces)

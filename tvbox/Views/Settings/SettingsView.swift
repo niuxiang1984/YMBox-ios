@@ -1071,28 +1071,6 @@ struct SettingsView: View {
                     )
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsSliderRow(
-                        icon: "forward.frame",
-                        title: "跳过片头",
-                        valueText: skipIntroDraft <= 0 ? "关闭" : "\(Int(skipIntroDraft)) 秒",
-                        draft: $skipIntroDraft,
-                        range: 0...300,
-                        step: 5
-                    ) {
-                        skipIntroSeconds = Int(skipIntroDraft)
-                    }
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsSliderRow(
-                        icon: "backward.frame",
-                        title: "跳过片尾",
-                        valueText: skipOutroDraft <= 0 ? "关闭" : "\(Int(skipOutroDraft)) 秒",
-                        draft: $skipOutroDraft,
-                        range: 0...300,
-                        step: 5
-                    ) {
-                        skipOutroSeconds = Int(skipOutroDraft)
-                    }
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsSliderRow(
                         icon: "hand.tap",
                         title: "长按倍速",
                         valueText: String(format: "%.1fx", longPressSpeedDraft),
@@ -1103,9 +1081,6 @@ struct SettingsView: View {
                         longPressSpeed = longPressSpeedDraft
                     }
                     Divider().background(Color.primary.opacity(0.1))
-                    SettingsHelpRow(
-                        text: "跳过片头：起播直接跳到片头点，续播进度已超过片头点时不回跳。跳过片尾：距片尾达设定秒数时自动切下一集（自动连播关闭时不切，播到自然结束；最后一集不切）。"
-                    )
                 }
 
                 SectionCard(title: "视频缓存") {

@@ -435,7 +435,6 @@ final class AetherPlayerSessionController: ObservableObject {
         // 非零速率可能把引擎带回播放；恢复播放/load 完成/
         // .playing 跃迁处统一重申（applyPlaybackRate）。
         if isPlaying { applyPlaybackRate() }
-        UserDefaults.standard.set(Double(normalized), forKey: HawkConfig.PLAY_SPEED)
     }
 
     func setRateTransient(_ rate: Float) {
@@ -1406,8 +1405,11 @@ struct AetherPlayerContentView: View {
         .onChange(of: controller.currentTimeSeconds) { _, _ in
             updateNowPlaying()
         }
-        .onChange(of: controller.playbackRate) { _, _ in
+        .onChange(of: controller.playbackRate) { _, rate in
             updateNowPlaying()
+            AppSettings.setPlaybackRate(
+                show: danmakuTitle.isEmpty ? (chromeContext?.showName ?? "") : danmakuTitle,
+                rate: Double(rate))
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -1674,8 +1676,8 @@ struct AetherPlayerContentView: View {
         // 重申（applyPlaybackRate），只写显示档不写引擎
         // 正是「显示 2x 实际 1x」。无存档/存档无效回 1x，
         // 不沿用上一会话残留档。
-        let savedRate = UserDefaults.standard.object(forKey: HawkConfig.PLAY_SPEED)
-            .map { _ in Float(UserDefaults.standard.double(forKey: HawkConfig.PLAY_SPEED)) } ?? 1.0
+        let savedRate = Float(AppSettings.playbackRate(
+            show: danmakuTitle.isEmpty ? (chromeContext?.showName ?? "") : danmakuTitle))
         controller.playbackRate = savedRate > 0
             ? (AetherPlayerSessionController.supportedPlaybackRates
                 .min(by: { abs($0 - savedRate) < abs($1 - savedRate) }) ?? 1.0)

@@ -66,9 +66,11 @@ struct SitePickerSheet: View {
             .buttonStyle(.plain)
             .foregroundStyle(AppTheme.primary)
         }
+        .background { FlowingLightBackground() }
         #if os(iOS)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationBackground { FlowingLightBackground() }
         #else
         .frame(minWidth: 460, minHeight: 560)
         #endif
