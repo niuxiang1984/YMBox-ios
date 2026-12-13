@@ -6,20 +6,23 @@ import SwiftUI
 class SearchViewModel: ObservableObject {
     /// 搜索关键词输入。
     @Published var keyword: String = ""
-    /// 当前结果列表。
+    /// 当前结果列表。didSet 只递增版本号供页面缓存派生数据，
+    /// 绝不在此做聚合：旧版每次 partial 都在主线程对全量结果跑
+    /// SearchResultGroup.aggregate（逐条正则去尾缀+folding），
+    /// 而 groupedResults 全仓无任何消费者；全站搜结果上千时
+    /// 每 0.15 秒重扫全表是真机搜索卡死的主因。
     @Published var results: [Movie.Video] = [] {
-        didSet { groupedResults = SearchResultGroup.aggregate(results) }
+        didSet { resultsRevision += 1 }
     }
-    @Published private(set) var groupedResults: [SearchResultGroup] = []
+    /// results 版本号：页面据此只在结果真正变化时重算派生列表，
+    /// 而非每次 body 渲染（打字/收藏/资源检查都会触发渲染）。
+    @Published private(set) var resultsRevision = 0
     @Published var resourceKind: ResourceKindFilter = .all
-    var filteredGroups: [SearchResultGroup] {
-        let cloudKeys = Set(ApiConfig.shared.sourceBeanList.filter(\.isSearchOnly).map(\.key))
-        return groupedResults.filter { group in
-            group.resources.contains { resourceKind.includes($0, cloudSourceKeys: cloudKeys) }
-        }
-    }
     /// 搜索加载状态，用于控制进度指示器。
     @Published var isSearching = false
+    /// 本轮进度（已返回站数/参与站数），页面显示且可据此取消。
+    @Published private(set) var completedSourceCount = 0
+    @Published private(set) var totalSourceCount = 0
     /// 本地搜索历史（最近在前）。
     @Published var searchHistory: [String] = []
     /// 搜索失败或空结果提示。
@@ -35,13 +38,22 @@ class SearchViewModel: ObservableObject {
     private var latestSearchRequestId: UUID = UUID()
     /// 当前搜索任务；新搜索会取消旧任务，避免后台继续占用连接。
     private var searchTask: Task<Void, Never>?
-    /// 整轮搜索总时限看门狗：单源超时已竞速兜底，这里再防整轮
-    /// 极端情况下无限转圈，到时保留已到结果并报错可重试。时限按
-    /// 站数缩放（全站搜站数不限），不再固定 60 秒腰斩慢站排队。
+    /// 整轮搜索看门狗：总时限按站数缩放但封顶 420 秒（见
+    /// SourceService.searchWatchdogNanoseconds），另加无进展
+    /// 停滞判定——单站超时竞速保证任一车道至多 25 秒必有站点
+    /// 返回，45 秒零进展即真卡死（网关/主线程被堵），立即取消
+    /// 并保留已到结果可重试，不必杀 App。
     private var searchWatchdogTask: Task<Void, Never>?
-    /// 上次流式结果上屏时刻：全站搜 partial 可达数十次，合并刷新
-    /// 避免列表反复重排；首批结果立即上屏，尾批由最终 outcome 兜底。
+    private static let stallTimeout: TimeInterval = 45
+    /// 最近一次站点返回（进度/partial）时刻，停滞判定基准。
+    private var lastProgressAt: Date?
+    /// 流式上屏节流：首批立即显示，之后至多约 3 次/秒；节流窗
+    /// 内到达的尾批存 pending 由 flush 任务补上屏（旧版直接丢弃
+    /// 靠最终 outcome 补齐，整轮卡住时尾批结果永远不上屏）。
+    private static let partialThrottle: TimeInterval = 0.35
     private var lastPartialAt: Date?
+    private var pendingPartialResults: [Movie.Video]?
+    private var partialFlushTask: Task<Void, Never>?
     private var suggestTask: Task<Void, Never>?
     
     /// 初始化时同步加载本地历史记录，确保搜索页首次渲染即可展示。
@@ -58,22 +70,66 @@ class SearchViewModel: ObservableObject {
         let requestId = UUID()
         latestSearchRequestId = requestId
         searchTask?.cancel()
-        searchWatchdogTask?.cancel()
+        partialFlushTask?.cancel()
+        partialFlushTask = nil
+        pendingPartialResults = nil
+        lastPartialAt = nil
+        completedSourceCount = 0
+        totalSourceCount = 0
+        lastProgressAt = Date()
         searchTask = Task { [weak self] in
             await self?.search(sources: sources, requestId: requestId)
         }
         let sourceCount = sources?.count ?? ApiConfig.shared.getSearchableSources().count
-        let watchdogNanoseconds = SourceService.searchWatchdogNanoseconds(sourceCount: sourceCount)
+        totalSourceCount = sourceCount
+        let watchdogSeconds = TimeInterval(
+            SourceService.searchWatchdogNanoseconds(sourceCount: sourceCount)
+        ) / 1_000_000_000
+        startWatchdog(requestId: requestId,
+                      deadline: Date().addingTimeInterval(watchdogSeconds))
+    }
+
+    /// 看门狗轮询（5 秒一检）：无进展停滞或总时限到期即取消本轮，
+    /// 保留已上屏结果并给出可重试提示。搜索正常结束/被取消时由
+    /// search 的 defer 或 cancelSearch 停掉本任务。
+    private func startWatchdog(requestId: UUID, deadline: Date) {
+        searchWatchdogTask?.cancel()
         searchWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: watchdogNanoseconds)
-            guard let self, !Task.isCancelled,
-                  requestId == self.latestSearchRequestId, self.isSearching else { return }
-            self.latestSearchRequestId = UUID()
-            self.searchTask?.cancel()
-            self.searchTask = nil
-            self.isSearching = false
-            self.errorMessage = "搜索超时，请重试"
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, !Task.isCancelled,
+                      requestId == self.latestSearchRequestId,
+                      self.isSearching else { return }
+                let now = Date()
+                let stalled = self.lastProgressAt.map {
+                    now.timeIntervalSince($0) > Self.stallTimeout
+                } ?? false
+                if stalled || now >= deadline {
+                    self.tripWatchdog(stalled: stalled)
+                    return
+                }
+            }
         }
+    }
+
+    private func tripWatchdog(stalled: Bool) {
+        // 先轮换 requestId：被取消的 search 迟到返回时其 defer/
+        // 最终赋值都因 id 不匹配被丢弃，不会覆盖这里的提示与结果。
+        latestSearchRequestId = UUID()
+        searchTask?.cancel()
+        searchTask = nil
+        partialFlushTask?.cancel()
+        partialFlushTask = nil
+        // 节流窗里未上屏的尾批先补上，再停搜索。
+        if let pending = pendingPartialResults, pending.count > results.count {
+            results = pending
+        }
+        pendingPartialResults = nil
+        isSearching = false
+        let keepNote = results.isEmpty ? "" : "，已保留现有结果"
+        errorMessage = stalled
+            ? "搜索长时间无响应，已停止\(keepNote)，请重试"
+            : "搜索超时，已停止\(keepNote)，请重试"
     }
 
     /// 执行搜索。requestId 由 submitSearch 统一发放，旧任务迟到运行
@@ -101,31 +157,76 @@ class SearchViewModel: ObservableObject {
         errorMessage = nil
         results = []
         lastPartialAt = nil
+        pendingPartialResults = nil
+        completedSourceCount = 0
+        lastProgressAt = Date()
         resourceKind = .all
 
         // 搜索一旦触发就先落历史，保持行为与移动端常见搜索体验一致。
         addToHistory(trimmed)
 
         let outcome = await sourceService.searchAllOutcome(
-            keyword: trimmed, sources: sources
-        ) { [weak self] partialResults in
-            guard let self, requestId == self.latestSearchRequestId else { return }
-            // 流式上屏合并：首批立即显示，之后至多约 6 次/秒刷新，
-            // 全站搜数十站陆续返回不反复重排列表；被合并掉的尾批
-            // 由下方最终 outcome 一次性补齐，不丢结果。
-            let now = Date()
-            if let lastPartialAt = self.lastPartialAt,
-               now.timeIntervalSince(lastPartialAt) < 0.15 {
-                return
+            keyword: trimmed, sources: sources,
+            onPartialResults: { [weak self] partialResults in
+                guard let self, requestId == self.latestSearchRequestId else { return }
+                self.handlePartialResults(partialResults, requestId: requestId)
+            },
+            onProgress: { [weak self] completed, total in
+                guard let self, requestId == self.latestSearchRequestId else { return }
+                self.completedSourceCount = completed
+                self.totalSourceCount = total
+                self.lastProgressAt = Date()
             }
-            self.lastPartialAt = now
-            self.results = partialResults
-        }
+        )
         guard requestId == latestSearchRequestId, !Task.isCancelled else { return }
-        self.results = outcome.videos
+        partialFlushTask?.cancel()
+        partialFlushTask = nil
+        pendingPartialResults = nil
+        completedSourceCount = outcome.completedSourceCount
+        totalSourceCount = outcome.searchedSourceCount
+        // 最终结果与已上屏相同则不重复赋值，避免整表再 diff 一遍。
+        if outcome.videos.count != results.count {
+            self.results = outcome.videos
+        }
         // 错误不吞：无站源/超时/失败与真无结果分开，首个错误保留给空态显示；
         // 真无结果时 errorMessage 留 nil，由页面按关键词/精准设置组织文案。
         errorMessage = Self.errorMessage(for: outcome)
+    }
+
+    /// 流式结果节流上屏：首批立即显示，之后至多约 3 次/秒；
+    /// 窗口内到达的批次只更新 pending，由 flush 任务在窗口结束
+    /// 时补上屏——整轮随后卡住/被看门狗取消时尾批也不丢。
+    private func handlePartialResults(_ partialResults: [Movie.Video], requestId: UUID) {
+        lastProgressAt = Date()
+        pendingPartialResults = partialResults
+        let now = Date()
+        guard let lastPartialAt else {
+            publishPendingPartialResults()
+            return
+        }
+        let elapsed = now.timeIntervalSince(lastPartialAt)
+        if elapsed >= Self.partialThrottle {
+            publishPendingPartialResults()
+            return
+        }
+        guard partialFlushTask == nil else { return }
+        let delay = Self.partialThrottle - elapsed
+        partialFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled,
+                  requestId == self.latestSearchRequestId else { return }
+            self.partialFlushTask = nil
+            self.publishPendingPartialResults()
+        }
+    }
+
+    private func publishPendingPartialResults() {
+        guard let pending = pendingPartialResults else { return }
+        pendingPartialResults = nil
+        lastPartialAt = Date()
+        if pending.count != results.count {
+            results = pending
+        }
     }
 
     static func errorMessage(for outcome: SourceService.SearchOutcome) -> String? {
@@ -143,15 +244,19 @@ class SearchViewModel: ObservableObject {
             }
             return nil
         }
-        // 有结果但部分站源失败/超时：保留提示，不假装全部成功。
+        // 有结果但部分站源失败/超时/被截断：保留提示，不假装全部成功。
+        var notes: [String] = []
         if outcome.timedOutCount > 0 || outcome.failedCount > 0 {
             let parts = [
                 outcome.timedOutCount > 0 ? "\(outcome.timedOutCount) 个站点超时" : nil,
                 outcome.failedCount > 0 ? "\(outcome.failedCount) 个站点失败" : nil
             ].compactMap { $0 }
-            return "部分来源未返回：" + parts.joined(separator: "，")
+            notes.append("部分来源未返回：" + parts.joined(separator: "，"))
         }
-        return nil
+        if outcome.truncated {
+            notes.append("结果较多，已截断显示")
+        }
+        return notes.isEmpty ? nil : notes.joined(separator: "；")
     }
 
     /// 清空当前搜索，并立即取消慢源任务。
@@ -159,40 +264,62 @@ class SearchViewModel: ObservableObject {
         cancelSearch()
         keyword = ""
         results = []
+        completedSourceCount = 0
+        totalSourceCount = 0
         errorMessage = nil
     }
 
-    /// 页面离开或用户清空输入时停止所有慢源请求，同时保留已经到达的结果。
-    func cancelSearch() {
+    /// 停止所有慢源请求，保留已经到达的结果。`userInitiated` 为
+    /// 页面「取消」按钮：有结果时给出已取消提示并保留重试入口；
+    /// 页面离开/清空输入走默认路径，不留提示。
+    func cancelSearch(userInitiated: Bool = false) {
         latestSearchRequestId = UUID()
         searchTask?.cancel()
         searchTask = nil
         searchWatchdogTask?.cancel()
         searchWatchdogTask = nil
+        partialFlushTask?.cancel()
+        partialFlushTask = nil
+        if let pending = pendingPartialResults, pending.count > results.count {
+            results = pending
+        }
+        pendingPartialResults = nil
         isSearching = false
+        if userInitiated, !results.isEmpty {
+            errorMessage = "已取消搜索，保留现有结果"
+        }
     }
-    
-    /// 在指定源搜索
+
+    /// 在指定源搜索。走与全站搜相同的单站超时竞速/上限路径，
+    /// 不再直连无超时请求（旧版单站挂起可无限转圈且不可取消）。
     func searchInSource(_ source: SourceBean) async {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let requestId = UUID()
         latestSearchRequestId = requestId
         defer {
-            if requestId == latestSearchRequestId { isSearching = false }
+            if requestId == latestSearchRequestId {
+                isSearching = false
+                searchWatchdogTask?.cancel()
+                searchWatchdogTask = nil
+            }
         }
 
         isSearching = true
         errorMessage = nil
+        completedSourceCount = 0
+        totalSourceCount = 1
+        lastProgressAt = Date()
+        startWatchdog(requestId: requestId, deadline: Date().addingTimeInterval(60))
 
-        do {
-            let videos = try await sourceService.search(sourceBean: source, keyword: trimmed)
-            guard requestId == latestSearchRequestId else { return }
-            self.results = videos
-        } catch {
-            guard requestId == latestSearchRequestId else { return }
-            errorMessage = error.localizedDescription
-        }
+        let outcome = await sourceService.searchAllOutcome(
+            keyword: trimmed, sources: [source]
+        )
+        guard requestId == latestSearchRequestId, !Task.isCancelled else { return }
+        completedSourceCount = outcome.completedSourceCount
+        totalSourceCount = outcome.searchedSourceCount
+        self.results = outcome.videos
+        errorMessage = Self.errorMessage(for: outcome)
     }
     
     // MARK: - 搜索历史

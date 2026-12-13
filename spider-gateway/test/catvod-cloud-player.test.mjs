@@ -101,7 +101,7 @@ test("Baidu tplconfig uses surl from token, not numeric shareId, and reports err
       calls.push(String(url));
       return Response.json({ errno: -9, data: {} });
     }), { code: "CLOUD_PLAYBACK_FAILED",
-      message: /分享签名未取到：HTTP 200，errno -9/ });
+      message: /分享签名未取到）（tplconfig HTTP 200，errno -9，凭据长 \d+，键 1（BDUSS）/ });
   assert.match(calls[0], /tplconfig\?surl=abcXYZ&/);
 });
 
@@ -112,4 +112,46 @@ test("Baidu missing fsId is not misreported as missing signature", async () => {
     { baiduCookie: "BDUSS=fixture-value-long" },
     () => assert.fail("no fetch without fsId")),
     { message: /缺少文件 id/ });
+});
+
+test("Quark cookie wrapped by engine scan (<md5>=__pus=...) is unwrapped before use", async () => {
+  const wrapped = `${"a".repeat(32)}=__pus=fixture-cookie-value; __puus=fixture-puus-value`;
+  await assert.rejects(resolveCatVodCloudPlayer({ id: encode(descriptor()) },
+    { quarkCookie: wrapped }, async (url, options) => {
+      assert.equal(options.headers.cookie,
+        "__pus=fixture-cookie-value; __puus=fixture-puus-value");
+      return new Response(null, { status: 401 });
+    }), { code: "CLOUD_AUTH_REQUIRED",
+      message: /share\/sharepage\/detail HTTP 401，凭据长 \d+，键 2（__pus,__puus）/ });
+});
+
+test("Baidu verify runs despite stale BDCLND, errno 112 refetches sign, dlink uses client UA", async () => {
+  const id = encode({ providerId: "baidu", shareId: "123456789", fileId: "42",
+    playToken: JSON.stringify({ fsId: "42", surl: "abcXYZ", uk: "7", pwd: "wxyz" }) });
+  const calls = [];
+  let downloads = 0;
+  const result = await resolveCatVodCloudPlayer({ id },
+    { baiduCookie: "BDUSS=fixture-value-long; BDCLND=stale-sekey" },
+    async (url, options) => {
+      const text = String(url);
+      calls.push(text);
+      if (text.includes("/share/verify")) {
+        assert.match(String(options.body), /pwd=wxyz/);
+        return new Response(JSON.stringify({ errno: 0 }),
+          { headers: { "content-type": "application/json",
+                       "set-cookie": "BDCLND=fresh-sekey; Path=/" } });
+      }
+      if (text.includes("tplconfig")) {
+        return Response.json({ data: { sign: "s", timestamp: 1, shareid: 9, uk: 8 } });
+      }
+      downloads += 1;
+      assert.match(String(options.body), /fresh-sekey/);
+      if (downloads === 1) return Response.json({ errno: 112 });
+      return Response.json({ list: [{ dlink: "https://d.pcs.baidu.com/file/y" }] });
+    });
+  assert.equal(result.url, "https://d.pcs.baidu.com/file/y");
+  assert.equal(result.header["User-Agent"], "pan.baidu.com");
+  assert.equal(calls.filter(c => c.includes("/share/verify")).length, 1);
+  assert.equal(calls.filter(c => c.includes("tplconfig")).length, 2);
+  assert.equal(downloads, 2);
 });

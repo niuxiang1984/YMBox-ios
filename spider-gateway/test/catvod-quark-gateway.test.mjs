@@ -19,12 +19,24 @@ async function setup(t, options = {}) {
     fetchValue: async (rawURL, request) => {
       const url = new URL(rawURL);
       assert.equal(url.hostname, "drive-pc.quark.cn", "Only Quark receives account credentials");
-      assert.equal(request.headers.cookie, "__pus=fixture-cookie-value");
+      assert.equal(request.headers.cookie, observed.expectedCookie
+        || "__pus=fixture-cookie-value");
       observed.requests.push(url.pathname);
       if (options.expired) return new Response(null, { status: 401 });
-      if (url.pathname.endsWith("/share/sharepage/detail")) return Response.json({ data: { list: options.missingFile ? [] : [{
-        fid: "fixture-file", share_fid_token: "fixture-fresh-file-token", file_name: "movie.mp4", size: 10 * 1024 * 1024
-      }] } });
+      if (url.pathname.endsWith("/share/sharepage/detail")) {
+        if (options.rotatePuus) {
+          observed.expectedCookie =
+            "__pus=fixture-cookie-value; __puus=fixture-rotated-puus";
+          return new Response(JSON.stringify({ data: { list: [{
+            fid: "fixture-file", share_fid_token: "fixture-fresh-file-token",
+            file_name: "movie.mp4", size: 10 * 1024 * 1024 }] } }),
+            { headers: { "content-type": "application/json",
+              "set-cookie": "__puus=fixture-rotated-puus; Path=/; HttpOnly" } });
+        }
+        return Response.json({ data: { list: options.missingFile ? [] : [{
+          fid: "fixture-file", share_fid_token: "fixture-fresh-file-token", file_name: "movie.mp4", size: 10 * 1024 * 1024
+        }] } });
+      }
       if (url.pathname.endsWith("/file/sort")) {
         if (url.searchParams.get("pdir_fid") !== "0") return Response.json({ data: { list: observed.savedFiles } });
         const page = Number(url.searchParams.get("_page"));
@@ -173,4 +185,17 @@ test("An exhausted cache search fails without creating another account folder", 
   assert.equal(observed.rootPages.length, 100);
   assert.equal(observed.folders, 0);
   assert.equal(observed.saves, 0);
+});
+
+test("Quark __puus rotation via Set-Cookie persists instead of throwing on read-only credentials", async t => {
+  const { play, observed } = await setup(t, { rotatePuus: true });
+  const result = await play();
+  assert.equal(result.status, 200);
+  assert.equal(result.body.url, "https://media.quark.cn/original.mp4");
+  assert.equal(result.body.header.cookie,
+    "__pus=fixture-cookie-value; __puus=fixture-rotated-puus");
+  assert.equal(observed.saves, 1);
+  // Second invoke reuses the rotated cookie without a fresh rotation.
+  const second = await play();
+  assert.equal(second.status, 200);
 });

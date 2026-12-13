@@ -223,6 +223,22 @@ private final class DanmakuEngine {
     private var lastTickNow: Double?
     private var lastResetAt: Date?
     private var pendingReset: DispatchWorkItem?
+    /// 预渲染代次：重置/切集/改设置后旧代次完成结果直接丢弃。
+    private var generation = 0
+    private var pending: Set<Int> = []
+    /// 栅格化移出主线程（并发 2）：旧版每 tick 在主线程同步渲染
+    /// 最多 8 条（3x 位图+双遍文字+花式路径）且 update 每帧
+    /// tick(force:) 使限量失效，渲染突发与视频合成抢主线程即
+    /// 卡帧。后台渲染完成回主线程只做图层挂载，相位由
+    /// beginTime=item.time 保证，迟到也落在正确位置。
+    private let renderQueue = DispatchQueue(
+        label: "danmaku.render", qos: .userInitiated, attributes: .concurrent)
+    private let renderGate = DispatchSemaphore(value: 2)
+    private var lastTickWall: Date?
+    private var lastReported: (time: Double, wall: Date)?
+    private var heldTime: Double?
+    private var sameTimeSince: Date?
+    private var pruneIndex = 0
 
     func attach(to layer: CALayer) {
         hostLayer = layer
@@ -238,6 +254,8 @@ private final class DanmakuEngine {
         timer = nil
         pendingReset?.cancel()
         pendingReset = nil
+        generation += 1
+        pending.removeAll()
     }
 
     func update(items: [DanmakuItem], currentTime: Double, isPlaying: Bool,
@@ -270,13 +288,20 @@ private final class DanmakuEngine {
             alpha = Float(config.alpha)
             applyAlpha()
         }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        container.frame = CGRect(x: 0, y: 0, width: config.width,
-                                 height: config.height)
-        CATransaction.commit()
-        syncTime(currentTime: currentTime, isPlaying: isPlaying)
+        let frame = CGRect(x: 0, y: 0, width: config.width,
+                           height: config.height)
+        if container.frame != frame {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            container.frame = frame
+            CATransaction.commit()
+        }
+        let reanchored = syncTime(currentTime: currentTime,
+                                  isPlaying: isPlaying)
         if reset {
+            // 旧配置的在途预渲染立即作废，不等合并重置落地。
+            generation += 1
+            pending.removeAll()
             // 旋转/拖滑杆会连续触发重建：150ms 内合并，单次改动仍即时，
             // 连续改动在停下后 ≤150ms 落地，避免逐帧重渲染可见弹幕。
             let now = Date()
@@ -296,7 +321,15 @@ private final class DanmakuEngine {
             }
         }
         updateTimer()
-        tick(force: true)
+        // 播放时钟可能逐帧发布（AE clock 阈值 0.01s）：update
+        // 逐帧全量 tick 会扫描整个可见窗口并使每 tick 限量
+        // 失效。调度只需 0.2s timer 节奏；暂停/seek/重置即时。
+        let due = lastTickWall.map {
+            Date().timeIntervalSince($0) >= 0.12
+        } ?? true
+        if reset || !isPlaying || reanchored || due {
+            tick(force: true)
+        }
     }
 
     // MARK: 时间映射（容器本地时间 = 播放时间）
@@ -305,16 +338,67 @@ private final class DanmakuEngine {
         container.convertTime(CACurrentMediaTime(), from: nil)
     }
 
-    private func syncTime(currentTime: Double, isPlaying: Bool) {
-        let local = localTime()
-        // 播放中漂移超 0.35s（拖动/校准/倍速）才重锚，避免跳动；
-        // 暂停时精确冻结在 currentTime（拖动 scrub 即时跟随）。
-        let drift = abs(local - currentTime)
-        if isPlaying != playing || drift > 0.35 || (!isPlaying && drift > 0.01)
-            || (isPlaying && abs(container.speed - Float(playbackRate)) > 0.01) {
+    /// 返回是否重锚。播放中区分 seek 与漂移：上报时间与
+    /// 「上次上报+墙钟×倍速」差 >0.6s 才判 seek/卡顿跳变重锚；
+    /// 纯漂移（时钟量化/稀疏发布）容忍到 1.5s 让容器自由跑，
+    /// 旧版漂移 >0.35s 即回拉，稀疏时钟下会周期性倒跳卡帧。
+    /// 上报时间长时间不变（缓冲卡顿）则冻结容器，恢复再续，
+    /// 不让弹幕先跑远再被拽回。
+    @discardableResult
+    private func syncTime(currentTime: Double, isPlaying: Bool) -> Bool {
+        let wall = Date()
+        defer { lastReported = (currentTime, wall) }
+        if isPlaying != playing {
+            playing = isPlaying
+            heldTime = nil
+            sameTimeSince = nil
             setLocalTime(currentTime, playing: isPlaying)
+            return true
         }
-        playing = isPlaying
+        if !isPlaying {
+            if abs(localTime() - currentTime) > 0.01 {
+                setLocalTime(currentTime, playing: false)
+                return true
+            }
+            return false
+        }
+        if let held = heldTime {
+            if abs(currentTime - held) > 0.02 {
+                heldTime = nil
+                sameTimeSince = nil
+                setLocalTime(currentTime, playing: true)
+                return true
+            }
+            return false
+        }
+        if let last = lastReported,
+           abs(currentTime - last.time) < 0.001 {
+            if sameTimeSince == nil { sameTimeSince = last.wall }
+            if wall.timeIntervalSince(sameTimeSince!) > 1.2 {
+                heldTime = currentTime
+                setLocalTime(currentTime, playing: false)
+                return true
+            }
+        } else {
+            sameTimeSince = nil
+        }
+        if abs(container.speed - Float(playbackRate)) > 0.01 {
+            setLocalTime(currentTime, playing: true)
+            return true
+        }
+        if let last = lastReported {
+            let expected = last.time
+                + wall.timeIntervalSince(last.wall) * playbackRate
+            if abs(currentTime - expected) > 0.6 {
+                setLocalTime(currentTime, playing: true)
+                return true
+            }
+        }
+        if abs(localTime() - currentTime) > 1.5 {
+            setLocalTime(currentTime, playing: true)
+            return true
+        }
+        return false
     }
 
     private func setLocalTime(_ time: Double, playing: Bool) {
@@ -339,6 +423,11 @@ private final class DanmakuEngine {
         pendingReset = nil
         lastResetAt = Date()
         epochValid = false
+        generation += 1
+        pending.removeAll()
+        heldTime = nil
+        sameTimeSince = nil
+        lastReported = nil
         clearActive()
     }
 
@@ -357,6 +446,7 @@ private final class DanmakuEngine {
     // MARK: 调度（只处理可见窗口）
 
     private func tick(force: Bool) {
+        lastTickWall = Date()
         guard let config, config.width > 0, config.height > 0,
               !items.isEmpty else {
             if !active.isEmpty { clearActive() }
@@ -372,10 +462,22 @@ private final class DanmakuEngine {
         if !epochValid || now < epochStart - 2 ||
             now > processedUntil + traverse + 15 {
             resetEpoch(now: now, config: config, traverse: traverse)
+            generation += 1
+            pending.removeAll()
             clearActive()
         }
+        // 轨道测量限量 48/tick（旧 160 条文本测量挤在一个
+        // tick，弹幕刚加载出来即卡一帧）；积压时下一帧续测，
+        // lookahead 2.5s 足够摊开。
         extendLanes(until: now + Self.lookahead, config: config,
-                    limit: playing ? 160 : Int.max)
+                    limit: playing ? 48 : Int.max)
+        if playing, cursor < items.count,
+           items[cursor].time <= now + Self.lookahead {
+            DispatchQueue.main.async { [weak self] in
+                self?.tick(force: false)
+            }
+        }
+        pruneProcessed(windowStart: now - traverse - 1)
 
         let windowStart = now - traverse - 1
         let windowEnd = now + Self.lookahead
@@ -391,26 +493,33 @@ private final class DanmakuEngine {
         while index < items.count, items[index].time <= windowEnd {
             let item = items[index]
             index += 1
-            guard active[item.id] == nil, !dropped.contains(item.id),
+            guard active[item.id] == nil, !pending.contains(item.id),
+                  !dropped.contains(item.id),
                   let lane = lanes[item.id], lane >= 0,
                   let layout = layouts[item.id] else { continue }
             let end = endTime(of: item, layout: layout, config: config)
             guard end >= now - 0.25 else { continue }
-            guard active.count < Self.maxActive else {
-                // 同屏已满：整条丢弃且不回头补（防中途弹出）。
+            guard active.count + pending.count < Self.maxActive else {
+                // 同屏已满（含在途预渲染）：整条丢弃且不回头
+                // 补（防中途弹出）。
                 dropped.insert(item.id)
                 continue
             }
-            // 每 tick 限量预渲染（主线程栅格化摊开），剩余下个
-            // tick 补；暂停时不限（冻结帧需立即齐全）。
-            if playing, addedThisTick >= 8 { break }
+            // 每 tick 限量投递后台预渲染，剩余下个 tick 补。
+            if playing, addedThisTick >= 12 { break }
             addedThisTick += 1
-            addLayer(item: item, layout: layout, lane: lane, end: end,
-                     config: config)
+            schedulePrepare(item: item, layout: layout, lane: lane,
+                            end: end, config: config)
         }
         if diagnosedFingerprint != fingerprint, !items.isEmpty {
             diagnosedFingerprint = fingerprint
-            let note = " · 渲染 活跃\(active.count) 容器\(Int(config.width))x\(Int(config.height))"
+            let layerCount = active.values.reduce(0) {
+                $0 + 2 + $1.animated.reduce(0) {
+                    $0 + 1 + ($1.sublayers?.count ?? 0)
+                }
+            }
+            let note = " · 渲染 活跃\(active.count) 待渲染\(pending.count)"
+                + " 图层\(layerCount) 容器\(Int(config.width))x\(Int(config.height))"
                 + " 本地时\(String(format: "%.1f", now)) 条数\(items.count)"
             Task { @MainActor in
                 AppDiagnosticStore.shared.danmakuSection += note
@@ -419,9 +528,54 @@ private final class DanmakuEngine {
         if dropped.count > 4000 { dropped.removeAll() }
     }
 
-    private func addLayer(item: DanmakuItem, layout: DanmakuLayout, lane: Int,
-                          end: Double, config: DanmakuConfig) {
-        let image = cachedImage(item: item, layout: layout, config: config)
+    /// 后台预渲染（静态图+图标解码+动画图层构建），完成回
+    /// 主线程挂载。缓存命中的静态图不重渲染。
+    private func schedulePrepare(item: DanmakuItem, layout: DanmakuLayout,
+                                 lane: Int, end: Double,
+                                 config: DanmakuConfig) {
+        pending.insert(item.id)
+        let gen = generation
+        let scale = self.scale
+        let alpha = self.alpha
+        let textColor = color(of: item, config: config)
+        let cached = imageCache[item.id]
+        renderQueue.async { [weak self] in
+            guard let self else { return }
+            self.renderGate.wait()
+            let image = cached ?? DanmakuRenderer.renderBase(
+                item: item, layout: layout, textColor: textColor,
+                scale: scale)
+            let icon = layout.tag.flatMap { tag in
+                tag.iconIndex >= 0 && layout.iconSize > 0
+                    ? DanmakuRenderer.iconImage(index: tag.iconIndex) : nil
+            }
+            let animated = DanmakuRenderer.makeAnimatedLayers(
+                item: item, layout: layout, alpha: alpha,
+                reduceMotion: config.reduceMotion)
+            self.renderGate.signal()
+            DispatchQueue.main.async { [weak self] in
+                self?.attachPrepared(
+                    item: item, layout: layout, lane: lane, end: end,
+                    config: config, generation: gen, image: image,
+                    icon: icon, animated: animated)
+            }
+        }
+    }
+
+    private func attachPrepared(item: DanmakuItem, layout: DanmakuLayout,
+                                lane: Int, end: Double,
+                                config: DanmakuConfig, generation gen: Int,
+                                image: CGImage?, icon: CGImage?,
+                                animated: [CALayer]) {
+        pending.remove(item.id)
+        guard gen == generation, self.config != nil,
+              active[item.id] == nil else { return }
+        guard end >= localTime() - 0.25 else { return }
+        guard active.count < Self.maxActive else {
+            dropped.insert(item.id)
+            return
+        }
+        if let image { storeImage(image, id: item.id) }
         let root = CALayer()
         root.bounds = CGRect(x: 0, y: 0, width: layout.spanWidth,
                              height: layout.spanHeight)
@@ -431,7 +585,7 @@ private final class DanmakuEngine {
         base.contentsScale = scale
         base.opacity = alpha
         root.addSublayer(base)
-        if let tag = layout.tag, tag.iconIndex >= 0, layout.iconSize > 0 {
+        if let icon, layout.iconSize > 0 {
             // 图标独立图层且不乘透明度（对齐 Android 口径）。
             let iconLayer = CALayer()
             iconLayer.frame = CGRect(
@@ -439,15 +593,15 @@ private final class DanmakuEngine {
                 y: layout.baseline + (-layout.ascent + layout.descent) / 2
                     - layout.iconSize / 2,
                 width: layout.iconSize, height: layout.iconSize)
-            iconLayer.contents = DanmakuRenderer.iconImage(index: tag.iconIndex)
+            iconLayer.contents = icon
             iconLayer.contentsGravity = .resize
             iconLayer.contentsScale = scale
             root.addSublayer(iconLayer)
         }
-        let animated = DanmakuRenderer.makeAnimatedLayers(
-            item: item, layout: layout, alpha: alpha,
-            reduceMotion: config.reduceMotion)
-        for layer in animated { root.addSublayer(layer) }
+        for layer in animated {
+            layer.opacity = alpha
+            root.addSublayer(layer)
+        }
 
         let y = laneY(item: item, lane: lane, layout: layout, config: config)
         let centerY = y + layout.spanHeight / 2
@@ -483,22 +637,42 @@ private final class DanmakuEngine {
                                  start: item.time, end: end)
     }
 
-    private func cachedImage(item: DanmakuItem, layout: DanmakuLayout,
-                             config: DanmakuConfig) -> CGImage? {
-        if let cached = imageCache[item.id] { return cached }
-        let image = DanmakuRenderer.renderBase(
-            item: item, layout: layout,
-            textColor: color(of: item, config: config), scale: scale)
-        if let image {
-            imageCache[item.id] = image
-            imageOrder.append(item.id)
-            while imageCache.count > Self.imageCacheLimit,
-                  let oldest = imageOrder.first {
-                imageOrder.removeFirst()
-                if active[oldest] == nil { imageCache[oldest] = nil }
+    /// 图片缓存淘汰：只删非活跃条目且保留其顺序记录。旧版
+    /// 活跃条目被移出顺序表却留在缓存，缓存只涨不缩，长播
+    /// 内存压力反过来拖累合成。
+    private func storeImage(_ image: CGImage, id: Int) {
+        if imageCache[id] == nil { imageOrder.append(id) }
+        imageCache[id] = image
+        var index = 0
+        while imageCache.count > Self.imageCacheLimit,
+              index < imageOrder.count {
+            let candidate = imageOrder[index]
+            if candidate != id, active[candidate] == nil,
+               !pending.contains(candidate) {
+                imageCache[candidate] = nil
+                imageOrder.remove(at: index)
+            } else {
+                index += 1
             }
         }
-        return image
+    }
+
+    /// 修剪已过窗口的轨道/布局/测宽记录（旧版整集 14463 条
+    /// 全程驻留）；批量 64 条一清，避免逐 tick 扫描。
+    private func pruneProcessed(windowStart: Double) {
+        let cutoff = lowerBound(windowStart - 30)
+        guard cutoff - pruneIndex >= 64 else { return }
+        for index in pruneIndex..<cutoff {
+            let id = items[index].id
+            guard active[id] == nil, !pending.contains(id) else { continue }
+            lanes[id] = nil
+            layouts[id] = nil
+            widthCache[id] = nil
+            dropped.remove(id)
+            imageCache[id] = nil
+        }
+        imageOrder.removeAll { imageCache[$0] == nil }
+        pruneIndex = cutoff
     }
 
     private func color(of item: DanmakuItem, config: DanmakuConfig) -> CGColor {
@@ -530,7 +704,15 @@ private final class DanmakuEngine {
 
     private func resetEpoch(now: Double, config: DanmakuConfig,
                             traverse: Double) {
-        cursor = lowerBound(now - traverse - 12)
+        // 起点只需覆盖最长跨度穿越窗（traverse 已按 1200 跨度
+        // 算），旧版再加 12s 使首 tick 多测数百条。
+        cursor = lowerBound(now - traverse - 2)
+        if cursor > pruneIndex {
+            for index in pruneIndex..<cursor {
+                widthCache[items[index].id] = nil
+            }
+        }
+        pruneIndex = cursor
         epochStart = cursor < items.count ? items[cursor].time : now
         processedUntil = epochStart
         laneFreeAt = [Double](repeating: -Double.infinity,

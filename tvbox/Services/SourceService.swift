@@ -522,7 +522,9 @@ class SourceService {
         // 搜索是交互操作：失败时由其他来源补充结果，不做指数退避重试。
         let jsonStr = try await network.getString(from: url, maxRetries: 0)
         let videos = try parseVideoList(jsonStr, sourceKey: sourceBean.key, type: sourceBean.type)
-        return filterSearchResults(videos, keyword: keyword)
+        // 单站异常返回上万条时先截断再做关键词归一化过滤，避免
+        // 12 路并发各自对巨型列表 folding 把 CPU 占满、饿死主线程。
+        return filterSearchResults(Array(videos.prefix(1000)), keyword: keyword)
     }
     
     /// 多源搜索结果汇总：结果之外保留首个错误与超时计数，
@@ -531,10 +533,22 @@ class SourceService {
         var videos: [Movie.Video] = []
         /// 实际参与搜索的站源数（0 = 无可用站源）。
         var searchedSourceCount = 0
+        /// 已返回（成功/失败/超时都算）的站源数，供进度与停滞看门狗。
+        var completedSourceCount = 0
+        /// 结果触及单站/总量上限被截断，页面须如实提示而非假装全量。
+        var truncated = false
         var firstError: String?
         var timedOutCount = 0
         var failedCount = 0
     }
+
+    /// 单站结果上限：网盘聚合一站可回上千条分享，全量上屏会让
+    /// 列表 diff/图片任务随 partial 反复膨胀（真机搜索卡死）。
+    /// 500 条已远超人工翻找范围，超出截断并在 outcome 标记。
+    static let searchPerSourceResultLimit = 500
+    /// 整轮结果上限：全站搜站数不限，总量必须封顶；触顶即停
+    /// 剩余站源（网盘源调度靠前，不会被在线站先挤掉名额）。
+    static let searchTotalResultLimit = 3000
 
     private enum SourceSearchResult {
         case success([Movie.Video])
@@ -557,10 +571,14 @@ class SourceService {
 
     /// 整轮搜索看门狗时限：按最坏情况（全是 Spider 源、每波都
     /// 吃满 25 秒单站超时）推导，站数越多时限越长，全站搜不会被
-    /// 旧 60 秒固定看门狗腰斩；下限保留 60 秒防极端卡死无限转圈。
+    /// 旧 60 秒固定看门狗腰斩；下限 60 秒、上限 420 秒——旧版
+    /// 无上限缩放下 200 站要等约 21 分钟才触发，等于没有看门狗，
+    /// 真机表现为搜索卡死只能杀 App。触顶取消保留已到结果可重试；
+    /// 另有 ViewModel 的无进展停滞看门狗（45 秒）先行兜底真卡死。
     static func searchWatchdogNanoseconds(sourceCount: Int) -> UInt64 {
         let waves = max(1, (max(0, sourceCount) + searchMaxConcurrency - 1) / searchMaxConcurrency)
-        return max(60_000_000_000, UInt64(waves) * 25_000_000_000 + 15_000_000_000)
+        return min(420_000_000_000,
+                   max(60_000_000_000, UInt64(waves) * 25_000_000_000 + 15_000_000_000))
     }
 
     /// 多源并发搜索。`sources` 非 nil 时只搜指定站源（详情页换源勾选、
@@ -579,7 +597,8 @@ class SourceService {
     func searchAllOutcome(
         keyword: String,
         sources explicitSources: [SourceBean]? = nil,
-        onPartialResults: @escaping @MainActor ([Movie.Video]) -> Void = { _ in }
+        onPartialResults: @escaping @MainActor ([Movie.Video]) -> Void = { _ in },
+        onProgress: @escaping @MainActor (_ completed: Int, _ total: Int) -> Void = { _, _ in }
     ) async -> SearchOutcome {
         // 全站搜：候选为全部可搜索站源（或调用方勾选范围），
         // prioritizedSearchSources 只排调度次序+去重+剔除不可搜假站，
@@ -595,7 +614,7 @@ class SourceService {
         let sources = Self.prioritizedSearchSources(candidateSources, homeSource: homeSource)
 
         var outcome = SearchOutcome(searchedSourceCount: sources.count)
-        guard !sources.isEmpty else { return outcome }
+        guard !sources.isEmpty, !Task.isCancelled else { return outcome }
 
         await withTaskGroup(of: (isSpider: Bool, result: SourceSearchResult).self) { group in
             // 双车道滑动窗口：Spider 4 路（护网关队列）+ HTTP 8 路
@@ -623,18 +642,37 @@ class SourceService {
                     }
                 }
             }
+            // 跨站去重在此层完成：重复条目不再进 partial 拷贝与
+            // 页面列表 diff（旧版靠页面每帧过滤去重，结果量大时
+            // 主线程反复扫全表）。
+            var seenResourceIDs = Set<String>()
             fillLanes()
             for await (isSpider, result) in group {
                 if isSpider { spiderInFlight -= 1 } else { httpInFlight -= 1 }
+                outcome.completedSourceCount += 1
+                await onProgress(outcome.completedSourceCount, sources.count)
                 if Task.isCancelled {
                     group.cancelAll()
                     break
                 }
                 switch result {
                 case .success(let videos):
-                    if !videos.isEmpty {
-                        outcome.videos.append(contentsOf: videos)
-                        // 流式结果：先到先出，不等全站搜完。
+                    var appendedCount = 0
+                    if videos.count > 2000 { outcome.truncated = true }
+                    for video in videos.prefix(2000) {
+                        if appendedCount >= Self.searchPerSourceResultLimit
+                            || outcome.videos.count >= Self.searchTotalResultLimit {
+                            outcome.truncated = true
+                            break
+                        }
+                        guard seenResourceIDs.insert(video.resourceID).inserted else { continue }
+                        outcome.videos.append(video)
+                        appendedCount += 1
+                    }
+                    if appendedCount > 0 {
+                        // 流式结果：先到先出，不等全站搜完。节流在
+                        // 调用方（ViewModel 合并上屏），这里只保证
+                        // 有新增才回调、总量封顶后不再增长。
                         await onPartialResults(outcome.videos)
                     }
                 case .failure(let message):
@@ -642,6 +680,12 @@ class SourceService {
                     if outcome.firstError == nil { outcome.firstError = message }
                 case .timedOut:
                     outcome.timedOutCount += 1
+                }
+                // 总量触顶：停剩余站源立即收尾，不再为注定截断的
+                // 结果继续占用网关/连接与页面刷新。
+                if outcome.videos.count >= Self.searchTotalResultLimit {
+                    group.cancelAll()
+                    break
                 }
                 fillLanes()
             }

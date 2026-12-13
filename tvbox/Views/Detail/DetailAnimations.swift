@@ -444,13 +444,30 @@ struct FollowRemovedToast: View {
     }
 }
 
-// MARK: - 光碟进出场转场（对齐 YMBox Android DetailDiscTransition.kt）
+// MARK: - 光碟进出场转场（Rex 式连续编舞，2026-12-13 重做）
 //
-// 进场 980ms：前 480ms 海报在屏中收成光碟（详情页同步放大 1→1.25、
-// 黑底压下）；后段空托盘弹出（q 0~0.25）→ 光碟飞入托盘（0.25~0.50，
-// 二次加速）→ 带碟托盘缩回机身（0.50~0.85）→ 碟机淡出（0.88~1）。
-// 出场 430+210ms 倒放后段：托盘带碟滑出 → 光碟匀速落到交棒点，
-// 随后详情页从光碟大小放大长开（200ms，见 DetailView reveal）。
+// 旧版问题（真机 + 录屏逐帧）：进/出场由多段 clamp 线性/
+// smoothstep 拼接，每段起止速度突变；出场交棒点不在屏中、
+// 旋转在动画中途改几何、cover 关闭后才新建 reveal 覆盖层
+// 重新计时，详情页先整页露出、光碟放大跟不上（速度先归零
+// 再被 easeOut 猛拉）。现改为单时钟连续编舞：
+// - 所有量（碟宽/高/中心 Y）走同一条 Catmull-Rom Hermite
+//   样条穿过关键帧，速度处处连续，交棒点不减速到零；
+// - 淡入淡出/托盘进退一律 smootherstep（五次，起止一二阶
+//   导数皆零），段与段重叠，不留停顿拍；
+// - 出场交棒点 = 屏幕正中、碟径 0.56×短边，横竖屏下位置
+//   与大小不变，旋转在交棒前后于不透明黑底下完成；
+// - reveal 覆盖层在出场开始时就以同一 startDate 预置在
+//   详情页（cover 之下），关 cover 时它已在同一时刻的同一
+//   几何上继续放大，无重启、无空帧、详情不整页缩放；
+// - 入场光碟从详情海报头几何（宽=屏宽、高=海报头高）收
+//   成圆碟，不再整页放大 1.25 倍。
+// 时序（秒）：入场 0.96（海报收碟 0~0.44 与托盘弹出
+// 0.38~0.66 重叠，飞入托盘至 0.76，托盘缩回 0.80~0.96）；
+// 出场总 1.16（托盘带碟推出 0.02~0.36，光碟到屏中交棒
+// 0.72，0.82 关 cover，黑底 0.84~1.14 退去，光碟放大
+// 成海报头至 1.16）。Rex 参考录屏中详情转场约 0.5~0.6s
+// 弹簧收尾、光碟仪式本身保留约 1s 量级，只去停顿与跳变。
 
 enum DiscTransitionMode {
     case enter
@@ -458,30 +475,54 @@ enum DiscTransitionMode {
 }
 
 struct DetailDiscTransitionOverlay: View {
-    /// 进/出场时长（详情页所有者计时与覆盖层共用，防两处漂移）。
-    static let enterDuration: Double = 0.98
-    static let exitDuration: Double = 0.72
+    /// 入场总时长（详情页所有者计时与覆盖层共用，防漂移）。
+    static let enterDuration: Double = 0.96
+    /// 出场在全屏 cover 内的时长：到点关 cover，reveal
+    /// 覆盖层凭同一时钟继续后段（见 exitTotalDuration）。
+    static let exitDuration: Double = 0.82
+    /// 出场全程（推出→屏中交棒→放大成详情海报头）。
+    static let exitTotalDuration: Double = 1.16
+    /// 交棒时刻：光碟到达屏幕正中。
+    static let handOverTime: Double = 0.72
 
     let posterURL: URL?
     let mode: DiscTransitionMode
+    /// 详情海报头高（详情页按其容器口径传入，入场收碟起点
+    /// 与出场放大终点与真海报头同几何；nil 时按屏高估算）。
+    var posterHeight: CGFloat?
+    /// 共享时钟起点：出场 cover 内覆盖层与详情页 reveal
+    /// 覆盖层传同一 startDate，两处几何逐帧一致。入场传
+    /// nil 用自身插入时刻（@State 持久，父视图重渲染
+    /// 重建本结构体不会重置时钟）。
+    var startDate: Date?
+    /// reveal 预置在 cover 之下期间挂起绘制（只占位黑底，
+    /// 不与 cover 内覆盖层双份逐帧 Canvas）；关 cover 后
+    /// 按共享时钟直接落在当前几何。
+    var suspended: Bool = false
+    /// 本实例播完回调的时刻（reveal 实例传 exitTotalDuration，
+    /// cover 内实例默认 exitDuration，入场默认 enterDuration）。
+    var finishAfter: Double?
     var onFinished: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// 插入即起算：旧版 startDate 在 .task 里才置，首帧进场
-    /// 进度返回 1（末帧黑屏无碟）；且完成只靠 .task sleep，
-    /// 任务被取消（视图身份变动/重建）时 try? 吞掉取消错误
-    /// 直接落到 onFinished，动画瞬间结束（真机入场整个没了）。
-    /// 现完成计时归详情页所有者（DispatchQueue，不随覆盖层
-    /// 身份取消），此处 sleep 仅作同口径兜底且取消不误报完成。
-    @State private var startDate = Date()
+    @State private var ownStartDate = Date()
+    private var effectiveStartDate: Date { startDate ?? ownStartDate }
 
     private var isExit: Bool { mode == .exit }
-    private var duration: Double { isExit ? Self.exitDuration : Self.enterDuration }
+    private var duration: Double {
+        finishAfter ?? (isExit ? Self.exitDuration : Self.enterDuration)
+    }
 
     var body: some View {
         GeometryReader { geometry in
             TimelineView(.animation) { context in
-                scene(size: geometry.size, progress: progress(at: context.date))
+                if suspended {
+                    Color.black
+                } else {
+                    scene(size: geometry.size,
+                          time: max(context.date
+                              .timeIntervalSince(effectiveStartDate), 0))
+                }
             }
         }
         .ignoresSafeArea()
@@ -491,170 +532,148 @@ struct DetailDiscTransitionOverlay: View {
                 onFinished()
                 return
             }
+            // 已流逝部分扣除：reveal 实例虽与出场同时插入，
+            // 若插入稍晚也按共享时钟的剩余时长收尾。
+            let remaining = duration - Date().timeIntervalSince(effectiveStartDate)
             do {
-                try await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
+                try await Task.sleep(
+                    nanoseconds: UInt64(max(remaining, 0) * 1_000_000_000))
             } catch {
                 // 被取消（覆盖层移除/重建）不算播完，绝不提前
-                // onFinished；所有者计时到点仍会正常收尾呈现。
+                // onFinished；所有者计时到点仍会正常收尾。
                 return
             }
             onFinished()
         }
     }
 
-    /// 进场 p 0→1 线性（内部分段各自缓动）；出场整段
-    /// smoothstep：旧两段线性在 430ms 处速度突变（托盘
-    /// 突然变速）是出场不丝滑主因，现起步/落点都柔和，
-    /// 交棒帧速度趋零，与放大段 easeOut 衔接无跳帧。
-    private func progress(at date: Date) -> CGFloat {
-        guard !reduceMotion else { return isExit ? 0 : 1 }
-        let t = max(date.timeIntervalSince(startDate), 0)
-        if isExit {
-            let x = CGFloat(min(max(t / duration, 0), 1))
-            return 1 - x * x * (3 - 2 * x)
-        }
-        return CGFloat(min(max(t / duration, 0), 1))
-    }
-
     @ViewBuilder
-    private func scene(size: CGSize, progress p: CGFloat) -> some View {
+    private func scene(size: CGSize, time t: Double) -> some View {
         let w = size.width
         let h = size.height
         let unit = min(w, h)
-        let introFrac: CGFloat = 480.0 / 980.0
-        let introT: CGFloat = isExit ? 1 : min(max(p / introFrac, 0), 1)
-        let flyP: CGFloat = isExit ? p : min(max((p - introFrac) / (1 - introFrac), 0), 1)
-        let introEase = introT * introT * (3 - 2 * introT)
-        let q: CGFloat = isExit ? 0.20 + p * 0.80 : flyP
+        // 海报头几何与详情页同口径（0.71×屏高钳 460~700）；
+        // 横屏时按竖屏目标算，交棒后旋转不改放大终点。
+        let portraitH = max(w, h)
+        let posterH = posterHeight
+            ?? min(700, max(460, portraitH * 0.903 * 0.71))
+        let posterCenterY = posterH * 0.5
 
         let bodyW = unit * 0.58
         let bodyH = unit * 0.05
         let bodyTop = h * 0.022
-        let stripBottom = bodyTop + bodyH
         let slotCenterY = bodyTop + bodyH * 0.5
         let trayW = unit * 0.40
         let trayH = unit * 0.34
         let slotW = trayW * 1.02
-        let trayInsideY = stripBottom - trayH * 0.5
+        let trayInsideY = bodyTop + bodyH - trayH * 0.5
         let trayOutY = slotCenterY + trayH * 0.5
         let bodyX = (w - bodyW) * 0.5
         let trayX = (w - trayW) * 0.5
 
-        let morph = min(max(q / 0.15, 0), 1)
-        let exitFadeIn = min(max((1 - q) / 0.14, 0), 1)
-        let machineAlpha: CGFloat = isExit
-            ? exitFadeIn * min(max((q - 0.20) / 0.14, 0), 1)
-            : min(max(q / 0.08, 0), 1) * (1 - min(max((q - 0.88) / 0.12, 0), 1))
-        let trayOut: CGFloat = isExit
-            ? min(max((1 - q) / 0.36, 0), 1) * min(max((q - 0.20) / 0.14, 0), 1)
-            : min(max(q / 0.25, 0), 1) * (1 - min(max((q - 0.50) / 0.35, 0), 1))
+        // 关键帧样条：碟宽/高/中心 Y 同钟连续，交棒不减速。
+        let discW: CGFloat
+        let discH: CGFloat
+        let discCenterY: CGFloat
+        let bgAlpha: CGFloat
+        let discAlpha: CGFloat
+        let cornerFrac: CGFloat
+        let gloss: CGFloat
+        let trayOut: CGFloat
+        let machineAlpha: CGFloat
+        if isExit {
+            discW = spline(t, [(0, unit * 0.36), (0.36, unit * 0.38),
+                               (Self.handOverTime, unit * 0.56),
+                               (Self.exitTotalDuration, min(w, h) == w ? w : h)])
+            discH = spline(t, [(0, unit * 0.36), (0.36, unit * 0.38),
+                               (Self.handOverTime, unit * 0.56),
+                               (Self.exitTotalDuration, posterH)])
+            discCenterY = spline(t, [(0, trayInsideY), (0.36, trayOutY),
+                                     (Self.handOverTime, h * 0.5),
+                                     (Self.exitTotalDuration, posterCenterY)])
+            bgAlpha = segment(t, 0, 0.16) * (1 - segment(t, 0.84, 1.14))
+            discAlpha = segment(t, 0.02, 0.14)
+                * (1 - segment(t, 1.06, Self.exitTotalDuration))
+            cornerFrac = 0.5 * (1 - segment(t, 0.78, 1.14))
+            gloss = 1 - segment(t, 0.78, 1.12)
+            trayOut = segment(t, 0.02, 0.36) * (1 - segment(t, 0.52, 0.74))
+            machineAlpha = segment(t, 0, 0.12) * (1 - segment(t, 0.60, 0.78))
+        } else {
+            discW = spline(t, [(0, w), (0.44, unit * 0.56),
+                               (0.76, unit * 0.36), (Self.enterDuration, unit * 0.36)])
+            discH = spline(t, [(0, posterH), (0.44, unit * 0.56),
+                               (0.76, unit * 0.36), (Self.enterDuration, unit * 0.36)])
+            discCenterY = spline(t, [(0, posterCenterY), (0.44, h * 0.5),
+                                     (0.76, trayOutY),
+                                     (Self.enterDuration, trayInsideY)])
+            bgAlpha = segment(t, 0.04, 0.44)
+            discAlpha = segment(t, 0, 0.16)
+                * (1 - segment(t, 0.88, Self.enterDuration))
+            cornerFrac = 0.5 * segment(t, 0.08, 0.44)
+            gloss = segment(t, 0.14, 0.44)
+            trayOut = segment(t, 0.38, 0.66)
+                * (1 - segment(t, 0.80, Self.enterDuration))
+            machineAlpha = segment(t, 0.38, 0.54)
+                * (1 - segment(t, 0.88, Self.enterDuration))
+        }
         let trayCenterY = lerp(trayInsideY, trayOutY, trayOut)
-
-        let discInCard = unit * 0.56
-        let discInTray = unit * 0.36
-        let fly: CGFloat = isExit
-            ? min(max((q - 0.20) / 0.44, 0), 1)
-            : min(max((q - 0.25) / 0.25, 0), 1)
-        let flyEase = fly * fly * (3 - 2 * fly)
-        let introStartSize = min(unit * 1.06, (h * 0.40 - slotCenterY) * 2)
-        let baseSize = isExit ? discInCard : lerp(introStartSize, discInCard, introEase)
-        let baseCenterY = isExit
-            ? Self.handOverCenterY(width: w, height: h)
-            : lerp(h * 0.40, h * 0.50, introEase)
-        let discSize = lerp(baseSize, discInTray, fly)
-        let discCenterY = lerp(baseCenterY, trayCenterY, flyEase)
-        let discAlpha: CGFloat = isExit
-            ? exitFadeIn
-            : min(max((introT - 0.28) / 0.30, 0), 1)
-                * (1 - min(max((q - 0.88) / 0.12, 0), 1))
-        let baseAlpha: CGFloat = isExit ? 1 : min(max((introT - 0.34) / 0.50, 0), 1)
-        let discCorner: CGFloat = isExit ? 50 : 50 * min(max((introT - 0.28) / 0.30, 0), 1)
-        let dim = 0.94 * morph
+        let cornerRadius = min(discW, discH) * cornerFrac
 
         ZStack(alignment: .topLeading) {
-            Color.black.opacity(baseAlpha)
-            Color.black.opacity(dim)
+            Color.black.opacity(bgAlpha)
 
+            DiscTray(glow: trayOut)
+                .frame(width: trayW, height: trayH)
+                .offset(x: trayX, y: trayCenterY - trayH * 0.5)
+                .opacity(machineAlpha)
+
+            DiscCard(posterURL: posterURL, gloss: gloss)
+                .frame(width: discW, height: discH)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                .offset(x: (w - discW) * 0.5, y: discCenterY - discH * 0.5)
+                .opacity(discAlpha)
+
+            // 机身画在光碟之上：托盘/光碟缩回时上沿被机身
+            // 盖住即钻进入口，不再用 mask 硬切（旧 mask 在
+            // 入场海报段还会切掉碟顶）。
             DiscMachineBody(open: trayOut, slotWidth: slotW)
                 .frame(width: bodyW, height: bodyH)
                 .offset(x: bodyX, y: bodyTop)
                 .opacity(machineAlpha)
-
-            // 托盘/光碟只从入口中线往下可见，越线部分等于钻进机身。
-            ZStack(alignment: .topLeading) {
-                DiscTray(glow: trayOut)
-                    .frame(width: trayW, height: trayH)
-                    .offset(x: trayX, y: trayCenterY - trayH * 0.5)
-                    .opacity(machineAlpha)
-                DiscCard(posterURL: posterURL, gloss: discCorner / 50)
-                    .frame(width: discSize, height: discSize)
-                    .clipShape(RoundedRectangle(cornerRadius: discSize * discCorner / 100))
-                    .offset(x: (w - discSize) * 0.5, y: discCenterY - discSize * 0.5)
-                    .opacity(discAlpha)
-            }
-            .frame(width: w, height: h, alignment: .topLeading)
-            .mask(alignment: .topLeading) {
-                Rectangle()
-                    .frame(width: w, height: max(h - slotCenterY, 0))
-                    .offset(y: slotCenterY)
-            }
         }
         .frame(width: w, height: h, alignment: .topLeading)
     }
 
-    /// 出场交棒点中心 Y（与 Android discHandOverCenterY 同公式）。
-    static func handOverCenterY(width w: CGFloat, height h: CGFloat) -> CGFloat {
-        let unit = min(w, h)
-        let trayOutCenterY = h * 0.022 + unit * 0.05 * 0.5 + unit * 0.34 * 0.5
-        return trayOutCenterY + unit * 0.45
+    /// smootherstep 分段：[a,b] 内 0→1，起止一二阶导数皆零。
+    private func segment(_ t: Double, _ a: Double, _ b: Double) -> CGFloat {
+        let x = min(max((t - a) / (b - a), 0), 1)
+        return CGFloat(x * x * x * (x * (x * 6 - 15) + 10))
     }
 
-    static func handOverSize(width w: CGFloat, height h: CGFloat) -> CGFloat {
-        min(w, h) * 0.56
-    }
-}
-
-/// 出场交棒后段：光碟在详情页上放大变海报（只动光碟
-/// 覆盖层，详情内容几何不动，不恢复整页 0.56 缩放跳动）。
-struct DiscRevealOverlay: View {
-    let posterURL: URL?
-    let onFinished: () -> Void
-    /// 插入即起算 + TimelineView 逐帧驱动：旧版 async 跳一
-    /// runloop 再 withAnimation，交棒帧与放大首帧之间空一
-    /// 拍且曲线与出场末速不接，放大跟不上详情内容。
-    /// 现 420ms easeOutCubic，首帧即交棒几何，逐帧与详情
-    /// 内容同事务呈现，不露底。
-    @State private var startDate = Date()
-    private let duration: Double = 0.42
-
-    var body: some View {
-        GeometryReader { geometry in
-            TimelineView(.animation) { context in
-                let raw = min(max(context.date.timeIntervalSince(startDate)
-                    / duration, 0), 1)
-                let progress = CGFloat(1 - pow(1 - raw, 3))
-                let w = geometry.size.width
-                let h = geometry.size.height
-                let startSize = DetailDiscTransitionOverlay
-                    .handOverSize(width: w, height: h)
-                let startY = DetailDiscTransitionOverlay
-                    .handOverCenterY(width: w, height: h)
-                let size = startSize + (w - startSize) * progress
-                let centerY = startY + (w * 0.75 - startY) * progress
-                DiscCard(posterURL: posterURL, gloss: 1 - progress)
-                    .frame(width: size, height: size)
-                    .clipShape(RoundedRectangle(
-                        cornerRadius: size * 0.5 * (1 - progress)))
-                    .position(x: w / 2, y: centerY)
-                    .opacity(1 - progress * 0.75)
-            }
-        }
-        .allowsHitTesting(false)
-        .task {
-            try? await Task.sleep(
-                nanoseconds: UInt64((duration + 0.03) * 1_000_000_000))
-            onFinished()
-        }
+    /// Catmull-Rom 速度的 Hermite 样条：穿过全部关键帧且
+    /// 速度连续；首尾速度为零（起于静止、终于静止），
+    /// 中间关键帧速度取相邻弦斜率均值，交棒不减速。
+    private func spline(_ t: Double,
+                        _ keys: [(Double, CGFloat)]) -> CGFloat {
+        guard let first = keys.first, let last = keys.last else { return 0 }
+        if t <= first.0 { return first.1 }
+        if t >= last.0 { return last.1 }
+        var i = 0
+        while i < keys.count - 2, t > keys[i + 1].0 { i += 1 }
+        let (t0, v0) = keys[i]
+        let (t1, v1) = keys[i + 1]
+        let dt = t1 - t0
+        let m0: CGFloat = i == 0 ? 0
+            : (v1 - keys[i - 1].1) / CGFloat(t1 - keys[i - 1].0)
+        let m1: CGFloat = i == keys.count - 2 ? 0
+            : (keys[i + 2].1 - v0) / CGFloat(keys[i + 2].0 - t0)
+        let x = CGFloat((t - t0) / dt)
+        let x2 = x * x
+        let x3 = x2 * x
+        return (2 * x3 - 3 * x2 + 1) * v0
+            + (x3 - 2 * x2 + x) * CGFloat(dt) * m0
+            + (-2 * x3 + 3 * x2) * v1
+            + (x3 - x2) * CGFloat(dt) * m1
     }
 }
 

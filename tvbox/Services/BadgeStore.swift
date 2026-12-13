@@ -40,6 +40,15 @@ enum BadgeStoreError: LocalizedError {
     }
 }
 
+/// 一次匹配结果（带代次，渲染诊断只认最新一次，旧任务迟到
+/// 完成不再覆盖新诊断）。
+struct BadgeMatchResult {
+    let badges: [MediaBadge]
+    let generation: Int
+    let ruleCount: Int
+    let candidateCount: Int
+}
+
 /// 徽章库（对齐 YMBox Android BadgeStore）：
 /// - 心悦包随包内置（Resources/badge_xinyue.json，离线可用）；
 /// - PPPBOOM 在线拉取后落盘（raw 直连失败试 ghproxy 镜像）；
@@ -66,6 +75,8 @@ final class BadgeStore: ObservableObject {
     /// 已编译规则（后台匹配读，锁保护）。
     private let entriesBox = BadgeEntriesBox()
     private var loadTask: Task<Void, Never>?
+    private var compileFailed = 0
+    private var matchGeneration = 0
 
     var sourceURL: String {
         UserDefaults.standard.string(forKey: Self.urlKey) ?? ""
@@ -101,15 +112,19 @@ final class BadgeStore: ObservableObject {
 
     private func compile(json: String) async {
         let box = entriesBox
-        let compiledCount = await Task.detached(priority: .utility) {
-            box.replace(with: BadgeStore.compileEntries(json: json))
+        let result = await Task.detached(priority: .utility) {
+            let compiled = BadgeStore.compileEntries(json: json)
+            return (box.replace(with: compiled.entries), compiled.failed)
         }.value
-        count = compiledCount
+        count = result.0
+        compileFailed = result.1
         revision += 1
     }
 
     /// 解析 + 编译（后台线程调用）；正则编译失败跳过并计数。
-    nonisolated static func compileEntries(json: String) -> [(MediaBadge, NSRegularExpression)] {
+    nonisolated static func compileEntries(
+        json: String
+    ) -> (entries: [(MediaBadge, NSRegularExpression)], failed: Int) {
         let badges = parse(json: json)
         var out: [(MediaBadge, NSRegularExpression)] = []
         out.reserveCapacity(badges.count)
@@ -126,7 +141,7 @@ final class BadgeStore: ObservableObject {
         if failed > 0 {
             NSLog("[Badge] compile-skip=%d", failed)
         }
-        return out
+        return (out, failed)
     }
 
     /// 解析徽章 JSON（对齐 Android parse：isEnabled 默认 true，
@@ -155,42 +170,73 @@ final class BadgeStore: ObservableObject {
     // MARK: - 匹配
 
     /// 用候选串匹配徽章（后台线程，最多 8 枚，对齐 Android match）。
-    func match(candidates: [String]) async -> [MediaBadge] {
+    /// 诊断每步写明断点：候选空/规则 0/命中 0/待渲染，渲染
+    /// 结果由 appendRenderDiagnostic 按代次续写。
+    func match(candidates: [String]) async -> BadgeMatchResult {
+        matchGeneration += 1
+        let generation = matchGeneration
         let list = candidates
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let candidateNote = "\n候选: "
+            + list.map { String($0.prefix(60)) }.joined(separator: " | ")
         // 诊断入口即写：旧版只在 1650 条规则编译+匹配完成后
         // 写，播放失败先复制诊断时永远是初始「（未匹配）」，
         // 分不清没调用、候选空还是规则没编译完。
         AppDiagnosticStore.shared.badgeSection =
             "匹配中 · 候选 \(list.count) · 包 \(pack.label)"
-            + "\n候选: \(list.map { String($0.prefix(60)) }.joined(separator: " | "))"
+            + candidateNote
         guard !list.isEmpty else {
             AppDiagnosticStore.shared.badgeSection =
-                "候选为空 · 包 \(pack.label)（标题/备注/运行时事实均未传入）"
-            return []
+                "断点: 候选为空 · 包 \(pack.label)"
+                + "（标题/备注/运行时事实均未传入）"
+            return BadgeMatchResult(badges: [], generation: generation,
+                                    ruleCount: count, candidateCount: 0)
         }
         warmUp()
         await loadTask?.value
+        guard generation == matchGeneration else {
+            return BadgeMatchResult(badges: [], generation: generation,
+                                    ruleCount: count,
+                                    candidateCount: list.count)
+        }
         if count == 0 {
             AppDiagnosticStore.shared.badgeSection =
-                "规则 0 · 候选 \(list.count) · 包 \(pack.label)"
-                + "（徽章包未加载/内置 JSON 缺失）"
-            return []
+                "断点: 规则 0 · 候选 \(list.count) · 包 \(pack.label)"
+                + "（徽章包未加载/内置 JSON 缺失/编译失败 \(compileFailed)）"
+                + candidateNote
+            return BadgeMatchResult(badges: [], generation: generation,
+                                    ruleCount: 0,
+                                    candidateCount: list.count)
         }
         let box = entriesBox
         let matched = await Task.detached(priority: .userInitiated) {
             box.match(candidates: list, limit: BadgeStore.maxMatch)
         }.value
         let ruleCount = count
-        await MainActor.run {
+        if generation == matchGeneration {
+            let breakpoint = matched.isEmpty
+                ? "断点: 命中 0（候选缺分辨率/编码/动态范围/音频关键词，"
+                    + "或运行时事实未取到）"
+                : "断点: 待渲染 · 本地图标可读 "
+                    + "\(BadgeSVGRenderer.bundledIconCount)/27"
             AppDiagnosticStore.shared.badgeSection =
-                "规则 \(ruleCount) · 候选 \(list.count) · 命中 \(matched.count)"
+                "规则 \(ruleCount)"
+                + (compileFailed > 0 ? "（编译失败 \(compileFailed)）" : "")
+                + " · 候选 \(list.count) · 命中 \(matched.count)"
                 + " · 命中项 \(matched.map(\.name).joined(separator: ","))"
                 + " · 图标 \(matched.map { URL(string: $0.imageURL)?.lastPathComponent ?? "?" }.joined(separator: ","))"
-                + "\n候选: \(list.map { String($0.prefix(60)) }.joined(separator: " | "))"
+                + "\n" + breakpoint + candidateNote
         }
-        return matched
+        return BadgeMatchResult(badges: matched, generation: generation,
+                                ruleCount: ruleCount,
+                                candidateCount: list.count)
+    }
+
+    /// 渲染结果续写诊断（仅最新代次，防旧任务覆盖）。
+    func appendRenderDiagnostic(generation: Int, text: String) {
+        guard generation == matchGeneration else { return }
+        AppDiagnosticStore.shared.badgeSection += "\n" + text
     }
 
     // MARK: - 切包 / 导入
@@ -440,13 +486,23 @@ enum BadgeRuntimeSources {
             || raw.contains("dolby-vision") || raw.contains("dolby vision") {
             return "Dolby Vision"
         }
-        if raw.contains("2084") || raw.contains("pq") && raw.contains("st") {
+        // 显式档位优先于泛称：旧版 AE 传 "HDR10"/"HDR10+" 只
+        // 命中 contains("hdr") 降级成 HDR 徽章，HDR10/HDR10+
+        // 两枚本地图标永远命不中。
+        if raw.contains("hdr10+") || raw.contains("hdr10plus")
+            || raw.contains("hdr10 plus") {
+            return "HDR10+"
+        }
+        if raw.contains("hdr10") || raw.contains("2084")
+            || (raw.contains("pq") && raw.contains("st")) {
             return "HDR10"
         }
-        if raw.contains("hlg") || raw.contains("2100") {
+        if raw.contains("hlg") || raw.contains("b67")
+            || raw.contains("arib") || raw.contains("2100") {
             return "HLG"
         }
         if raw.contains("hdr") { return "HDR" }
+        if raw.contains("sdr") { return "SDR" }
         if facts.bitDepth >= 12 { return "12bit" }
         if facts.bitDepth >= 10 { return "10bit" }
         return ""
@@ -520,6 +576,18 @@ enum BadgeRuntimeSources {
         func any(_ needles: [String]) -> Bool {
             needles.contains { value.contains($0) }
         }
+        // Atmos 不能被编码档位吞掉：E-AC-3+Atmos 旧版只出
+        // "E-AC-3"，全景声徽章命不中。
+        if value.contains("atmos") {
+            if value.contains("truehd") || value.contains("true hd") {
+                return "Dolby TrueHD Atmos"
+            }
+            if any(["eac3", "e-ac-3", "e-ac3", "ec-3"]) {
+                return "E-AC-3 Dolby Atmos"
+            }
+            if any(["ac3", "ac-3"]) { return "AC-3 Dolby Atmos" }
+            return "Dolby Atmos"
+        }
         if any(["dts:x", "dtsx"]) { return "DTS:X" }
         if any(["dts-hd ma", "dts hd ma", "master audio"]) { return "DTS-HD MA" }
         if any(["dts-hd hra", "dts hd hra", "high resolution"]) { return "DTS-HD HRA" }
@@ -583,9 +651,10 @@ enum BadgeRuntimeSources {
     }
 
     private static func bitrateLabel(_ bitrate: Int) -> String {
+        // 整数 Mbps 量化：遥测瞬时码率逐秒抖动，0.1 精度会让
+        // 候选串每秒变化、徽章行反复重启匹配/渲染永不落地。
         if bitrate >= 1_000_000 {
-            return trimZeros(String(format: "%.1f", Float(bitrate) / 1_000_000))
-                + "Mbps"
+            return "\(max(1, Int((Float(bitrate) / 1_000_000).rounded())))Mbps"
         }
         return "\(max(1, bitrate / 1000))kbps"
     }

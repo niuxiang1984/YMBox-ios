@@ -128,17 +128,21 @@ enum CloudDriveCredentialStore {
             let native = provider.credential
                 .flatMap { stored[$0.rawValue] }
             let scanned = engine[provider.gatewayKey]
-            let source = (native?.isEmpty == false) ? "原生"
-                : ((scanned?.isEmpty == false) ? "引擎扫描" : "无")
             guard let value = merged[provider.gatewayKey],
                   !value.isEmpty else {
                 return "\(provider.title)=无"
             }
+            // 报实际选用来源（按完整度评分选出的那个），不是
+            // 「原生有值就报原生」；两候选长度一并报，便于与
+            // gateway 报错里的凭据长/键数对位。
+            let source = value == native ? "原生"
+                : (value == scanned ? "引擎扫描" : "合并")
             let missing = missingEssentialKeys(
                 in: value, for: provider.gatewayKey)
             let keys = cookieKeys(in: value)
             return "\(provider.title)=有(\(source),长\(value.count)"
                 + ",键\(keys.count)"
+                + ",原生长\(native?.count ?? 0),扫描长\(scanned?.count ?? 0)"
                 + (missing.isEmpty ? "" : ",缺关键键\(missing.joined(separator: "/"))")
                 + ")"
         }.joined(separator: " ")
@@ -360,6 +364,17 @@ enum CloudDriveCredentialStore {
                     return value.trimmingCharacters(
                         in: .whitespacesAndNewlines)
                 }
+            }
+            // 猫源轮换存储形态 {"/quark/<md5>": "<完整Cookie>"}
+            // 落盘为 {md5: cookie}：值本身已是完整 Cookie 时
+            // 取最长者，绝不能拼成 "<md5>=__pus=...; ..."——
+            // 拼出的值更长、评分更高，会顶替真 Cookie 且首键
+            // 被污染，夸克判未登录。
+            let cookieLikeValues = object.values.compactMap { $0 as? String }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.contains("=") && $0.contains(";") }
+            if let longest = cookieLikeValues.max(by: { $0.count < $1.count }) {
+                return longest
             }
             // 键值集合形态只认全字符串、键名像 Cookie 名的
             // 小对象，防把站点配置对象误拼成 Cookie。

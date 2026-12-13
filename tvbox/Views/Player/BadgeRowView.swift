@@ -15,7 +15,26 @@ struct BadgeRowView: View {
     @State private var finishedLoading = false
 
     private var taskKey: String {
-        sources.joined(separator: "\u{1}") + "|\(store.revision)"
+        Self.stableTaskKey(sources: sources, revision: store.revision)
+    }
+
+    /// 稳定键：抹掉候选里的易变数值（遥测码率/帧率/音频码率
+    /// 逐秒抖动）。旧版候选一变就重启 .task，匹配+串行渲染
+    /// 被反复取消，徽章永远落不了地、诊断永远「匹配中」。
+    /// 真正的事实变化（分辨率/编码/声道/标题）仍触发重匹配，
+    /// 匹配本身仍用完整候选。
+    static func stableTaskKey(sources: [String], revision: Int) -> String {
+        let volatile = try? NSRegularExpression(
+            pattern: #"[0-9]+(\.[0-9]+)?\s*(Mbps|kbps|fps)"#,
+            options: [.caseInsensitive])
+        let normalized = sources.map { source -> String in
+            guard let volatile else { return source }
+            return volatile.stringByReplacingMatches(
+                in: source,
+                range: NSRange(source.startIndex..., in: source),
+                withTemplate: "")
+        }
+        return normalized.joined(separator: "\u{1}") + "|\(revision)"
     }
 
     var body: some View {
@@ -59,10 +78,13 @@ struct BadgeRowView: View {
 
     private func reload() async {
         finishedLoading = false
-        let matched = await BadgeStore.shared.match(candidates: sources)
+        let result = await BadgeStore.shared.match(candidates: sources)
         guard !Task.isCancelled else { return }
+        let matched = result.badges
         badges = matched
-        // 已缓存图先出，缺的逐枚渲染补上（渲染器内部串行）。
+        // 已缓存图先出，缺的并发取图：渲染器内部串行渲染，
+        // 但下载并发——旧版逐枚 await，一枚死服务器图标
+        // （8s×2）堵住后面所有本地图标。
         var loaded: [String: PlatformImage] = [:]
         for badge in matched {
             if let image = images[badge.id] {
@@ -70,25 +92,113 @@ struct BadgeRowView: View {
             }
         }
         images = loaded
-        for badge in matched where loaded[badge.id] == nil {
+        let missing = matched.filter { loaded[$0.id] == nil }
+        if !missing.isEmpty {
+            let box = BadgeImageBox()
+            await withTaskGroup(of: Void.self) { group in
+                for badge in missing {
+                    group.addTask {
+                        if let image = await BadgeSVGRenderer.shared
+                            .image(for: badge.imageURL) {
+                            box.store(image, id: badge.id)
+                            box.markReady(badge.id)
+                        } else {
+                            box.markFailed()
+                        }
+                    }
+                }
+                // 合并已就绪图（取图并发、合并在主线程）。
+                var drained = 0
+                while drained < missing.count {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        break
+                    }
+                    let ready = box.drain()
+                    for (id, image) in ready {
+                        if let image { images[id] = image }
+                    }
+                    drained += ready.count
+                    if drained < missing.count {
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                }
+            }
             guard !Task.isCancelled else { return }
-            if let image = await BadgeSVGRenderer.shared.image(for: badge.imageURL) {
-                guard !Task.isCancelled else { return }
-                images[badge.id] = image
+            for (id, image) in box.drain() {
+                if let image { images[id] = image }
             }
         }
         finishedLoading = true
-        // 渲染结果进诊断：命中几枚、图标来源本地/网络、成败。
+        // 渲染结果进诊断：命中/渲染/行显示数、本地图标、
+        // 失败名与断点（按代次续写，不被旧任务覆盖）。
         let localCount = matched.filter { badge in
             BadgeSVGRenderer.localIconFileName(from: badge.imageURL)
                 .map { BadgeSVGRenderer.bundledIconData(fileName: $0) != nil }
                 ?? false
         }.count
-        AppDiagnosticStore.shared.badgeSection +=
-            "\n渲染 \(images.count)/\(matched.count) · 本地图标 \(localCount)"
-            + " · 网络图标 \(matched.count - localCount)"
-            + (images.count < matched.count
-               ? " · 失败 \(matched.filter { images[$0.id] == nil }.map(\.name).joined(separator: ","))"
-               : "")
+        let failed = matched.filter { images[$0.id] == nil }
+        let breakpoint: String
+        if matched.isEmpty {
+            breakpoint = "断点: 无命中，行不显示"
+        } else if images.isEmpty {
+            breakpoint = "断点: 命中但渲染全失败，行不显示"
+        } else if !failed.isEmpty {
+            breakpoint = "断点: 部分图标渲染失败"
+        } else {
+            breakpoint = "断点: 正常显示"
+        }
+        BadgeStore.shared.appendRenderDiagnostic(
+            generation: result.generation,
+            text: "渲染 \(images.count)/\(matched.count)"
+                + " · 行显示 \(images.count)"
+                + " · 本地图标 \(localCount)"
+                + "（可读 \(BadgeSVGRenderer.bundledIconCount)/27）"
+                + " · 网络图标 \(matched.count - localCount)"
+                + (failed.isEmpty ? ""
+                   : " · 失败 \(failed.map(\.name).joined(separator: ","))")
+                + "\n" + breakpoint)
+    }
+}
+
+/// 并发取图结果盒（PlatformImage 非 Sendable，任务组只回 Void，
+/// 图经锁盒回主线程合并）。
+private final class BadgeImageBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: PlatformImage] = [:]
+    private var ready: [String] = []
+    private var failed = 0
+
+    func store(_ image: PlatformImage, id: String) {
+        lock.lock()
+        storage[id] = image
+        lock.unlock()
+    }
+
+    func markReady(_ id: String) {
+        lock.lock()
+        ready.append(id)
+        lock.unlock()
+    }
+
+    func markFailed() {
+        lock.lock()
+        failed += 1
+        lock.unlock()
+    }
+
+    /// 取走已就绪图；失败计数以空图占位计入完成数。
+    func drain() -> [(String, PlatformImage?)] {
+        lock.lock()
+        defer { lock.unlock() }
+        var out: [(String, PlatformImage?)] = ready.map {
+            ($0, storage[$0])
+        }
+        ready.removeAll()
+        while failed > 0 {
+            failed -= 1
+            out.append(("", nil))
+        }
+        return out
     }
 }

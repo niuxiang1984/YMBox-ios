@@ -18,6 +18,15 @@ struct SearchView: View {
     @State private var hasSubmitted = false
     @State private var selectedSource: String?
     @State private var siteQuery = ""
+    /// 结果派生数据缓存（可见条目/站源分组/行/可见站栏）：只在
+    /// 结果版本/分类/选站/站栏过滤/精准开关变化时重算。旧版这些
+    /// 全是 body 计算属性，打字、收藏变化、资源检查状态更新等
+    /// 任何渲染都对上千条结果重跑过滤/分组/flatMap，主线程被
+    /// 渲染反复占满是真机搜索卡死的另一主因。
+    @State private var derived = DerivedResults()
+    /// 精准搜索的片名归一化缓存（resourceID → 归一化片名）：
+    /// folding 逐条重算在结果上千时不可接受，缓存后每条只算一次。
+    @State private var preciseNameCache: [String: String] = [:]
     @State private var didSubmitInitialSearch = false
     private let searchOnAppear: Bool
     private let embeddedInNavigationStack: Bool
@@ -66,6 +75,7 @@ struct SearchView: View {
             viewModel.fetchSuggest(text)
         }
         .onAppear {
+            refreshDerived()
             // 配置已加载时再校验勾选失效 key（未加载时列表为空，不能误清）。
             let beans = ApiConfig.shared.sourceBeanList
             if !beans.isEmpty {
@@ -83,9 +93,17 @@ struct SearchView: View {
         .onChange(of: viewModel.isSearching) { _, searching in
             if searching { resourceChecks.cancelChecking() }
         }
-        .onChange(of: viewModel.results.map(\.resourceID)) { _, _ in
+        // 旧版 onChange 值是 results.map(\.resourceID)，每次渲染都
+        // 为上千条结果拼字符串数组；改盯版本号，变化时才重算派生。
+        .onChange(of: viewModel.resultsRevision) { _, _ in
+            refreshDerived()
             resourceChecks.retainResults(viewModel.results)
         }
+        .onChange(of: viewModel.resourceKind) { _, _ in refreshDerived() }
+        .onChange(of: selectedSource) { _, _ in refreshDerived() }
+        .onChange(of: siteQuery) { _, _ in refreshDerived() }
+        .onChange(of: preciseSearch) { _, _ in refreshDerived() }
+        .onChange(of: submittedKeyword) { _, _ in refreshDerived() }
     }
 
     // MARK: - 搜索提交（精准 / 选定站源与首页设置一致）
@@ -129,11 +147,16 @@ struct SearchView: View {
     }
 
     /// 精准搜索（对齐 Android exactMatch）：归一化后片名与关键词完全一致才保留。
-    private func matchesPreciseSetting(_ video: Movie.Video) -> Bool {
-        guard preciseSearch else { return true }
-        let needle = Self.normalizedForPrecise(submittedKeyword)
-        guard !needle.isEmpty else { return true }
-        return Self.normalizedForPrecise(video.name) == needle
+    /// needle 由调用方整表只算一次（旧版逐条重算），片名归一化走缓存。
+    private func matchesPreciseSetting(_ video: Movie.Video, needle: String) -> Bool {
+        guard preciseSearch, !needle.isEmpty else { return true }
+        if let cached = preciseNameCache[video.resourceID] {
+            return cached == needle
+        }
+        let normalized = Self.normalizedForPrecise(video.name)
+        if preciseNameCache.count > 4000 { preciseNameCache.removeAll() }
+        preciseNameCache[video.resourceID] = normalized
+        return normalized == needle
     }
 
     private static func normalizedForPrecise(_ text: String) -> String {
@@ -213,11 +236,13 @@ struct SearchView: View {
             Text("正在搜索影视与网盘资源…")
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
-            Text("网盘资源通常需要 10–20 秒")
+            Text(viewModel.totalSourceCount > 0
+                ? "已完成 \(viewModel.completedSourceCount)/\(viewModel.totalSourceCount) 个站点 · 网盘资源通常需要 10–20 秒"
+                : "网盘资源通常需要 10–20 秒")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Button("取消搜索") {
-                viewModel.cancelSearch()
+                viewModel.cancelSearch(userInitiated: true)
                 hasSubmitted = false
             }
             .font(.system(size: 14, weight: .medium))
@@ -467,12 +492,39 @@ struct SearchView: View {
         var id: String { key }
     }
 
+    /// 派生结果缓存载体，见 derived 的说明。
+    private struct DerivedResults {
+        var videos: [Movie.Video] = []
+        var sections: [SourceSection] = []
+        var visibleSites: [SourceSection] = []
+        var rows: [(siteName: String, video: Movie.Video)] = []
+    }
+
+    /// 重算派生缓存。只由结果版本/分类/选站/过滤/精准变化触发，
+    /// 不在 body 渲染路径上；结果量已由 SourceService 封顶 3000。
+    private func refreshDerived() {
+        let videos = computeVisibleVideos()
+        let sections = sourceSections(videos: videos)
+        let query = siteQuery.trimmingCharacters(in: .whitespaces)
+        let visibleSites = query.isEmpty
+            ? sections
+            : sections.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        // 右侧显示全部内容：全部=所有站源逐条展开，选站=该站全部条目。
+        let rows: [(siteName: String, video: Movie.Video)] = selectedSource == nil
+            ? sections.flatMap { section in section.videos.map { (section.name, $0) } }
+            : (sections.first { $0.key == selectedSource }
+                .map { section in section.videos.map { (section.name, $0) } } ?? [])
+        derived = DerivedResults(videos: videos, sections: sections,
+                                 visibleSites: visibleSites, rows: rows)
+    }
+
     /// 全部结果逐条展开（不聚合）：精准 + 在线/网盘分类逐条过滤。
-    private var visibleVideos: [Movie.Video] {
+    private func computeVisibleVideos() -> [Movie.Video] {
         let cloudKeys = Set(ApiConfig.shared.sourceBeanList.filter(\.isSearchOnly).map(\.key))
+        let needle = preciseSearch ? Self.normalizedForPrecise(submittedKeyword) : ""
         var seen = Set<String>()
         return viewModel.results.filter {
-            matchesPreciseSetting($0)
+            matchesPreciseSetting($0, needle: needle)
                 && viewModel.resourceKind.includes($0, cloudSourceKeys: cloudKeys)
                 && seen.insert($0.resourceID).inserted
         }
@@ -504,27 +556,40 @@ struct SearchView: View {
     }
 
     private var resultsContent: some View {
-        let videos = visibleVideos
-        let sections = sourceSections(videos: videos)
+        let videos = derived.videos
+        // 收藏集合整页只算一次传给各行（旧版每行菜单各算一遍）。
+        let favorites = favoriteKeys
         return VStack(spacing: 0) {
             if viewModel.isSearching {
+                // 已有部分结果时同样可取消（旧版取消钮只在无结果的
+                // 搜索中页，partial 一到就消失，卡住只能杀 App）。
                 HStack(spacing: 8) {
                     YimiPetalLoadingView(size: 20)
-                    Text("正在补充更多来源及网盘资源…")
+                    Text(viewModel.totalSourceCount > 0
+                        ? "正在补充更多来源… 已完成 \(viewModel.completedSourceCount)/\(viewModel.totalSourceCount) 个站点"
+                        : "正在补充更多来源及网盘资源…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
+                    Button("取消") { viewModel.cancelSearch(userInitiated: true) }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(AppTheme.primary)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
             }
             if !viewModel.isSearching, let error = viewModel.errorMessage {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
+                HStack(spacing: 8) {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("重试") { submitSearch() }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(AppTheme.primary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
             }
             resultControls(videos: videos)
             if videos.isEmpty {
@@ -532,7 +597,7 @@ struct SearchView: View {
                     ? "未找到与「\(submittedKeyword)」完全一致的结果"
                     : "当前没有这类资源")
             } else {
-                listResults(sections: sections, videos: videos)
+                listResults(favoriteKeys: favorites)
             }
         }
     }
@@ -563,15 +628,9 @@ struct SearchView: View {
 
     // MARK: 列表视图（左侧站源栏 + 右侧全部内容行）
 
-    private func listResults(sections: [SourceSection], videos: [Movie.Video]) -> some View {
-        let visibleSites = siteQuery.trimmingCharacters(in: .whitespaces).isEmpty
-            ? sections
-            : sections.filter { $0.name.localizedCaseInsensitiveContains(siteQuery) }
-        // 右侧显示全部内容：全部=所有站源逐条展开，选站=该站全部条目。
-        let rows: [(siteName: String, video: Movie.Video)] = selectedSource == nil
-            ? sections.flatMap { section in section.videos.map { (section.name, $0) } }
-            : (sections.first { $0.key == selectedSource }
-                .map { section in section.videos.map { (section.name, $0) } } ?? [])
+    private func listResults(favoriteKeys: Set<String>) -> some View {
+        let visibleSites = derived.visibleSites
+        let rows = derived.rows
         return HStack(alignment: .top, spacing: 0) {
             ScrollView {
                 LazyVStack(spacing: 4) {
@@ -603,7 +662,9 @@ struct SearchView: View {
                             .padding(.vertical, 32)
                     }
                     ForEach(rows, id: \.video.resourceID) { row in
-                        videoRow(row.video, siteName: selectedSource == nil ? row.siteName : nil)
+                        videoRow(row.video,
+                                 siteName: selectedSource == nil ? row.siteName : nil,
+                                 isFavorite: favoriteKeys.contains(HomeFavoriteKey.of(row.video)))
                     }
                 }
                 .padding(.leading, 10)
@@ -668,10 +729,10 @@ struct SearchView: View {
     }
 
     @ViewBuilder
-    private func videoMenu(_ video: Movie.Video) -> some View {
+    private func videoMenu(_ video: Movie.Video, isFavorite: Bool) -> some View {
         Button { toggleFavorite(video) } label: {
-            Label(favoriteKeys.contains(HomeFavoriteKey.of(video)) ? "取消收藏" : "加入收藏",
-                  systemImage: favoriteKeys.contains(HomeFavoriteKey.of(video)) ? "heart.slash" : "heart")
+            Label(isFavorite ? "取消收藏" : "加入收藏",
+                  systemImage: isFavorite ? "heart.slash" : "heart")
         }
         Button { searchWord(video.name) } label: {
             Label("搜索相似内容", systemImage: "magnifyingglass")
@@ -680,7 +741,7 @@ struct SearchView: View {
 
     /// 右侧内容行（同 YMBox SearchResultRow：68×96 海报 + 片名/备注/meta，
     /// 全部视图时右下角带来源名签）。点击直达详情，资源检查后台启动不阻塞。
-    private func videoRow(_ video: Movie.Video, siteName: String?) -> some View {
+    private func videoRow(_ video: Movie.Video, siteName: String?, isFavorite: Bool) -> some View {
         let meta = [video.year, video.area, video.type]
             .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
             .joined(separator: " · ")
@@ -688,7 +749,9 @@ struct SearchView: View {
             detailDestination(video)
         } label: {
             HStack(spacing: 0) {
-                CachedAsyncImage(url: URL.posterURL(from: video.pic)) { image in
+                // 行海报 68×96pt（@3x 为 204×288px）：解码档位与
+                // 显示尺寸匹配，不用默认 420px 白白多解码/占缓存。
+                CachedAsyncImage(url: URL.posterURL(from: video.pic), maxPixelSize: 288) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: {
                     ZStack {
@@ -738,7 +801,7 @@ struct SearchView: View {
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
             .clipShape(RoundedRectangle(cornerRadius: 16))
             .contentShape(RoundedRectangle(cornerRadius: 16))
-            .contextMenu { videoMenu(video) }
+            .contextMenu { videoMenu(video, isFavorite: isFavorite) }
         }
         .simultaneousGesture(TapGesture().onEnded {
             resourceChecks.startChecking([video])

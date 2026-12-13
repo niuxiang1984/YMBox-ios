@@ -109,7 +109,12 @@ final class BadgeSVGRenderer {
             _ = await previous?.value
             guard let self else { return nil }
             if let cached = self.memoryCache[cacheKey] { return cached }
-            for _ in 0..<2 {
+            for attempt in 0..<2 {
+                if attempt > 0 {
+                    // 首试失败多为窗口未就绪/快照空白，隔一拍
+                    // 再试，旧版立即重试同样条件再失败一次。
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                }
                 if let image = await self.renderOnce(svgData: data) {
                     self.memoryCache[cacheKey] = image
                     Self.writeDiskCache(key: cacheKey, image: image)
@@ -140,9 +145,46 @@ final class BadgeSVGRenderer {
         return decoded
     }
 
+    /// 随包 27 枚常用图标文件名（诊断逐枚验可读，定位打包
+    /// 方式变化导致整批失效）。
+    nonisolated static let bundledIconNames = [
+        "1080p-a.svg", "480p-b.svg", "4Kx-1.svg", "5.1-d.svg",
+        "7.1-d.svg", "720p-b.svg", "avc-1.svg", "blu-raydisc.svg",
+        "dolby-atmos-x.svg", "dolby-digital-x.svg",
+        "dolby-digitalplus-x.svg", "dolby-vision-x.svg",
+        "dts-hd-ma.svg", "dts-hd.svg", "dts-x.svg", "dts.svg",
+        "dvd.svg", "hdr-x.svg", "hdr10-c.svg", "hdr10p-c.svg",
+        "hdtv.svg", "hevc-1.svg", "imax-e.svg", "imax.svg",
+        "sdr-a.svg", "true-hd-1.svg", "u-hd-blu-ray.svg",
+    ]
+
+    private nonisolated static let bundledLock = NSLock()
+    private nonisolated static var bundledCache: [String: Data] = [:]
+    private nonisolated static var bundledCountCache: Int?
+
+    /// 27 枚中实际可读数（诊断用，结果缓存）。
+    nonisolated static var bundledIconCount: Int {
+        bundledLock.lock()
+        let cached = bundledCountCache
+        bundledLock.unlock()
+        if let cached { return cached }
+        let count = bundledIconNames.filter {
+            bundledIconData(fileName: $0) != nil
+        }.count
+        bundledLock.lock()
+        bundledCountCache = count
+        bundledLock.unlock()
+        return count
+    }
+
     /// 读内置图标（Resources/BadgeIcons folder 资源；兜底包根
-    /// 目录，防打包方式变化时整批失效）。
+    /// 目录，防打包方式变化时整批失效）。结果缓存，旧版每次
+    /// 调用都读盘+扫 SVG，诊断里逐枚调用也在主线程读盘。
     nonisolated static func bundledIconData(fileName: String) -> Data? {
+        bundledLock.lock()
+        let cached = bundledCache[fileName]
+        bundledLock.unlock()
+        if let cached { return cached }
         let base = (fileName as NSString).deletingPathExtension
         let ext = (fileName as NSString).pathExtension
         let url = Bundle.main.url(forResource: base, withExtension: ext,
@@ -151,6 +193,9 @@ final class BadgeSVGRenderer {
         guard let url, let data = try? Data(contentsOf: url),
               !data.isEmpty, looksLikeSVG(data)
         else { return nil }
+        bundledLock.lock()
+        bundledCache[fileName] = data
+        bundledLock.unlock()
         return data
     }
 
@@ -182,6 +227,13 @@ final class BadgeSVGRenderer {
         let width = min(max(Self.renderHeight * aspect, 12),
                         Self.renderHeight * Self.maxAspect)
         let webView = makeWebView(width: width)
+        if webView.superview == nil {
+            // 全屏转场中可能暂无 key window：等窗口就绪再挂，
+            // 未挂载快照必空白且会被误判渲染失败。
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            attach(webView)
+            guard webView.superview != nil else { return nil }
+        }
         // SVG 包进 HTML 以 <img> 铺满画布再快照：直接以
         // image/svg+xml 文档加载 + JS 改根节点尺寸的旧路子
         // 在真机上产出过空白图（徽章整行不显），HTML 文档
@@ -316,7 +368,8 @@ final class BadgeSVGRenderer {
 
     private nonisolated static func download(url: URL) async -> Data? {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 15
+        // 死服务器快速失败：旧 15s×2 一枚堵住整行半分钟。
+        request.timeoutInterval = 8
         request.setValue(BadgeStore.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("image/svg+xml,image/*,*/*;q=0.8",
                          forHTTPHeaderField: "Accept")

@@ -294,12 +294,19 @@ struct DanmakuLayout {
 /// 零离屏 drawingGroup。透明度不烘焙进图片（图标不乘透明度口径靠
 /// 图标独立图层保持），由图层 opacity 乘，改透明度即时生效不重渲染。
 enum DanmakuRenderer {
+    /// 预渲染在后台队列并发执行，共享缓存必须加锁（旧版只在
+    /// 主线程调用无此问题）。
+    private static let cacheLock = NSLock()
     private static var iconCache: [Int: CGImage] = [:]
     private static var starImage: CGImage?
     private static var petalImage: CGImage?
+    private static var dotImages: [UInt32: CGImage] = [:]
 
     static func iconImage(index: Int) -> CGImage? {
-        if let cached = iconCache[index] { return cached }
+        cacheLock.lock()
+        let cached = iconCache[index]
+        cacheLock.unlock()
+        if let cached { return cached }
         let name = "DanmakuIcons/\(DanmakuFancy.iconNames[index])"
         #if os(iOS)
         let image = UIImage(named: name)?.cgImage
@@ -307,7 +314,11 @@ enum DanmakuRenderer {
         let image = NSImage(named: NSImage.Name(name))?
             .cgImage(forProposedRect: nil, context: nil, hints: nil)
         #endif
-        if let image { iconCache[index] = image }
+        if let image {
+            cacheLock.lock()
+            iconCache[index] = image
+            cacheLock.unlock()
+        }
         return image
     }
 
@@ -364,14 +375,16 @@ enum DanmakuRenderer {
         gradient.locations = (0...6).map { NSNumber(value: Double($0) / 6) }
         gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
         gradient.endPoint = CGPoint(x: 1, y: 0.5)
-        gradient.frame = CGRect(x: 0, y: 0, width: layout.spanWidth,
-                                height: layout.spanHeight)
+        // 图层只包描边环本身：conic 渐变动画逐帧重栅格，
+        // 旧版按整条跨度高栅格，环外透明区也陪跑。
+        gradient.frame = rect
         gradient.opacity = alpha
         let mask = CAShapeLayer()
         mask.frame = gradient.bounds
         let path = CGMutablePath()
-        path.addRoundedRect(in: rect, cornerWidth: rect.height / 2,
-                            cornerHeight: rect.height / 2)
+        path.addRoundedRect(
+            in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height),
+            cornerWidth: rect.height / 2, cornerHeight: rect.height / 2)
         mask.path = path
         mask.fillColor = CGColor(gray: 0, alpha: 0)
         mask.strokeColor = CGColor(gray: 1, alpha: 1)
@@ -379,8 +392,8 @@ enum DanmakuRenderer {
         gradient.mask = mask
         if !reduceMotion {
             // 六色角渐变 4 秒旋转一圈（对齐旧逐帧绘制口径）。
-            let values = (0...24).map { step -> NSValue in
-                let angle = Double(step) / 24 * 2 * Double.pi
+            let values = (0...16).map { step -> NSValue in
+                let angle = Double(step) / 16 * 2 * Double.pi
                 return danmakuPointValue(CGPoint(
                     x: 0.5 + 0.5 * cos(angle), y: 0.5 + 0.5 * sin(angle)))
             }
@@ -415,9 +428,11 @@ enum DanmakuRenderer {
                 let layer = CALayer()
                 layer.bounds = CGRect(x: 0, y: 0, width: radius * 2,
                                       height: radius * 2)
-                layer.cornerRadius = radius
-                layer.backgroundColor = CGColor.argb(
-                    i % 3 == 0 ? 0xFFFFE9A8 : 0xFFFFC93E)
+                // 共享圆点贴图：旧版每粒子 backgroundColor+
+                // cornerRadius 独立栅格，20 粒子 20 次离屏。
+                layer.contents = sharedDotImage(
+                    argb: i % 3 == 0 ? 0xFFFFE9A8 : 0xFFFFC93E)
+                layer.contentsGravity = .resize
                 animate(layer, item: item, cycle: cycle, offset: params[o + 1],
                         reduceMotion: reduceMotion) { phase, _ in
                     ParticleSample(
@@ -488,7 +503,9 @@ enum DanmakuRenderer {
         }
     }
 
-    /// 采样一周期为 25 个关键帧循环播放；相位偏移折进 beginTime。
+    /// 采样一周期为 17 个关键帧循环播放（轨迹近正弦，线性
+    /// 插值无可见差；旧 25 帧只增加渲染服务逐帧求值）；
+    /// 相位偏移折进 beginTime。
     /// Reduce Motion 时只摆静态帧（elapsed=0 的相位，对齐旧口径）。
     private static func animate(
         _ layer: CALayer, item: DanmakuItem, cycle: Double, offset: Double,
@@ -501,7 +518,7 @@ enum DanmakuRenderer {
             layer.transform = CATransform3DMakeRotation(still.rotation, 0, 0, 1)
             return
         }
-        let steps = 24
+        let steps = 16
         var points: [NSValue] = []
         var opacities: [NSNumber] = []
         var rotations: [NSNumber] = []
@@ -543,9 +560,30 @@ enum DanmakuRenderer {
         return animation
     }
 
+    private static func sharedDotImage(argb: UInt32) -> CGImage? {
+        cacheLock.lock()
+        let cached = dotImages[argb]
+        cacheLock.unlock()
+        if let cached { return cached }
+        let image = makeImage(pointSize: CGSize(width: 24, height: 24),
+                              scale: 2) { ctx in
+            ctx.setFillColor(CGColor.argb(argb))
+            ctx.fillEllipse(in: CGRect(x: 0, y: 0, width: 24, height: 24))
+        }
+        if let image {
+            cacheLock.lock()
+            dotImages[argb] = image
+            cacheLock.unlock()
+        }
+        return image
+    }
+
     private static func sharedStarImage() -> CGImage? {
-        if let starImage { return starImage }
-        starImage = makeImage(pointSize: CGSize(width: 24, height: 24),
+        cacheLock.lock()
+        let cached = starImage
+        cacheLock.unlock()
+        if let cached { return cached }
+        let made = makeImage(pointSize: CGSize(width: 24, height: 24),
                               scale: 2) { ctx in
             ctx.setFillColor(CGColor.argb(0xFFFFD23E))
             ctx.addPath(DanmakuCanvas.polygon(
@@ -554,12 +592,20 @@ enum DanmakuRenderer {
                     .concatenating(CGAffineTransform(translationX: 12, y: 12))))
             ctx.fillPath()
         }
-        return starImage
+        if let made {
+            cacheLock.lock()
+            starImage = made
+            cacheLock.unlock()
+        }
+        return made
     }
 
     private static func sharedPetalImage() -> CGImage? {
-        if let petalImage { return petalImage }
-        petalImage = makeImage(pointSize: CGSize(width: 12, height: 12),
+        cacheLock.lock()
+        let cached = petalImage
+        cacheLock.unlock()
+        if let cached { return cached }
+        let made = makeImage(pointSize: CGSize(width: 12, height: 12),
                                scale: 3) { ctx in
             ctx.setFillColor(CGColor.argb(0xFFFF9EC4))
             ctx.addPath(DanmakuCanvas.petalPath(
@@ -567,7 +613,12 @@ enum DanmakuRenderer {
                     .concatenating(CGAffineTransform(translationX: 6, y: 6))))
             ctx.fillPath()
         }
-        return petalImage
+        if let made {
+            cacheLock.lock()
+            petalImage = made
+            cacheLock.unlock()
+        }
+        return made
     }
 
     /// y 向下坐标系的离屏位图（与图层坐标一致）。

@@ -64,8 +64,22 @@ export function createGateway(config, dependencies = {}) {
   const cloudCredentials = {};
   for (const key of ["quarkCookie", "baiduCookie", "ucCookie", "pan115Cookie",
                      "tianyiCookie", "xunleiToken", "aliToken", "pan123Cookie"]) {
+    // Providers rotate session cookies via Set-Cookie (Quark __puus on
+    // nearly every drive API response; the reference spider persists the
+    // rotated value and reuses it). A getter-only property made that
+    // write throw TypeError in strict-mode modules, failing playback
+    // after the first API call. Keep the rotated value as an override
+    // until the host supplies a different base credential.
+    let override = null;
     Object.defineProperty(cloudCredentials, key, {
-      get() { return String(config.cloudConfig?.[key] || ""); }
+      get() {
+        const base = String(config.cloudConfig?.[key] || "");
+        return override && override.base === base ? override.value : base;
+      },
+      set(value) {
+        override = { base: String(config.cloudConfig?.[key] || ""),
+                     value: String(value || "") };
+      }
     });
   }
   const server = http.createServer(async (request, response) => {

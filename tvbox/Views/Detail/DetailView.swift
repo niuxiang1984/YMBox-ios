@@ -92,9 +92,16 @@ struct DetailView: View {
     @State private var discEntering = false
     @State private var discExiting = false
     @State private var discRevealing = false
-    /// 光碟出场播完但界面还没转回竖屏时，关 cover 前的
-    /// 已等待次数（封顶防方向请求被拒时死等，见 finishDiscExit）。
-    @State private var discExitOrientationWaits = 0
+    /// 出场共享时钟起点：cover 内覆盖层与详情页 reveal
+    /// 覆盖层同传此值，关 cover 交棒逐帧同几何（见
+    /// DetailDiscTransitionOverlay）。
+    @State private var discExitStartDate = Date()
+    /// 光碟转场海报头高：与详情海报头同口径（容器高
+    /// 0.71 钳 460~700），容器未量到时传 nil 走估算。
+    private var discPosterHeight: CGFloat? {
+        detailContainerHeight > 0
+            ? min(700, max(460, detailContainerHeight * 0.71)) : nil
+    }
     /// TMDB 匹配（背景/Logo/评分/演职员头像增强，失败回退站点数据）。
     @State private var tmdbMatch: TmdbMatch?
     /// 详情头图轮播下标（海报样式=轮播时 4 秒轮换 TMDB 海报组，
@@ -258,10 +265,10 @@ struct DetailView: View {
                                        scrollMists: true)
                     .ignoresSafeArea()
 
+                // 入场不再整页放大（旧 1.25 倍与光碟收碟曲线
+                // 不一致、整页重绘掉帧）：内容静止，光碟覆盖层
+                // 从海报头几何收碟、黑底同步压下。
                 content(size: containerSize, topInset: geometry.safeAreaInsets.top)
-                    .scaleEffect(discEntering ? 1.25 : 1)
-                    .animation(discEntering ? .timingCurve(0, 0, 0.2, 1, duration: 0.48) : nil,
-                               value: discEntering)
 
                 // 顶部返回/收藏：首页同款真玻璃，固定不随上滑滑出（Rex 口径）。
                 // 位置与首页站点行对齐：GeometryReader 已在安全区内，
@@ -304,14 +311,23 @@ struct DetailView: View {
                     .zIndex(4)
                 }
                 if discRevealing {
-                    DiscRevealOverlay(
-                        posterURL: URL.posterURL(from: displayPic)
+                    // 与 cover 内出场覆盖层同钟预置：关 cover
+                    // 时已在交棒几何继续放大，无重启空帧。
+                    DetailDiscTransitionOverlay(
+                        posterURL: URL.posterURL(from: displayPic),
+                        mode: .exit,
+                        posterHeight: discPosterHeight,
+                        startDate: discExitStartDate,
+                        suspended: showFullScreen,
+                        finishAfter: DetailDiscTransitionOverlay.exitTotalDuration
                     ) { discRevealing = false }
                     .zIndex(6)
                 }
                 if discEntering {
                     DetailDiscTransitionOverlay(
-                        posterURL: URL.posterURL(from: displayPic), mode: .enter
+                        posterURL: URL.posterURL(from: displayPic),
+                        mode: .enter,
+                        posterHeight: discPosterHeight
                     ) {
                         finishDiscEnter()
                     }
@@ -631,14 +647,10 @@ struct DetailView: View {
         #if os(iOS)
         .fullScreenCover(isPresented: $showFullScreen, onDismiss: {
             isFullScreenDismissing = false
-            let wasDiscExit = discExiting
             discExiting = false
-            discExitOrientationWaits = 0
-            // 光碟变详情页后段恢复（只动光碟覆盖层放大变
-            // 海报），详情内容不整页缩放、无跳动。
-            if wasDiscExit, !reduceMotion {
-                discRevealing = true
-            }
+            // discRevealing 已在出场开始时同钟预置并在
+            // cover 之下运行，此处不新建、不重启计时，
+            // 光碟放大与详情露出同一时钟，无跟不上。
         }) {
             fullScreenCoverContent
         }
@@ -739,7 +751,10 @@ struct DetailView: View {
             }
             if discExiting {
                 DetailDiscTransitionOverlay(
-                    posterURL: URL.posterURL(from: displayPic), mode: .exit
+                    posterURL: URL.posterURL(from: displayPic),
+                    mode: .exit,
+                    posterHeight: discPosterHeight,
+                    startDate: discExitStartDate
                 ) {
                     finishDiscExit()
                 }
@@ -2016,15 +2031,17 @@ struct DetailView: View {
         removedToken += 1
     }
 
-    /// 出场：先在全屏内放光碟倒放（托盘带碟滑出→落到交棒点），再无动画关 cover。
-    /// 完成计时归所有者（DispatchQueue）：覆盖层 .task 被取消
-    /// 不再提前关 cover 吞掉出场动画（同入场修复）。
-    /// 方向时序（iPhone 不管横/竖屏播放，退出一律回竖屏
-    /// 详情页；iPad 不限）：出场一开始就恢复竖屏掩码+几何，
-    /// 旋转在不透明光碟覆盖层下与托盘滑出（0.64s）重叠
-    /// 完成，关 cover 时已是竖屏，交棒点/放大变详情页都按
-    /// 竖屏几何衔接；旧版等播放器 onDisappear 才恢复，
-    /// cover 先关、详情页横屏闪一秒再转竖屏。
+    /// 出场：单时钟连续编舞（见 DetailDiscTransitionOverlay）。
+    /// 托盘带碟推出→光碟到屏幕正中交棒（0.72s）→放大成
+    /// 详情海报头（1.16s）。reveal 覆盖层在出场开始时就以
+    /// 同一 startDate 预置在详情页 cover 之下，0.82s 无动画
+    /// 关 cover 时它已在同一几何继续放大，无重启空帧。
+    /// 方向时序：不在出场开始就恢复竖屏（旧版旋转中途改
+    /// 覆盖层几何、光碟跳位），改在交棒前 0.66s（光碟已近
+    /// 屏中、碟径按短边算，横竖屏同位同径）于不透明黑底
+    /// 下恢复，关 cover 时已转竖屏或仍被黑底盖住，详情页
+    /// 不闪横屏。完成计时归所有者（DispatchQueue），覆盖层
+    /// .task 被取消不提前关 cover。
     private func startDiscExit() {
         #if os(iOS)
         guard !discExiting else { return }
@@ -2032,13 +2049,21 @@ struct DetailView: View {
             closeFullScreenCoverAfterPortraitRestore()
             return
         }
-        PlayerOrientation.restore()
-        discExitOrientationWaits = 0
+        discExitStartDate = Date()
+        discRevealing = true
         discExiting = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.66) {
+            PlayerOrientation.restore()
+        }
         DispatchQueue.main.asyncAfter(
             deadline: .now() + DetailDiscTransitionOverlay.exitDuration
         ) {
             finishDiscExit()
+        }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + DetailDiscTransitionOverlay.exitTotalDuration + 0.05
+        ) {
+            discRevealing = false
         }
         #else
         isFullScreenDismissing = true
@@ -2046,22 +2071,12 @@ struct DetailView: View {
         #endif
     }
 
-    /// 出场播完（覆盖层兜底与所有者计时谁先到谁执行，状态位防双发）：
-    /// 无动画关 cover，onDismiss 凭 discExiting 接光碟放大变详情页。
-    /// 若旋转还没完成（慢设备/几何请求延迟），覆盖层停在
-    /// 交棒帧多等几拍再关，详情页不以横屏露面；封顶
-    /// 3×0.12s，方向请求真被拒时不死等黑屏。
+    /// 出场 cover 段播完（覆盖层兜底与所有者计时谁先到谁
+    /// 执行，状态位防双发）：无动画关 cover。此时黑底仍
+    /// 不透明（0.84s 才退）、光碟在屏中放大途中，详情页
+    /// 的同钟 reveal 覆盖层无缝接管同一帧。
     private func finishDiscExit() {
         guard discExiting, showFullScreen else { return }
-        #if os(iOS)
-        if PlayerOrientation.isPhoneLandscape, discExitOrientationWaits < 3 {
-            discExitOrientationWaits += 1
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                finishDiscExit()
-            }
-            return
-        }
-        #endif
         isFullScreenDismissing = true
         var transaction = Transaction()
         transaction.disablesAnimations = true
@@ -2538,7 +2553,7 @@ struct DetailView: View {
     /// 入场：置覆盖层并由所有者计时收尾呈现播放器。旧版完成
     /// 只靠覆盖层 .task sleep，任务被取消即瞬间 onFinished
     /// 直达播放器（真机光碟出场动画整个没了）；DispatchQueue
-    /// 计时不随覆盖层身份取消，时长必满 980ms。
+    /// 计时不随覆盖层身份取消，时长必满入场总时长。
     private func startDiscEnter() {
         guard !discEntering, !showFullScreen else { return }
         discEntering = true
@@ -2549,11 +2564,22 @@ struct DetailView: View {
         }
     }
 
-    /// 入场播完（覆盖层兜底与所有者计时谁先到谁执行，状态位防双发）。
+    /// 入场播完（覆盖层兜底与所有者计时谁先到谁执行，状态位防双发）：
+    /// 撤覆盖层与呈现播放器同一无动画事务，末帧纯黑底与
+    /// 播放器首帧之间不露详情页一帧。
     private func finishDiscEnter() {
         guard discEntering else { return }
+        #if os(iOS)
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            discEntering = false
+            showFullScreen = true
+        }
+        #else
         discEntering = false
         presentFullScreenPlayer()
+        #endif
     }
 
     private func openFullScreenPlayer(afterSheetDismiss: Bool = false) {

@@ -185,6 +185,29 @@ function quarkPlaybackHeaders(playbackURL, cookie) {
   return headers;
 }
 
+// Engine-config scanning can surface the spider's rotated-cookie store
+// ({"/quark/<md5-of-cookie>": "<cookie>"}) flattened as
+// "<md5>=__pus=...; __puus=...", which corrupts the first pair and is
+// rejected as logged-out. Unwrap that shape (and stray quotes) before
+// any provider sees the credential.
+export function normalizeCloudCookie(raw) {
+  let cookie = String(raw || "").trim();
+  if (cookie.length >= 2 && cookie.startsWith('"') && cookie.endsWith('"')) {
+    cookie = cookie.slice(1, -1).trim();
+  }
+  const wrapped = cookie.match(/^[0-9a-f]{32}=((?:__pus|__puus|BDUSS)=[\s\S]+)$/i);
+  if (wrapped) cookie = wrapped[1].trim();
+  return cookie;
+}
+
+export function credentialDiagnostic(cookie) {
+  const value = String(cookie || "");
+  const keys = value.split(";")
+    .map(part => part.split("=")[0].trim()).filter(Boolean);
+  return `凭据长 ${value.length}，键 ${keys.length}`
+    + (keys.length ? `（${keys.join(",")}）` : "");
+}
+
 function updateQuarkCookie(credentials, response) {
   if (!credentials?.quarkCookie) return;
   const setCookie = typeof response.headers.getSetCookie === "function"
@@ -192,14 +215,18 @@ function updateQuarkCookie(credentials, response) {
     : response.headers.get("set-cookie") || "";
   const refreshed = setCookie.match(/(?:^|[;,]\s*)__puus=([^;,\s]+)/)?.[1];
   if (!refreshed) return;
-  if (/(?:^|;\s*)__puus=[^;]*/.test(credentials.quarkCookie)) {
-    credentials.quarkCookie = credentials.quarkCookie.replace(
-      /(?:^|;\s*)__puus=[^;]*/,
-      (value) => `${value.startsWith(";") ? "; " : ""}__puus=${refreshed}`
-    );
-  } else {
-    credentials.quarkCookie = `${credentials.quarkCookie}; __puus=${refreshed}`;
-  }
+  // Rotation is best-effort: never let a credential-store write fail an
+  // otherwise successful API call.
+  try {
+    if (/(?:^|;\s*)__puus=[^;]*/.test(credentials.quarkCookie)) {
+      credentials.quarkCookie = credentials.quarkCookie.replace(
+        /(?:^|;\s*)__puus=[^;]*/,
+        (value) => `${value.startsWith(";") ? "; " : ""}__puus=${refreshed}`
+      );
+    } else {
+      credentials.quarkCookie = `${credentials.quarkCookie}; __puus=${refreshed}`;
+    }
+  } catch { /* Keep the pre-rotation cookie for this request. */ }
 }
 
 function quarkStepName(pathValue) {
@@ -215,18 +242,25 @@ async function quarkJSON(pathValue, {
 }) {
   const step = quarkStepName(pathValue);
   let response;
-  try {
-    response = await fetchValue(new URL(pathValue, QUARK_API_BASE), {
-    method,
-    redirect: "error",
-    signal: AbortSignal.timeout(15_000),
-    headers: quarkHeaders(credentials?.quarkCookie || ""),
-      ...(body === undefined ? {} : { body: JSON.stringify(body) })
-    });
-  } catch (error) {
-    throw new Error(`夸克${step}请求网络错误：${error?.name || "fetch"}`);
+  // The reference spider retries HTTP 429 (Quark rate-limits bursts such
+  // as detail→save→task→play) instead of failing the episode outright.
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      response = await fetchValue(new URL(pathValue, QUARK_API_BASE), {
+      method,
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+      headers: quarkHeaders(credentials?.quarkCookie || ""),
+        ...(body === undefined ? {} : { body: JSON.stringify(body) })
+      });
+    } catch (error) {
+      throw new Error(`夸克${step}请求网络错误：${error?.name || "fetch"}`);
+    }
+    updateQuarkCookie(credentials, response);
+    if (response.status !== 429 || attempt >= 2) break;
+    await response.body?.cancel().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 1000));
   }
-  updateQuarkCookie(credentials, response);
   const originalDownload = new URL(pathValue, QUARK_API_BASE).pathname.endsWith("/file/download");
   if (!response.ok) {
     // Quark reports its original-file size restriction as HTTP 400. Classify
@@ -316,7 +350,10 @@ async function collectQuarkVideos(share, stoken, credentials, fetchValue, target
         file?.obj_category === "video"
         || VIDEO_EXTENSIONS.has(String(file?.file_name || "").split(".").pop()?.toLowerCase())
       ) {
-        if (Number(file?.size || 0) < 5 * 1024 * 1024) continue;
+        // The 5MB floor filters detail listings; a source-chosen target
+        // episode must survive re-listing regardless of size.
+        if (Number(file?.size || 0) < 5 * 1024 * 1024
+            && file.fid !== targetFileId) continue;
         videos.push({
           displayName: `${folder.prefix}${cleanText(file.file_name)}`,
           fileId: file.fid,
@@ -527,19 +564,24 @@ async function saveQuarkShareFile(file, credentials, fetchValue, targetDirectory
   });
   const taskId = saved?.data?.task_id;
   if (!taskId) throw new Error("夸克网盘无法保存分享文件，请检查账号空间");
-  for (let retry = 0; retry < 6; retry += 1) {
+  // Reference spider polls ~1s × 6; 300ms × 6 (1.8s) expired before
+  // large transfers finished registering.
+  for (let retry = 0; retry < 12; retry += 1) {
     const task = await quarkJSON(`task?${QUARK_QUERY}&task_id=${encodeURIComponent(taskId)}&retry_index=${retry}`, {
       credentials,
       fetchValue
     });
     const fileId = task?.data?.save_as?.save_as_top_fids?.[0];
     if (fileId) return fileId;
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await new Promise((resolve) => setTimeout(resolve, 500));
   }
-  throw new Error("夸克网盘保存文件超时，请稍后重试");
+  throw new Error("夸克网盘保存文件超时（task 轮询 12 次未完成），请稍后重试");
 }
 
 async function playQuark(episodeID, credentials, fetchValue) {
+  if (credentials?.quarkCookie) {
+    credentials.quarkCookie = normalizeCloudCookie(credentials.quarkCookie);
+  }
   if (!credentials?.quarkCookie) {
     throw new Error("请先在“设置 → 网盘账号”中扫码登录夸克网盘");
   }
