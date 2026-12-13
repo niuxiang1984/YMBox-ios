@@ -65,8 +65,13 @@ struct AudioModeView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let size = proxy.size
+            // 不在外层 ignoresSafeArea：否则 proxy.safeAreaInsets
+            // 恒 0，返回钮叠到状态栏时间上。尺寸按全屏算，
+            // 背景自带 ignoresSafeArea 铺满。
             let insets = proxy.safeAreaInsets
+            let size = CGSize(
+                width: proxy.size.width + insets.leading + insets.trailing,
+                height: proxy.size.height + insets.top + insets.bottom)
             ZStack {
                 background
                 if size.height >= size.width {
@@ -80,7 +85,6 @@ struct AudioModeView: View {
                 }
             }
         }
-        .ignoresSafeArea()
         .environment(\.colorScheme, .dark)
         .task(id: info.posterURL) { await loadArtwork() }
         .task(id: lyricKey) { await loadLyrics() }
@@ -158,8 +162,8 @@ struct AudioModeView: View {
             }
             Spacer()
         }
-        .padding(.top, insets.top + 4)
-        .padding(.leading, insets.leading + 12)
+        .padding(.top, 8)
+        .padding(.leading, 16)
     }
 
     // MARK: 竖屏布局（Yimi Music：唱片弹性区→标题→三行歌词→进度→五键）
