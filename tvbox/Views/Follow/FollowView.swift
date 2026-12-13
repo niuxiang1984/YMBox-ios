@@ -6,6 +6,8 @@ import SwiftData
 struct FollowView: View {
     /// 是否为当前选中页；底栏保活挂载时只在真正进入页面后才跑更新检查。
     var isActive: Bool = true
+    /// 嵌在记录页分段内时不自带 NavigationStack/标题（记录页统一提供）。
+    var embeddedInRecords: Bool = false
 
     @StateObject private var store = FollowStore.shared
     /// 收藏列表，用于「从收藏加入」区（与记录页收藏段同一数据源）。
@@ -20,7 +22,20 @@ struct FollowView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        Group {
+            if embeddedInRecords {
+                content
+            } else {
+                NavigationStack { content }
+            }
+        }
+        .task(id: isActive) {
+            guard isActive else { return }
+            await checkUpdates()
+        }
+    }
+
+    private var content: some View {
             Group {
                 if store.items.isEmpty && importableFavorites.isEmpty {
                     EmptyStateView(
@@ -36,7 +51,7 @@ struct FollowView: View {
             }
             .themedPageBackground()
             .enableSwipeBack()
-            .navigationTitle("追剧")
+            .navigationTitle(embeddedInRecords ? "记录" : "追剧")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -56,11 +71,6 @@ struct FollowView: View {
                 Color.clear.frame(height: DockLayout.bottomInset(legacy: 84))
             }
             #endif
-        }
-        .task(id: isActive) {
-            guard isActive else { return }
-            await checkUpdates()
-        }
     }
 
     private var listContent: some View {
