@@ -57,6 +57,9 @@ final class AetherPlayerSessionController: ObservableObject {
     private var currentSubtitles: [SourceSubtitle] = []
     private var currentIsLive = false
     private var wantsPlay = false
+    /// 长按倍速临时档生效中：期间各处倍速重申不得覆盖
+    /// 临时档，松开 restorePlaybackRate 清除并恢复设定档。
+    private var isTransientRateActive = false
     private var didReportFailure = false
     private var didReportEnded = false
     private var loadGeneration = 0
@@ -124,7 +127,7 @@ final class AetherPlayerSessionController: ObservableObject {
            playbackError == nil {
             surfaceRevision += 1
             engine.play()
-            engine.setRate(playbackRate)
+            applyPlaybackRate()
             return
         }
         currentURLString = url.absoluteString
@@ -205,7 +208,6 @@ final class AetherPlayerSessionController: ObservableObject {
         if profile.audioOnly { options.audioOnly = true }
         startupProfileNote = profile.note
         loadStartedAt = Date()
-        let rate = playbackRate
         Task { @MainActor [weak self] in
             do {
                 _ = try await engine.load(
@@ -214,7 +216,12 @@ final class AetherPlayerSessionController: ObservableObject {
                     options: options)
                 guard let self, self.loadGeneration == generation,
                       self.isOwner else { return }
-                engine.setRate(rate)
+                // 用当前设定档（加载期间用户改档不被旧捕获值
+                // 覆盖）；load 返回可能早于引擎内部真正起播，
+                // 内部 play() 会把速率重置回 1x，故 .playing
+                // 跃迁/首帧处还会重申（见 subscribe），单靠
+                // 这里 setRate 真机表现为显示 2x 实际 1x。
+                self.applyPlaybackRate()
                 self.refreshTracksAndFacts()
             } catch is CancellationError {
                 return
@@ -286,6 +293,7 @@ final class AetherPlayerSessionController: ObservableObject {
 
     func stop() {
         wantsPlay = false
+        isTransientRateActive = false
         onProgressChanged = nil
         onPlaybackEnded = nil
         onPlaybackFailed = nil
@@ -309,7 +317,10 @@ final class AetherPlayerSessionController: ObservableObject {
 
     func refreshSurface() {
         surfaceRevision += 1
-        if wantsPlay, isOwner { engine?.play() }
+        if wantsPlay, isOwner {
+            engine?.play()
+            applyPlaybackRate()
+        }
     }
 
     func togglePlayback() {
@@ -322,7 +333,10 @@ final class AetherPlayerSessionController: ObservableObject {
             if case .ended = engine.state {
                 reloadAt(0)
             } else {
+                // play() 语义即速率回 1x，恢复播放必须紧跟
+                // 重申设定档，否则暂停再播倍速丢失。
                 engine.play()
+                applyPlaybackRate()
             }
         }
     }
@@ -335,7 +349,12 @@ final class AetherPlayerSessionController: ObservableObject {
             reloadAt(target)
             return
         }
-        Task { @MainActor in await engine.seek(to: target) }
+        Task { @MainActor [weak self] in
+            await engine.seek(to: target)
+            // seek 后引擎恢复播放同样可能把速率重置回 1x。
+            guard let self, self.isOwner, self.wantsPlay else { return }
+            self.applyPlaybackRate()
+        }
     }
 
     func seek(by offset: Double) { seek(to: currentTimeSeconds + offset) }
@@ -354,17 +373,33 @@ final class AetherPlayerSessionController: ObservableObject {
         let normalized = rates
             .min(by: { abs($0 - rate) < abs($1 - rate) }) ?? 1.0
         playbackRate = normalized
-        if isOwner { engine?.setRate(normalized) }
+        isTransientRateActive = false
+        // 暂停/加载中只记设定档、不直写引擎：对暂停态写
+        // 非零速率可能把引擎带回播放；恢复播放/load 完成/
+        // .playing 跃迁处统一重申（applyPlaybackRate）。
+        if isPlaying { applyPlaybackRate() }
         UserDefaults.standard.set(Double(normalized), forKey: HawkConfig.PLAY_SPEED)
     }
 
     func setRateTransient(_ rate: Float) {
         guard isOwner else { return }
+        isTransientRateActive = true
         engine?.setRate(min(max(rate, 0.5), Self.maxRate))
     }
 
     func restorePlaybackRate() {
-        if isOwner { engine?.setRate(playbackRate) }
+        isTransientRateActive = false
+        if isPlaying { applyPlaybackRate() }
+    }
+
+    /// 把设定档重申给引擎。引擎内部 play()（load 自动起播/
+    /// 暂停恢复/seek 恢复/回前台）会把速率重置回 1x，
+    /// 只在 load 返回时 setRate 一次会被随后起播覆盖——
+    /// 显示 2x 实际 1x 的根因；故每个起播跃迁点都重申。
+    /// 长按临时档期间不覆盖。
+    private func applyPlaybackRate() {
+        guard isOwner, !isTransientRateActive else { return }
+        engine?.setRate(playbackRate)
     }
 
     func selectAudioTrack(id: Int) {
@@ -418,6 +453,9 @@ final class AetherPlayerSessionController: ObservableObject {
                     self.isPlaying = true
                     self.isPreparing = false
                     self.playbackError = nil
+                    // 起播跃迁重申设定倍速（内部 play 已把
+                    // 速率重置回 1x，见 applyPlaybackRate）。
+                    self.applyPlaybackRate()
                 case .paused:
                     self.isPlaying = false
                     self.isPreparing = false
@@ -444,7 +482,15 @@ final class AetherPlayerSessionController: ObservableObject {
                 case .playing:
                     self.isPlaying = true
                     self.isPreparing = false
-                case .paused, .ended, .error, .idle:
+                    self.applyPlaybackRate()
+                case .paused, .ended, .error:
+                    // phase 侧暂停/结束也要清 isPlaying：只靠
+                    // state 侧清，phase 已停而 state 未变时
+                    // isPlaying 卡 true，灵动岛/锁屏一直显
+                    // 在播放、暂停钮语义也跟着错。
+                    self.isPlaying = false
+                    self.isPreparing = false
+                case .idle:
                     self.isPreparing = false
                 }
             }
@@ -546,6 +592,9 @@ final class AetherPlayerSessionController: ObservableObject {
             .sink { [weak self] ready in
                 guard let self, self.isOwner, ready else { return }
                 if self.playbackError == nil { self.isPreparing = false }
+                // 首帧已出画再重申一次设定倍速，兜 load 返回
+                // 与内部起播时序交错时 setRate 被覆盖的窗口。
+                if self.wantsPlay { self.applyPlaybackRate() }
                 self.recordFirstFrame()
             }
             .store(in: &cancellables)
@@ -926,10 +975,14 @@ struct AetherPlayerContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $showDanmakuSettings) {
-            DanmakuSettingsSheet(loader: danmakuLoader, title: danmakuTitle,
-                                 episode: danmakuEpisode, danmakuOn: $danmakuOn)
-        }
+        // 弹幕弹窗走播放器内 overlay（非系统 sheet）：系统
+        // sheet dimming 会把整屏压黑且 SwiftUI 关不掉，
+        // overlay 单层轻 scrim 下播放画面保留可见。
+        .danmakuSettingsOverlay(
+            isPresented: $showDanmakuSettings,
+            loader: danmakuLoader, title: danmakuTitle,
+            episode: danmakuEpisode, danmakuOn: $danmakuOn,
+            onPresentedChange: { chrome.setPopupPresented($0) })
         .onChange(of: danmakuOn) { _, on in
             if on { loadDanmaku() }
         }
@@ -963,6 +1016,9 @@ struct AetherPlayerContentView: View {
             updateNowPlaying()
         }
         .onChange(of: controller.currentTimeSeconds) { _, _ in
+            updateNowPlaying()
+        }
+        .onChange(of: controller.playbackRate) { _, _ in
             updateNowPlaying()
         }
         .onChange(of: scenePhase) { _, phase in
@@ -1131,13 +1187,17 @@ struct AetherPlayerContentView: View {
             onPlaybackFailed?()
             return
         }
+        // 进播放先把已设倍速同步进 controller（显示档），
+        // 引擎侧由 play 复用路径/load 完成/.playing 跃迁
+        // 重申（applyPlaybackRate），只写显示档不写引擎
+        // 正是「显示 2x 实际 1x」。无存档/存档无效回 1x，
+        // 不沿用上一会话残留档。
         let savedRate = UserDefaults.standard.object(forKey: HawkConfig.PLAY_SPEED)
             .map { _ in Float(UserDefaults.standard.double(forKey: HawkConfig.PLAY_SPEED)) } ?? 1.0
-        if savedRate > 0 {
-            controller.playbackRate =
-                AetherPlayerSessionController.supportedPlaybackRates
-                    .min(by: { abs($0 - savedRate) < abs($1 - savedRate) }) ?? 1.0
-        }
+        controller.playbackRate = savedRate > 0
+            ? (AetherPlayerSessionController.supportedPlaybackRates
+                .min(by: { abs($0 - savedRate) < abs($1 - savedRate) }) ?? 1.0)
+            : 1.0
         controller.play(
             url: url,
             startPosition: max(startPosition, 0),

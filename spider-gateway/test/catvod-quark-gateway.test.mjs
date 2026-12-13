@@ -18,7 +18,7 @@ async function setup(t, options = {}) {
     catVod: { invoke: async () => { observed.sourceCalls += 1; return { url: "", message: "source has no cookie" }; }, close() {} },
     fetchValue: async (rawURL, request) => {
       const url = new URL(rawURL);
-      assert.equal(url.hostname, "drive-pc.quark.cn", "Only Quark receives account credentials");
+      assert.ok(["drive-pc.quark.cn", "drive.quark.cn"].includes(url.hostname), "Only Quark receives account credentials");
       assert.equal(request.headers.cookie, observed.expectedCookie
         || "__pus=fixture-cookie-value");
       observed.requests.push(url.pathname);

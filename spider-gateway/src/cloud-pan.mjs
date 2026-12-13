@@ -8,8 +8,15 @@ const VIDEO_EXTENSIONS = new Set(["mp4", "mkv", "mov", "m4v", "avi", "ts", "m2ts
 const PAN123_DOMAINS = new Set(["123pan.com", "www.123pan.com", "123684.com", "www.123684.com", "123865.com", "www.123865.com"]);
 const QUARK_DOMAINS = new Set(["pan.quark.cn"]);
 const QUARK_API_BASE = "https://drive-pc.quark.cn/1/clouddrive/";
-const QUARK_QUERY = "pr=ucpro&fr=pc";
-const QUARK_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36";
+const QUARK_WEB_API_BASE = "https://drive.quark.cn/1/clouddrive/";
+// Reference CatVod QuarkApi (the spider Android YMBox runs) pairs the
+// drive-pc host + pr=ucpro&fr=pc&uc_param_str with the PC Electron
+// client UA. Mixing that host/params with a Mac browser UA is an
+// incoherent client shape the server can reject as logged-out
+// (file/sort HTTP 401 code 31004 with a complete cookie).
+const QUARK_QUERY = "pr=ucpro&fr=pc&uc_param_str=";
+const QUARK_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
+const QUARK_WEB_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 export const cloudPanSite = Object.freeze({
   key: "builtin_cloudpan",
@@ -162,15 +169,22 @@ function parseQuarkShare(payload) {
   };
 }
 
-function quarkHeaders(cookie = "") {
+function quarkHeaders(cookie = "", userAgent = QUARK_USER_AGENT) {
   const headers = {
     accept: "application/json, text/plain, */*",
     "content-type": "application/json",
     referer: "https://pan.quark.cn/",
-    "user-agent": QUARK_USER_AGENT
+    "user-agent": userAgent
   };
   if (cookie) headers.cookie = cookie;
   return headers;
+}
+
+function stripQuarkPuus(cookie) {
+  return String(cookie || "").split(";")
+    .map(part => part.trim())
+    .filter(part => part && !/^__puus=/.test(part))
+    .join("; ");
 }
 
 function quarkPlaybackHeaders(playbackURL, cookie) {
@@ -234,6 +248,8 @@ function quarkStepName(pathValue) {
   return pathname.replace(/^\/1\/clouddrive\//, "") || pathname;
 }
 
+const QUARK_AUTH_CODES = [31001, 31004, 32003];
+
 async function quarkJSON(pathValue, {
   body,
   credentials,
@@ -241,62 +257,98 @@ async function quarkJSON(pathValue, {
   method = body === undefined ? "GET" : "POST"
 }) {
   const step = quarkStepName(pathValue);
-  let response;
-  // The reference spider retries HTTP 429 (Quark rate-limits bursts such
-  // as detail→save→task→play) instead of failing the episode outright.
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      response = await fetchValue(new URL(pathValue, QUARK_API_BASE), {
-      method,
-      redirect: "error",
-      signal: AbortSignal.timeout(15_000),
-      headers: quarkHeaders(credentials?.quarkCookie || ""),
-        ...(body === undefined ? {} : { body: JSON.stringify(body) })
-      });
-    } catch (error) {
-      throw new Error(`夸克${step}请求网络错误：${error?.name || "fetch"}`);
+  // Callers may pass an absolute drive-pc URL; normalize to a relative
+  // path so the web-shape retry can actually switch hosts.
+  const parsedPath = new URL(pathValue, QUARK_API_BASE);
+  const relativePath = parsedPath.pathname.replace(/^\/1\/clouddrive\//, "")
+    + parsedPath.search;
+  const originalDownload = parsedPath.pathname.endsWith("/file/download");
+  const cookie = credentials?.quarkCookie || "";
+  // __puus is a short-lived signature the server rotates via Set-Cookie;
+  // the rotated value is only kept in-process (server.mjs override), so
+  // after an app restart the stored __puus may already be invalidated
+  // while __pus (the login itself) is still good. Reference clients
+  // recover by omitting the stale __puus and letting the server issue a
+  // fresh one. Retry chain on auth rejection, so a request-shape or
+  // stale-signature problem is not misreported as login expiry:
+  //   1. PC shape (drive-pc + Electron UA), full cookie
+  //   2. PC shape, __puus stripped
+  //   3. Web shape (drive.quark.cn + browser UA), __puus stripped
+  const stripped = stripQuarkPuus(cookie);
+  const forms = [{ base: QUARK_API_BASE, userAgent: QUARK_USER_AGENT, cookie, label: "PC" }];
+  if (/(?:^|;\s*)__(?:pus|puus)=/.test(cookie)) {
+    if (stripped !== cookie) {
+      forms.push({ base: QUARK_API_BASE, userAgent: QUARK_USER_AGENT, cookie: stripped, label: "去__puus" });
     }
-    updateQuarkCookie(credentials, response);
-    if (response.status !== 429 || attempt >= 2) break;
-    await response.body?.cancel().catch(() => {});
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    forms.push({ base: QUARK_WEB_API_BASE, userAgent: QUARK_WEB_USER_AGENT, cookie: stripped, label: "网页" });
   }
-  const originalDownload = new URL(pathValue, QUARK_API_BASE).pathname.endsWith("/file/download");
-  if (!response.ok) {
-    // Quark reports its original-file size restriction as HTTP 400. Classify
-    // only this known endpoint/code; never expose the upstream diagnostic.
-    if (response.status === 400 && originalDownload) {
-      let failure;
-      try { failure = await readBoundedJSON(response); } catch { /* Keep the HTTP error. */ }
-      if (Number(failure?.code) === 23018) {
-        throw new GatewayError("CLOUD_ORIGINAL_SIZE_LIMIT", "夸克限制该文件的原画地址", 422);
+  const tried = [];
+  for (let formIndex = 0; formIndex < forms.length; formIndex += 1) {
+    const form = forms[formIndex];
+    let response;
+    // The reference spider retries HTTP 429 (Quark rate-limits bursts
+    // such as detail→save→task→play) instead of failing outright.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        response = await fetchValue(new URL(relativePath, form.base), {
+          method,
+          redirect: "error",
+          signal: AbortSignal.timeout(15_000),
+          headers: quarkHeaders(form.cookie, form.userAgent),
+          ...(body === undefined ? {} : { body: JSON.stringify(body) })
+        });
+      } catch (error) {
+        throw new Error(`夸克${step}请求网络错误：${error?.name || "fetch"}`);
       }
+      updateQuarkCookie(credentials, response);
+      if (response.status !== 429 || attempt >= 2) break;
+      await response.body?.cancel().catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 1000));
     }
-    let failureCode;
+    let value = null, failureCode;
     try {
-      const failure = await readBoundedJSON(response);
-      failureCode = failure?.code ?? failure?.status;
-    } catch { /* Keep the HTTP error. */ }
-    if ([401, 403].includes(response.status) || [31001, 32003].includes(Number(failureCode))) {
-      throw new GatewayError("CLOUD_AUTH_REQUIRED",
-        `夸克登录已失效（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}）`, 401);
+      value = await readBoundedJSON(response);
+      failureCode = value?.code ?? value?.status;
+    } catch { /* Non-JSON body: keep the HTTP status only. */ }
+    if (originalDownload && Number(failureCode) === 23018) {
+      throw new GatewayError("CLOUD_ORIGINAL_SIZE_LIMIT", "夸克限制该文件的原画地址", 422);
     }
-    if ([429, 503].includes(response.status)) throw new GatewayError("CLOUD_BUSY", `夸克暂时繁忙（${step} HTTP ${response.status}）`, 503);
-    throw new Error(`夸克${step}返回 HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}`);
-  }
-  const value = await readBoundedJSON(response);
-  const apiCode = value?.code ?? value?.status;
-  if (originalDownload && Number(apiCode) === 23018) {
-    throw new GatewayError("CLOUD_ORIGINAL_SIZE_LIMIT", "夸克限制该文件的原画地址", 422);
-  }
-  if (apiCode !== undefined && ![0, 200].includes(Number(apiCode))) {
-    if ([31001, 32003].includes(Number(apiCode))) {
-      throw new GatewayError("CLOUD_AUTH_REQUIRED",
-        `夸克登录已失效（${step} code ${apiCode}）`, 401);
+    const authRejected = [401, 403].includes(response.status)
+      || QUARK_AUTH_CODES.includes(Number(failureCode));
+    if (authRejected && formIndex + 1 < forms.length) {
+      tried.push(`${form.label} HTTP ${response.status}`
+        + `${failureCode !== undefined ? ` code ${failureCode}` : ""}`);
+      continue;
     }
-    throw new Error(`夸克${step}失败（code ${apiCode}）`);
+    const triedNote = tried.length ? `，已试${tried.join("/")}` : "";
+    if (!response.ok) {
+      if (authRejected) {
+        throw new GatewayError("CLOUD_AUTH_REQUIRED",
+          `夸克登录已失效（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}）`, 401);
+      }
+      if ([429, 503].includes(response.status)) throw new GatewayError("CLOUD_BUSY", `夸克暂时繁忙（${step} HTTP ${response.status}）`, 503);
+      throw new Error(`夸克${step}返回 HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}`);
+    }
+    if (failureCode !== undefined && ![0, 200].includes(Number(failureCode))) {
+      if (authRejected) {
+        throw new GatewayError("CLOUD_AUTH_REQUIRED",
+          `夸克登录已失效（${step} HTTP ${response.status}，code ${failureCode}${triedNote}）`, 401);
+      }
+      throw new Error(`夸克${step}失败（code ${failureCode}）`);
+    }
+    // Stripped-__puus form succeeded: if the server issued no fresh
+    // __puus, drop the stale one from the stored credential so later
+    // calls do not repeat the doomed first form.
+    if (form.cookie !== cookie && credentials?.quarkCookie
+        && stripQuarkPuus(credentials.quarkCookie) === stripped
+        && /(?:^|;\s*)__puus=/.test(credentials.quarkCookie)
+        && credentials.quarkCookie.includes(
+          cookie.match(/(?:^|;\s*)__puus=([^;]*)/)?.[1] || "\0")) {
+      try { credentials.quarkCookie = stripped; } catch { /* Best effort. */ }
+    }
+    return value;
   }
-  return value;
+  throw new Error(`夸克${step}失败`);
 }
 
 async function quarkShareToken(share, credentials, fetchValue) {
@@ -317,6 +369,7 @@ async function listQuarkFolder(share, stoken, folderId, credentials, fetchValue)
     for (const [name, value] of Object.entries({
       pr: "ucpro",
       fr: "pc",
+      uc_param_str: "",
       pwd_id: share.shareId,
       stoken,
       pdir_fid: String(folderId),

@@ -29,6 +29,16 @@ enum PlayerAudioSession {
         try? session.setActive(true)
         #endif
     }
+
+    /// 退出播放停用会话：只清 NowPlaying 信息而会话仍
+    /// active 时，系统仍把本 app 当在播音频源，灵动岛/
+    /// 锁屏播放态不退。notifyOthers 让被打断的其它音频恢复。
+    static func deactivate() {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance()
+            .setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
+    }
 }
 
 @MainActor
@@ -199,9 +209,17 @@ final class PlayerNowPlaying {
         self.actions = actions
         #if os(iOS)
         installCommandsIfNeeded()
+        // 先以暂停态登记（rate 0 + playbackState .paused），
+        // 紧随的 update 按真实 isPlaying 纠正；旧版只写标题
+        // 不写 rate/playbackState，系统默认当在播，起播前/
+        // 暂停后灵动岛都显在播放。
+        MPNowPlayingInfoCenter.default().playbackState = .paused
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title.isEmpty ? "正在播放" : title,
-            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: 0,
+            MPNowPlayingInfoPropertyPlaybackRate: 0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1
         ]
         if !subtitle.isEmpty {
             info[MPMediaItemPropertyArtist] = subtitle
@@ -230,7 +248,13 @@ final class PlayerNowPlaying {
             info[MPMediaItemPropertyPlaybackDuration] = duration
         }
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? Double(rate) : 0
+        info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = Double(rate)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        // playbackState 必须与 rate 同步写：只写 rate=0 而
+        // playbackState 停在 .playing 时，灵动岛/锁屏仍按
+        // 在播显示（波形动画不停），暂停不反映。
+        MPNowPlayingInfoCenter.default().playbackState =
+            isPlaying ? .playing : .paused
         #endif
     }
 
@@ -239,7 +263,12 @@ final class PlayerNowPlaying {
         self.owner = nil
         actions = PlayerRemoteActions()
         #if os(iOS)
+        // 退出三件套：playbackState .stopped + 清信息 +
+        // 停用音频会话。只清信息时系统仍保留在播态，
+        // 灵动岛退出播放后一直挂着显在播放。
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        PlayerAudioSession.deactivate()
         #endif
     }
 

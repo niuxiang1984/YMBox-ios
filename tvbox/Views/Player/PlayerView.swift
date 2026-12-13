@@ -574,10 +574,14 @@ struct AVPlayerContentView: View {
             .opacity(0.01)
             .allowsHitTesting(false)
         }
-        .sheet(isPresented: $showDanmakuSettings) {
-            DanmakuSettingsSheet(loader: danmakuLoader, title: danmakuTitle,
-                                 episode: danmakuEpisode, danmakuOn: $danmakuOn)
-        }
+        // 弹幕弹窗走播放器内 overlay（非系统 sheet）：系统
+        // sheet dimming 会把整屏压黑且 SwiftUI 关不掉，
+        // overlay 单层轻 scrim 下播放画面保留可见。
+        .danmakuSettingsOverlay(
+            isPresented: $showDanmakuSettings,
+            loader: danmakuLoader, title: danmakuTitle,
+            episode: danmakuEpisode, danmakuOn: $danmakuOn,
+            onPresentedChange: { chrome.setPopupPresented($0) })
         .onChange(of: danmakuOn) { _, on in
             if on { loadDanmaku() }
         }

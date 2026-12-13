@@ -1,4 +1,8 @@
 import SwiftUI
+import Combine
+#if os(iOS)
+import UIKit
+#endif
 
 /// 播放器弹幕设置/在线搜索弹窗，对齐 YMBox Android
 /// DanmuSheets.kt + PlayerSheets.kt 的形态：点按弹幕键即出
@@ -12,10 +16,22 @@ import SwiftUI
 /// 色（primary=白、secondary=浅灰），但弹窗没设
 /// presentationBackground/preferredColorScheme，sheet 背景按
 /// 系统浅色外观渲染成白底，于是白字白底、未选中项整片消失，
-/// 只剩红色选中胶囊，看起来像内容错位到左侧一列；同时固定
-/// detent 高 540 超过 iPhone 横屏屏高，sheet 被撑成全屏。
-/// 修法：弹窗自带液态玻璃面板 + 显式白字（不依赖语义色），
-/// sheet 背景透明、高度按屏高比例封顶，横竖屏都不全屏。
+/// 只剩红色选中胶囊，看起来像内容错位到左侧一列。
+/// 修法保留至今：弹窗自带液态玻璃面板 + 显式白字
+/// （不依赖语义色）。
+///
+/// 全屏黑底根因（2026-12-13 用户澄清）：黑底是弹窗后整屏
+/// 变黑，不是面板底色。系统 sheet 的 dimming 会把 sheet 后
+/// 的整屏压黑，SwiftUI 没有关闭 dimming / undimmed detent
+/// 的 API（presentationBackground(.clear) 只清 sheet 自身
+/// 背景，压不掉系统 dimming；此前去掉自绘 scrim、改 clear
+/// 玻璃、去 preferredColorScheme 都动不了这一层）。修法与
+/// 其它播放器弹窗（PlayerChrome.popupLayer）对齐：不再走
+/// 系统 sheet，改播放器内 overlay——单层轻 scrim（黑 0.26）
+/// 直接压在视频上，播放画面保留可见，玻璃面板采样视频
+/// 画面；面板外点按关闭。搜索面板同口径，在同一 overlay
+/// 内与设置面板互换（点按面板外/加载成功回设置面板，
+/// 与旧 sheet 叠 sheet 的 dismiss 语义一致）。
 
 /// 面板文字色（Android PlayerTextPrimary/Secondary 原值）。
 private enum DanmakuPanelStyle {
@@ -24,18 +40,10 @@ private enum DanmakuPanelStyle {
     static let cornerRadius: CGFloat = 32
 }
 
-/// 近全高透明 sheet：面板在其中居中浮动，面板外是暗色 scrim
-/// （点按关闭，对齐 Android PlayerDialog）。高度取可用上限的
-/// 94%，横屏不再被固定高度撑满全屏。
-private struct DanmakuPanelDetent: CustomPresentationDetent {
-    static func height(in context: Context) -> CGFloat? {
-        context.maxDetentValue * 0.94
-    }
-}
-
 /// 液态玻璃底：与播放器其它弹窗（倍速/比例/音轨/字幕/选集）
 /// 同一 trueGlass 口径（iOS 26 系统 Liquid Glass，低版本材质
-/// 回退），不再用深色玻璃面板。
+/// 回退），面板面积大故用 clear 档（Glass.clear，折射为主、
+/// 面色透明），不读成深色大面板。
 
 /// 浮动玻璃面板容器：限宽、圆角 32（Android
 /// ContinuousPlayerPanel）、描边、投影。
@@ -46,50 +54,107 @@ private struct DanmakuGlassPanel<Content: View>: View {
     var body: some View {
         content
             .frame(maxWidth: maxWidth)
-            .trueGlass(in: RoundedRectangle(
+            // 面板内空白区点按不穿透到 scrim 关闭弹窗。
+            .contentShape(RoundedRectangle(
                 cornerRadius: DanmakuPanelStyle.cornerRadius,
                 style: .continuous))
+            .trueGlass(in: RoundedRectangle(
+                cornerRadius: DanmakuPanelStyle.cornerRadius,
+                style: .continuous), clear: true)
     }
 }
 
-/// 弹窗呈现样式：透明 sheet + 暗色 scrim 点按关闭 + 面板居中。
-/// 强制深色环境只是兜底，面板与文字均为显式颜色，不再出现
-/// 深色语义字落在系统浅色 sheet 背景上的白底问题。
-private struct DanmakuPanelSheetModifier: ViewModifier {
-    /// macOS 无 detent 概念，给 sheet 一个固定尺寸。
-    let macWidth: CGFloat
-    let macHeight: CGFloat
+/// 播放器内 overlay 容器（同 PlayerChrome.popupLayer 口径）：
+/// 单层轻 scrim 压在视频上、面板居中浮动、面板外点按关闭，
+/// 不走系统 sheet，整屏不再被系统 dimming 压黑，播放画面
+/// 保留可见。面板高度以容器可用高封顶（横屏/键盘弹起时
+/// 设置行区与搜索列表各自滚动收缩，不溢出屏外）。
+private struct DanmakuPanelOverlay<Content: View>: View {
+    let onOutsideTap: () -> Void
+    @ViewBuilder var content: Content
 
-    @Environment(\.dismiss) private var dismiss
+    /// 宿主全屏视图 ignoresSafeArea 把键盘安全区一并忽略，
+    /// overlay 不会自动避让键盘；搜索输入框在横屏会被键盘
+    /// 盖住，故按键盘帧手动收缩面板可用高并上移居中。
+    @State private var keyboardHeight: CGFloat = 0
 
-    func body(content: Content) -> some View {
-        ZStack {
-            Color.black.opacity(0.26)
-                .ignoresSafeArea()
-                .onTapGesture { dismiss() }
-            content
-                .padding(.horizontal, 16)
-                .padding(.vertical, 16)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack {
+                Color.black.opacity(0.26)
+                    .contentShape(Rectangle())
+                    .onTapGesture { onOutsideTap() }
+                    .accessibilityLabel("关闭弹窗")
+                content
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 16)
+                    .frame(maxWidth: proxy.size.width,
+                           maxHeight: max(proxy.size.height
+                                          - keyboardHeight, 0))
+                    // 在键盘上方可见区内居中，而非整屏居中。
+                    .offset(y: -keyboardHeight / 2)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
         }
-        #if os(macOS)
-        .frame(width: macWidth, height: macHeight)
-        #endif
         .environment(\.colorScheme, .dark)
-        .preferredColorScheme(.dark)
-        .presentationDetents([.custom(DanmakuPanelDetent.self)])
-        .presentationBackground(.clear)
-        .presentationDragIndicator(.hidden)
-        .presentationContentInteraction(.scrolls)
+        .transition(.opacity)
+        #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillChangeFrameNotification)
+        ) { note in
+            guard let frame = note.userInfo?[
+                UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+            else { return }
+            // 只认贴底全宽键盘；悬浮键盘不推移面板。
+            let docked = frame.width >= UIScreen.main.bounds.width * 0.9
+            let overlap = docked
+                ? UIScreen.main.bounds.height - frame.minY : 0
+            withAnimation(.easeOut(duration: 0.25)) {
+                keyboardHeight = min(max(overlap, 0), frame.height)
+            }
+        }
+        #endif
     }
 }
 
-struct DanmakuSettingsSheet: View {
+extension View {
+    /// 弹幕设置弹窗呈现：播放器内 overlay（非系统 sheet，
+    /// 无整屏 dimming 黑底）。onPresentedChange 供宿主同步
+    /// PlayerChromeState.setPopupPresented（暂停控制栏自动
+    /// 隐藏、停用手势层），与 popupLayer 弹窗同口径。
+    func danmakuSettingsOverlay(
+        isPresented: Binding<Bool>,
+        loader: DanmakuLoader,
+        title: String,
+        episode: String,
+        danmakuOn: Binding<Bool>,
+        onPresentedChange: @escaping (Bool) -> Void
+    ) -> some View {
+        overlay {
+            if isPresented.wrappedValue {
+                DanmakuSettingsPanel(
+                    loader: loader, title: title, episode: episode,
+                    danmakuOn: danmakuOn,
+                    onClose: { isPresented.wrappedValue = false })
+                    .onDisappear { onPresentedChange(false) }
+            }
+        }
+        .animation(.easeInOut(duration: 0.2),
+                   value: isPresented.wrappedValue)
+        .onChange(of: isPresented.wrappedValue) { _, presented in
+            onPresentedChange(presented)
+        }
+    }
+}
+
+struct DanmakuSettingsPanel: View {
     @ObservedObject var loader: DanmakuLoader
     /// 在线搜索预填片名与当前集名。
     let title: String
     let episode: String
     @Binding var danmakuOn: Bool
+    /// 面板外点按关闭整个弹窗（搜索面板打开时先回设置面板）。
+    let onClose: () -> Void
 
     @AppStorage(HawkConfig.DANMAKU_RANDOM_COLOR) private var randomColor = false
     @AppStorage(HawkConfig.DANMAKU_FANCY) private var fancy = true
@@ -102,6 +167,25 @@ struct DanmakuSettingsSheet: View {
     @State private var showSearch = false
 
     var body: some View {
+        DanmakuPanelOverlay(onOutsideTap: {
+            if showSearch {
+                showSearch = false
+            } else {
+                onClose()
+            }
+        }) {
+            if showSearch {
+                DanmakuSearchPanel(loader: loader, title: title,
+                                   episode: episode,
+                                   onClose: { showSearch = false })
+            } else {
+                settingsPanel
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: showSearch)
+    }
+
+    private var settingsPanel: some View {
         DanmakuGlassPanel(maxWidth: 560) {
             VStack(spacing: 0) {
                 header
@@ -115,10 +199,6 @@ struct DanmakuSettingsSheet: View {
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 20)
-        }
-        .modifier(DanmakuPanelSheetModifier(macWidth: 592, macHeight: 540))
-        .sheet(isPresented: $showSearch) {
-            DanmakuSearchSheet(loader: loader, title: title, episode: episode)
         }
     }
 
@@ -364,12 +444,14 @@ struct DanmakuSettingsSheet: View {
 /// 切集后恢复自动匹配（手动只作用当前集，对齐 Android）。
 /// 形态同设置面板：居中液态玻璃浮动面板（Android 搜索面板
 /// 更宽，iOS 限宽 640、高上限 480，横屏随屏高收缩）。
-struct DanmakuSearchSheet: View {
+struct DanmakuSearchPanel: View {
     @ObservedObject var loader: DanmakuLoader
     let title: String
     let episode: String
+    /// 回设置面板（面板外点按/加载成功，与旧 sheet dismiss
+    /// 回到设置面板的语义一致）。
+    let onClose: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @State private var keyword = ""
     @State private var results: [DanmuSearchResult] = []
     @State private var isSearching = false
@@ -459,7 +541,6 @@ struct DanmakuSearchSheet: View {
             .padding(24)
             .frame(maxHeight: 480)
         }
-        .modifier(DanmakuPanelSheetModifier(macWidth: 672, macHeight: 512))
         .onAppear {
             if keyword.isEmpty { keyword = title }
         }
@@ -508,7 +589,7 @@ struct DanmakuSearchSheet: View {
                 guard !Task.isCancelled else { return }
                 isLoadingResult = false
                 loader.applyManual(items)
-                dismiss()
+                onClose()
             } catch is CancellationError {
                 isLoadingResult = false
             } catch let failure as DanmakuService.SearchFailure {

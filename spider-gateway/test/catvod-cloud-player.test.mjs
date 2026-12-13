@@ -53,10 +53,11 @@ test("Missing Quark Cookie produces an actionable authentication error without e
 test("Expired Quark Cookie is distinguished from missing credentials", async () => {
   await assert.rejects(resolveCatVodCloudPlayer({ id: encode(descriptor()) },
     { quarkCookie: "__pus=fixture-expired-value" }, async (url, options) => {
-      assert.equal(new URL(url).hostname, "drive-pc.quark.cn");
+      assert.ok(["drive-pc.quark.cn", "drive.quark.cn"].includes(new URL(url).hostname));
       assert.equal(options.headers.cookie, "__pus=fixture-expired-value");
-      return new Response(null, { status: 401 });
-    }), { code: "CLOUD_AUTH_REQUIRED", message: /夸克登录已失效，请在 TVBox 网盘设置中更新 Cookie/ });
+      return Response.json({ code: 31004 }, { status: 401 });
+    }), { code: "CLOUD_AUTH_REQUIRED",
+      message: /夸克登录已失效，请在 TVBox 网盘设置中更新 Cookie（share\/sharepage\/detail HTTP 401，code 31004，已试PC HTTP 401 code 31004/ });
 });
 
 test("Quark playback failures do not return upstream private diagnostics", async () => {
@@ -118,11 +119,15 @@ test("Quark cookie wrapped by engine scan (<md5>=__pus=...) is unwrapped before 
   const wrapped = `${"a".repeat(32)}=__pus=fixture-cookie-value; __puus=fixture-puus-value`;
   await assert.rejects(resolveCatVodCloudPlayer({ id: encode(descriptor()) },
     { quarkCookie: wrapped }, async (url, options) => {
-      assert.equal(options.headers.cookie,
-        "__pus=fixture-cookie-value; __puus=fixture-puus-value");
+      // First (PC) form carries the unwrapped cookie; auth retries strip
+      // the possibly-stale __puus.
+      assert.ok([
+        "__pus=fixture-cookie-value; __puus=fixture-puus-value",
+        "__pus=fixture-cookie-value"
+      ].includes(options.headers.cookie));
       return new Response(null, { status: 401 });
     }), { code: "CLOUD_AUTH_REQUIRED",
-      message: /share\/sharepage\/detail HTTP 401，凭据长 \d+，键 2（__pus,__puus）/ });
+      message: /share\/sharepage\/detail HTTP 401，已试PC HTTP 401\/去__puus HTTP 401，凭据长 \d+，键 2（__pus,__puus）/ });
 });
 
 test("Baidu verify runs despite stale BDCLND, errno 112 refetches sign, dlink uses client UA", async () => {
@@ -154,4 +159,77 @@ test("Baidu verify runs despite stale BDCLND, errno 112 refetches sign, dlink us
   assert.equal(calls.filter(c => c.includes("/share/verify")).length, 1);
   assert.equal(calls.filter(c => c.includes("tplconfig")).length, 2);
   assert.equal(downloads, 2);
+});
+
+test("Quark stale __puus recovers via stripped-cookie retry and drops it", async () => {
+  const credentials = { quarkCookie: "__pus=fixture-cookie-value; __puus=stale-puus" };
+  const sortCookies = [];
+  const result = await resolveCatVodCloudPlayer({ id: encode(descriptor()) },
+    credentials, async (url, options) => {
+      const text = String(url);
+      assert.match(options.headers["user-agent"], /quark-cloud-drive\/2\.5\.20/);
+      assert.match(text, /uc_param_str=/);
+      if (text.includes("/share/sharepage/detail")) {
+        return Response.json({ data: { list: [{ fid: "fixture-file",
+          share_fid_token: "fixture-fresh-token", file_name: "movie.mp4",
+          size: 10 * 1024 * 1024 }] } });
+      }
+      if (text.includes("/file/sort")) {
+        sortCookies.push(options.headers.cookie);
+        if (options.headers.cookie.includes("__puus=stale-puus")) {
+          return Response.json({ code: 31004 }, { status: 401 });
+        }
+        return Response.json({ data: { list: [] } });
+      }
+      if (new URL(text).pathname.endsWith("/file")) {
+        return Response.json({ data: { fid: "fixture-dir" } });
+      }
+      if (text.includes("/share/sharepage/save")) {
+        return Response.json({ data: { task_id: "fixture-task" } });
+      }
+      if (text.includes("/task")) {
+        return Response.json({ data: { save_as: { save_as_top_fids: ["saved-file"] } } });
+      }
+      if (text.includes("/file/download")) {
+        return Response.json({ data: [{ fid: "saved-file",
+          download_url: "https://dl.quark.cn/movie.mp4" }] });
+      }
+      throw new Error(`unexpected ${text}`);
+    });
+  assert.equal(result.url, "https://dl.quark.cn/movie.mp4");
+  assert.ok(sortCookies.some(cookie => !cookie.includes("__puus")));
+  assert.equal(credentials.quarkCookie, "__pus=fixture-cookie-value");
+});
+
+test("Baidu tplconfig errno 2 retries without BDUSS session, not auth failure", async () => {
+  const id = encode({ providerId: "baidu", shareId: "123456789", fileId: "42",
+    playToken: JSON.stringify({ fsId: "42", surl: "abcXYZ", uk: "7", pwd: "wxyz" }) });
+  const tplCookies = [];
+  const result = await resolveCatVodCloudPlayer({ id },
+    { baiduCookie: "BDUSS=fixture-value-long; BDCLND=fresh-sekey" },
+    async (url, options) => {
+      const text = String(url);
+      if (text.includes("/share/verify")) return Response.json({ errno: 0 });
+      if (text.includes("tplconfig")) {
+        tplCookies.push(options.headers.cookie);
+        if (options.headers.cookie.includes("BDUSS")) {
+          return Response.json({ errno: 2, data: {} });
+        }
+        return Response.json({ data: { sign: "s", timestamp: 1, shareid: 9, uk: 8 } });
+      }
+      return Response.json({ list: [{ dlink: "https://d.pcs.baidu.com/file/z" }] });
+    });
+  assert.equal(result.url, "https://d.pcs.baidu.com/file/z");
+  assert.equal(tplCookies.length, 2);
+  assert.equal(tplCookies[1], "BDCLND=fresh-sekey");
+});
+
+test("Baidu tplconfig errno 2 on every shape is playback failure, not login expiry", async () => {
+  const id = encode({ providerId: "baidu", shareId: "123456789", fileId: "42",
+    playToken: JSON.stringify({ fsId: "42", surl: "abcXYZ", uk: "7", pwd: "" }) });
+  await assert.rejects(resolveCatVodCloudPlayer({ id },
+    { baiduCookie: "BDUSS=fixture-value-long; BDCLND=sekey" },
+    async () => Response.json({ errno: 2, data: {} })),
+    { code: "CLOUD_PLAYBACK_FAILED",
+      message: /tplconfig HTTP 200，errno 2，verify|已试surl HTTP 200 errno 2\/去BDUSS HTTP 200 errno 2\/shareid\+uk HTTP 200 errno 2\/surl异形 HTTP 200 errno 2/ });
 });

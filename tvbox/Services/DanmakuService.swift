@@ -523,12 +523,18 @@ enum DanmakuService {
     }
 
     /// 搜索候选列表：手填/配置接口优先（远程形态按候选解析、
-    /// dandanplay 形态按各集 comment 地址），无结果再逐个试内置源；
-    /// 全部失败时抛最后一次失败分型文案，不装作「未查询到」。
+    /// dandanplay 形态按各集 comment 地址，非占位/非 /danmaku
+    /// 接口 dandanplay 失败或无结果再补远程搜索形态，与自动
+    /// 匹配 fetchPrimary 同口径），无结果再逐个试内置源。
+    /// 错误聚合：任一源正常响应为空即如实返回空（「未查询到」），
+    /// 内置源真实失败优先于主接口失败上报——主接口形态不对的
+    /// 404 不能掩盖内置源的空结果/真实错误；只有内置源全程
+    /// 没机会响应时才抛主接口失败。
     static func searchList(name: String, episode: String) async throws -> [DanmuSearchResult] {
         let primary = await MainActor.run { DanmakuLoader.primaryAPIURL() }
         var sawEmptyResponse = false
-        var lastFailure: DanmakuFailure?
+        var primaryFailure: DanmakuFailure?
+        var builtinFailure: DanmakuFailure?
 
         func attempt(_ results: [DanmuSearchResult]) -> [DanmuSearchResult]? {
             if !results.isEmpty { return results }
@@ -542,8 +548,10 @@ enum DanmakuService {
                     api: primary, name: name, episode: episode)) {
                     return found
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let failure as DanmakuFailure {
-                lastFailure = failure
+                primaryFailure = failure
             }
         }
         let deadline = Date().addingTimeInterval(builtinBudget)
@@ -555,7 +563,7 @@ enum DanmakuService {
                     urlString: "\(source.base)/api/v2/search/episodes?anime=\(encode(name))",
                     timeout: min(5, remaining))
                 guard isJSONBody(body) else {
-                    lastFailure = .badBody(host: host(of: source.base))
+                    builtinFailure = .badBody(host: host(of: source.base))
                     continue
                 }
                 if let found = attempt(parseBuiltinSearchList(body, base: source.base)) {
@@ -564,14 +572,21 @@ enum DanmakuService {
             } catch is CancellationError {
                 throw CancellationError()
             } catch let failure as DanmakuFailure {
-                lastFailure = failure
+                builtinFailure = failure
             }
         }
         if sawEmptyResponse { return [] }
-        if let lastFailure { throw SearchFailure(message: lastFailure.text) }
+        if let builtinFailure { throw SearchFailure(message: builtinFailure.text) }
+        if let primaryFailure { throw SearchFailure(message: primaryFailure.text) }
         throw SearchFailure(message: DanmakuFailure.noAPI.text)
     }
 
+    /// 主接口搜索按形态试（与 fetchPrimary 同口径）：占位//danmaku
+    /// 只走远程搜索；其余先 dandanplay 形态，失败（如单段 token
+    /// 接口 dm.211.li/<token> 对 /api/v2/... 回 404）或无结果再
+    /// 补远程搜索形态 searchURL POST name/episode（单段补
+    /// /danmaku）。旧版只试 dandanplay 形态，这类远程搜索型配置
+    /// 在线搜索必 404，自动匹配却能通。
     private static func searchPrimary(api: String, name: String,
                                       episode: String) async throws -> [DanmuSearchResult] {
         if api.contains("{name}") || api.contains("{episode}") {
@@ -582,20 +597,49 @@ enum DanmakuService {
             return parseSearchList(body)
         }
         if isSearchAPI(api) {
-            let body = try await requestText(
-                urlString: api, timeout: primaryTimeout, method: "POST",
-                formBody: "name=\(encode(name))&episode=\(encode(episode))")
-            return parseSearchList(body)
+            return try await searchRemoteList(api: api, name: name, episode: episode)
         }
         var base = api
         while base.hasSuffix("/") { base.removeLast() }
-        let body = try await requestText(
-            urlString: "\(base)/api/v2/search/episodes?anime=\(encode(name))",
-            timeout: primaryTimeout)
-        guard isJSONBody(body) else {
-            throw DanmakuFailure.badBody(host: host(of: base))
+        do {
+            let body = try await requestText(
+                urlString: "\(base)/api/v2/search/episodes?anime=\(encode(name))",
+                timeout: primaryTimeout)
+            guard isJSONBody(body) else {
+                throw DanmakuFailure.badBody(host: host(of: base))
+            }
+            let results = parseBuiltinSearchList(body, base: base)
+            if !results.isEmpty { return results }
+            // dandanplay 形态正常响应但无候选：再试远程形态，
+            // 远程失败不抹掉这次空响应（上层据此报「未查询到」
+            // 并继续内置兜底，而不是误报请求失败）。
+            do {
+                return try await searchRemoteList(
+                    api: searchURL(api), name: name, episode: episode)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return []
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch is DanmakuFailure {
+            // dandanplay 形态失败：补远程搜索形态；远程有结果/
+            // 空响应都以远程为准，远程也失败则抛远程失败分型
+            // （该配置真正该走的形态的错误），上层再走内置兜底。
+            return try await searchRemoteList(
+                api: searchURL(api), name: name, episode: episode)
         }
-        return parseBuiltinSearchList(body, base: base)
+    }
+
+    /// 远程搜索形态候选列表：POST 表单 name/episode（Android
+    /// newCall 口径），响应按候选 url 列表解析。
+    private static func searchRemoteList(api: String, name: String,
+                                         episode: String) async throws -> [DanmuSearchResult] {
+        let body = try await requestText(
+            urlString: api, timeout: primaryTimeout, method: "POST",
+            formBody: "name=\(encode(name))&episode=\(encode(episode))")
+        return parseSearchList(body)
     }
 
     /// 加载候选弹幕内容（内置 comment JSON / 远程 XML·JSON 统一解析）。

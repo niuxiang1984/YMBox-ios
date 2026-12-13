@@ -41,7 +41,7 @@ export function parseCatVodQuarkEpisode(id) {
   return { file, mode };
 }
 
-const BAIDU_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36";
+const BAIDU_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 function parseCatVodBaiduEpisode(id) {
   const episode = decodeCatVodEpisode(id);
@@ -140,70 +140,117 @@ async function playBaiduEpisode(file, credentials, fetchValue) {
   const surl = file.surl || file.shareId.replace(/^1(?=[A-Za-z])/, "");
   const diag = () => [verifyNote, credentialDiagnostic(cookie)]
     .filter(Boolean).join("，");
+  // errno 2 is a parameter/share error (bad surl form, or the logged-in
+  // session confusing tplconfig), not login expiry — that is errno -6.
+  // Device evidence: verify errno 0 (share + code valid) yet tplconfig
+  // errno 2 with a complete BDUSS/BDCLND cookie. Reference parsers fetch
+  // the sign with the BDUSS session stripped (BDCLND only), and some
+  // shares only answer the shareid+uk form or the 1-prefixed surl, so
+  // try those shapes before failing.
+  const tplVariants = () => {
+    const bdclnd = cookie.match(/(?:^|;\s*)(BDCLND=[^;]+)/)?.[1].trim() || "";
+    const fields = "fields=sign,timestamp,shareid,uk";
+    const variants = [
+      { label: "surl", cookie,
+        url: `https://pan.baidu.com/share/tplconfig?surl=${encodeURIComponent(surl)}&${fields}&${BAIDU_COMMON_QUERY}` },
+      { label: "去BDUSS", cookie: bdclnd,
+        url: `https://pan.baidu.com/share/tplconfig?surl=${encodeURIComponent(surl)}&${fields}&${BAIDU_COMMON_QUERY}` }
+    ];
+    if (file.shareId && file.uk) {
+      variants.push({ label: "shareid+uk", cookie: bdclnd,
+        url: `https://pan.baidu.com/share/tplconfig?shareid=${encodeURIComponent(file.shareId)}`
+          + `&uk=${encodeURIComponent(file.uk)}&${fields}&${BAIDU_COMMON_QUERY}` });
+    }
+    const toggled = surl.startsWith("1") ? surl.slice(1) : `1${surl}`;
+    variants.push({ label: "surl异形", cookie,
+      url: `https://pan.baidu.com/share/tplconfig?surl=${encodeURIComponent(toggled)}&${fields}&${BAIDU_COMMON_QUERY}` });
+    const seen = new Set();
+    return variants.filter(variant => {
+      const key = `${variant.url}\0${variant.cookie}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  };
   // errno 112 = sign/timestamp expired between tplconfig and
   // sharedownload; refetch the signature once instead of failing.
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    let tplBody = null, tplStatus = 0;
-    try {
-      const tpl = await fetchValue(
-        `https://pan.baidu.com/share/tplconfig?surl=${encodeURIComponent(surl)}`
-        + `&fields=sign,timestamp,shareid,uk&${BAIDU_COMMON_QUERY}`,
-        { headers: headers(), signal: AbortSignal.timeout(15_000) });
-      tplStatus = tpl.status;
-      cookie = mergeSetCookie(cookie, tpl);
-      tplBody = await tpl.json().catch(() => null);
-    } catch (error) {
-      throw new GatewayError("CLOUD_PLAYBACK_FAILED",
-        `百度播放地址解析失败（tplconfig 网络错误：${error?.name || "fetch"}，${diag()}），请稍后重试`, 502);
+    let tplBody = null, tplStatus = 0, data = {}, tried = [];
+    for (const variant of tplVariants()) {
+      try {
+        const tpl = await fetchValue(variant.url, {
+          headers: { ...headers(), cookie: variant.cookie },
+          signal: AbortSignal.timeout(15_000) });
+        tplStatus = tpl.status;
+        cookie = mergeSetCookie(cookie, tpl);
+        tplBody = await tpl.json().catch(() => null);
+      } catch (error) {
+        throw new GatewayError("CLOUD_PLAYBACK_FAILED",
+          `百度播放地址解析失败（tplconfig 网络错误：${error?.name || "fetch"}，${diag()}），请稍后重试`, 502);
+      }
+      data = tplBody?.data || tplBody || {};
+      if (data.sign && data.timestamp) break;
+      tried.push(`${variant.label} HTTP ${tplStatus}`
+        + `${tplBody?.errno !== undefined ? ` errno ${tplBody.errno}` : ""}`);
+      // errno -6 is a genuine login rejection; other shapes share the
+      // same session and will not help.
+      if (tplBody?.errno === -6) break;
     }
-    const data = tplBody?.data || tplBody || {};
     const sign = data.sign, timestamp = data.timestamp;
     const shareid = data.shareid || data.share_id || file.shareId;
     const uk = data.uk || file.uk;
     if (!sign || !timestamp) {
       const errno = tplBody?.errno;
-      const auth = errno === -6 || errno === 2 || tplStatus === 401;
+      const auth = errno === -6 || tplStatus === 401;
       throw new GatewayError(auth ? "CLOUD_AUTH_REQUIRED" : "CLOUD_PLAYBACK_FAILED",
         `${auth ? "百度登录已失效，请更新百度网盘 Cookie" : "百度播放地址解析失败（分享签名未取到）"}`
           + `（tplconfig HTTP ${tplStatus}`
           + `${errno !== undefined ? `，errno ${errno}` : ""}，${diag()}`
+          + `${tried.length > 1 ? `，已试${tried.join("/")}` : ""}`
           + `${file.surl ? "" : "，剧集无短链仅有 shareId"}）`,
         auth ? 401 : 502);
     }
     const rawSekey = cookie.match(/(?:^|;\s*)BDCLND=([^;]+)/)?.[1] || "";
-    let sekey = rawSekey;
-    try { sekey = decodeURIComponent(rawSekey); } catch { /* Keep raw. */ }
-    const body = new URLSearchParams({
-      encrypt: "0", product: "share", uk: String(uk),
-      primaryid: String(shareid), fid_list: `[${file.fsId}]`,
-      ...(sekey ? { extra: JSON.stringify({ sekey }) }
-        : file.pwd ? { extra: JSON.stringify({ sekey: file.pwd }) } : {})
-    });
-    let response, result;
-    try {
-      response = await fetchValue(
-        `https://pan.baidu.com/api/sharedownload?sign=${encodeURIComponent(sign)}`
-        + `&timestamp=${encodeURIComponent(timestamp)}&${BAIDU_COMMON_QUERY}`,
-        { method: "POST", headers: { ...headers(),
-            "content-type": "application/x-www-form-urlencoded" },
-          body, signal: AbortSignal.timeout(15_000) });
-      result = await response.json().catch(() => null);
-    } catch (error) {
-      throw new GatewayError("CLOUD_PLAYBACK_FAILED",
-        `百度播放地址解析失败（sharedownload 网络错误：${error?.name || "fetch"}，${diag()}），请稍后重试`, 502);
+    let decodedSekey = rawSekey;
+    try { decodedSekey = decodeURIComponent(rawSekey); } catch { /* Keep raw. */ }
+    // Parsers disagree on sekey form (BDCLND raw vs URL-decoded); try
+    // the decoded form first, then the raw cookie value.
+    const sekeyForms = [...new Set([decodedSekey, rawSekey].filter(Boolean))];
+    if (sekeyForms.length === 0 && file.pwd) sekeyForms.push(file.pwd);
+    let response, result, errno;
+    for (let sekeyIndex = 0; sekeyIndex < Math.max(sekeyForms.length, 1); sekeyIndex += 1) {
+      const sekey = sekeyForms[sekeyIndex];
+      const body = new URLSearchParams({
+        encrypt: "0", product: "share", uk: String(uk),
+        primaryid: String(shareid), fid_list: `[${file.fsId}]`,
+        ...(sekey ? { extra: JSON.stringify({ sekey }) } : {})
+      });
+      try {
+        response = await fetchValue(
+          `https://pan.baidu.com/api/sharedownload?sign=${encodeURIComponent(sign)}`
+          + `&timestamp=${encodeURIComponent(timestamp)}&${BAIDU_COMMON_QUERY}`,
+          { method: "POST", headers: { ...headers(),
+              "content-type": "application/x-www-form-urlencoded" },
+            body, signal: AbortSignal.timeout(15_000) });
+        result = await response.json().catch(() => null);
+      } catch (error) {
+        throw new GatewayError("CLOUD_PLAYBACK_FAILED",
+          `百度播放地址解析失败（sharedownload 网络错误：${error?.name || "fetch"}，${diag()}），请稍后重试`, 502);
+      }
+      const link = result?.list?.[0]?.dlink;
+      if (link) {
+        // Baidu dlinks reject browser UAs (403); spider convention is
+        // the pan.baidu.com client UA for playback.
+        return { parse: 0, jx: 0, url: link,
+                 header: { "User-Agent": "pan.baidu.com",
+                           Referer: "https://pan.baidu.com/",
+                           Cookie: cookie } };
+      }
+      errno = result?.errno;
+      if (errno === 112 || errno === -6) break;
     }
-    const link = result?.list?.[0]?.dlink;
-    if (link) {
-      // Baidu dlinks reject browser UAs (403); spider convention is
-      // the pan.baidu.com client UA for playback.
-      return { parse: 0, jx: 0, url: link,
-               header: { "User-Agent": "pan.baidu.com",
-                         Referer: "https://pan.baidu.com/",
-                         Cookie: cookie } };
-    }
-    const errno = result?.errno;
     if (errno === 112 && attempt === 0) continue;
-    const auth = errno === -6 || errno === 2;
+    const auth = errno === -6;
     throw new GatewayError(auth ? "CLOUD_AUTH_REQUIRED" : "CLOUD_PLAYBACK_FAILED",
       `${auth ? "百度登录已失效，请更新百度网盘 Cookie" : "百度播放地址解析失败"}`
         + `（tplconfig HTTP ${tplStatus}，sharedownload HTTP ${response.status}`

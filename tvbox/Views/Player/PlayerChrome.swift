@@ -329,7 +329,9 @@ struct PlayerChromeModel {
     var danmakuOn = false
     /// 弹幕加载状态文案（分型：无匹配/解析 0 条/HTTP 码/反爬拦截…），nil 不显示。
     var danmakuStatusText: String? = nil
-    /// 问题态状态常显（不随控制栏隐藏），便于定位断在哪一环。
+    /// 问题态状态提示：显示窗口内不随控制栏隐藏、停留更久，
+    /// 便于定位断在哪一环；窗口过后自动退场（见覆盖层
+    /// danmakuStatusToastText），不再常显。
     var danmakuStatusPersistent = false
     /// 标题第二行分辨率（对齐 YMBox PlayerTopBar sizeLine：
     /// 「宽 X 高 · 质量档」，未知「0 X 0」不拼质量档）。
@@ -411,6 +413,12 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     var actions: PlayerChromeActions
     @ViewBuilder var subtitleMenu: () -> SubtitleMenuView
     @State private var activePopup: PlayerChromePopup?
+    /// 弹幕状态提示的限时显示文案：状态文案本身会一直保留
+    /// 在模型里（已加载 N 条/问题分型），若直接按文案非空
+    /// 渲染，控制栏每次显示都挂着小胶囊不消失。改为文案
+    /// 变化时闪现一个窗口后自动退场（.task(id:) 计时，
+    /// 文案再变重新计时）。
+    @State private var danmakuStatusToastText: String?
     /// 片头/片尾标记与音频模式、设置滑杆共用同一键。
     @AppStorage(HawkConfig.PLAY_SKIP_INTRO) private var skipIntroSeconds = 0
     @AppStorage(HawkConfig.PLAY_SKIP_OUTRO) private var skipOutroSeconds = 0
@@ -467,10 +475,12 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     errorLayer(message: error)
                 }
                 if model.danmakuOn, let danmakuStatus = model.danmakuStatusText,
+                   danmakuStatusToastText == danmakuStatus,
                    state.showControls || model.danmakuStatusPersistent,
                    !state.locked, isFullScreen {
-                    // 弹幕状态如实提示：常规态随控制栏显隐，
-                    // 问题态（失败分型/无匹配）常显。
+                    // 弹幕状态如实提示：限时闪现后自动退场；
+                    // 窗口内常规态随控制栏显隐，问题态
+                    // （失败分型/无匹配）控制栏隐藏时也显示。
                     VStack {
                         Text(danmakuStatus)
                             .font(.system(size: 12, weight: .medium))
@@ -482,6 +492,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                         Spacer()
                     }
                     .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
                 // 倍速/画面弹窗：覆盖层最上层，scrim 点按关闭
                 // （不切控制栏），选项整行按钮一遍选中。
@@ -493,6 +504,23 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             .animation(.easeInOut(duration: 0.25), value: state.showControls)
             .animation(.easeInOut(duration: 0.25), value: state.locked)
             .animation(.easeInOut(duration: 0.2), value: activePopup)
+            .animation(.easeInOut(duration: 0.25), value: danmakuStatusToastText)
+            // 弹幕状态限时退场：加载中封顶 8 秒（抓取再慢也
+            // 不挂屏，结果到达文案变化会重新闪现）、问题态
+            // 6 秒、已加载等常规态 2.5 秒；文案清空立即退。
+            .task(id: model.danmakuStatusText) {
+                guard let text = model.danmakuStatusText else {
+                    danmakuStatusToastText = nil
+                    return
+                }
+                danmakuStatusToastText = text
+                let nanoseconds: UInt64 = model.danmakuStatusPersistent
+                    ? 6_000_000_000
+                    : (text.contains("加载中") ? 8_000_000_000 : 2_500_000_000)
+                try? await Task.sleep(nanoseconds: nanoseconds)
+                guard !Task.isCancelled else { return }
+                danmakuStatusToastText = nil
+            }
             .onChange(of: activePopup) { _, popup in
                 state.setPopupPresented(popup != nil)
             }
