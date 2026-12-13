@@ -93,6 +93,36 @@ test("Baidu episodes require Baidu cookie and resolve via sharedownload", async 
   assert.equal(calls.length, 2);
 });
 
+test("Baidu sharedownload errno 118 falls back to transfer + filemetas", async () => {
+  const id = encode({ providerId: "baidu", shareId: "123456789", fileId: "42",
+    playToken: JSON.stringify({ fsId: "42", surl: "abcXYZ", uk: "7", pwd: "wxyz" }) });
+  const calls = [];
+  const result = await resolveCatVodCloudPlayer({ id },
+    { baiduCookie: "BDUSS=fixture-value-long; STOKEN=fixture-stoken; BDCLND=sekey%2Bvalue" },
+    async (url) => {
+      const text = String(url);
+      calls.push(text);
+      if (text.includes("share/verify")) return Response.json({ errno: 0 });
+      if (text.includes("tplconfig")) {
+        return Response.json({ errno: 0, data: { sign: "s", timestamp: 1, shareid: 9, uk: 8 } });
+      }
+      if (text.includes("sharedownload")) return Response.json({ errno: 118 });
+      if (text.includes("gettemplatevariable")) {
+        return Response.json({ result: { bdstoken: "fixture-bdstoken" } });
+      }
+      if (text.includes("share/transfer")) {
+        assert.match(text, /shareid=9&from=8&sekey=sekey%2Bvalue/);
+        return Response.json({ errno: 0, extra: { list: [{ to_fs_id: 99 }] } });
+      }
+      if (text.includes("filemetas")) {
+        return Response.json({ errno: 0, list: [{ dlink: "https://d.pcs.baidu.com/file/y" }] });
+      }
+      assert.fail(`unexpected ${text}`);
+    });
+  assert.equal(result.url, "https://d.pcs.baidu.com/file/y");
+  assert.ok(calls.some(call => call.includes("share/transfer")));
+});
+
 test("Baidu tplconfig uses surl from token, not numeric shareId, and reports errno", async () => {
   const id = encode({ providerId: "baidu", shareId: "123456789", fileId: "42",
     playToken: JSON.stringify({ fsId: "42", surl: "abcXYZ", uk: "7", pwd: "" }) });
@@ -127,7 +157,7 @@ test("Quark cookie wrapped by engine scan (<md5>=__pus=...) is unwrapped before 
       ].includes(options.headers.cookie));
       return new Response(null, { status: 401 });
     }), { code: "CLOUD_AUTH_REQUIRED",
-      message: /share\/sharepage\/detail HTTP 401，已试PC HTTP 401\/去__puus HTTP 401，凭据长 \d+，键 2（__pus,__puus）/ });
+      message: /share\/sharepage\/detail HTTP 401，已试PC HTTP 401\/去__puus HTTP 401\/网页 HTTP 401\/网页全量 HTTP 401，凭据长 \d+，键 2（__pus,__puus）/ });
 });
 
 test("Baidu verify runs despite stale BDCLND, errno 112 refetches sign, dlink uses client UA", async () => {
