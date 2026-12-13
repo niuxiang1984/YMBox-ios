@@ -682,7 +682,10 @@ struct HomeView: View {
             .padding(.bottom, 24)
             // 上滑偏移 UIKit KVO 直读（PreferenceKey 真机读数停在 0，
             // 变色/纯白底不生效，2026-12-12 报告）；macOS 保留下方偏好读数。
-            .trackScrollOffset({ scrollOffset = $0 }, onDragging: { handleScrollDragging($0) })
+            .trackScrollOffset({ offset in
+                scrollOffset = offset
+                DockVisibilityStore.shared.setHomeScrolledPast(offset > 240)
+            }, onDragging: { handleScrollDragging($0) })
         }
         .coordinateSpace(name: "homeScroll")
         #if !os(iOS)
