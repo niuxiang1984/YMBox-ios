@@ -186,13 +186,14 @@ struct HeroCarouselView: View {
         displayIndex - indicatorWindowStart
     }
     private var blurRadius: CGFloat { min(18, max(0, scrollOffset) / 14) }
-    private var parallax: CGFloat { min(max(scrollOffset, -80), 240) * 0.35 }
+    // 下拉时 parallax 不得为负：负值把海报上移，盒顶露出整页取色带（用户截图）。
+    private var parallax: CGFloat { min(max(scrollOffset, 0), 240) * 0.35 }
     /// 下拉安全余量：scrollOffset 经 KVO 异步上报，比 UIKit
     /// 实际位移滞后约一帧；快速下拉时裁剪顶/暗渐变顶按
     /// 滞后值算会短暂离开屏幕顶露出底色。余量随下拉渐入
     /// （无跳变）、上限 18pt 盖住一帧滞后；海报图本身有
     /// 40pt 顶部余量（frame 高 +80 上移 40），无需再加。
-    private var pullSafety: CGFloat { min(max(pullDistance, 0), 18) }
+    private var pullSafety: CGFloat { min(max(pullDistance, 0), 28) }
     /// 顶部扩展裁剪量：下拉位移 + 安全余量 + 2。
     private var clipExtra: CGFloat { pullDistance + pullSafety + 2 }
 
@@ -1057,9 +1058,11 @@ private struct HeroPageView: View, Equatable {
             // 不挂单独动画：pullDistance 即滚动真实位移，松手
             // 随 UIKit 回弹逐帧同步还原；旧版 0.25s easeOut
             // 与回弹曲线不一致，海报先还原露出顶部底色。
-            .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 160) / 640,
+            .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 200) / 520,
                          anchor: .top)
-            .offset(y: -pullDistance)
+            // 多上移 pullSafety 盖上报滞后：海报顶全程在屏幕顶之上，
+            // 下拉不露取色带（fit 顶对齐无顶部余量，旧注释口径已失效）。
+            .offset(y: -(pullDistance + pullSafety))
 
             // 顶栏可读性：仅顶部一层极淡暗渐变，不压海报主体。
             // 同长羽化缓动曲线（原单段线性尾端有拐点横线）。
