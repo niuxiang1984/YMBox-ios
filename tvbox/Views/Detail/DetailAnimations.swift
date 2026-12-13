@@ -547,7 +547,10 @@ struct DetailDiscTransitionOverlay: View {
         }
     }
 
-    @ViewBuilder
+    // 不用 @ViewBuilder：本函数先算几何（let 无初值 + if/else
+    // 赋值）再返回单个 ZStack，builder 变换下 some View 会被
+    // 误推断成 AccessibilityRotorContent；普通函数 + 显式
+    // return 让不透明类型只从返回表达式推断。
     private func scene(size: CGSize, time t: Double) -> some View {
         let w = size.width
         let h = size.height
@@ -619,7 +622,7 @@ struct DetailDiscTransitionOverlay: View {
         let trayCenterY = lerp(trayInsideY, trayOutY, trayOut)
         let cornerRadius = min(discW, discH) * cornerFrac
 
-        ZStack(alignment: .topLeading) {
+        return ZStack(alignment: .topLeading) {
             Color.black.opacity(bgAlpha)
 
             DiscTray(glow: trayOut)

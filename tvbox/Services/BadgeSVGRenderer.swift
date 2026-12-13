@@ -159,8 +159,10 @@ final class BadgeSVGRenderer {
     ]
 
     private nonisolated static let bundledLock = NSLock()
-    private nonisolated static var bundledCache: [String: Data] = [:]
-    private nonisolated static var bundledCountCache: Int?
+    // mutable stored property 不能标 nonisolated；两处缓存的
+    // 全部读写都在 bundledLock 内，故 nonisolated(unsafe)。
+    private nonisolated(unsafe) static var bundledCache: [String: Data] = [:]
+    private nonisolated(unsafe) static var bundledCountCache: Int?
 
     /// 27 枚中实际可读数（诊断用，结果缓存）。
     nonisolated static var bundledIconCount: Int {
