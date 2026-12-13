@@ -285,7 +285,14 @@ export async function runCatVod(bundlePath, options = {}) {
     if (message.type === "catalog") {
       const config = await inject("get", "/config");
       const sites = Array.isArray(config?.video?.sites) ? config.video.sites : [];
-      return { sites, listen: globalThis.__catvodListenStatus };
+      // flags (vipParseFlags) and parses ride along: playerContent
+      // needs the config flags to decide VIP-line parsing; dropping
+      // them left iOS passing an empty vipFlags array.
+      const flags = Array.isArray(config?.video?.flags)
+        ? config.video.flags.filter((flag) => typeof flag === "string")
+        : [];
+      const parses = Array.isArray(config?.video?.parses) ? config.video.parses : [];
+      return { sites, flags, parses, listen: globalThis.__catvodListenStatus };
     }
     if (message.type === "listenStatus") {
       // Entering the config page: retry the bind in place (local-network

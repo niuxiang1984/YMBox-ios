@@ -101,7 +101,11 @@ export function createGateway(config, dependencies = {}) {
         if (!sites.some((site) => isCloudPanSite(site))) {
           sites = [...sites, { ...cloudPanSite, jar: catalog.bundle }];
         }
-        sendJSON(response, 200, { sites });
+        sendJSON(response, 200, {
+          sites,
+          flags: Array.isArray(result?.flags) ? result.flags : [],
+          parses: Array.isArray(result?.parses) ? result.parses : []
+        });
         return;
       }
 

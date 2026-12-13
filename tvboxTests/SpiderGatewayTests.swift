@@ -120,6 +120,42 @@ final class SpiderGatewayTests: XCTestCase {
         ])
     }
 
+    func testPlaybackHeadersAllFormsAndSiteMerge() {
+        // header JSON 字符串 + headers 对象覆盖 + 顶层 UA +
+        // 站点头补缺（Android extractPlayHeaders/mergeSiteHeaders）。
+        let headers = SpiderGatewayService.playbackHeaders(from: [
+            "header": "{\"Referer\":\"https://a.example/\",\"Cookie\":\"c=1\"}",
+            "headers": ["referer": "https://b.example/"],
+            "user-agent": "FixtureUA"
+        ], siteHeader: ["User-Agent": "SiteUA", "X-Site": "1"])
+        XCTAssertEqual(headers["referer"], "https://b.example/")
+        XCTAssertEqual(headers["Cookie"], "c=1")
+        XCTAssertEqual(headers["User-Agent"], "FixtureUA")
+        XCTAssertEqual(headers["X-Site"], "1")
+        // 非字符串值强转、成对数组形态。
+        XCTAssertEqual(
+            SpiderGatewayService.sanitizedHeaders(["X-Num": 42])["X-Num"], "42")
+        XCTAssertEqual(
+            SpiderGatewayService.sanitizedHeaders(
+                ["User-Agent", "PairUA"])["User-Agent"], "PairUA")
+    }
+
+    func testNormalizedPlaybackURLPairsAndPrefixes() {
+        XCTAssertEqual(
+            SpiderGatewayService.normalizedPlaybackURL(from: [
+                "url": ["高清", "https://v.example/a.m3u8",
+                        "标清", "https://v.example/b.m3u8"]
+            ]), "https://v.example/a.m3u8")
+        XCTAssertEqual(
+            SpiderGatewayService.normalizedPlaybackURL(from: [
+                "url": "//v.example/a.m3u8"
+            ]), "http://v.example/a.m3u8")
+        XCTAssertEqual(
+            SpiderGatewayService.normalizedPlaybackURL(from: [
+                "url": "[\"高清\",\"https://v.example/a.m3u8\"]"
+            ]), "https://v.example/a.m3u8")
+    }
+
 #if os(macOS)
     func testEmbeddedGatewayCanStartAndStop() async throws {
         defer {

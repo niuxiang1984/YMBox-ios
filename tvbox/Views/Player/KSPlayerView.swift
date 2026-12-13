@@ -61,6 +61,8 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
     private var usingFFmpegFirst = false
     /// 打开失败内部重试梯队已用次数（换 UA/换引擎，每地址重置）。
     private var openRetryCount = 0
+    /// 引擎梯队每步结果（诊断完整显示用）。
+    private var openAttemptNotes: [String] = []
     private var originalHeaders: [String: String] = [:]
     /// 源站未给 UA 时的浏览器 UA：KSOptions 默认 UA 是
     /// "KSPlayer"，不少 CDN 防盗链按 UA 拒（403 非媒体，
@@ -114,6 +116,7 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
 
         didRetryWithFFmpeg = false
         openRetryCount = 0
+        openAttemptNotes = []
         originalHeaders = headers
         // 非 HLS/MP4 容器（MKV/FLV/TS/AVI 等）AVPlayer 必然失败或
         // 有声无画，直接 FFmpeg 首选，不走失败切换丢渲染面。
@@ -164,23 +167,34 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
             default: restHeaders[key] = value
             }
         }
-        options.userAgent = (userAgent?.isEmpty == false)
-            ? userAgent : Self.browserUserAgent
+        // KSPlayer 2.3.4 源码核对：userAgent 属性仅 FFmpeg
+        // （formatContextOptions user_agent）；referer 属性有
+        // 双前缀 bug（写 "Referer: x"，FFmpeg 再拼一遍，
+        // 防盗链校验必挂）禁止使用；appendHeader 双内核
+        // （AVPlayer 头字典 + FFmpeg headers 串）但不去重。
+        // 口径：UA 走 userAgent 属性（FFmpeg 单行）+ appendHeader
+        // 给 AVPlayer；Referer/Cookie 等只走 appendHeader。
+        // appendHeader 里的 UA 行与 user_agent 在 FFmpeg 侧
+        // 会重复，故 appendHeader 不带 UA，AVPlayer 的 UA
+        // 单独补进 avOptions 头字典（appendHeader 已写的
+        // 其余头保留，不整体覆盖）。
+        let effectiveUA = (userAgent?.isEmpty == false)
+            ? userAgent! : Self.browserUserAgent
+        options.userAgent = effectiveUA
+        var appendHeaders = restHeaders
         if let referer, !referer.isEmpty {
-            options.referer = referer
+            appendHeaders["Referer"] = referer
         }
-        if !restHeaders.isEmpty {
-            options.appendHeader(restHeaders)
+        if !appendHeaders.isEmpty {
+            options.appendHeader(appendHeaders)
         }
-        // AVPlayer 引擎的请求头走 avOptions，UA/Referer 也补齐。
-        var avHeaders = restHeaders
-        avHeaders["User-Agent"] = options.userAgent
-        if let referer, !referer.isEmpty {
-            avHeaders["Referer"] = referer
-        }
-        // 只写 avOptions 不走 appendHeader，避免 FFmpeg 侧
-        // headers 里再出现一份 UA 与 user_agent 重复。
+        var avHeaders = (options.avOptions[
+            "AVURLAssetHTTPHeaderFieldsKey"] as? [String: String]) ?? [:]
+        avHeaders["User-Agent"] = effectiveUA
         options.avOptions["AVURLAssetHTTPHeaderFieldsKey"] = avHeaders
+        // 伪装扩展名分片（.jpg/无后缀）默认被 FFmpeg HLS
+        // demuxer allowed_extensions 拦截，采集源常见，放行全部。
+        options.formatContextOptions["allowed_extensions"] = "ALL"
         options.startPlayTime = max(startPosition, 0)
         options.startPlayRate = playbackRate
         // 预缓冲（对齐 Rex）：KS 2.3.4 的 options.cache 是死
@@ -571,6 +585,8 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
            let urlString = currentURLString,
            let url = URL(string: urlString),
            !url.isFileURL {
+            openAttemptNotes.append(
+                "\(usingFFmpegFirst ? "FFmpeg" : "系统→FFmpeg")失败:\(message.prefix(60))")
             openRetryCount += 1
             if openRetryCount == 1 {
                 var headers = originalHeaders.filter {
@@ -594,22 +610,37 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         let urlString = currentURLString ?? ""
         let stage = urlString.contains("127.0.0.1")
             ? "代理" : (urlString.hasPrefix("file://") ? "净化" : "直连")
-        let host = URL(string: urlString)?.host ?? "本地文件"
-        let masked = host == "127.0.0.1" || host == "localhost"
-            ? "本机代理"
-            : (host.count > 4
-                ? String(host.prefix(2)) + "***" + String(host.suffix(2))
-                : host)
-        let engine = usingFFmpegFirst ? "FFmpeg" : "系统→FFmpeg"
-        let ext = URL(string: urlString)?.pathExtension.lowercased() ?? ""
+        let parsed = URL(string: urlString)
+        let host = parsed?.host ?? "本地文件"
+        // 完整打码域名：保留 TLD 与标签数，首标签打码。
+        let masked: String
+        if host == "127.0.0.1" || host == "localhost" {
+            masked = "本机代理"
+        } else {
+            let labels = host.split(separator: ".").map(String.init)
+            masked = labels.enumerated().map { index, label in
+                index == labels.count - 1 || label.count <= 2
+                    ? label
+                    : String(label.prefix(1)) + "***"
+            }.joined(separator: ".")
+        }
+        let scheme = parsed?.scheme ?? "无scheme"
+        let pathSuffix = parsed.map {
+            String($0.path.suffix(24))
+        } ?? ""
         let headerKeys = originalHeaders.keys
             .map { $0.lowercased() }
         let headerNote = "UA\(headerKeys.contains("user-agent") ? "有" : "无")"
             + "/Ref\(headerKeys.contains("referer") ? "有" : "无")"
             + "/Cookie\(headerKeys.contains("cookie") ? "有" : "无")"
+            + "/头数\(originalHeaders.count)"
+        let ladder = (openAttemptNotes
+            + ["\(usingFFmpegFirst ? "FFmpeg" : "系统→FFmpeg")失败:\(message.prefix(60))"])
+            .joined(separator: " → ")
         playbackError = message
-            + "\n[\(stage) · \(masked) · \(engine)"
-            + " · .\(ext.isEmpty ? "无后缀" : ext) · \(headerNote)]"
+            + "\n[\(stage) · \(scheme)://\(masked)\(pathSuffix)"
+            + " · \(headerNote)]"
+            + "\n[梯队 \(ladder)]"
         probeHTTPStatus(urlString: urlString)
         guard !didReportFailure else { return }
         didReportFailure = true
@@ -624,7 +655,12 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
               url.scheme == "http" || url.scheme == "https"
         else { return }
         var request = URLRequest(url: url)
-        request.httpMethod = "HEAD"
+        // 不少 CDN 对 HEAD 直接 403/405，与播放 GET 结果无关；
+        // 改 GET 拉首 512 字节验 #EXTM3U/媒体魔数，Range 不
+        // 支持时靠 delegate 截断（data(for:) 全量下载风险由
+        // 超时与小 Range 共同约束，playlist 本身体量小）。
+        request.httpMethod = "GET"
+        request.setValue("bytes=0-511", forHTTPHeaderField: "Range")
         request.timeoutInterval = 8
         for (key, value) in originalHeaders {
             request.setValue(value, forHTTPHeaderField: key)
@@ -637,14 +673,23 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         Task { [weak self] in
             let note: String
             do {
-                let (_, response) = try await URLSession.shared
+                let (data, response) = try await URLSession.shared
                     .data(for: request)
                 if let http = response as? HTTPURLResponse {
                     let type = http.value(
                         forHTTPHeaderField: "Content-Type") ?? "?"
-                    note = "HTTP \(http.statusCode) · \(type)"
+                    let head = String(
+                        data: data.prefix(64), encoding: .utf8) ?? ""
+                    let kind = head.contains("#EXTM3U")
+                        ? "HLS清单"
+                        : (head.trimmingCharacters(
+                            in: .whitespacesAndNewlines).hasPrefix("<")
+                            ? "网页HTML" : "非清单\(data.count)B")
+                    let finalHost = http.url?.host ?? "?"
+                    note = "探活 HTTP \(http.statusCode) · \(type)"
+                        + " · \(kind) · 终点\(finalHost)"
                 } else {
-                    note = "HTTP ?"
+                    note = "探活 HTTP ?"
                 }
             } catch {
                 note = "探活失败 \((error as NSError).code)"

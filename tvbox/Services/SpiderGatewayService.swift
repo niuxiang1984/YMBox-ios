@@ -204,10 +204,14 @@ final class SpiderGatewayService {
     }
 
     func player(source: SourceBean, flag: String, id: String, verifyResource: Bool = false) async throws -> SpiderPlaybackResult {
+        // vipFlags 对齐 Android PlayLoader：配置顶层 flags 原样
+        // 传给 playerContent，蜘蛛据此决定 VIP 线路是否走解析；
+        // 此前传空数组，VIP 线路可能返回未解析/防盗链地址。
+        let vipFlags = await MainActor.run { ApiConfig.shared.vipFlags }
         let object = try await invoke(source: source, action: "player", arguments: [
             "flag": .string(flag),
             "id": .string(id),
-            "vipFlags": .array([]),
+            "vipFlags": .array(vipFlags.map(AnyCodableValue.string)),
             "verifyResource": .bool(verifyResource)
         ])
         if object["verification"] as? String == "needs-playback" {
@@ -217,25 +221,100 @@ final class SpiderGatewayService {
         let jx = flexibleInt(object["jx"])
         guard parse != 1, jx != 1 else { throw SpiderGatewayError.parseNotSupported }
 
-        let url: String
-        if let string = object["url"] as? String {
-            url = string
-        } else if let urls = object["url"] as? [String] {
-            url = urls.first ?? ""
-        } else {
-            url = ""
-        }
-        guard !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let url = Self.normalizedPlaybackURL(from: object)
+        guard !url.isEmpty else {
             throw SpiderGatewayError.emptyPlayerURL
         }
+        // 请求头全形态（对齐 Android SourceHelper.extractPlayHeaders
+        // + mergeSiteHeaders）：header/headers 对象或 JSON 字符串、
+        // 顶层 user-agent/referer/cookie、配置站点 header 补齐。
+        // 此前只认 header 对象且值须全 String，任一形态不符整表
+        // 丢弃，真机诊断 UA无/Ref无/Cookie无 即此。
+        let headers = Self.playbackHeaders(from: object, siteHeader: source.header)
         return SpiderPlaybackResult(
             url: url,
-            headers: sanitizedHeaders(object["header"]),
+            headers: headers,
             qualityOptions: Self.playbackQualityOptions(from: object),
             subtitles: SourceSubtitleParser.parse(from: object, mediaURL: URL(string: url),
-                                            mediaHeaders: sanitizedHeaders(object["header"])),
+                                            mediaHeaders: headers),
             notice: Self.playbackNotice(from: object)
         )
+    }
+
+    /// 播放地址规范化（对齐 Android normalizePlayerResult）：
+    /// url 数组为 [名称, 地址, 名称, 地址...] 成对形态，取首个
+    /// http(s) 地址而非首元素（名称）；// 补 http:；video://
+    /// 剥前缀；字符串形态的 JSON 数组同样展开。
+    static func normalizedPlaybackURL(from object: [String: Any]) -> String {
+        func clean(_ raw: String) -> String {
+            var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.hasPrefix("//") { value = "http:" + value }
+            if value.hasPrefix("video://") { value = String(value.dropFirst(8)) }
+            // TVBox 风格 url|headers 后缀：KSPlayer 不解析，
+            // 剥掉竖线后段（头已由 header 字段透传）。
+            if let pipe = value.firstIndex(of: "|"),
+               value[..<pipe].contains("://") {
+                value = String(value[..<pipe])
+            }
+            return value
+        }
+        func pick(_ values: [String]) -> String {
+            let cleaned = values.map(clean).filter { !$0.isEmpty }
+            return cleaned.first(where: {
+                $0.hasPrefix("http://") || $0.hasPrefix("https://")
+                    || $0.hasPrefix("proxy://") || $0.hasPrefix("file://")
+            }) ?? cleaned.first ?? ""
+        }
+        if let string = object["url"] as? String {
+            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("["), trimmed.hasSuffix("]"),
+               let data = trimmed.data(using: .utf8),
+               let array = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+                return pick(array.compactMap { $0 as? String })
+            }
+            return clean(trimmed)
+        }
+        if let values = object["url"] as? [Any] {
+            return pick(values.compactMap { $0 as? String })
+        }
+        return ""
+    }
+
+    /// 解析结果请求头全形态合并：header + headers（后者覆盖
+    /// 同名不分大小写）、顶层 user-agent/referer/cookie，
+    /// 最后配置站点 header 补缺（解析头优先，Android 同口径）。
+    static func playbackHeaders(from object: [String: Any],
+                                siteHeader: [String: String] = [:]) -> [String: String] {
+        var headers: [String: String] = [:]
+        func merge(_ values: [String: String], overwrite: Bool) {
+            for (name, value) in values {
+                let existing = headers.keys.first {
+                    $0.caseInsensitiveCompare(name) == .orderedSame
+                }
+                if let existing {
+                    if overwrite {
+                        headers.removeValue(forKey: existing)
+                        headers[name] = value
+                    }
+                } else {
+                    headers[name] = value
+                }
+            }
+        }
+        merge(sanitizedHeaders(object["header"]), overwrite: true)
+        merge(sanitizedHeaders(object["headers"]), overwrite: true)
+        for (field, name) in [("user-agent", "User-Agent"),
+                              ("referer", "Referer"),
+                              ("referrer", "Referer"),
+                              ("cookie", "Cookie")] {
+            if let value = object[field] as? String,
+               !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                merge([name: value.trimmingCharacters(in: .whitespacesAndNewlines)],
+                      overwrite: false)
+            }
+        }
+        merge(sanitizedHeaders(siteHeader), overwrite: false)
+        return headers
     }
 
     static func playbackNotice(from object: [String: Any]) -> SpiderPlaybackNotice? {
@@ -368,19 +447,61 @@ final class SpiderGatewayService {
         return 0
     }
 
-    private func sanitizedHeaders(_ value: Any?) -> [String: String] {
-        guard let headers = value as? [String: String] else { return [:] }
+    /// 请求头值全形态：对象（值任意标量转字符串）、JSON
+    /// 字符串、[名称, 值, ...] 成对数组、[[名称, 值], ...]。
+    /// Android appendJsonHeaders 认对象与 JSON 字符串且
+    /// optString 强转；只认 [String: String] 会整表丢弃。
+    static func sanitizedHeaders(_ value: Any?) -> [String: String] {
+        var pairs: [(String, String)] = []
+        func appendObject(_ object: [String: Any]) {
+            for (name, raw) in object {
+                if let text = raw as? String {
+                    pairs.append((name, text))
+                } else if let number = raw as? NSNumber {
+                    pairs.append((name, number.stringValue))
+                }
+            }
+        }
+        switch value {
+        case let object as [String: Any]:
+            appendObject(object)
+        case let text as String:
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let data = trimmed.data(using: .utf8),
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                appendObject(object)
+            }
+        case let array as [Any]:
+            for item in array {
+                if let pair = item as? [Any], pair.count >= 2,
+                   let name = pair[0] as? String,
+                   let text = pair[1] as? String {
+                    pairs.append((name, text))
+                }
+            }
+            if pairs.isEmpty {
+                let strings = array.compactMap { $0 as? String }
+                var index = 0
+                while index + 1 < strings.count {
+                    pairs.append((strings[index], strings[index + 1]))
+                    index += 2
+                }
+            }
+        default:
+            break
+        }
         // trim 后可能重名，uniquingKeysWith 取首个避免崩溃。
-        return Dictionary(headers.prefix(32).compactMap { name, value in
+        return Dictionary(pairs.prefix(32).compactMap { name, value in
             let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedName.isEmpty,
+            let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty, !trimmedValue.isEmpty,
                   trimmedName.count <= 64,
-                  value.count <= 8_192,
+                  trimmedValue.count <= 8_192,
                   !trimmedName.contains("\r"), !trimmedName.contains("\n"),
-                  !value.contains("\r"), !value.contains("\n") else {
+                  !trimmedValue.contains("\r"), !trimmedValue.contains("\n") else {
                 return nil
             }
-            return (trimmedName, value)
+            return (trimmedName, trimmedValue)
         }, uniquingKeysWith: { first, _ in first })
     }
 }

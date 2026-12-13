@@ -1077,11 +1077,17 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             Text("播放失败")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)
-            Text(message)
-                .font(.system(size: 13))
-                .foregroundStyle(.white.opacity(0.75))
-                .multilineTextAlignment(.center)
-                .lineLimit(3)
+            // 诊断文案完整显示不截断（HTTP 状态/引擎梯队等
+            // 定位信息在尾部，lineLimit 3 会把探活结果切掉）。
+            ScrollView {
+                Text(message)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
+            }
+            .frame(maxHeight: 220)
             HStack(spacing: 10) {
                 if let onRetry = actions.onRetry {
                     errorButton("重试") { onRetry() }

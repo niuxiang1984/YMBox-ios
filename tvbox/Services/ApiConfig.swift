@@ -20,6 +20,9 @@ class ApiConfig: ObservableObject {
     @Published var sourceBeanList: [SourceBean] = []
     @Published var homeSourceBean: SourceBean?
     @Published var parseBeanList: [ParseBean] = []
+    /// 配置顶层 flags（Android vipParseFlags）：播放解析时
+    /// 原样传给 playerContent，此前 iOS 丢弃传空数组。
+    @Published var vipFlags: [String] = []
     @Published var liveChannelGroupList: [LiveChannelGroup] = []
     /// 直播源声明的 EPG 地址模板（lives[].epg，含 {name}/{date} 占位）；空为无 EPG 数据源。
     @Published var liveEpgAddress: String = ""
@@ -608,7 +611,11 @@ class ApiConfig: ObservableObject {
                         ext: site.ext?.stringValue,
                         jar: Self.resolvedSpiderJar(siteJar: site.jar, defaultJar: config.spider),
                         hide: site.hide?.value ?? 0,
-                        danmaku: site.danmaku?.value ?? 1
+                        danmaku: site.danmaku?.value ?? 1,
+                        header: SpiderGatewayService.playbackHeaders(from: [
+                            "header": site.header?.stringValue ?? "",
+                            "headers": site.headers?.stringValue ?? ""
+                        ])
                     ).applyingNodeCompatibility(baseConfigURL: apiUrl)
                     sources.append(bean)
                 }
@@ -642,6 +649,7 @@ class ApiConfig: ObservableObject {
                 self.homeSourceBean = sources.first(where: { $0.isHomeEligible }) ?? sources.first
             }
             
+            self.vipFlags = config.flags ?? []
             // 解析解析器列表
             if let parses = config.parses {
                 self.parseBeanList = parses.map { p in

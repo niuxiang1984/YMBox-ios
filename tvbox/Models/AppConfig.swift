@@ -185,10 +185,14 @@ struct AppConfigData: Codable {
         var hide: FlexibleInt?
         /// 站点弹幕开关：0 关闭（对齐 Android SourceBean.danmaku，默认 1）。
         var danmaku: FlexibleInt?
+        /// 站点请求头（Android SourceBean.header）：对象或
+        /// JSON 字符串两种形态，播放时与解析头合并。
+        var header: AnyCodableValue?
+        var headers: AnyCodableValue?
 
         enum CodingKeys: String, CodingKey {
             case key, name, api, searchable, filterable, quickSearch
-            case playerType, type, ext, jar, style, playUrl, categories, click, hide, danmaku
+            case playerType, type, ext, jar, style, playUrl, categories, click, hide, danmaku, header, headers
             // type_flag 也可能出现
         }
     }

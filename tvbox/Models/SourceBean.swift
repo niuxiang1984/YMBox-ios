@@ -30,11 +30,16 @@ struct SourceBean: Codable, Identifiable, Hashable {
     let hide: Int
     /// 配置声明的弹幕开关：0 关闭该站弹幕（Android SourceBean.danmaku）。
     let danmaku: Int
+    /// 配置站点 header（Android SourceBean.header）：播放解析
+    /// 未给的请求头由此补齐（mergeSiteHeaders），此前 iOS
+    /// 丢弃该字段，防盗链源站无 UA/Referer 直接拒播。
+    let header: [String: String]
 
     init(key: String = "", name: String = "", api: String = "",
          searchable: Int = 1, filterable: Int = 1, quickSearch: Int = 0,
          playerType: Int = 0, type: Int = 1, ext: String? = nil,
-         jar: String? = nil, hide: Int = 0, danmaku: Int = 1) {
+         jar: String? = nil, hide: Int = 0, danmaku: Int = 1,
+         header: [String: String] = [:]) {
         self.key = key
         self.name = name
         self.api = api
@@ -47,6 +52,7 @@ struct SourceBean: Codable, Identifiable, Hashable {
         self.jar = jar
         self.hide = hide
         self.danmaku = danmaku
+        self.header = header
     }
 
     /// 该站是否允许弹幕（配置 danmaku=0 时关）。
@@ -173,7 +179,9 @@ struct SourceBean: Codable, Identifiable, Hashable {
             type: type,
             ext: ext ?? "https://www.xb6v.com/",
             jar: "https://raw.githubusercontent.com/qist/tvbox/master/cat/dist/index.js",
-            hide: hide
+            hide: hide,
+            danmaku: danmaku,
+            header: header
         )
     }
 
@@ -231,7 +239,9 @@ struct SourceBean: Codable, Identifiable, Hashable {
             type: type,
             ext: resolvedExt,
             jar: Self.cloudPanBundleURL,
-            hide: hide
+            hide: hide,
+            danmaku: danmaku,
+            header: header
         )
     }
     
