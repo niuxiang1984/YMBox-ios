@@ -89,6 +89,71 @@ function mergeSetCookie(cookie, response) {
 
 const BAIDU_COMMON_QUERY = "channel=chunlei&web=1&app_id=250528&clienttype=0";
 
+// sharedownload 118/113/加密 list 兜底：转存到自己网盘根目录
+// （ondup=newcopy 不覆盖已有），再 filemetas 取 dlink。转存件
+// 不立即删除（删了直链 404），与参考实现同口径。
+async function baiduTransferFallback({ file, shareid, uk, cookie, headers, fetchValue }) {
+  const steps = [];
+  const tokenResponse = await fetchValue(
+    "https://pan.baidu.com/api/gettemplatevariable?fields="
+      + encodeURIComponent('["bdstoken","token","uk","isdocuser","servertime"]')
+      + `&${BAIDU_COMMON_QUERY}`,
+    { headers: headers(), signal: AbortSignal.timeout(15_000) });
+  const tokenBody = await tokenResponse.json().catch(() => null);
+  const bdstoken = tokenBody?.result?.bdstoken || "";
+  steps.push(`bdstoken HTTP ${tokenResponse.status}${bdstoken ? "有" : "无"}`);
+  const rawSekey = cookie.match(/(?:^|;\s*)BDCLND=([^;]+)/)?.[1] || "";
+  let sekey = rawSekey;
+  try { sekey = decodeURIComponent(rawSekey); } catch { /* Keep raw. */ }
+  const transferURL = "https://pan.baidu.com/share/transfer"
+    + `?shareid=${encodeURIComponent(shareid)}&from=${encodeURIComponent(uk)}`
+    + (sekey ? `&sekey=${encodeURIComponent(sekey)}` : "")
+    + `&ondup=newcopy&async=1&${BAIDU_COMMON_QUERY}`
+    + (bdstoken ? `&bdstoken=${encodeURIComponent(bdstoken)}` : "");
+  const transfer = await fetchValue(transferURL, {
+    method: "POST",
+    headers: { ...headers(),
+      "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      fsidlist: `[${file.fsId}]`, path: "/" }),
+    signal: AbortSignal.timeout(15_000) });
+  const transferBody = await transfer.json().catch(() => null);
+  steps.push(`transfer HTTP ${transfer.status}`
+    + `${transferBody?.errno !== undefined ? ` errno ${transferBody.errno}` : ""}`);
+  const toFsId = transferBody?.extra?.list?.[0]?.to_fs_id
+    || transferBody?.extra?.list?.[0]?.to_fsids?.[0]
+    || transferBody?.info?.[0]?.to_fs_id || "";
+  const toPath = transferBody?.extra?.list?.[0]?.to
+    || transferBody?.extra?.list?.[0]?.to_path || "";
+  if (!toFsId && !toPath) {
+    return { error: steps.join("，") };
+  }
+  const metaURLs = [];
+  if (toFsId) {
+    metaURLs.push("https://pan.baidu.com/rest/2.0/xpan/multimedia"
+      + `?method=filemetas&fsids=${encodeURIComponent(`[${toFsId}]`)}&dlink=1`);
+  }
+  if (toPath) {
+    metaURLs.push("https://pan.baidu.com/api/filemetas"
+      + `?target=${encodeURIComponent(JSON.stringify([toPath]))}&dlink=1&text=1&${BAIDU_COMMON_QUERY}`);
+  }
+  for (const metaURL of metaURLs) {
+    const meta = await fetchValue(metaURL, {
+      headers: headers(), signal: AbortSignal.timeout(15_000) });
+    const metaBody = await meta.json().catch(() => null);
+    steps.push(`filemetas HTTP ${meta.status}`
+      + `${metaBody?.errno !== undefined ? ` errno ${metaBody.errno}` : ""}`);
+    const link = metaBody?.list?.[0]?.dlink || metaBody?.info?.[0]?.dlink;
+    if (link) {
+      return { parse: 0, jx: 0, url: link,
+               header: { "User-Agent": "pan.baidu.com",
+                         Referer: "https://pan.baidu.com/",
+                         Cookie: cookie } };
+    }
+  }
+  return { error: steps.join("，") };
+}
+
 async function playBaiduEpisode(file, credentials, fetchValue) {
   if (!credentials.baiduCookie) {
     throw new GatewayError("CLOUD_AUTH_REQUIRED",
@@ -138,7 +203,8 @@ async function playBaiduEpisode(file, credentials, fetchValue) {
   }
 
   const surl = file.surl || file.shareId.replace(/^1(?=[A-Za-z])/, "");
-  const diag = () => [verifyNote, credentialDiagnostic(cookie)]
+  const diag = () => [verifyNote, credentialDiagnostic(cookie),
+    /(?:^|;\s*)STOKEN=/.test(cookie) ? "STOKEN有" : "STOKEN缺（网页登录态不完整）"]
     .filter(Boolean).join("，");
   // errno 2 is a parameter/share error (bad surl form, or the logged-in
   // session confusing tplconfig), not login expiry — that is errno -6.
@@ -247,7 +313,25 @@ async function playBaiduEpisode(file, credentials, fetchValue) {
                            Cookie: cookie } };
       }
       errno = result?.errno;
-      if (errno === 112 || errno === -6) break;
+      // New share page: sharedownload may return errno 118/113
+      // (no download permission on the share route) or errno 0
+      // with an encrypted string list only the client can decode.
+      // Both need the transfer-to-own-drive fallback below, not
+      // another sekey form.
+      if (typeof result?.list === "string" && result.list) {
+        errno = 118;
+        break;
+      }
+      if ([112, -6, 118, 113].includes(errno)) break;
+    }
+    if ([118, 113].includes(errno)) {
+      const transferred = await baiduTransferFallback({
+        file, shareid, uk, cookie, headers, fetchValue, diag
+      }).catch(error => ({ error: error?.message || "转存兜底失败" }));
+      if (transferred?.url) return transferred;
+      throw new GatewayError("CLOUD_PLAYBACK_FAILED",
+        `百度播放地址解析失败（sharedownload errno ${errno}，转存兜底：`
+          + `${transferred?.error || "未取到直链"}，${diag()}）`, 502);
     }
     if (errno === 112 && attempt === 0) continue;
     const auth = errno === -6;
