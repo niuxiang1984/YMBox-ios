@@ -436,6 +436,12 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
 
     private var isFullScreen: Bool { context?.isFullScreen == true }
     private var controlsHitTesting: Bool { state.showControls && !state.locked }
+    /// 徽章触发稳定键（抹遥测抖动，事实变化才重匹配）。
+    private var badgeTriggerKey: String {
+        guard let context else { return "none" }
+        return BadgeRowView.stableTaskKey(
+            sources: badgeSources(context: context), revision: 0)
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -536,10 +542,20 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             // 初始「（未匹配）」；失败即用标题候选强制匹配一次，
             // 诊断写候选/规则/未命中原因（无运行时事实口径）。
             .task(id: model.errorMessage) {
-                guard model.errorMessage != nil, isFullScreen,
+                guard model.errorMessage != nil,
                       let context else { return }
                 _ = await BadgeStore.shared.match(
                     candidates: badgeSources(context: context))
+            }
+            // 徽章匹配触发不依赖徽章行挂载/全屏：覆盖层常驻，
+            // 候选（标题/尺寸/运行时事实）一变即匹配，行只负责
+            // 显示。旧版只靠 BadgeRowView 空 Group 的 .task，
+            // 真机诊断「匹配未被调用」。
+            .task(id: badgeTriggerKey) {
+                guard let context else { return }
+                let sources = badgeSources(context: context)
+                guard !sources.isEmpty else { return }
+                _ = await BadgeStore.shared.match(candidates: sources)
             }
             .onChange(of: activePopup) { _, popup in
                 state.setPopupPresented(popup != nil)

@@ -657,8 +657,10 @@ private final class DanmakuEngine {
                                 animated: [CALayer],
                                 animatedRate: Double) {
         pending.remove(item.id)
-        guard gen == generation, self.config != nil,
-              active[item.id] == nil else { return }
+        // 代次变化多为配置微调/epoch 重置，条目仍在当前集且
+        // 未过期就挂载，不整批丢弃（真机待渲染后永不挂载）。
+        guard self.config != nil, active[item.id] == nil else { return }
+        _ = gen
         // 预渲染期间倍速可能已变：结束时刻按当前倍速重算。
         let end = endTime(of: item, layout: layout, config: config)
         guard end >= localTime() - 0.25 else { return }

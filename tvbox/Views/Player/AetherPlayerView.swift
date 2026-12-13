@@ -645,7 +645,14 @@ final class AetherPlayerSessionController: ObservableObject {
                     self.isPlaying = true
                     self.isPreparing = false
                     self.applyPlaybackRate()
-                case .paused, .ended, .error:
+                case .ended:
+                    self.isPlaying = false
+                    self.isPreparing = false
+                    if !self.didReportEnded {
+                        self.didReportEnded = true
+                        self.onPlaybackEnded?()
+                    }
+                case .paused, .error:
                     // phase 侧暂停/结束也要清 isPlaying：只靠
                     // state 侧清，phase 已停而 state 未变时
                     // isPlaying 卡 true，灵动岛/锁屏一直显
@@ -666,6 +673,14 @@ final class AetherPlayerSessionController: ObservableObject {
                 }
                 self.onProgressChanged?(
                     time, self.durationSeconds > 0 ? self.durationSeconds : nil)
+                // 播完兜底：AE 有时不发 ended 只停在尾帧，
+                // 距尾 0.5s 内且曾播放即报结束切下一集。
+                if self.durationSeconds > 10, self.wantsPlay,
+                   time >= self.durationSeconds - 0.5,
+                   !self.didReportEnded {
+                    self.didReportEnded = true
+                    self.onPlaybackEnded?()
+                }
             }
             .store(in: &cancellables)
         engine.clock.$bufferedPosition
@@ -1058,6 +1073,9 @@ private final class AetherPiPDelegate: NSObject,
 #if canImport(AetherEngine)
 private struct AetherSubtitleOverlay: View {
     let cues: [SubtitleCue]
+    var currentTime: Double = 0
+    @State private var shownCueID: String?
+    @State private var shownAt: Double = 0
     var secondaryText: String? = nil
     @AppStorage(HawkConfig.SUBTITLE_SIZE) private var subtitleSize = 17.0
     @AppStorage(HawkConfig.SUBTITLE_BOTTOM)
@@ -1067,7 +1085,10 @@ private struct AetherSubtitleOverlay: View {
     var body: some View {
         VStack(spacing: 4) {
             Spacer()
-            ForEach(cues) { cue in
+            // 只显当前一条：AE cues 会累积，整列渲染即上移堆叠
+            // 不消失；取最后一条，7 秒无新 cue 到期清除。
+            if let cue = cues.last,
+               shownCueID == nil || currentTime - shownAt <= 7 {
                 cueView(cue)
             }
             if let secondaryText, !secondaryText.isEmpty {
@@ -1087,6 +1108,10 @@ private struct AetherSubtitleOverlay: View {
         .padding(.horizontal, 24)
         .padding(.bottom, subtitleBottom)
         .allowsHitTesting(false)
+        .onChange(of: cues.last?.id) { _, id in
+            shownCueID = id.map { "\($0)" }
+            shownAt = currentTime
+        }
     }
 
     @ViewBuilder
@@ -1217,6 +1242,7 @@ struct AetherPlayerContentView: View {
             if interactive, audioMode?.wrappedValue != true {
                 AetherSubtitleOverlay(
                     cues: controller.subtitleCues,
+                    currentTime: controller.currentTimeSeconds,
                     secondaryText: ExternalSubtitleParser.activeText(
                         in: secondaryCues,
                         at: controller.currentTimeSeconds,
