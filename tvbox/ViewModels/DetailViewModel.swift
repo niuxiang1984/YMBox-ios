@@ -560,8 +560,11 @@ class DetailViewModel: ObservableObject {
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
         guard preparedPlaybacks[key] == nil else { return }
         var resolvedURL = episodeID
-        var headers: [String: String] = vodInfo?.sourceKey
-            .flatMap { ApiConfig.shared.getSource(key: $0)?.header } ?? [:]
+        var headers: [String: String] = [:]
+        if let key = vodInfo?.sourceKey,
+           let siteHeader = ApiConfig.shared.getSource(key: key)?.header {
+            headers = siteHeader
+        }
         var subtitles: [SourceSubtitle] = []
         var notice: SpiderPlaybackNotice?
         var spiderQuality: [SpiderPlaybackQualityOption] = []

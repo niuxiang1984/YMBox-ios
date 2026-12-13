@@ -590,7 +590,7 @@ enum DanmakuService {
     }
 
     /// 加载候选弹幕内容（内置 comment JSON / 远程 XML·JSON 统一解析）。
-    static func loadSearchResult(_ result: DanmuSearchResult) async throws -> [DanmuItem] {
+    static func loadSearchResult(_ result: DanmuSearchResult) async throws -> [DanmakuItem] {
         guard !result.url.isEmpty else {
             throw SearchFailure(message: "弹幕地址为空")
         }

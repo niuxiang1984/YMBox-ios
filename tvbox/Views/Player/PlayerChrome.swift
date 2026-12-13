@@ -373,6 +373,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     var model: PlayerChromeModel
     var actions: PlayerChromeActions
     @ViewBuilder var subtitleMenu: () -> SubtitleMenuView
+    @State private var danmakuLongPressed = false
 
     private var isFullScreen: Bool { context?.isFullScreen == true }
     private var controlsHitTesting: Bool { state.showControls && !state.locked }
@@ -525,17 +526,25 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     .foregroundStyle(model.danmakuOn ? AppTheme.primary : .white)
                     .frame(width: 48, height: 48)
                     .contentShape(Rectangle())
-                    .gesture(
+                    // exclusively 串联下长按 onEnded 被点按
+                    // 竞争吞掉，设置弹窗出不来。改 simultaneous
+                    // 长按 + 点按，长按触发后抑制紧随的点按。
+                    .simultaneousGesture(
                         LongPressGesture(minimumDuration: 0.45)
                             .onEnded { _ in
+                                danmakuLongPressed = true
                                 actions.onInteract()
                                 actions.onShowDanmakuSettings?()
                             }
-                            .exclusively(before: TapGesture().onEnded {
-                                actions.onInteract()
-                                onToggleDanmaku()
-                            })
                     )
+                    .onTapGesture {
+                        if danmakuLongPressed {
+                            danmakuLongPressed = false
+                            return
+                        }
+                        actions.onInteract()
+                        onToggleDanmaku()
+                    }
                     .accessibilityLabel("弹幕")
                     .accessibilityHint("点按开关，长按打开弹幕设置")
             }

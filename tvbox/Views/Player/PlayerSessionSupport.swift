@@ -54,10 +54,15 @@ enum PlayerOrientation {
     @MainActor static var mask: UIInterfaceOrientationMask =
         UIDevice.current.userInterfaceIdiom == .phone ? .portrait : .allButUpsideDown
 
-    /// 进入全屏播放页：放开横屏（iPhone 唯一可横屏页面）。
+    /// 进入全屏播放页：默认横屏（此前只放开掩码不请求
+    /// 几何更新，停在竖屏、旋转钮也切不动）。
     @MainActor
     static func allowLandscape() {
-        mask = .allButUpsideDown
+        guard UIDevice.current.userInterfaceIdiom == .phone else {
+            mask = .allButUpsideDown
+            return
+        }
+        apply(.landscape)
     }
 
     @MainActor
@@ -65,9 +70,17 @@ enum PlayerOrientation {
         let scene = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }.first
         let isLandscape = scene?.interfaceOrientation.isLandscape ?? false
-        let target: UIInterfaceOrientationMask = isLandscape ? .portrait : .landscape
+        apply(isLandscape ? .portrait : .landscape)
+    }
+
+    @MainActor
+    private static func apply(_ target: UIInterfaceOrientationMask) {
         mask = target
-        scene?.requestGeometryUpdate(.iOS(interfaceOrientations: target))
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first
+        scene?.keyWindow?.rootViewController?
+            .setNeedsUpdateOfSupportedInterfaceOrientations()
+        scene?.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
     }
 
     @MainActor
@@ -77,7 +90,9 @@ enum PlayerOrientation {
         if UIDevice.current.userInterfaceIdiom == .phone {
             let scene = UIApplication.shared.connectedScenes
                 .compactMap { $0 as? UIWindowScene }.first
-            scene?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+            scene?.keyWindow?.rootViewController?
+                .setNeedsUpdateOfSupportedInterfaceOrientations()
+            scene?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
         }
     }
 }
