@@ -259,6 +259,8 @@ private final class DanmakuEngine {
         label: "danmaku.render", qos: .userInitiated, attributes: .concurrent)
     private let renderGate = DispatchSemaphore(value: 2)
     private var lastTickWall: Date?
+    /// 暂停冻结的花式/阴影装饰层原 speed（恢复时还原）。
+    private var frozenSpeeds: [ObjectIdentifier: Float] = [:]
     private var lastReported: (time: Double, wall: Date)?
     private var heldTime: Double?
     private var sameTimeSince: Date?
@@ -351,6 +353,14 @@ private final class DanmakuEngine {
                                               execute: work)
             }
         }
+        // 暂停冻结全部装饰层（花式粒子/果冻描边/阴影感层）：
+        // 容器 speed=0 理论上冻结子层，但倍速重锚 scaleTiming
+        // 改过装饰层 beginTime/speed 后个别层仍继续走（用户
+        // 2026-12-13 暂停后阴影层继续动）；逐层显式冻结，
+        // 恢复播放按原 speed 还原相位。
+        if isPlaying {
+            resumeAnimatedLayers()
+        }
         updateTimer()
         // 播放时钟可能逐帧发布（AE clock 阈值 0.01s）：update
         // 逐帧全量 tick 会扫描整个可见窗口并使每 tick 限量
@@ -361,6 +371,45 @@ private final class DanmakuEngine {
         if reset || !isPlaying || reanchored || due {
             tick(force: true)
         }
+        if !isPlaying {
+            freezeAnimatedLayers()
+        }
+    }
+
+    private func freezeAnimatedLayers() {
+        for entry in active.values {
+            for layer in entry.animated { freeze(layer) }
+        }
+    }
+
+    private func freeze(_ layer: CALayer) {
+        let id = ObjectIdentifier(layer)
+        if frozenSpeeds[id] == nil {
+            frozenSpeeds[id] = layer.speed
+            layer.timeOffset = layer.convertTime(
+                CACurrentMediaTime(), from: nil)
+            layer.speed = 0
+        }
+        layer.sublayers?.forEach(freeze)
+    }
+
+    private func resumeAnimatedLayers() {
+        guard !frozenSpeeds.isEmpty else { return }
+        for entry in active.values {
+            for layer in entry.animated { resume(layer) }
+        }
+        frozenSpeeds.removeAll()
+    }
+
+    private func resume(_ layer: CALayer) {
+        if let saved = frozenSpeeds[ObjectIdentifier(layer)], saved > 0 {
+            let paused = layer.timeOffset
+            layer.speed = saved
+            layer.timeOffset = 0
+            layer.beginTime = layer.convertTime(
+                CACurrentMediaTime(), from: nil) - paused / Double(saved)
+        }
+        layer.sublayers?.forEach(resume)
     }
 
     // MARK: 时间映射（容器本地时间 = 播放时间）
@@ -683,6 +732,9 @@ private final class DanmakuEngine {
             root.add(move, forKey: "move")
         }
         container.addSublayer(root)
+        if !playing {
+            for layer in animated { freeze(layer) }
+        }
         active[item.id] = Active(root: root, base: base, animated: animated,
                                  start: item.time, end: end,
                                  mode: item.mode,
