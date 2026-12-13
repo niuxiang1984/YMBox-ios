@@ -585,6 +585,16 @@ struct AVPlayerContentView: View {
         .onChange(of: danmakuOn) { _, on in
             if on { loadDanmaku() }
         }
+        #if os(iOS)
+        .onChange(of: audioMode?.wrappedValue) { _, audio in
+            guard isFullScreen else { return }
+            if audio == true {
+                PlayerOrientation.enterAudioMode()
+            } else {
+                PlayerOrientation.exitAudioModeToVideo()
+            }
+        }
+        #endif
         // 切集时地址先变、片名/集名后到（或反之）：任一变化都重拉，
         // Loader 按 key 去重，同集不重复请求。
         .onChange(of: danmakuTitle) { _, _ in loadDanmaku() }
@@ -597,7 +607,15 @@ struct AVPlayerContentView: View {
         }
         .onAppear {
             #if os(iOS)
-            if isFullScreen { PlayerOrientation.allowLandscape() }
+            if isFullScreen {
+                // 详情音乐键直进音频：默认竖屏，不先抢横屏；
+                // 播放器入口进音频走下方 onChange 同口径。
+                if audioMode?.wrappedValue == true {
+                    PlayerOrientation.enterAudioMode()
+                } else {
+                    PlayerOrientation.allowLandscape()
+                }
+            }
             #endif
             PlayerAudioSession.activate()
             syncRateFromSettings()
@@ -643,7 +661,11 @@ struct AVPlayerContentView: View {
             #if os(iOS)
             // 兜底恢复：正常退出已在关 cover 前恢复竖屏
             // （见 DetailView 出场时序），此处防异常消失漏恢复。
-            if isFullScreen { PlayerOrientation.restore() }
+            // 音频中切内核重建不恢复（保存的视频方向要留给
+            // 退出音频）；关播放路径已在关 cover 前 restore。
+            if isFullScreen, audioMode?.wrappedValue != true {
+                PlayerOrientation.restore()
+            }
             #endif
             seekPreview.cancel()
             cleanupPlayer(keepSharedPlayer: sharedController != nil)

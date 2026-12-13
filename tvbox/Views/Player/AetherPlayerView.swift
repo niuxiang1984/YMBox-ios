@@ -986,11 +986,29 @@ struct AetherPlayerContentView: View {
         .onChange(of: danmakuOn) { _, on in
             if on { loadDanmaku() }
         }
+        #if os(iOS)
+        .onChange(of: audioMode?.wrappedValue) { _, audio in
+            guard isFullScreen else { return }
+            if audio == true {
+                PlayerOrientation.enterAudioMode()
+            } else {
+                PlayerOrientation.exitAudioModeToVideo()
+            }
+        }
+        #endif
         .onChange(of: danmakuTitle) { _, _ in loadDanmaku() }
         .onChange(of: danmakuEpisode) { _, _ in loadDanmaku() }
         .onAppear {
             #if os(iOS)
-            if isFullScreen { PlayerOrientation.allowLandscape() }
+            if isFullScreen {
+                // 详情音乐键直进音频：默认竖屏，不先抢横屏；
+                // 播放器入口进音频走下方 onChange 同口径。
+                if audioMode?.wrappedValue == true {
+                    PlayerOrientation.enterAudioMode()
+                } else {
+                    PlayerOrientation.allowLandscape()
+                }
+            }
             #endif
             startPlayback()
             loadDanmaku()
@@ -1031,7 +1049,11 @@ struct AetherPlayerContentView: View {
             PlayerIdleTimer.shared.end(owner: sleepPreventionOwner)
             PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
             #if os(iOS)
-            if isFullScreen { PlayerOrientation.restore() }
+            // 音频中切内核重建不恢复（保存的视频方向要留给
+            // 退出音频）；关播放路径已在关 cover 前 restore。
+            if isFullScreen, audioMode?.wrappedValue != true {
+                PlayerOrientation.restore()
+            }
             #endif
             if sharedController == nil { controller.stop() }
         }

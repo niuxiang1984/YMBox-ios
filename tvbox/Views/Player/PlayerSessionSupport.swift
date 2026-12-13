@@ -68,15 +68,57 @@ enum PlayerOrientation {
     @MainActor static var mask: UIInterfaceOrientationMask =
         UIDevice.current.userInterfaceIdiom == .phone ? .portrait : .allButUpsideDown
 
+    /// 音频模式前的视频方向掩码（退出音频回视频时恢复）；
+    /// nil 表示不在音频模式。详情音乐键进入时保存的是
+    /// 详情竖屏，返回走关闭路径 restore() 清除，不回视频。
+    @MainActor private static var savedVideoMask: UIInterfaceOrientationMask?
+
     /// 进入全屏播放页：默认横屏（此前只放开掩码不请求
-    /// 几何更新，停在竖屏、旋转钮也切不动）。
+    /// 几何更新，停在竖屏、旋转钮也切不动）。音频模式
+    /// 中切内核重建子视图时仍保持音频方向，不抢横屏。
     @MainActor
     static func allowLandscape() {
         guard UIDevice.current.userInterfaceIdiom == .phone else {
             mask = .allButUpsideDown
             return
         }
+        if savedVideoMask != nil {
+            // 音频中切内核重建：保持当前方向，只确保掩码
+            // 放开随重力感应，不强制几何。
+            setMask(.allButUpsideDown)
+            return
+        }
         apply(.landscape)
+    }
+
+    /// 进入音频模式：手机默认竖屏进入、之后放开掩码随
+    /// 重力感应转屏（不锁竖屏）；先保存当前视频方向
+    /// （横/竖均可）供退出恢复；iPad 不变（全方向）。
+    /// 重复进入（切内核重建）不覆盖已保存的视频方向，
+    /// 也不再强制竖屏几何，保留用户已转到的方向。
+    @MainActor
+    static func enterAudioMode() {
+        guard UIDevice.current.userInterfaceIdiom == .phone else {
+            mask = .allButUpsideDown
+            return
+        }
+        if savedVideoMask == nil {
+            savedVideoMask = mask
+            apply(mask: .allButUpsideDown, geometry: .portrait)
+        } else {
+            setMask(.allButUpsideDown)
+        }
+    }
+
+    /// 退出音频回视频：恢复进音频前的视频方向口径
+    /// ；未在音频模式时无操作，
+    /// 关闭播放路径已 restore() 清除时不抢方向。
+    @MainActor
+    static func exitAudioModeToVideo() {
+        guard UIDevice.current.userInterfaceIdiom == .phone,
+              let saved = savedVideoMask else { return }
+        savedVideoMask = nil
+        apply(saved)
     }
 
     @MainActor
@@ -89,8 +131,26 @@ enum PlayerOrientation {
 
     @MainActor
     private static func apply(_ target: UIInterfaceOrientationMask) {
-        // 先改掩码再通知+请求几何：顺序反了几何请求会因
-        // 掩码仍是旧方向被系统拒绝/忽略。
+        apply(mask: target, geometry: target)
+    }
+
+    /// 掩码与几何分离：音频模式掩码全放开随重力感应，
+    /// 几何只在进入时请求一次竖屏作默认方向。
+    @MainActor
+    private static func apply(
+        mask targetMask: UIInterfaceOrientationMask,
+        geometry: UIInterfaceOrientationMask
+    ) {
+        setMask(targetMask)
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first
+        scene?.requestGeometryUpdate(.iOS(interfaceOrientations: geometry)) { _ in }
+    }
+
+    @MainActor
+    private static func setMask(_ target: UIInterfaceOrientationMask) {
+        // 先改掩码再通知：顺序反了几何请求会因掩码仍是
+        // 旧方向被系统拒绝/忽略。
         mask = target
         let scene = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }.first
@@ -104,7 +164,6 @@ enum PlayerOrientation {
             current.setNeedsUpdateOfSupportedInterfaceOrientations()
             controller = current.presentedViewController
         }
-        scene?.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
     }
 
     /// 退出播放：iPhone 一律先恢复竖屏掩码并请求竖屏几何
@@ -112,6 +171,7 @@ enum PlayerOrientation {
     /// 只恢复全方向掩码、不强制几何。
     @MainActor
     static func restore() {
+        savedVideoMask = nil
         if UIDevice.current.userInterfaceIdiom == .phone {
             apply(.portrait)
         } else {
