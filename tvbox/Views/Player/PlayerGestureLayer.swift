@@ -66,6 +66,8 @@ struct PlayerGestureLayer: View {
     @State private var startBrightness: CGFloat = 0.5
     @State private var startVolume: CGFloat = 0.5
     @State private var longPressing = false
+    /// 音量指示值：outputVolume 异步更新，指示器用拖动目标值。
+    @State private var volumeValue: CGFloat = 0.5
     @State private var dragMoved = false
 
     // MARK: - Pure Computation Functions（既有单测覆盖，勿改签名）
@@ -137,17 +139,20 @@ struct PlayerGestureLayer: View {
                 .contentShape(Rectangle())
                 .gesture(tapGestures(in: geometry),
                          including: popupPresented ? .none : .all)
-                // 控制栏可见时拖动/长按/捏合手势整体停用：
-                // simultaneous 识别会取消按钮按压（回调里守卫
-                // 按钮区没用，识别本身已吞点），表现为控制
-                // 按钮要点很多遍。隐藏时全屏手势恢复。
-                // 弹窗打开时连单击一并停用（见 popupPresented）。
+                // 拖动（横滑进度/左亮度/右音量）控制栏显隐都可用：
+                // minimumDistance 12，按钮点按无位移不识别、不吞点；
+                // 起手在按钮区由 isInChromeZone 守卫让给按钮。
+                // 旧版控制栏可见整体停用拖动，表现为调出控制栏后
+                // 左右竖滑失效（用户 2026-12-13 报告）。
+                // 长按串联 DragGesture(minimumDistance: 0) 落指即识别，
+                // 会取消按钮按压，控制栏可见时仍停用。
+                // 弹窗打开时全部停用（见 popupPresented）。
                 .simultaneousGesture(dragGesture(in: geometry),
-                                     including: controlsVisible || popupPresented ? .none : .all)
+                                     including: popupPresented ? .none : .all)
                 .simultaneousGesture(longPressGesture(in: geometry),
                                      including: controlsVisible || popupPresented ? .none : .all)
                 .simultaneousGesture(pinchGesture,
-                                     including: controlsVisible || popupPresented ? .none : .all)
+                                     including: popupPresented ? .none : .all)
                 .overlay { gestureIndicatorOverlay }
                 .allowsHitTesting(!popupPresented)
         }
@@ -205,8 +210,12 @@ struct PlayerGestureLayer: View {
                 onDoubleTap(.center)
             }
         }
-        // 单击等双击失败后才触发（Android tapPending + 300ms 窗口的等价行为）。
-        return single.exclusively(before: double)
+        // 双击优先：exclusively(before:) 是前者优先、后者等前者
+        // 失败才触发。旧写法 single 在前，单击落指即成功、双击
+        // 永不触发，表现为双击不能暂停/快进（用户 2026-12-13
+        // 报告）。双击在前则单击等双击窗口失败后才显隐控制栏
+        // （Android tapPending + 300ms 窗口的等价行为）。
+        return double.exclusively(before: single)
     }
 
     // MARK: - Long Press（长按倍速）
@@ -280,6 +289,7 @@ struct PlayerGestureLayer: View {
                         currentValue: startBrightness, delta: delta)
                 case .adjustingVolume(let delta):
                     let target = Self.clampAdjustment(currentValue: startVolume, delta: delta)
+                    volumeValue = target
                     PlayerSystemVolume.set(Float(target))
                 case .none:
                     break
@@ -333,7 +343,7 @@ struct PlayerGestureLayer: View {
                     adjustmentBar(value: UIScreen.main.brightness)
                 }
                 if case .adjustingVolume = gestureMode {
-                    adjustmentBar(value: CGFloat(PlayerSystemVolume.current))
+                    adjustmentBar(value: volumeValue)
                 }
             }
             .padding(.horizontal, 20)
@@ -362,7 +372,7 @@ struct PlayerGestureLayer: View {
                 .font(.title2)
                 .foregroundColor(AppTheme.primary)
         case .adjustingVolume:
-            Image(systemName: PlayerSystemVolume.current <= 0
+            Image(systemName: volumeValue <= 0
                   ? "speaker.slash.fill" : "speaker.wave.2.fill")
                 .font(.title2)
                 .foregroundColor(.white)
@@ -385,7 +395,7 @@ struct PlayerGestureLayer: View {
                 .font(.caption)
                 .foregroundColor(.white)
         case .adjustingVolume:
-            Text("\(Int(PlayerSystemVolume.current * 100))%")
+            Text("\(Int(volumeValue * 100))%")
                 .font(.caption)
                 .foregroundColor(.white)
         case .none:

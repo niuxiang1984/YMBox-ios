@@ -204,19 +204,33 @@ enum PlayerSystemVolume {
         slider.sendActions(for: .valueChanged)
     }
 
+    /// 常驻 MPVolumeView：旧实现每次 set 新建一个、挂上
+    /// window 后 0.1 秒就移除，滑杆子视图未完成布局挂载
+    /// 时赋值不生效，表现为右滑调音量失效（用户
+    /// 2026-12-13 报告）。常驻复用同一滑杆，赋值前确保
+    /// 已挂在 key window 并完成布局。
+    @MainActor
+    private static var sharedVolumeView: MPVolumeView?
+
     @MainActor
     private static func volumeSlider() -> UISlider? {
-        let volumeView = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
-        volumeView.alpha = 0.01
-        if let window = UIApplication.shared.connectedScenes
+        let volumeView: MPVolumeView
+        if let sharedVolumeView {
+            volumeView = sharedVolumeView
+        } else {
+            volumeView = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
+            volumeView.alpha = 0.01
+            volumeView.isUserInteractionEnabled = false
+            sharedVolumeView = volumeView
+        }
+        if volumeView.superview == nil,
+           let window = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .flatMap(\.windows)
             .first(where: \.isKeyWindow) {
             window.addSubview(volumeView)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                volumeView.removeFromSuperview()
-            }
         }
+        volumeView.layoutIfNeeded()
         return volumeView.subviews.compactMap { $0 as? UISlider }.first
     }
 }
