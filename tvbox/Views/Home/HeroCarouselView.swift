@@ -1124,7 +1124,7 @@ private struct HeroPageView: View, Equatable {
                             previewURLs: data.previewURLs,
                             width: width, height: height)
         .equatable()
-        .offset(y: parallax - 40)
+        .offset(y: parallax)
     }
 }
 
@@ -1163,13 +1163,16 @@ private struct HeroPosterImageView: View, Equatable {
         CachedAsyncImage(url: url, maxPixelSize: 1600,
                          keepPreviousOnURLChange: true,
                          previewURLs: previewURLs) { image in
-            image.resizable().aspectRatio(contentMode: .fill)
+            // Rex 口径：海报完整适配（fit 顶对齐），不 fill
+            // 撑满高盒过度裁剪（人物头被切）；盒内剩余区域
+            // 露整页取色底 + 羽化衔接。
+            image.resizable().aspectRatio(contentMode: .fit)
         } placeholder: {
             // 无本片缓存图就空着，只露整页取色底，
             // 不放图标不借图，文字信息照常显示本片。
             Color.clear
         }
-        .frame(width: width, height: height + 80)
+        .frame(width: width, height: height, alignment: .top)
         .clipped()
     }
 }
