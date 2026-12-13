@@ -40,6 +40,10 @@ enum CloudDriveCredentialStore {
     }
 
     /// 仅传给 App 内置信任的执行组件，不进入用户的影视接口配置。
+    /// 引擎站源配置页（/website）与原生网盘设置是两处存储：
+    /// 用户在配置页配好的凭据此前不进 cloudConfig，夸克/百度
+    /// 播放报未保存。合并口径：原生存储优先，缺项从引擎
+    /// 配置目录扫描补齐（夸克/百度/UC/115/天翼/迅雷/阿里）。
     static var gatewayValues: [String: String] {
         let storedValues = fileStore.values()
         var values: [String: String] = [:]
@@ -49,7 +53,93 @@ enum CloudDriveCredentialStore {
                   !value.isEmpty else { continue }
             values[provider.gatewayKey] = value
         }
+        for (key, value) in engineConfigValues() where values[key] == nil {
+            values[key] = value
+        }
         return values
+    }
+
+    /// 诊断用凭据有无（不含值）。
+    static var presenceSummary: String {
+        let values = gatewayValues
+        return CloudDriveProvider.allCases.map {
+            "\($0.title)=\(values[$0.gatewayKey]?.isEmpty == false ? "有" : "无")"
+        }.joined(separator: " ")
+    }
+
+    private static let engineKeyAliases: [String: [String]] = [
+        "quarkCookie": ["quarkCookie", "quark_cookie", "quarkcookie"],
+        "baiduCookie": ["baiduCookie", "baidu_cookie", "baiducookie"],
+        "ucCookie": ["ucCookie", "uc_cookie", "uccookie"],
+        "pan115Cookie": ["pan115Cookie", "115Cookie", "115_cookie", "cookie115"],
+        "tianyiCookie": ["tianyiCookie", "tianyi_cookie", "189Cookie"],
+        "xunleiToken": ["xunleiToken", "xunlei_token", "thunderToken"],
+        "aliToken": ["aliToken", "ali_token", "aliRefreshToken", "aliyunToken"],
+        "pan123Cookie": ["pan123Cookie", "123Cookie", "123_cookie"]
+    ]
+
+    /// 扫描引擎配置目录（Application Support/TVBox/
+    /// MobileSpiderConfig + Caches runtime）JSON 文件，
+    /// 递归找凭据键。文件数/大小设限防卡启动。
+    static func engineConfigValues() -> [String: String] {
+        let fm = FileManager.default
+        let roots = [
+            fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+                .first?.appendingPathComponent("TVBox/MobileSpiderConfig"),
+            fm.urls(for: .cachesDirectory, in: .userDomainMask)
+                .first?.appendingPathComponent("TVBox/MobileSpider"),
+            fm.urls(for: .cachesDirectory, in: .userDomainMask)
+                .first?.appendingPathComponent("TVBox/SpiderGateway/runtime")
+        ].compactMap { $0 }
+        var found: [String: String] = [:]
+        var scanned = 0
+        for root in roots {
+            guard let enumerator = fm.enumerator(
+                at: root, includingPropertiesForKeys: [.fileSizeKey],
+                options: [.skipsHiddenFiles]) else { continue }
+            for case let file as URL in enumerator {
+                if scanned >= 200 { break }
+                let ext = file.pathExtension.lowercased()
+                guard ["json", "db", "txt", ""].contains(ext),
+                      let size = try? file.resourceValues(
+                          forKeys: [.fileSizeKey]).fileSize,
+                      size > 0, size <= 2 * 1024 * 1024,
+                      let data = try? Data(contentsOf: file),
+                      let text = String(data: data, encoding: .utf8)
+                else { continue }
+                scanned += 1
+                collectEngineValues(from: text, into: &found)
+                if found.count >= engineKeyAliases.count { return found }
+            }
+        }
+        return found
+    }
+
+    private static func collectEngineValues(
+        from text: String, into found: inout [String: String]
+    ) {
+        // JSON 形态 "key":"value" / "key": "value"，值内转义还原。
+        for (canonical, aliases) in engineKeyAliases where found[canonical] == nil {
+            for alias in aliases {
+                let pattern = "\"\(alias)\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\""
+                guard let regex = try? NSRegularExpression(
+                    pattern: pattern, options: [.caseInsensitive]),
+                      let match = regex.firstMatch(
+                          in: text, range: NSRange(text.startIndex..., in: text)),
+                      let range = Range(match.range(at: 1), in: text)
+                else { continue }
+                let raw = String(text[range])
+                let value = raw
+                    .replacingOccurrences(of: "\\/", with: "/")
+                    .replacingOccurrences(of: "\\\"", with: "\"")
+                    .replacingOccurrences(of: "\\\\", with: "\\")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty, value.count <= 32 * 1024 {
+                    found[canonical] = value
+                    break
+                }
+            }
+        }
     }
 
     private static var defaultFileURL: URL {

@@ -61,9 +61,13 @@ export function createGateway(config, dependencies = {}) {
   // trusted parent process.
   const catVod = dependencies.catVod || new CatVodManager({ ...config, cloudConfig: {} });
   const trustedFetch = dependencies.fetchValue || fetch;
-  const cloudCredentials = {
-    get quarkCookie() { return String(config.cloudConfig?.quarkCookie || ""); }
-  };
+  const cloudCredentials = {};
+  for (const key of ["quarkCookie", "baiduCookie", "ucCookie", "pan115Cookie",
+                     "tianyiCookie", "xunleiToken", "aliToken", "pan123Cookie"]) {
+    Object.defineProperty(cloudCredentials, key, {
+      get() { return String(config.cloudConfig?.[key] || ""); }
+    });
+  }
   const server = http.createServer(async (request, response) => {
     try {
       await dependencies.beforeRequest?.();

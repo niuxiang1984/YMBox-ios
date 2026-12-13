@@ -53,6 +53,7 @@ final class AppDiagnosticStore: ObservableObject {
 
         [配置服务]
         \(configSection)
+        凭据 \(CloudDriveCredentialStore.presenceSummary)
 
         [弹幕]
         \(danmakuSection)

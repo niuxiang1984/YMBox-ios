@@ -70,15 +70,24 @@ test("Quark playback failures do not return upstream private diagnostics", async
     });
 });
 
-test("Baidu episodes explain the unsupported provider without requesting Quark credentials", async () => {
-  const id = encode({ providerId: "baidu", shareId: "fixture-share", fileId: "fixture-file",
-    playToken: JSON.stringify({ fsId: "fixture-file", uk: "fixture-owner", pwd: "fixture-code" }),
+test("Baidu episodes require Baidu cookie and resolve via sharedownload", async () => {
+  const id = encode({ providerId: "baidu", shareId: "fixture-share", fileId: "123",
+    playToken: JSON.stringify({ fsId: "123", uk: "fixture-owner", pwd: "" }),
     mode: "original" });
-  for (const credentials of [{}, { quarkCookie: "fixture-quark-cookie" }]) {
-    await assert.rejects(resolveCatVodCloudPlayer({ id }, credentials,
-      () => assert.fail("Do not transmit Quark credentials for Baidu playback")), {
-      code: "CLOUD_PROVIDER_UNSUPPORTED", status: 422,
-      message: "TVBox 暂未接入百度网盘播放，请选择夸克或普通影视线路；夸克 Cookie 不能用于百度网盘"
+  await assert.rejects(resolveCatVodCloudPlayer({ id }, { quarkCookie: "q" },
+    () => assert.fail("no fetch without baidu cookie")),
+    { code: "CLOUD_AUTH_REQUIRED", status: 401 });
+  const calls = [];
+  const result = await resolveCatVodCloudPlayer({ id },
+    { baiduCookie: "BDUSS=fixture" }, async (url, options) => {
+      calls.push(String(url));
+      assert.equal(options.headers.cookie, "BDUSS=fixture");
+      if (String(url).includes("tplconfig")) {
+        return Response.json({ data: { sign: "s", timestamp: 1, shareid: 9, uk: 8 } });
+      }
+      return Response.json({ list: [{ dlink: "https://d.pcs.baidu.com/file/x" }] });
     });
-  }
+  assert.equal(result.url, "https://d.pcs.baidu.com/file/x");
+  assert.equal(result.header.Cookie, "BDUSS=fixture");
+  assert.equal(calls.length, 2);
 });
