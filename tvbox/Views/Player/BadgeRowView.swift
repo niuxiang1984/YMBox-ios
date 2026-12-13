@@ -148,6 +148,13 @@ struct BadgeRowView: View {
         } else {
             breakpoint = "断点: 正常显示"
         }
+        let perBadge = matched.map { badge in
+            "· \(badge.name) [\(badge.groupId)] "
+                + "\(URL(string: badge.imageURL)?.lastPathComponent ?? badge.imageURL) "
+                + "host=\(URL(string: badge.imageURL)?.host ?? "?") "
+                + (images[badge.id] != nil ? "显示" : "未显示")
+                + " · " + BadgeSVGRenderer.shared.outcome(for: badge.imageURL)
+        }.joined(separator: "\n")
         BadgeStore.shared.appendRenderDiagnostic(
             generation: result.generation,
             text: "渲染 \(images.count)/\(matched.count)"
@@ -157,7 +164,8 @@ struct BadgeRowView: View {
                 + " · 网络图标 \(matched.count - localCount)"
                 + (failed.isEmpty ? ""
                    : " · 失败 \(failed.map(\.name).joined(separator: ","))")
-                + "\n" + breakpoint)
+                + "\n" + breakpoint
+                + (perBadge.isEmpty ? "" : "\n逐枚:\n" + perBadge))
     }
 }
 

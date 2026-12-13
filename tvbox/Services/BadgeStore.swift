@@ -179,7 +179,7 @@ final class BadgeStore: ObservableObject {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let candidateNote = "\n候选: "
-            + list.map { String($0.prefix(60)) }.joined(separator: " | ")
+            + list.map { String($0.prefix(120)) }.joined(separator: " | ")
         // 诊断入口即写：旧版只在 1650 条规则编译+匹配完成后
         // 写，播放失败先复制诊断时永远是初始「（未匹配）」，
         // 分不清没调用、候选空还是规则没编译完。
@@ -221,7 +221,7 @@ final class BadgeStore: ObservableObject {
                 : "断点: 待渲染 · 本地图标可读 "
                     + "\(BadgeSVGRenderer.bundledIconCount)/27"
             AppDiagnosticStore.shared.badgeSection =
-                "规则 \(ruleCount)"
+                "代次 \(generation) · 规则 \(ruleCount)"
                 + (compileFailed > 0 ? "（编译失败 \(compileFailed)）" : "")
                 + " · 候选 \(list.count) · 命中 \(matched.count)"
                 + " · 命中项 \(matched.map(\.name).joined(separator: ","))"

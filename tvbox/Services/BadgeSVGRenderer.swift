@@ -30,6 +30,14 @@ final class BadgeSVGRenderer {
 
     private var memoryCache: [String: PlatformImage] = [:]
     private var failedAt: [String: Date] = [:]
+    /// 逐枚图标最近一次取图结果（诊断用）：来源
+    /// 本地/内存缓存/磁盘缓存/远程 + 成败原因。
+    private var lastOutcomes: [String: String] = [:]
+
+    func outcome(for urlString: String) -> String {
+        lastOutcomes[urlString.trimmingCharacters(
+            in: .whitespacesAndNewlines)] ?? "未取图"
+    }
     /// 串行链：渲染逐个进行，不阻塞播放、不并发抢 WebView。
     private var chain: Task<PlatformImage?, Never>?
     private var webView: WKWebView?
@@ -42,7 +50,10 @@ final class BadgeSVGRenderer {
     /// 一次后 nil）。
     func image(for urlString: String) async -> PlatformImage? {
         let key = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty, URL(string: key) != nil else { return nil }
+        guard !key.isEmpty, URL(string: key) != nil else {
+            lastOutcomes[key] = "失败: 图标地址无效"
+            return nil
+        }
 
         // 本地优先：文件名命中内置 27 枚直接读本地，不联网、
         // 不读旧磁盘缓存（旧缓存可能是空白图）。缓存键带
@@ -50,43 +61,60 @@ final class BadgeSVGRenderer {
         if let fileName = Self.localIconFileName(from: key),
            let data = Self.bundledIconData(fileName: fileName) {
             let localKey = "local:\(fileName)"
-            if let cached = memoryCache[localKey] { return cached }
+            if let cached = memoryCache[localKey] {
+                lastOutcomes[key] = "本地内置·内存缓存命中"
+                return cached
+            }
             if let disk = Self.readDiskCache(key: localKey) {
                 memoryCache[localKey] = disk
+                lastOutcomes[key] = "本地内置·磁盘缓存命中"
                 return disk
             }
             if let image = await renderQueued(data: data, cacheKey: localKey) {
+                lastOutcomes[key] = "本地内置·渲染成功"
                 return image
             }
+            lastOutcomes[key] = "本地内置渲染失败，转远程"
             // 本地渲染失败再试联网同名图（不直接放弃）。
         }
 
-        if let cached = memoryCache[key] { return cached }
+        if let cached = memoryCache[key] {
+            lastOutcomes[key] = "远程·内存缓存命中"
+            return cached
+        }
         if let disk = Self.readDiskCache(key: key) {
             memoryCache[key] = disk
+            lastOutcomes[key] = "远程·磁盘缓存命中"
             return disk
         }
         if let failed = failedAt[key],
            Date().timeIntervalSince(failed) < 60 {
+            lastOutcomes[key] = "失败: 60秒失败冷却中"
             return nil
         }
         // 下载在渲染链外并发：死服务器一枚超时 15s×2 不再
         // 堵住其余徽章的渲染。
         guard let url = URL(string: key) else { return nil }
         var data: Data?
+        var downloadNote = "下载失败"
         for _ in 0..<2 {
-            data = await Self.download(url: url)
+            let result = await Self.download(url: url)
+            data = result.data
+            downloadNote = result.note
             if data != nil { break }
         }
         guard let data else {
             failedAt[key] = Date()
+            lastOutcomes[key] = "失败: 远程" + downloadNote
             return nil
         }
         let image = await renderQueued(data: data, cacheKey: key)
         if image == nil {
             failedAt[key] = Date()
+            lastOutcomes[key] = "失败: 远程下载成功（\(data.count)字节）但渲染失败/空白"
         } else {
             failedAt[key] = nil
+            lastOutcomes[key] = "远程·下载渲染成功（\(data.count)字节）"
         }
         return image
     }
@@ -368,21 +396,26 @@ final class BadgeSVGRenderer {
 
     // MARK: - 下载 / 解析
 
-    private nonisolated static func download(url: URL) async -> Data? {
+    private nonisolated static func download(
+        url: URL
+    ) async -> (data: Data?, note: String) {
         var request = URLRequest(url: url)
         // 死服务器快速失败：旧 15s×2 一枚堵住整行半分钟。
         request.timeoutInterval = 8
         request.setValue(BadgeStore.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("image/svg+xml,image/*,*/*;q=0.8",
                          forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              !data.isEmpty
-        else { return nil }
-        if let http = response as? HTTPURLResponse,
-           !(200..<300).contains(http.statusCode) {
-            return nil
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse,
+               !(200..<300).contains(http.statusCode) {
+                return (nil, "下载 HTTP \(http.statusCode)")
+            }
+            guard !data.isEmpty else { return (nil, "下载空响应") }
+            return (data, "下载成功")
+        } catch {
+            return (nil, "下载错误 \((error as NSError).code)")
         }
-        return data
     }
 
     private nonisolated static func looksLikeSVG(_ data: Data) -> Bool {
