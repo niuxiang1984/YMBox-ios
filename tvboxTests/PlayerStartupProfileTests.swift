@@ -1,0 +1,47 @@
+import XCTest
+@testable import TVBox
+
+#if canImport(AetherEngine)
+/// AE 起播分档：m3u8 摄取优先（nativeRemoteHLS 关，回归
+/// AE 刚换时快起播；native 直交真机失败+起播变慢），
+/// 直链/音频探针收紧档与直播默认档不变。
+final class PlayerStartupProfileTests: XCTestCase {
+    func testRemoteHLSUsesIngestFirst() {
+        let profile = AetherPlayerSessionController.startupProfile(
+            url: URL(string: "https://cdn.example.test/live/index.m3u8?token=x")!,
+            isLive: false)
+        XCTAssertFalse(profile.nativeRemoteHLS)
+        XCTAssertEqual(profile.probesize, 2 * 1024 * 1024)
+        XCTAssertEqual(profile.maxAnalyzeDurationMicroseconds, 2_000_000)
+    }
+
+    func testLocalProxyHLSAlsoIngest() {
+        let profile = AetherPlayerSessionController.startupProfile(
+            url: URL(string: "http://127.0.0.1:8899/playlist.m3u8?t=x")!,
+            isLive: false)
+        XCTAssertFalse(profile.nativeRemoteHLS)
+    }
+
+    func testDirectFileProbeBudget() {
+        let profile = AetherPlayerSessionController.startupProfile(
+            url: URL(string: "https://d.pcs.example.test/file/movie.mkv")!,
+            isLive: false)
+        XCTAssertFalse(profile.nativeRemoteHLS)
+        XCTAssertEqual(profile.probesize, 8 * 1024 * 1024)
+        XCTAssertEqual(profile.maxAnalyzeDurationMicroseconds, 5_000_000)
+    }
+
+    func testAudioOnlyAndLiveDefaults() {
+        let audio = AetherPlayerSessionController.startupProfile(
+            url: URL(string: "https://cdn.example.test/song.flac")!,
+            isLive: false)
+        XCTAssertTrue(audio.audioOnly)
+        let live = AetherPlayerSessionController.startupProfile(
+            url: URL(string: "https://cdn.example.test/live.m3u8")!,
+            isLive: true)
+        XCTAssertNil(live.probesize)
+        XCTAssertNil(live.maxAnalyzeDurationMicroseconds)
+        XCTAssertFalse(live.nativeRemoteHLS)
+    }
+}
+#endif
