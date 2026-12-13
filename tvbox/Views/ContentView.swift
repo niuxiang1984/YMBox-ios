@@ -172,10 +172,18 @@ struct ContentView: View {
         // + role .search 独立圆钮共五项，不再溢出英文
         // Search/More（用户 2026-12-13 口径）；iOS 26 原生
         // 上滑收缩左侧圆钮、搜索圆钮右侧，低版本自绘同形态。
-        // 系统 role .search 标签恒英文 Search（用户 2026-12-13
-        // 要求中文「搜索」），全版本自绘 dock：四槽中文 +
-        // 右侧搜索圆钮带「搜索」字，上滑收缩左侧圆钮。
+        // 照搬 YimiMusic 源码形态（用户 2026-12-13）：iOS 26
+        // 原生 TabView（搜索为普通 Tab 中文「搜索」，不用
+        // role .search 英文标签），低版本 GlassTabBar 自绘。
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            nativeTabView
+        } else {
+            legacyTabView
+        }
+        #else
         legacyTabView
+        #endif
     }
 
     #if compiler(>=6.2)
@@ -217,7 +225,7 @@ struct ContentView: View {
             // 搜索独立成 dock 右侧单独圆钮（role .search 系统
             // 分离呈现，dock 本体随之缩短，Rex/YimiMusic 形态）；
             // 右上只留三点按钮。
-            Tab("搜索", systemImage: "magnifyingglass", value: 5, role: .search) {
+            Tab("搜索", systemImage: "magnifyingglass", value: 5) {
                 configurationContent { SearchView() }
             }
         }
@@ -302,21 +310,6 @@ struct ContentView: View {
                     } else {
                         floatingTabBar
                     }
-                    Button { selectedTab = 5 } label: {
-                        VStack(spacing: 2) {
-                            Image(systemName: "magnifyingglass")
-                                .font(.system(size: 20, weight: .semibold))
-                            Text("搜索")
-                                .font(.system(size: 10, weight: .medium))
-                        }
-                        .foregroundStyle(selectedTab == 5 ? AppTheme.primary
-                                         : (colorScheme == .dark ? .white : .black))
-                        .frame(width: 64, height: 64)
-                        .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .glassCapsule(interactive: true, clear: true)
-                    .accessibilityLabel("搜索")
                 }
                     // YMMusic FloatingChrome 口径：左右边距 12、底距 6。
                     .padding(.horizontal, 12)
@@ -354,6 +347,7 @@ struct ContentView: View {
             items.append(.init(tab: 2, title: "直播", icon: "tv"))
         }
         items.append(.init(tab: 4, title: "我的", icon: "person"))
+        items.append(.init(tab: 5, title: "搜索", icon: "magnifyingglass"))
         return items
     }
     #endif
