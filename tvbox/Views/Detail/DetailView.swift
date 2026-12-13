@@ -776,6 +776,13 @@ struct DetailView: View {
                 // 给重试/关闭，不再无限转圈。
                 ZStack {
                     Color.black.ignoresSafeArea()
+                        .onAppear {
+                            // 切集解析占位保持横屏：播放器卸载的
+                            // 延迟恢复在此取消，不先竖后横。
+                            if !audioMode {
+                                PlayerOrientation.allowLandscape()
+                            }
+                        }
                     if let message = viewModel.errorMessage, !message.isEmpty,
                        !viewModel.isPlaying {
                         VStack(spacing: 16) {
@@ -2148,7 +2155,7 @@ struct DetailView: View {
         DispatchQueue.main.asyncAfter(
             deadline: .now() + DetailDiscTransitionOverlay.handOverTime
         ) {
-            PlayerOrientation.restore()
+            PlayerOrientation.restore(force: true)
         }
         DispatchQueue.main.asyncAfter(
             deadline: .now() + DetailDiscTransitionOverlay.exitTotalDuration
@@ -2190,7 +2197,7 @@ struct DetailView: View {
     private func closeFullScreenCoverAfterPortraitRestore(attempt: Int = 0) {
         #if os(iOS)
         if attempt == 0 {
-            PlayerOrientation.restore()
+            PlayerOrientation.restore(force: true)
         }
         if PlayerOrientation.isPhoneLandscape, attempt < 3 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -2955,7 +2962,7 @@ struct FullScreenPlayerView: View {
         // 托盘滑出重叠；无宿主路径（下载页）等转回竖屏
         // 再 dismiss，底层页不闪横屏。播放器 onDisappear
         // 的恢复只作兜底。
-        PlayerOrientation.restore()
+        PlayerOrientation.restore(force: true)
         if let onCloseRequested {
             onCloseRequested()
         } else {

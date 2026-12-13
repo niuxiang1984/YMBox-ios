@@ -76,8 +76,15 @@ enum PlayerOrientation {
     /// 进入全屏播放页：默认横屏（此前只放开掩码不请求
     /// 几何更新，停在竖屏、旋转钮也切不动）。音频模式
     /// 中切内核重建子视图时仍保持音频方向，不抢横屏。
+    /// 待执行的延迟恢复（切集解析期播放器短暂卸载触发的
+    /// onDisappear 恢复）：新播放器/占位页出现即取消，
+    /// 切集全程保持横屏不先竖后横。
+    @MainActor private static var pendingRestore: Task<Void, Never>?
+
     @MainActor
     static func allowLandscape() {
+        pendingRestore?.cancel()
+        pendingRestore = nil
         guard UIDevice.current.userInterfaceIdiom == .phone else {
             mask = .allButUpsideDown
             return
@@ -98,6 +105,8 @@ enum PlayerOrientation {
     /// 也不再强制竖屏几何，保留用户已转到的方向。
     @MainActor
     static func enterAudioMode() {
+        pendingRestore?.cancel()
+        pendingRestore = nil
         guard UIDevice.current.userInterfaceIdiom == .phone else {
             mask = .allButUpsideDown
             return
@@ -169,8 +178,28 @@ enum PlayerOrientation {
     /// 退出播放：iPhone 一律先恢复竖屏掩码并请求竖屏几何
     /// （调用方在关 cover 前调，见文件头时序）；iPad 不限，
     /// 只恢复全方向掩码、不强制几何。
+    /// force=true 为真退出路径（关 cover/光碟出场）立即
+    /// 恢复；默认延迟 0.6 秒可取消——切集解析期播放器
+    /// 卸载的 onDisappear 恢复会被占位页/新播放器的
+    /// allowLandscape 取消，画面不先竖屏再横屏。
     @MainActor
-    static func restore() {
+    static func restore(force: Bool = false) {
+        pendingRestore?.cancel()
+        pendingRestore = nil
+        if force {
+            performRestore()
+            return
+        }
+        pendingRestore = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            pendingRestore = nil
+            performRestore()
+        }
+    }
+
+    @MainActor
+    private static func performRestore() {
         savedVideoMask = nil
         if UIDevice.current.userInterfaceIdiom == .phone {
             apply(.portrait)
