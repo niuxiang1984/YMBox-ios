@@ -525,7 +525,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
             }
         }
         return Request(method: String(parts[0]),
-                       path: String(pathQuery[0]),
+                       path: String(pathQuery.first ?? "/"),
                        query: query, range: range)
     }
 
@@ -543,7 +543,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 completion: .contentProcessed { _ in connection.cancel() })
             return
         }
-        let headers = queue.sync { sessions[request.query["t"] ?? ""] ?? [:] }
+        // streamDirect 在连接队列（即 queue）回调里执行，禁止 queue.sync 回本串行队列（自死锁）。
+        let headers = sessions[request.query["t"] ?? ""] ?? [:]
         let id = UUID()
         let stream = DirectProxyStream(
             connection: connection, upstream: upstreamURL,
@@ -551,7 +552,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
             headOnly: request.method == "HEAD") { [weak self] in
             self?.queue.async { self?.directStreams.removeValue(forKey: id) }
         }
-        queue.sync { directStreams[id] = stream }
+        directStreams[id] = stream
         stream.start()
     }
 

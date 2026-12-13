@@ -57,6 +57,9 @@ struct PlayerGestureLayer: View {
 
     /// 禁用手势控制（偏好设置）：开启后亮度/音量竖滑失效，横滑进度保留。
     @AppStorage(HawkConfig.PREF_DISABLE_GESTURES) private var disableGestures = false
+    /// 双击两侧快进快退（播放设置，默认开）：关则双击任意
+    /// 位置都按中间区暂停/播放。
+    @AppStorage(HawkConfig.PLAY_DOUBLE_TAP_SEEK) private var doubleTapSeek = true
 
     // MARK: - State
     @State private var gestureMode: PlayerGestureMode = .none
@@ -200,6 +203,10 @@ struct PlayerGestureLayer: View {
                 return
             }
             HapticManager.shared.lightImpact()
+            guard doubleTapSeek else {
+                onDoubleTap(.center)
+                return
+            }
             let x = value.location.x
             let width = geometry.size.width
             if x < width / 3 {

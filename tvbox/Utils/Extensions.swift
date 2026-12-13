@@ -74,6 +74,8 @@ struct HawkConfig {
     static let PREF_INCOGNITO = "pref_incognito_mode"
     /// 禁用手势控制（默认关）：亮度/音量竖滑失效，横滑进度保留。
     static let PREF_DISABLE_GESTURES = "pref_disable_gesture_control"
+    /// 双击两侧快进快退（默认开）：关则双击任意位置暂停/播放。
+    static let PLAY_DOUBLE_TAP_SEEK = "play_double_tap_seek"
     /// 导航栏隐藏直播（默认关）：底栏/侧栏直播入口隐藏。
     static let PREF_HIDE_LIVE_TAB = "pref_hide_live_tab"
     /// 收藏页布局列数：2 双列 / 3 三列（默认三列，对齐 Android）。

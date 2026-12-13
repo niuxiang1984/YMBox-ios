@@ -76,6 +76,8 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.PREF_INCOGNITO) private var incognitoMode = false
     /// 禁用手势控制（默认关）：亮度/音量竖滑失效。
     @AppStorage(HawkConfig.PREF_DISABLE_GESTURES) private var disableGestures = false
+    /// 双击两侧快进快退（默认开）：关则双击任意位置暂停/播放。
+    @AppStorage(HawkConfig.PLAY_DOUBLE_TAP_SEEK) private var doubleTapSeek = true
     /// 导航栏隐藏直播（默认关）。
     @AppStorage(HawkConfig.PREF_HIDE_LIVE_TAB) private var hideLiveTab = false
     /// 收藏页布局列数：2 双列 / 3 三列（默认三列）。
@@ -1239,6 +1241,13 @@ struct SettingsView: View {
                 }
 
                 SectionCard(title: "播放与搜索") {
+                    SettingsToggleRow(
+                        icon: "forward.end",
+                        title: "双击两侧快进快退",
+                        subtitle: "关闭后双击任意位置暂停/播放",
+                        isOn: $doubleTapSeek
+                    )
+                    Divider().background(Color.primary.opacity(0.1))
                     SettingsToggleRow(
                         icon: "text.bubble",
                         title: "弹幕开关",

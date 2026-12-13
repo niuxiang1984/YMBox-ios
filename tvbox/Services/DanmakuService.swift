@@ -1085,13 +1085,18 @@ enum DanmakuService {
                 if let item = item(id: items.count, param: param, text: content) {
                     items.append(item)
                 }
-            } else if let time = doubleValue(row, ["time", "t"]) {
+            } else if let time = doubleValue(row, ["time", "t"]),
+                      time.isFinite, time >= 0, time <= 86_400 {
+                let rawMode = doubleValue(row, ["mode", "type"]) ?? 1
+                let mode = rawMode.isFinite
+                    ? min(max(Int(rawMode), 1), 9) : 1
                 items.append(DanmakuItem(
                     id: items.count, time: time,
-                    mode: Int(doubleValue(row, ["mode", "type"]) ?? 1),
+                    mode: mode,
                     colorRGB: colorValue(row["color"]),
-                    text: content))
+                    text: String(content.prefix(200))))
             }
+            if items.count >= 30_000 { break }
         }
         return items
     }
@@ -1120,14 +1125,14 @@ enum DanmakuService {
     private static func item(id: Int, param: String, text: String) -> DanmakuItem? {
         let parts = param.split(separator: ",", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
-        guard parts.count >= 2, let time = Double(parts[0]), time.isFinite, time >= 0
+        guard parts.count >= 2, let time = Double(parts[0]), time.isFinite, time >= 0, time <= 86_400
         else { return nil }
         let mode = Int(parts[1]) ?? 1
         var color: Int?
         if parts.count >= 4 {
             color = parseColor(parts[3]) ?? parseColor(parts[2])
         }
-        return DanmakuItem(id: id, time: time, mode: mode, colorRGB: color, text: text)
+        return DanmakuItem(id: id, time: time, mode: min(max(mode, 1), 9), colorRGB: color, text: String(text.prefix(200)))
     }
 
     private static func parseColor(_ value: String) -> Int? {

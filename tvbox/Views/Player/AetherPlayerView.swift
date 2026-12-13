@@ -76,6 +76,8 @@ final class AetherPlayerSessionController: ObservableObject {
     private var didReportFailure = false
     private var didReportEnded = false
     private var loadGeneration = 0
+    private var loadTask: Task<Void, Never>?
+    private var seekTask: Task<Void, Never>?
     private var loadStartedAt: Date?
     private var loadReturnedAt: Date?
     private var firstFrameRecordedGeneration = 0
@@ -240,9 +242,11 @@ final class AetherPlayerSessionController: ObservableObject {
         startupProfileNote = profile.note
             + (forceIngest ? " · 回退摄取nativeRemoteHLS=关" : "")
         loadStartedAt = Date()
+        CrashLogStore.breadcrumb("起播load gen=\(generation)")
         loadReturnedAt = nil
         lastBadgeFactsRefreshAt = nil
-        Task { @MainActor [weak self] in
+        loadTask?.cancel()
+        loadTask = Task { @MainActor [weak self] in
             do {
                 _ = try await engine.load(
                     url: url,
@@ -324,6 +328,17 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     func stop() {
+        loadTask?.cancel(); loadTask = nil
+        seekTask?.cancel(); seekTask = nil
+        #if os(iOS)
+        if let pip = pictureInPictureController, pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+        }
+        pictureInPictureController = nil
+        pictureInPictureDelegate = nil
+        pictureInPictureAvailable = false
+        engine?.pictureInPictureActive = false
+        #endif
         wantsPlay = false
         isTransientRateActive = false
         transientRate = nil
@@ -349,6 +364,11 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     func refreshSurface() {
+        #if os(iOS)
+        // PiP 激活/还原期拆 surface 会让 nativePlayerLayer
+        // 脱离层级，AVKit 崩溃高发；期间不重建。
+        if pictureInPictureController?.isPictureInPictureActive == true { return }
+        #endif
         surfaceRevision += 1
         if wantsPlay, isOwner {
             engine?.play()
@@ -376,13 +396,15 @@ final class AetherPlayerSessionController: ObservableObject {
 
     func seek(to seconds: Double) {
         guard let engine, isOwner else { return }
-        let target = max(seconds, 0)
+        guard seconds.isFinite else { return }
+        let target = durationSeconds > 0 ? min(max(seconds, 0), durationSeconds) : max(seconds, 0)
         currentTimeSeconds = target
         if case .ended = engine.state {
             reloadAt(target)
             return
         }
-        Task { @MainActor [weak self] in
+        seekTask?.cancel()
+        seekTask = Task { @MainActor [weak self] in
             await engine.seek(to: target)
             // seek 后引擎恢复播放同样可能把速率重置回 1x。
             guard let self, self.isOwner, self.wantsPlay else { return }
@@ -483,6 +505,10 @@ final class AetherPlayerSessionController: ObservableObject {
     func togglePictureInPicture() {
         #if os(iOS)
         guard isOwner else { return }
+        if let pip = pictureInPictureController, pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+            return
+        }
         rebuildPictureInPictureController()
         guard let pip = pictureInPictureController else { return }
         if pip.isPictureInPictureActive {
@@ -501,6 +527,8 @@ final class AetherPlayerSessionController: ObservableObject {
     /// pictureInPictureActive 保后台管线存活。
     private func rebuildPictureInPictureController() {
         #if os(iOS)
+        // 激活中的控制器被释放是 AVKit 经典崩法，激活期不重建。
+        if pictureInPictureController?.isPictureInPictureActive == true { return }
         guard AVPictureInPictureController.isPictureInPictureSupported(),
               let engine else {
             pictureInPictureAvailable = false
@@ -787,8 +815,8 @@ final class AetherPlayerSessionController: ObservableObject {
         case .sdr: facts.dynamicRangeRaw = ""
         }
         if let mbps = telemetry?.instantBitrateMbps
-            ?? telemetry?.averageBitrateMbps, mbps > 0 {
-            facts.videoBitrate = Int(mbps * 1_000_000)
+            ?? telemetry?.averageBitrateMbps, mbps > 0, mbps.isFinite {
+            facts.videoBitrate = Int(min(mbps, 10_000) * 1_000_000)
         }
         if let fps = telemetry?.observedFps, fps > 0 {
             facts.frameRate = fps
@@ -803,7 +831,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 .filter { !$0.isEmpty }.joined(separator: " ")
             facts.channels = audio.channels
             facts.sampleRate = audio.sampleRate
-            facts.audioBitrate = Int(audio.bitrate)
+            facts.audioBitrate = audio.bitrate.isFinite ? Int(min(max(audio.bitrate, 0), 100_000_000)) : 0
         }
         let sources = BadgeRuntimeSources.candidates(
             facts: facts, urlString: currentURLString ?? "")

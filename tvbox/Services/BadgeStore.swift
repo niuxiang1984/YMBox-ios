@@ -562,8 +562,8 @@ enum BadgeRuntimeSources {
     }
 
     private static func frameRateText(_ facts: BadgeRuntimeFacts) -> String {
-        guard facts.frameRate > 0 else { return "" }
-        return "\(Int(facts.frameRate.rounded()))fps"
+        guard facts.frameRate > 0, facts.frameRate.isFinite else { return "" }
+        return "\(Int(min(facts.frameRate, 240).rounded()))fps"
     }
 
     private static func audioText(_ facts: BadgeRuntimeFacts) -> String {

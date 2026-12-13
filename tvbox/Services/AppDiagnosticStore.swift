@@ -124,6 +124,9 @@ final class AppDiagnosticStore: ObservableObject {
 
         [徽章]
         \(badgeSection)
+
+        [崩溃]
+        \(CrashLogStore.diagnosticSection())
         """
     }
 

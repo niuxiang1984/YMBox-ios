@@ -17,6 +17,7 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        CrashLogStore.install()
         applySeedTint()
         // iOS 26 原生 dock 未选中图标/文字显式纯黑/纯白（用户
         // 2026-12-12）：只设 unselectedItemTintColor 染色，动态色
@@ -42,7 +43,10 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
                      UIApplication.didReceiveMemoryWarningNotification] {
             NotificationCenter.default.addObserver(
                 forName: name, object: nil, queue: .main
-            ) { _ in
+            ) { note in
+                if note.name == UIApplication.didEnterBackgroundNotification {
+                    CrashLogStore.markCleanExit()
+                }
                 ImageCache.shared.clear()
                 Task { @MainActor in
                     BadgeSVGRenderer.shared.releaseResidentResources()

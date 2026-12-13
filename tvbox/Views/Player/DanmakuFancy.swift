@@ -126,7 +126,7 @@ enum DanmakuFancy {
     /// 返回 nil 表示无装饰。fancy 关时恒 nil（含图标）；icon 关时 iconIndex=-1。
     static func assign(text: String, time: Double, fancy: Bool, icon: Bool) -> DanmakuTag? {
         guard fancy, !text.isEmpty else { return nil }
-        let seed = hash(text: text, timeMs: Int64((time * 1000).rounded()))
+        let seed = hash(text: text, timeMs: Int64((min(max(time.isFinite ? time : 0, 0), 86_400) * 1000).rounded()))
         let fancyValue = floorMod(seed &* Int32(bitPattern: 0x61C8864F), 100)
         var cumulative: Int32 = 0
         var style: DanmakuFancyStyle?
@@ -145,7 +145,7 @@ enum DanmakuFancy {
 
     /// 随机颜色按稳定 hash 取色（同一条弹幕不变色）。
     static func randomColor(text: String, time: Double) -> CGColor {
-        let seed = hash(text: text, timeMs: Int64((time * 1000).rounded()))
+        let seed = hash(text: text, timeMs: Int64((min(max(time.isFinite ? time : 0, 0), 86_400) * 1000).rounded()))
         return palette[Int(floorMod(seed, Int32(palette.count)))]
     }
 
@@ -637,8 +637,11 @@ enum DanmakuRenderer {
     /// y 向下坐标系的离屏位图（与图层坐标一致）。
     static func makeImage(pointSize: CGSize, scale: CGFloat,
                           draw: (CGContext) -> Void) -> CGImage? {
-        let width = max(1, Int((pointSize.width * scale).rounded(.up)))
-        let height = max(1, Int((pointSize.height * scale).rounded(.up)))
+        guard pointSize.width.isFinite, pointSize.height.isFinite,
+              scale.isFinite, scale > 0 else { return nil }
+        let width = max(1, Int((min(pointSize.width, 1600) * scale).rounded(.up)))
+        let height = max(1, Int((min(pointSize.height, 512) * scale).rounded(.up)))
+        guard width * height <= 4_000_000 else { return nil }
         guard let ctx = CGContext(
             data: nil, width: width, height: height, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
