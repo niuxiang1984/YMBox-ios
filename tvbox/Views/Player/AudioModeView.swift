@@ -174,7 +174,7 @@ struct AudioModeView: View {
         let scale = min(1.15, max(0.95, controlsWidth / 356))
         let controlsHeight = (52 + 12 + 82 + 16) * scale
         let discBox = max(min(width, size.height - insets.top - insets.bottom
-                              - controlsHeight - 56 - 80 - 90), 160)
+                              - controlsHeight - 56 - 162 - 40), 160)
         return VStack(spacing: 0) {
             Spacer(minLength: insets.top + 52)
             VinylArtworkView(image: artwork, isPlaying: playback.isPlaying,
@@ -182,8 +182,8 @@ struct AudioModeView: View {
                 .frame(width: discBox, height: discBox)
             Spacer(minLength: 0)
             titleBlock
-            lyricPreview(lineCount: 3)
-                .frame(width: controlsWidth, height: 80)
+            lyricPreview(lineCount: 6)
+                .frame(width: controlsWidth, height: 162)
             progressRow(width: controlsWidth, scale: scale)
             Color.clear.frame(height: 12 * scale)
             transportRow(width: controlsWidth, scale: scale)
