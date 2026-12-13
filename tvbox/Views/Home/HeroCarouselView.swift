@@ -426,7 +426,9 @@ struct HeroCarouselView: View {
     /// 归零，尾部整段完全透明，底部露出与下方分区完全相同
     /// 的取色底，不留硬切分割线。
     private var featherMask: LinearGradient {
-        let start = min(max(1 - 220 / max(height, 1), 0.28), 0.62)
+        // 羽化带 220→380（用户真机见硬边）：终点仍在海报
+        // 底，起点上移拉长过渡，亮海报无硬边。
+        let start = min(max(1 - 380 / max(height, 1), 0.20), 0.62)
         return Self.longFeatherMask(start: start)
     }
 
