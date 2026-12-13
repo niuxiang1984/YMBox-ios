@@ -275,6 +275,9 @@ struct FlowingLightBackground: View {
     /// 雾层离屏栅格缓存（弹窗背景）：detent 改高逐帧只
     /// 缩放缓存图，不逐帧重算 blur 90。
     var rasterized: Bool = false
+    /// 显式主题（弹窗 presentationBackground 环境可能不继承
+    /// App 主题，传入口径保证壁纸跟随主题）；nil 用环境。
+    var scheme: ColorScheme? = nil
     @Environment(\.colorScheme) private var colorScheme
 
     /// Yimi Music 原色底（共享常量，用户 2026-12-12 拍板）：
@@ -287,7 +290,7 @@ struct FlowingLightBackground: View {
     var body: some View {
         ZStack {
             baseColor
-            FlowingLightMists(paused: paused, rasterized: rasterized)
+            FlowingLightMists(paused: paused, rasterized: rasterized, scheme: scheme)
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
@@ -297,7 +300,7 @@ struct FlowingLightBackground: View {
     /// 底色用 Yimi Music 原色共享常量（见上）；首页/详情
     /// 上滑终点同值。设置/其它页与详情弹窗全屏档共用。
     private var baseColor: Color {
-        colorScheme == .dark ? Self.darkBaseColor : Self.lightBaseColor
+        (scheme ?? colorScheme) == .dark ? Self.darkBaseColor : Self.lightBaseColor
     }
 }
 
@@ -320,6 +323,7 @@ private struct RasterizedIfNeeded: ViewModifier {
 struct FlowingLightMists: View {
     var paused: Bool = false
     var rasterized: Bool = false
+    var scheme: ColorScheme? = nil
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -329,11 +333,20 @@ struct FlowingLightMists: View {
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
             GeometryReader { geo in
                 ForEach(Array(glows.enumerated()), id: \.offset) { _, glow in
+                    // 径向渐变羽化代替 blur 90：detent 改高/
+                    // 交叉淡化逐帧只合成渐变，不现算大模糊
+                    // 也不依赖离屏栅格缓存（半屏预热尺寸与
+                    // 全屏不同，缓存失效首帧现算即间歇卡顿，
+                    // 栅格还可能把雾缓存成不可见）。
                     Circle()
-                        .fill(glow.color.opacity(glow.opacity))
+                        .fill(RadialGradient(
+                            colors: [glow.color.opacity(glow.opacity),
+                                     glow.color.opacity(glow.opacity * 0.55),
+                                     glow.color.opacity(0)],
+                            center: .center, startRadius: 0,
+                            endRadius: geo.size.width * glow.diameter / 2))
                         .frame(width: geo.size.width * glow.diameter,
                                height: geo.size.width * glow.diameter)
-                        .blur(radius: 90)
                         .position(positions(t: t, size: geo.size)[glow.index])
                 }
             }
@@ -389,7 +402,7 @@ struct FlowingLightMists: View {
 
     private var glows: [Glow] {
         // 红绿两团雾；深色略淡于浅色（YMMusic 原值）。
-        if colorScheme == .dark {
+        if (scheme ?? colorScheme) == .dark {
             return [
                 Glow(index: 0, diameter: 1.4, speed: 0.17, phase: 0.0, speed2: 0.29, phase2: 1.9, opacity: 0.16, color: Color(red: 0.96, green: 0.34, blue: 0.38)),
                 Glow(index: 1, diameter: 1.4, speed: 0.15, phase: 2.4, speed2: 0.26, phase2: 4.1, opacity: 0.15, color: Color(red: 0.58, green: 0.94, blue: 0.74)),
@@ -427,6 +440,7 @@ struct DetailSheetStyleModifier: ViewModifier {
     /// 避免三者同帧抢 GPU 卡一下（雾速慢，延迟启动无感）。
     @State private var settledLarge = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     init(detents: [PresentationDetent]) {
         self.detents = detents
@@ -443,22 +457,24 @@ struct DetailSheetStyleModifier: ViewModifier {
             .presentationDragIndicator(.visible)
             .presentationBackground {
                 ZStack {
-                    if !settledLarge {
-                        glassLayer
-                            .opacity(isLarge ? 0 : 1)
-                    }
-                    // 半屏保留 0.001 不透明度预热栅格缓存，
-                    // 淡入首帧不现算 blur；肉眼不可见。
+                    // 壁纸显式传 App 主题（presentationBackground
+                    // 环境不保证继承，全屏壁纸曾不跟主题/无雾）；
+                    // 半屏 0.001 预热，雾为径向渐变无大模糊
+                    // 现算，淡入首帧不卡。
                     FlowingLightBackground(paused: !settledLarge,
-                                           rasterized: true)
+                                           scheme: colorScheme)
                         .opacity(isLarge ? 1 : 0.001)
+                    // 玻璃层常驻只淡出不卸载：卸载与雾启动同帧
+                    // 曾间歇卡一下；opacity 0 不参与合成成本。
+                    glassLayer
+                        .opacity(isLarge ? 0 : 1)
                 }
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35),
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.45),
                            value: isLarge)
             }
             .task(id: isLarge) {
                 if isLarge {
-                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    try? await Task.sleep(nanoseconds: 600_000_000)
                     if !Task.isCancelled { settledLarge = true }
                 } else {
                     settledLarge = false
