@@ -5,6 +5,8 @@ import SwiftData
 /// 顶部第一组筛选内联胶囊行 + 漏斗弹层（仅源声明 filters）。
 struct CategoryListView: View {
     let sort: MovieSort.SortData
+    /// 首页推荐站分类列表同首页口径点击搜索；资源站直进详情。
+    var tapToSearch = false
     var onSearchSimilar: ((Movie.Video) -> Void)? = nil
     @Query(sort: \VodCollect.updateTime, order: .reverse)
     private var favorites: [VodCollect]
@@ -17,8 +19,10 @@ struct CategoryListView: View {
     @State private var showFilterSheet = false
 
     init(sort: MovieSort.SortData, initialFilters: [String: String] = [:],
+         tapToSearch: Bool = false,
          onSearchSimilar: ((Movie.Video) -> Void)? = nil) {
         self.sort = sort
+        self.tapToSearch = tapToSearch
         self.onSearchSimilar = onSearchSimilar
         _viewModel = StateObject(wrappedValue: CategoryListViewModel(sort: sort, filters: initialFilters))
     }
@@ -112,7 +116,8 @@ struct CategoryListView: View {
                         video: video,
                         isFavorite: favoriteKeys.contains(HomeFavoriteKey.of(video)),
                         onToggleFavorite: toggleFavorite,
-                        onSearchSimilar: onSearchSimilar
+                        onSearchSimilar: onSearchSimilar,
+                        tapToSearch: tapToSearch
                     )
                     .onAppear {
                         Task { await viewModel.loadMoreIfNeeded(currentItem: video) }

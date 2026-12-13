@@ -41,17 +41,17 @@ extension EnvironmentValues {
     }
 }
 
-// MARK: - 卡片（首页点击进搜索按片名搜，同大海报；其它页点击进详情。
-// 长按收藏/搜索相似保留）
+// MARK: - 卡片（首页推荐站点击进搜索按片名搜；资源站点击
+// 直接进该资源详情。长按收藏/搜索相似保留）
 
 struct HomeVideoCardLink: View {
     let video: Movie.Video
     var isFavorite = false
     var onToggleFavorite: ((Movie.Video) -> Void)? = nil
     var onSearchSimilar: ((Movie.Video) -> Void)? = nil
-    /// 首页分区/货架/普通网格为 true：点击打开全屏搜索页按片名
-    /// 自动搜索（用户 2026-12-12，同大海报口径），不直达详情。
-    /// 分类列表等其它页保持 false，点击进详情。
+    /// true 时点击打开全屏搜索页按片名自动搜索（仅首页
+    /// 推荐站，用户 2026-12-13）；资源站为 false，点击
+    /// 直接进该站点资源详情页。
     var tapToSearch = false
     @Environment(\.homePushAction) private var pushAction
 
@@ -186,6 +186,7 @@ struct HomeShelfRow: View {
     var favoriteKeys: Set<String> = []
     var onToggleFavorite: ((Movie.Video) -> Void)? = nil
     var onSearchSimilar: ((Movie.Video) -> Void)? = nil
+    var tapToSearch = false
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -196,7 +197,7 @@ struct HomeShelfRow: View {
                         isFavorite: favoriteKeys.contains(HomeFavoriteKey.of(video)),
                         onToggleFavorite: onToggleFavorite,
                         onSearchSimilar: onSearchSimilar,
-                        tapToSearch: true
+                        tapToSearch: tapToSearch
                     )
                     .frame(width: HomeGrid.shelfCardWidth)
                 }
@@ -221,6 +222,7 @@ struct HomeRecommendationSectionView: View {
     var favoriteKeys: Set<String> = []
     var onToggleFavorite: ((Movie.Video) -> Void)? = nil
     var onSearchSimilar: ((Movie.Video) -> Void)? = nil
+    var tapToSearch = false
     var allRoute: HomeCategoryRoute? = nil
     var onTitleTap: (() -> Void)? = nil
 
@@ -231,7 +233,8 @@ struct HomeRecommendationSectionView: View {
                 onAll: more, onTitleTap: onTitleTap, allRoute: allRoute)
             if !section.videos.isEmpty {
                 HomeShelfRow(videos: section.videos, favoriteKeys: favoriteKeys,
-                             onToggleFavorite: onToggleFavorite, onSearchSimilar: onSearchSimilar)
+                             onToggleFavorite: onToggleFavorite, onSearchSimilar: onSearchSimilar,
+                             tapToSearch: tapToSearch)
             } else if section.isLoading || !section.hasLoaded {
                 // 分区骨架：3 张扫光卡。
                 HStack(alignment: .top, spacing: HomeGrid.shelfSpacing) {

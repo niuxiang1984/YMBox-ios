@@ -54,6 +54,13 @@ struct HomeView: View {
     private var favoriteKeys: Set<String> {
         Set(favorites.map { HomeFavoriteKey.of(sourceKey: $0.sourceKey, vodId: $0.vodId) })
     }
+    /// 卡片点击口径（用户 2026-12-13）：只有首页推荐站
+    /// （豆瓣推荐目录，无详情 id）卡片点击按片名搜索；其它
+    /// 资源站点卡片直接进该站点资源详情页。Hero/货架/普通
+    /// 网格/分类列表同口径，长按菜单不变。
+    private var homeTapToSearch: Bool {
+        apiConfig.homeSourceBean?.isRecommendationCatalog ?? false
+    }
     private var hasNoSubscription: Bool {
         apiConfig.configUrl.isEmpty && apiConfig.sourceBeanList.isEmpty
     }
@@ -145,7 +152,8 @@ struct HomeView: View {
                 DetailView(video: video)
             }
             .navigationDestination(for: HomeCategoryRoute.self) { route in
-                CategoryListView(sort: route.sort, initialFilters: route.filters) { video in
+                CategoryListView(sort: route.sort, initialFilters: route.filters,
+                                 tapToSearch: homeTapToSearch) { video in
                     searchSimilar(video)
                 }
             }
@@ -629,9 +637,17 @@ struct HomeView: View {
                                 heroColor = color
                             }
                         },
-                        // 点大海报直接进搜索页按片名搜索（用户
-                        // 2026-12-12 纠正，不进详情/跨源兜底）。
-                        onTap: searchSimilar,
+                        // 首页推荐站大海报按片名搜索；资源站
+                        // 大海报直接进该资源详情（2026-12-13）。
+                        onTap: { video in
+                            if homeTapToSearch
+                                || ConfigCenterLink.isConfigCenterItem(
+                                    name: video.name, remark: video.note) {
+                                searchSimilar(video)
+                            } else {
+                                navigationPath.append(video)
+                            }
+                        },
                         onSlideStateChange: { sliding in
                             if heroSliding != sliding {
                                 heroSliding = sliding
@@ -664,6 +680,7 @@ struct HomeView: View {
                     onSectionAppear: { viewModel.loadSectionIfNeeded($0) },
                     onToggleFavorite: toggleFavorite,
                     onSearchSimilar: searchSimilar,
+                    tapToSearch: homeTapToSearch,
                     onReload: { Task { await viewModel.refresh() } }
                 )
                 .equatable()
@@ -839,7 +856,7 @@ struct HomeView: View {
                                     isFavorite: favoriteKeys.contains(HomeFavoriteKey.of(video)),
                                     onToggleFavorite: toggleFavorite,
                                     onSearchSimilar: searchSimilar,
-                                    tapToSearch: true
+                                    tapToSearch: homeTapToSearch
                                 )
                                 .onAppear {
                                     Task { await viewModel.loadMoreIfNeeded(currentItem: video) }
@@ -967,12 +984,14 @@ private struct HomeBelowHeroView: View, Equatable {
     var onSectionAppear: (String) -> Void
     var onToggleFavorite: (Movie.Video) -> Void
     var onSearchSimilar: (Movie.Video) -> Void
+    var tapToSearch: Bool
     var onReload: () -> Void
 
     static func == (lhs: HomeBelowHeroView, rhs: HomeBelowHeroView) -> Bool {
         guard lhs.containerWidth == rhs.containerWidth,
               lhs.emptyKind == rhs.emptyKind,
               lhs.favoriteKeys == rhs.favoriteKeys,
+              lhs.tapToSearch == rhs.tapToSearch,
               lhs.sections.count == rhs.sections.count else { return false }
         return zip(lhs.sections, rhs.sections).allSatisfy { a, b in
             a.sort == b.sort && a.filters == b.filters
@@ -1002,6 +1021,7 @@ private struct HomeBelowHeroView: View, Equatable {
                     favoriteKeys: favoriteKeys,
                     onToggleFavorite: onToggleFavorite,
                     onSearchSimilar: onSearchSimilar,
+                    tapToSearch: tapToSearch,
                     allRoute: isConfigCenter ? nil
                         : HomeCategoryRoute(sort: section.sort, filters: section.filters),
                     onTitleTap: isConfigCenter ? onConfigCenter : nil
