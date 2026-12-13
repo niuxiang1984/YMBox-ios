@@ -1,6 +1,22 @@
 import Foundation
 import SwiftUI
 
+/// TMDB 单集排期（对齐 Android WatchCalendar.schedule）。
+struct FollowScheduleEpisode: Codable, Hashable {
+    var date: String
+    var season: Int
+    var episode: Int
+}
+
+/// 某一天的播出聚合：from...to 集，through 为累计集数。
+struct FollowCalendarDay: Hashable {
+    var date: String
+    var season: Int
+    var from: Int
+    var to: Int
+    var through: Int
+}
+
 /// 追剧条目：以「站源 key + 影片标识」为唯一键，与收藏/历史的业务键口径一致。
 struct FollowItem: Codable, Identifiable, Hashable {
     /// 影片标识（站源内唯一）。
@@ -19,12 +35,61 @@ struct FollowItem: Codable, Identifiable, Hashable {
     var addedAt: Date
     /// 最近一次更新检查时间，未检查过为 nil。
     var lastCheckedAt: Date?
+    // 追剧日历增项（旧存档无此字段，全部可选解码）。
+    var year: String?
+    var tmdbId: Int?
+    var schedule: [FollowScheduleEpisode]?
+    var watchedSeason: Int?
+    var watchedEpisode: Int?
+    var syncedAt: Date?
 
     var id: String { "\(sourceKey.utf8.count):\(sourceKey)\(vodId)" }
 
     /// 检查到的最新备注与上次确认备注不一致时标记有更新。
     var hasUpdate: Bool {
         !latestNote.isEmpty && latestNote != lastCheckedNote
+    }
+
+    /// 按日期+季聚合排期（Android CalendarSchedule.days 同口径）。
+    var calendarDays: [FollowCalendarDay] {
+        let parsed = (schedule ?? []).filter { $0.date.count >= 10 && $0.episode > 0 }
+        var through = 0
+        return Dictionary(grouping: parsed, by: { "\($0.date)|\($0.season)" })
+            .values
+            .sorted { ($0.first?.date ?? "", $0.first?.season ?? 0) < ($1.first?.date ?? "", $1.first?.season ?? 0) }
+            .map { group in
+                through += group.count
+                let numbers = group.map(\.episode)
+                return FollowCalendarDay(date: group.first?.date ?? "", season: group.first?.season ?? 0,
+                                         from: numbers.min() ?? 0, to: numbers.max() ?? 0, through: through)
+            }
+    }
+
+    var totalEpisodes: Int { max(schedule?.count ?? 0, calendarDays.last?.through ?? 0) }
+
+    func isWatched(_ day: FollowCalendarDay) -> Bool {
+        let season = watchedSeason ?? 0
+        let episode = watchedEpisode ?? 0
+        guard season > 0, episode > 0 else { return false }
+        if season != day.season { return season > day.season }
+        return episode >= day.to
+    }
+
+    /// 已看到指针换算进度（Android CalendarSchedule.percent 同口径）。
+    var watchedProgress: Double {
+        let total = totalEpisodes
+        guard total > 0 else { return 0 }
+        let season = watchedSeason ?? 0
+        let episode = watchedEpisode ?? 0
+        var done = 0
+        for day in calendarDays {
+            let size = max(day.to - day.from + 1, 1)
+            if day.season < season { done += size }
+            else if day.season == season {
+                done += min(max(episode - day.from + 1, 0), size)
+            }
+        }
+        return min(max(Double(done) / Double(total), 0), 1)
     }
 
     /// 详情页入参。
@@ -40,12 +105,18 @@ final class FollowStore: ObservableObject {
     static let shared = FollowStore()
 
     @Published private(set) var items: [FollowItem] = []
+    /// 自动同步收藏到追剧日历（Android 管理追剧开关，默认关）。
+    @Published var autoSyncFavorites: Bool {
+        didSet { defaults.set(autoSyncFavorites, forKey: Self.autoSyncKey) }
+    }
 
     private static let storageKey = "ym_follow_items_v1"
+    private static let autoSyncKey = "ym_follow_auto_sync_favorites"
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.autoSyncFavorites = defaults.bool(forKey: Self.autoSyncKey)
         load()
     }
 
@@ -62,14 +133,16 @@ final class FollowStore: ObservableObject {
     // MARK: - 增删
 
     /// 加入追剧；已存在时只刷新片名/海报，不重置备注基线与加入时间。
-    func add(vodId: String, sourceKey: String, name: String, pic: String, note: String = "") {
+    func add(vodId: String, sourceKey: String, name: String, pic: String, note: String = "", year: String = "") {
         if let index = items.firstIndex(where: { $0.vodId == vodId && $0.sourceKey == sourceKey }) {
             items[index].name = name
             if !pic.isEmpty { items[index].pic = pic }
+            if !year.isEmpty { items[index].year = year }
         } else {
             items.insert(
                 FollowItem(vodId: vodId, sourceKey: sourceKey, name: name, pic: pic,
-                           latestNote: note, lastCheckedNote: note, addedAt: Date(), lastCheckedAt: nil),
+                           latestNote: note, lastCheckedNote: note, addedAt: Date(), lastCheckedAt: nil,
+                           year: year.isEmpty ? nil : year),
                 at: 0
             )
         }
@@ -77,7 +150,25 @@ final class FollowStore: ObservableObject {
     }
 
     func add(_ video: Movie.Video) {
-        add(vodId: video.id, sourceKey: video.sourceKey, name: video.name, pic: video.pic, note: video.note)
+        add(vodId: video.id, sourceKey: video.sourceKey, name: video.name, pic: video.pic,
+            note: video.note, year: video.year)
+    }
+
+    /// 已看到指针（0/0 清除观看记录，Android setWatched 同口径）。
+    func setWatched(id: String, season: Int, episode: Int) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].watchedSeason = max(season, 0)
+        items[index].watchedEpisode = season <= 0 ? 0 : max(episode, 0)
+        save()
+    }
+
+    /// 写入 TMDB 排期同步结果；空排期保留旧排期，只更新同步时间。
+    func applySchedule(id: String, tmdbId: Int, schedule: [FollowScheduleEpisode]) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        if tmdbId > 0 { items[index].tmdbId = tmdbId }
+        if !schedule.isEmpty { items[index].schedule = schedule }
+        items[index].syncedAt = Date()
+        save()
     }
 
     func remove(id: String) {

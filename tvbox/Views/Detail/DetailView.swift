@@ -2648,7 +2648,8 @@ struct DetailView: View {
                 sourceKey: effectiveVideo.sourceKey,
                 name: displayName,
                 pic: displayPic,
-                note: noteText
+                note: noteText,
+                year: displayYear
             )
             showTicket()
         }

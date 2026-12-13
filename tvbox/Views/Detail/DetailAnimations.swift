@@ -486,8 +486,8 @@ struct DetailDiscTransitionOverlay: View {
     /// 出场在全屏 cover 内的时长 DiscExitOutMs+DiscExitTailMs：
     /// 到点关 cover，reveal 覆盖层凭同一时钟继续后段。
     static let exitDuration: Double = 0.82
-    /// 出场全程：出碟 640ms + reveal 200ms。
-    static let exitTotalDuration: Double = 1.14
+    /// 出场全程：出碟 820ms + 交棒后放大 550ms（放慢更流畅）。
+    static let exitTotalDuration: Double = 1.37
     /// 交棒时刻：光碟落到交棒点、reveal 开始。
     static let handOverTime: Double = 0.82
 
