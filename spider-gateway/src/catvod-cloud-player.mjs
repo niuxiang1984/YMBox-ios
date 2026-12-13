@@ -112,12 +112,15 @@ function probeError(error) {
 // d.pcs 直链对请求头形态挑剔且两种来源口径不同：sharedownload
 // 的 dlink 认 pan.baidu.com UA，转存 filemetas 的 dlink 真机
 // sourceRefused（pan UA+Referer+全量 Cookie）。猫源实现分歧在
-// netdisk 客户端 UA / 只带 BDUSS / 不带 Cookie。逐形态 Range
-// 探针 1KB，选首个 200/206 的头返回播放器，不再盲猜；
-// 全拒时退 netdisk+BDUSS（own-drive dlink 最常见口径）并置
-// localProxy，Swift 侧改本地 HTTP 代理转发（AE 只连 127.0.0.1，
-// 绕开其对重定向丢头/Range/证书的拒绝）。重定向手动跟随并记链，
-// 否则 fetch 自动跟随看不到中间跳、也分不清哪跳拒的。
+// netdisk 客户端 UA / 只带 BDUSS / 不带 Cookie。各形态 Range
+// 探针 1KB 并行竞速，首个 200/206 的头返回播放器并取消其余
+// （旧版串行逐形态等，每形态最长 10s×多跳，全拒/首形态挂起
+// 时起播被探活拖几十秒）；单形态总时限 4s、探活总上限 5s，
+// 超时按全拒走本地代理，不无限等。全拒时退 netdisk+BDUSS
+// （own-drive dlink 最常见口径）并置 localProxy，Swift 侧改
+// 本地 HTTP 代理转发（AE 只连 127.0.0.1，绕开其对重定向丢头/
+// Range/证书的拒绝）。重定向手动跟随并记链，否则 fetch 自动
+// 跟随看不到中间跳、也分不清哪跳拒的。非百度资源不探活。
 async function baiduDlinkProbe(link, cookie, fetchValue) {
   const bduss = cookie.match(/(?:^|;\s*)(BDUSS=[^;]+)/)?.[1].trim() || "";
   const candidates = [
@@ -137,18 +140,26 @@ async function baiduDlinkProbe(link, cookie, fetchValue) {
       header: { "User-Agent": "netdisk;13.0.0;PC;PC-Windows;10.0.19045;WindowsBaiduYunGuanJia" } }
   ];
   const seen = new Set();
-  const notes = [];
-  const finish = (header, winner) => ({
+  const unique = candidates.filter(candidate => {
+    const key = JSON.stringify(candidate.header);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const startedAt = Date.now();
+  const finish = (header, winner, notes) => ({
     header,
     localProxy: winner === null,
     diagnostic: `百度直链探活 胜出=${winner ?? "无（全拒，走本地代理）"}`
-      + `｜${notes.join("；")}`
+      + ` 探活耗时${Date.now() - startedAt}ms（并行${unique.length}形态）`
+      + (notes.length ? `｜${notes.join("；")}` : "")
   });
-  for (const candidate of candidates) {
-    const key = JSON.stringify(candidate.header);
-    if (seen.has(key)) continue;
-    seen.add(key);
+  // 单形态探活：重定向手动跟随记链，AbortController 同时管
+  // 单形态 4s 时限与胜出后取消落败形态（fetch 忽略 signal
+  // 的测试替身也不阻塞返回，竞速只等首个胜出/全部落定/总上限）。
+  async function probeCandidate(candidate, controller) {
     const chain = [];
+    const timer = setTimeout(() => controller.abort(), 4_000);
     try {
       let target = link;
       let probe = null;
@@ -156,33 +167,65 @@ async function baiduDlinkProbe(link, cookie, fetchValue) {
         probe = await fetchValue(target, {
           headers: { ...candidate.header, Range: "bytes=0-1023" },
           redirect: "manual",
-          signal: AbortSignal.timeout(10_000) });
+          signal: controller.signal });
         chain.push(`${probe.status}@${probeHost(target)}`);
         const location = probe.headers.get("location");
         await probe.body?.cancel().catch(() => {});
         if (![301, 302, 303, 307, 308].includes(probe.status)
             || !location) break;
         if (hop === 5) {
-          notes.push(`${candidate.label} 重定向超5跳 ${chain.join("→")}`);
-          probe = null;
-          break;
+          return { candidate, accepted: false,
+            note: `${candidate.label} 重定向超5跳 ${chain.join("→")}` };
         }
         target = new URL(location, target).href;
       }
-      if (!probe) continue;
       const type = (probe.headers.get("content-type") || "")
         .split(";")[0].trim().slice(0, 40) || "无type";
       const accepted = [200, 206].includes(probe.status)
         && !/json|html/i.test(type);
-      notes.push(`${candidate.label} ${chain.join("→")} ${type}`
-        + `${accepted ? " 胜出" : ""}`);
-      if (accepted) return finish(candidate.header, candidate.label);
+      return { candidate, accepted,
+        note: `${candidate.label} ${chain.join("→")} ${type}`
+          + `${accepted ? " 胜出" : ""}` };
     } catch (error) {
-      notes.push(`${candidate.label} ${chain.length ? `${chain.join("→")} ` : ""}`
-        + `错误 ${probeError(error)}`);
+      return { candidate, accepted: false,
+        note: `${candidate.label} ${chain.length ? `${chain.join("→")} ` : ""}`
+          + `错误 ${probeError(error)}` };
+    } finally {
+      clearTimeout(timer);
     }
   }
-  return finish(candidates[0].header, null);
+  const controllers = unique.map(() => new AbortController());
+  const notes = [];
+  return await new Promise(resolve => {
+    let settled = 0;
+    let done = false;
+    const complete = (header, winner) => {
+      if (done) return;
+      done = true;
+      clearTimeout(deadline);
+      for (const controller of controllers) controller.abort();
+      resolve(finish(header, winner, notes));
+    };
+    // 总上限：fetch 不响应 abort 时也不拖过 5s，按全拒走
+    // 本地代理（已落定形态的诊断照常带出）。
+    const deadline = setTimeout(() => {
+      notes.push("探活总上限5s未决，按全拒走本地代理");
+      complete(candidates[0].header, null);
+    }, 5_000);
+    unique.forEach((candidate, index) => {
+      probeCandidate(candidate, controllers[index]).then(result => {
+        if (done) return;
+        notes.push(result.note);
+        settled += 1;
+        if (result.accepted) {
+          complete(result.candidate.header, result.candidate.label);
+        } else if (settled >= unique.length) {
+          complete(candidates[0].header, null);
+        }
+      });
+    });
+    if (unique.length === 0) complete(candidates[0].header, null);
+  });
 }
 
 // sharedownload 118/113/加密 list 兜底：转存到自己网盘根目录

@@ -210,7 +210,9 @@ final class BadgeStore: ObservableObject {
                                     candidateCount: list.count)
         }
         let box = entriesBox
-        let matched = await Task.detached(priority: .userInitiated) {
+        // utility 优先级：1650 条规则逐候选匹配不与起播/
+        // 解码抢 CPU，徽章晚几百毫秒无感。
+        let matched = await Task.detached(priority: .utility) {
             box.match(candidates: list, limit: BadgeStore.maxMatch)
         }.value
         let ruleCount = count

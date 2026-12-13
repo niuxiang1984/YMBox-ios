@@ -15,6 +15,10 @@ final class AppDiagnosticStore: ObservableObject {
     /// 独立字段拼进播放段，播放器首帧/失败覆写 playbackSection
     /// 时不被冲掉。
     @Published var resolveNote = ""
+    /// 起播分段计时（详情页写解析/净化代理段，播放器首帧/
+    /// 失败时拼 load/首帧段）：定位起播慢在解析、探活
+    /// （探活耗时在 resolveNote）、净化/代理还是引擎 load。
+    @Published var startupTimingNote = ""
     @Published var configSection = "（未查询）"
     @Published var danmakuSection = "（未请求）"
     @Published var badgeSection = "（未匹配：徽章匹配未被调用，播放页未挂载或未进全屏）"

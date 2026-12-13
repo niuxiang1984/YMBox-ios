@@ -83,7 +83,7 @@ test("Baidu episodes require Baidu cookie and resolve via sharedownload", async 
     { baiduCookie: "BDUSS=fixture-value-long" }, async (url, options) => {
       calls.push(String(url));
       if (String(url).includes("d.pcs.baidu.com")) {
-        assert.match(options.headers["User-Agent"], /^netdisk;/);
+        // 并行探活：五形态同时发，任一形态 206 即胜出。
         assert.equal(options.headers.Range, "bytes=0-1023");
         return new Response("x", { status: 206,
           headers: { "content-type": "video/mp4" } });
@@ -95,11 +95,42 @@ test("Baidu episodes require Baidu cookie and resolve via sharedownload", async 
       return Response.json({ list: [{ dlink: "https://d.pcs.baidu.com/file/x" }] });
     });
   assert.equal(result.url, "https://d.pcs.baidu.com/file/x");
-  assert.equal(result.header.Cookie, "BDUSS=fixture-value-long");
   assert.equal(result.localProxy, false);
   assert.match(result.diagnostic,
-    /分享直链 百度直链探活 胜出=netdisk\+BDUSS｜netdisk\+BDUSS 206@d\.pcs\.baidu\.com video\/mp4 胜出/);
-  assert.equal(calls.length, 3);
+    /分享直链 百度直链探活 胜出=\S+ 探活耗时\d+ms（并行\d+形态）｜\S+ 206@d\.pcs\.baidu\.com video\/mp4 胜出/);
+  // tplconfig + sharedownload + 并行探活（胜出即返回，不等其余形态）。
+  assert.ok(calls.length >= 3);
+});
+
+test("Baidu dlink probe races shapes in parallel, slow first shape does not block", async () => {
+  const id = encode({ providerId: "baidu", shareId: "123456789", fileId: "42",
+    playToken: JSON.stringify({ fsId: "42", surl: "abcXYZ", uk: "7", pwd: "" }) });
+  const startedAt = Date.now();
+  const result = await resolveCatVodCloudPlayer({ id },
+    { baiduCookie: "BDUSS=fixture-value-long; STOKEN=fixture-stoken" },
+    async (url, options) => {
+      const text = String(url);
+      if (text.includes("tplconfig")) {
+        return Response.json({ data: { sign: "s", timestamp: 1, shareid: 9, uk: 8 } });
+      }
+      if (text.includes("sharedownload")) {
+        return Response.json({ list: [{ dlink: "https://d.pcs.baidu.com/file/slow" }] });
+      }
+      // 首形态（netdisk+BDUSS）慢拒，其余形态立即 206：
+      // 串行探活要等满首形态，并行应立即以快形态胜出。
+      if (options.headers.Cookie === "BDUSS=fixture-value-long"
+          && /^netdisk;/.test(options.headers["User-Agent"])) {
+        await new Promise(resolve => setTimeout(resolve, 600));
+        return new Response(null, { status: 403,
+          headers: { "content-type": "application/json" } });
+      }
+      return new Response("x", { status: 206,
+        headers: { "content-type": "video/mp4" } });
+    });
+  assert.equal(result.localProxy, false);
+  assert.doesNotMatch(result.diagnostic, /胜出=netdisk\+BDUSS/);
+  assert.ok(Date.now() - startedAt < 500,
+    `parallel probe took ${Date.now() - startedAt}ms`);
 });
 
 test("Baidu dlink probe all-rejected reports every shape and asks for local proxy", async () => {
