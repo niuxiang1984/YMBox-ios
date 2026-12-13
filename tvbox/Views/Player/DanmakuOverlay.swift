@@ -421,7 +421,11 @@ private final class DanmakuEngine {
         if playing {
             container.speed = Float(playbackRate)
             container.timeOffset = 0
-            container.beginTime = parentNow - time
+            // 本地时间=(父时间-beginTime)×speed，要等于播放
+            // 时间 time，beginTime 必须减 time/speed。旧版减
+            // time，2x 时本地时间=2×播放时间，弹幕整体跑偏
+            // 并被漂移重锚反复拽，表现为跟随倍速变速。
+            container.beginTime = parentNow - time / playbackRate
         } else {
             container.speed = 0
             container.timeOffset = time
