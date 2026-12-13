@@ -6,6 +6,19 @@ import Darwin
 /// 崩溃捕获：未捕获异常 + 致命信号 + 上次前台异常退出标记，
 /// 落 Application Support/TVBox/，诊断导出带上。信号处理只
 /// write 预生成字节缓冲到预开 fd，随后恢复默认重新抛出。
+/// C 信号处理（顶层函数不捕获上下文）：写预生成行后恢复默认重抛。
+private func crashSignalHandler(_ received: Int32) {
+    let fd = CrashLogStore.crashFDForHandler
+    if fd >= 0, var line = CrashLogStore.signalLine(for: received) {
+        line.withUnsafeMutableBufferPointer { buffer in
+            _ = write(fd, buffer.baseAddress, buffer.count)
+        }
+        fsync(fd)
+    }
+    signal(received, SIG_DFL)
+    raise(received)
+}
+
 enum CrashLogStore {
     private static var directory: URL? {
         FileManager.default.urls(for: .applicationSupportDirectory,
@@ -23,6 +36,10 @@ enum CrashLogStore {
     }
 
     nonisolated(unsafe) private static var crashFD: Int32 = -1
+    nonisolated(unsafe) static var crashFDForHandler: Int32 { crashFD }
+    nonisolated(unsafe) static func signalLine(for sig: Int32) -> [UInt8]? {
+        signalLines[sig]
+    }
     nonisolated(unsafe) private static var installed = false
     /// 每信号预生成记录行（handler 内不碰 Swift String）。
     nonisolated(unsafe) private static var signalLines: [Int32: [UInt8]] = [:]
@@ -56,17 +73,7 @@ enum CrashLogStore {
         for (sig, name) in names {
             signalLines[sig] = Array(
                 "\(stamp) v\(version) signal=\(name)(\(sig))\n".utf8)
-            signal(sig) { received in
-                let fd = CrashLogStore.crashFD
-                if fd >= 0, var line = CrashLogStore.signalLines[received] {
-                    line.withUnsafeMutableBufferPointer { buffer in
-                        _ = write(fd, buffer.baseAddress, buffer.count)
-                    }
-                    fsync(fd)
-                }
-                signal(received, SIG_DFL)
-                raise(received)
-            }
+            signal(sig, crashSignalHandler)
         }
         let previous = NSGetUncaughtExceptionHandler()
         NSSetUncaughtExceptionHandler { exception in
