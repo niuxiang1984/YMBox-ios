@@ -21,6 +21,7 @@ final class AppDiagnosticStore: ObservableObject {
     @Published var startupTimingNote = ""
     @Published var configSection = "（未查询）"
     @Published var danmakuSection = "（未请求）"
+    @Published var audioInsetNote = ""
     @Published var badgeSection = "（未匹配：徽章匹配未被调用，播放页未挂载或未进全屏）"
 
     private init() {}
@@ -123,7 +124,7 @@ final class AppDiagnosticStore: ObservableObject {
         \(danmakuSection)
 
         [徽章]
-        \(badgeSection)
+        \(badgeSection)\n\(audioInsetNote)
 
         [崩溃]
         \(CrashLogStore.diagnosticSection())

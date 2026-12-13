@@ -104,7 +104,7 @@ struct AudioModeView: View {
                 } else {
                     landscapeLayout(size: size, insets: insets)
                 }
-                backButton(insets: insets)
+                backButton(insets: insets, size: size)
                 if showMarkPopup {
                     markPopup(insets: insets)
                 }
@@ -167,7 +167,7 @@ struct AudioModeView: View {
 
     // MARK: 左上返回液态玻璃圆钮（同详情返回钮：clear 玻璃、52 命中）
 
-    private func backButton(insets: EdgeInsets) -> some View {
+    private func backButton(insets: EdgeInsets, size: CGSize) -> some View {
         VStack {
             HStack {
                 Button {
@@ -178,7 +178,6 @@ struct AudioModeView: View {
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
                         .glassCircle(interactive: true, clear: true)
-                        .frame(width: 52, height: 52)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -187,8 +186,22 @@ struct AudioModeView: View {
             }
             Spacer()
         }
-        .padding(.top, 8)
-        .padding(.leading, 16)
+        // 钉死与首页站点圆钮同坐标同尺寸：安全区内 top 8、
+        // leading 16、44×44。宿主 ignoresSafeArea 时 proxy
+        // 顶即屏顶，必须自己加回顶部安全区（竖屏灵动岛下
+        // 写死兜底 59，横屏对齐站点钮 top 8）。
+        .padding(.top, Self.pinnedTopInset(insets, size: size) + 8)
+        .padding(.leading, insets.leading + 16)
+        .onAppear {
+            AppDiagnosticStore.shared.audioInsetNote =
+                "音频返回钮 inset top=\(Int(insets.top)) leading=\(Int(insets.leading)) 钉死top=\(Int(Self.pinnedTopInset(insets, size: size) + 8))"
+        }
+    }
+
+    private static func pinnedTopInset(_ insets: EdgeInsets,
+                                       size: CGSize) -> CGFloat {
+        if insets.top > 0 { return insets.top }
+        return size.height >= size.width ? 59 : 0
     }
 
     // MARK: 竖屏布局（Yimi Music：唱片弹性区→标题→三行歌词→进度→五键）
