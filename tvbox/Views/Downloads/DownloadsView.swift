@@ -4,6 +4,10 @@ struct DownloadsView: View {
     @ObservedObject var manager: OfflineDownloadManager
     @State private var pendingRemoval: OfflineDownload?
     @State private var errorMessage: String?
+    /// 批量删除多选态。
+    @State private var selecting = false
+    @State private var selection: Set<UUID> = []
+    @State private var confirmBatchRemoval = false
 
     var body: some View {
         Group {
@@ -16,6 +20,12 @@ struct DownloadsView: View {
                         row(item)
                             .padding(.vertical, 8)
                             .listRowBackground(Color.clear)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                guard selecting else { return }
+                                if selection.contains(item.id) { selection.remove(item.id) }
+                                else { selection.insert(item.id) }
+                            }
                     }
                 }
                 .listStyle(.plain)
@@ -23,9 +33,32 @@ struct DownloadsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .navigationTitle("下载管理")
+        .navigationTitle(selecting ? "已选 \(selection.count) 项" : "下载管理")
+        .toolbar {
+            if !manager.downloads.isEmpty {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(selecting ? "取消" : "多选") {
+                        selecting.toggle()
+                        if !selecting { selection.removeAll() }
+                    }
+                }
+            }
+        }
         .safeAreaInset(edge: .bottom) {
-            if let error = manager.storageError {
+            if selecting {
+                HStack {
+                    Button(selection.count == manager.downloads.count ? "全不选" : "全选") {
+                        selection = selection.count == manager.downloads.count
+                            ? [] : Set(manager.downloads.map(\.id))
+                    }
+                    Spacer()
+                    Button("删除 \(selection.count) 项", role: .destructive) {
+                        confirmBatchRemoval = true
+                    }
+                    .disabled(selection.isEmpty)
+                }
+                .padding(.horizontal, 20).padding(.vertical, 12)
+            } else if let error = manager.storageError {
                 Text(error).font(.callout).foregroundStyle(AppTheme.primary).padding()
             } else {
                 Text("下载保存在此设备；退出应用会暂停任务。")
@@ -45,6 +78,20 @@ struct DownloadsView: View {
                 }
             }
         }
+        .confirmationDialog("删除选中的 \(selection.count) 份下载及其本地文件？",
+                            isPresented: $confirmBatchRemoval, titleVisibility: .visible) {
+            Button("删除 \(selection.count) 项", role: .destructive) {
+                let ids = selection
+                selection.removeAll()
+                selecting = false
+                Task {
+                    for id in ids {
+                        do { try await manager.remove(id) }
+                        catch { errorMessage = OfflineDownloadError.message(for: error) }
+                    }
+                }
+            }
+        }
         .alert("下载提示", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("好") { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }
@@ -53,14 +100,20 @@ struct DownloadsView: View {
     private func row(_ item: OfflineDownload) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: item.status == .completed ? "checkmark.circle.fill" : "arrow.down.circle")
-                    .font(.title2).foregroundStyle(item.status == .completed ? AppTheme.primary : AppTheme.primary)
+                if selecting {
+                    Image(systemName: selection.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                        .font(.title2)
+                        .foregroundStyle(selection.contains(item.id) ? AppTheme.primary : .secondary)
+                } else {
+                    Image(systemName: item.status == .completed ? "checkmark.circle.fill" : "arrow.down.circle")
+                        .font(.title2).foregroundStyle(AppTheme.primary)
+                }
                 VStack(alignment: .leading, spacing: 5) {
                     Text(item.title).font(.headline).lineLimit(2)
                     Text("\(item.episodeName) · \(item.flag)").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                actions(item)
+                if !selecting { actions(item) }
             }
             if item.status != .completed {
                 if let fraction = item.fractionCompleted { ProgressView(value: fraction).tint(AppTheme.primary) }
@@ -91,9 +144,11 @@ struct DownloadsView: View {
         HStack(spacing: 14) {
             switch item.status {
             case .completed:
-                if let url = manager.localURL(for: item) {
+                if manager.localURL(for: item) != nil {
                     NavigationLink {
-                        OfflinePlaybackView(url: url, title: "\(item.title) · \(item.episodeName)")
+                        OfflinePlaybackView(queue: OfflinePlaybackQueue.make(
+                            from: manager.downloads, startingAt: item,
+                            localURL: { manager.localURL(for: $0) }))
                     } label: { Label("播放", systemImage: "play.fill") }
                     .buttonStyle(.borderedProminent).tint(AppTheme.primary)
                 } else {
@@ -118,9 +173,81 @@ struct DownloadsView: View {
     }
 }
 
+/// 同一部剧的已下载连播队列：同接口同影片的已完成集，
+/// 按集号排序；同集多线路只留一份（优先点开的那条线路）。
+struct OfflinePlaybackQueue {
+    struct Entry: Identifiable {
+        let download: OfflineDownload
+        let url: URL
+        var id: UUID { download.id }
+    }
+
+    let entries: [Entry]
+    let startIndex: Int
+
+    static func make(from downloads: [OfflineDownload], startingAt item: OfflineDownload,
+                     localURL: (OfflineDownload) -> URL?) -> OfflinePlaybackQueue {
+        var byEpisode: [String: Entry] = [:]
+        for candidate in downloads where candidate.status == .completed
+            && candidate.sourceIdentity == item.sourceIdentity
+            && candidate.videoID == item.videoID {
+            guard let url = localURL(candidate) else { continue }
+            let key = candidate.episodeName
+            if let existing = byEpisode[key] {
+                // 同集重复下载：点开的线路优先，其次先下载的。
+                if existing.download.flag != item.flag, candidate.flag == item.flag {
+                    byEpisode[key] = Entry(download: candidate, url: url)
+                }
+            } else {
+                byEpisode[key] = Entry(download: candidate, url: url)
+            }
+        }
+        let sorted = byEpisode.values.sorted {
+            let a = episodeNumber($0.download.episodeName)
+            let b = episodeNumber($1.download.episodeName)
+            if a != b { return (a ?? .max) < (b ?? .max) }
+            return $0.download.createdAt < $1.download.createdAt
+        }
+        let start = sorted.firstIndex { $0.download.episodeName == item.episodeName } ?? 0
+        return OfflinePlaybackQueue(entries: sorted, startIndex: start)
+    }
+
+    private static func episodeNumber(_ name: String) -> Int? {
+        var digits = ""
+        for character in name {
+            if character.isNumber { digits.append(character) }
+            else if !digits.isEmpty { break }
+        }
+        return Int(digits)
+    }
+}
+
 private struct OfflinePlaybackView: View {
-    let url: URL
-    let title: String
+    let queue: OfflinePlaybackQueue
+    @State private var index: Int
+
+    init(queue: OfflinePlaybackQueue) {
+        self.queue = queue
+        _index = State(initialValue: queue.startIndex)
+    }
+
+    private var entry: OfflinePlaybackQueue.Entry? {
+        queue.entries.indices.contains(index) ? queue.entries[index] : queue.entries.first
+    }
+    private var url: URL { entry?.url ?? URL(fileURLWithPath: "/") }
+    private var title: String {
+        guard let entry else { return "" }
+        return "\(entry.download.title) · \(entry.download.episodeName)"
+    }
+    private var canPrevious: Bool { index > 0 }
+    private var canNext: Bool { index + 1 < queue.entries.count }
+
+    /// 播完/片尾自动下一集已下载；闭包捕获当集序号，
+    /// 旧集迟到的 ended 回调不连跳两集。
+    private func advance(from captured: Int) {
+        guard index == captured, canNext else { return }
+        index += 1
+    }
     @StateObject private var system = SystemPlayerSessionController()
     @StateObject private var mpv = MPVPlayerController()
     @StateObject private var ks = AetherPlayerSessionController()
@@ -148,7 +275,13 @@ private struct OfflinePlaybackView: View {
                 system.stop(); mpv.stop(); ks.stop()
                 dismiss()
             }) {
-                FullScreenPlayerView(urlString: url.absoluteString, systemController: system,
+                FullScreenPlayerView(urlString: url.absoluteString,
+                                     onPlaybackEnded: { advance(from: index) },
+                                     canPlayNext: canNext,
+                                     onPlayNext: { advance(from: index) },
+                                     canPlayPrevious: canPrevious,
+                                     onPlayPrevious: { if canPrevious { index -= 1 } },
+                                     systemController: system,
                                      mpvController: mpv, aetherController: ks,
                                      fallbackBadgeTitle: title)
             }
@@ -161,9 +294,12 @@ private struct OfflinePlaybackView: View {
 
     #if os(macOS)
     private var player: some View {
-        PlayerView(urlString: url.absoluteString, onToggleFullScreen: {
-            (NSApp.keyWindow ?? NSApp.mainWindow)?.toggleFullScreen(nil)
-        }, systemController: system, mpvController: mpv, aetherController: ks)
+        PlayerView(urlString: url.absoluteString,
+                   onPlaybackEnded: { advance(from: index) },
+                   onToggleFullScreen: {
+                       (NSApp.keyWindow ?? NSApp.mainWindow)?.toggleFullScreen(nil)
+                   }, canPlayNext: canNext, onPlayNext: { advance(from: index) },
+                   systemController: system, mpvController: mpv, aetherController: ks)
     }
     #endif
 }

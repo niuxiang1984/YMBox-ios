@@ -2940,6 +2940,9 @@ struct FullScreenPlayerView: View {
     var onPlaybackEnded: (() -> Void)? = nil
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
+    /// 无宿主（下载连播）上一集；有宿主时以宿主为准。
+    var canPlayPrevious: Bool = false
+    var onPlayPrevious: (() -> Void)? = nil
     var systemController: SystemPlayerSessionController? = nil
     var mpvController: MPVPlayerController? = nil
     var aetherController: AetherPlayerSessionController? = nil
@@ -3018,6 +3021,9 @@ struct FullScreenPlayerView: View {
             }
             context.canPlayPrevious = hostContext.canPlayPrevious
             context.onPlayPrevious = hostContext.onPlayPrevious
+        } else if onPlayPrevious != nil {
+            context.canPlayPrevious = canPlayPrevious
+            context.onPlayPrevious = onPlayPrevious
         }
         context.isFullScreen = true
         context.onClose = close
