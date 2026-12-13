@@ -32,6 +32,10 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published var durationSeconds: Double = 0
     @Published var bufferedSeconds: Double?
     @Published var playbackRate: Float = 1.0
+    /// 长按临时倍速（弹幕恒速换算要用实际倍速，只传设定档
+    /// 长按时弹幕仍按设定档换算、跟随视频变速）。
+    @Published private(set) var transientRate: Float?
+    var effectivePlaybackRate: Float { transientRate ?? playbackRate }
     @Published var playbackError: String?
     @Published var audioTracks: [PlayerTrackChoice] = []
     @Published var selectedAudioTrackID: Int?
@@ -66,6 +70,14 @@ final class AetherPlayerSessionController: ObservableObject {
     private var loadStartedAt: Date?
     private var firstFrameRecordedGeneration = 0
     private var startupProfileNote = ""
+    /// 当前 load 是否走了 nativeRemoteHLS（AVPlayer 直交，
+    /// remoteBypass）：真机 nativeItemFailed 首帧未到时自动
+    /// 回退摄取/demux 路径重试一次。采集 m3u8 地址可重试
+    /// （非一次性网盘直链，网盘原画不走 native 不受影响）。
+    private var currentNativeRemoteHLS = false
+    private var didNativeFallback = false
+    private var nativeFallbackNote = ""
+    private var currentStartPosition: Double = 0
     private var liveResetCount = 0
     private var onProgressChanged: ((Double, Double?) -> Void)?
     private var onPlaybackEnded: (() -> Void)?
@@ -135,10 +147,14 @@ final class AetherPlayerSessionController: ObservableObject {
         currentSubtitles = sourceSubtitles
         currentIsLive = isLive
         liveResetCount = 0
+        didNativeFallback = false
+        nativeFallbackNote = ""
         startLoad(url: url, startPosition: startPosition)
     }
 
-    private func startLoad(url: URL, startPosition: Double) {
+    private func startLoad(url: URL, startPosition: Double,
+                           forceIngest: Bool = false) {
+        currentStartPosition = startPosition
         guard let engine else { return }
         loadGeneration += 1
         let generation = loadGeneration
@@ -201,12 +217,14 @@ final class AetherPlayerSessionController: ObservableObject {
             options.maxAnalyzeDuration = maxAnalyze
         }
         options.progressiveSegmentDelivery = true
-        options.nativeRemoteHLS = profile.nativeRemoteHLS
+        options.nativeRemoteHLS = profile.nativeRemoteHLS && !forceIngest
+        currentNativeRemoteHLS = options.nativeRemoteHLS
         options.forwardBufferSegments = 6
         options.generatesBackgroundScrubPreviews = false
         options.skipsContainerAttachments = true
         if profile.audioOnly { options.audioOnly = true }
         startupProfileNote = profile.note
+            + (forceIngest ? " · 回退摄取nativeRemoteHLS=关" : "")
         loadStartedAt = Date()
         Task { @MainActor [weak self] in
             do {
@@ -294,6 +312,7 @@ final class AetherPlayerSessionController: ObservableObject {
     func stop() {
         wantsPlay = false
         isTransientRateActive = false
+        transientRate = nil
         onProgressChanged = nil
         onPlaybackEnded = nil
         onPlaybackFailed = nil
@@ -374,6 +393,7 @@ final class AetherPlayerSessionController: ObservableObject {
             .min(by: { abs($0 - rate) < abs($1 - rate) }) ?? 1.0
         playbackRate = normalized
         isTransientRateActive = false
+        transientRate = nil
         // 暂停/加载中只记设定档、不直写引擎：对暂停态写
         // 非零速率可能把引擎带回播放；恢复播放/load 完成/
         // .playing 跃迁处统一重申（applyPlaybackRate）。
@@ -384,11 +404,13 @@ final class AetherPlayerSessionController: ObservableObject {
     func setRateTransient(_ rate: Float) {
         guard isOwner else { return }
         isTransientRateActive = true
-        engine?.setRate(min(max(rate, 0.5), Self.maxRate))
+        transientRate = min(max(rate, 0.5), Self.maxRate)
+        engine?.setRate(transientRate ?? rate)
     }
 
     func restorePlaybackRate() {
         isTransientRateActive = false
+        transientRate = nil
         if isPlaying { applyPlaybackRate() }
     }
 
@@ -696,11 +718,41 @@ final class AetherPlayerSessionController: ObservableObject {
         起播 \(startupProfileNote) · progressiveSegmentDelivery=开 · forwardBufferSegments=6
         首帧 \(elapsedMs)ms（load→hasFirstFrameReadyForDisplay）
         AetherEngine 7.82.0 · videoRoute=\(engine.map { "\($0.videoRoute.rawValue)" } ?? "无") · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无") · 尺寸 \(Int(videoSize.width))x\(Int(videoSize.height))
+        \(nativeFallbackNote.isEmpty ? "原生HLS回退 未触发" : nativeFallbackNote + " · 回退后首帧成功")
         """
     }
 
     private func reportFailure(message: String) {
         guard !didReportFailure else { return }
+        // nativeRemoteHLS（remoteBypass）首帧前失败自动回退
+        // 摄取/demux 重试一次：真机采集 m3u8 nativeItemFailed
+        // 2335ms 首帧未到，ingest 回退默认开并未接住。采集
+        // 地址可重试；一次性网盘直链不走 native，不在此列。
+        if currentNativeRemoteHLS, !didNativeFallback, !currentIsLive,
+           firstFrameRecordedGeneration != loadGeneration,
+           let urlString = currentURLString,
+           let url = URL(string: urlString) {
+            didNativeFallback = true
+            let kind = engine?.errorInfo.map { "\($0.kind)" } ?? "无"
+            let route = engine.map { "\($0.videoRoute.rawValue)" } ?? "无"
+            let elapsedMs = loadStartedAt.map {
+                Int(Date().timeIntervalSince($0) * 1000)
+            } ?? -1
+            nativeFallbackNote = "原生HLS回退 已触发"
+                + "（kind=\(kind) route=\(route) 首帧未到 \(elapsedMs)ms）"
+            AppDiagnosticStore.shared.playbackSection = """
+            地址 \(AppDiagnosticStore.maskedURL(urlString))
+            \(nativeFallbackNote)，摄取/demux 路径重试中
+            起播 \(startupProfileNote)
+            """
+            isPreparing = true
+            playbackError = nil
+            startLoad(url: url,
+                      startPosition: max(currentTimeSeconds,
+                                         currentStartPosition),
+                      forceIngest: true)
+            return
+        }
         didReportFailure = true
         isPlaying = false
         isPreparing = false
@@ -725,7 +777,8 @@ final class AetherPlayerSessionController: ObservableObject {
         AetherEngine 7.82.0 · state=\(engine.map { "\($0.state)" } ?? "无") · errorInfo.kind=\(kind) · videoRoute=\(route) · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无")
         尺寸 \(Int(videoSize.width))x\(Int(videoSize.height)) · 音轨 \(audioTracks.count) · 字幕轨 \(subtitleTracks.count) · 倍速 \(playbackRate)x · prebuffer=\(AppSettings.prebufferToFile)
         起播 \(startupProfileNote) · progressiveSegmentDelivery=开 · forwardBufferSegments=6 · 首帧未到（load 后 \(loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1)ms 失败）
-        单发直连（无重试梯队/看门狗，防重复消费一次性地址）
+        \(nativeFallbackNote.isEmpty ? "原生HLS回退 未触发（非native路径或已出首帧）" : nativeFallbackNote + " · 回退后仍失败")
+        单发直连（原生HLS回退外无重试梯队/看门狗，防重复消费一次性地址）
         """
         onPlaybackFailed?()
     }
@@ -743,6 +796,7 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published var durationSeconds: Double = 0
     @Published var bufferedSeconds: Double?
     @Published var playbackRate: Float = 1.0
+    var effectivePlaybackRate: Float { playbackRate }
     @Published var playbackError: String? = "当前构建不含 AetherEngine 内核"
     @Published var audioTracks: [PlayerTrackChoice] = []
     @Published var selectedAudioTrackID: Int?
@@ -918,7 +972,7 @@ struct AetherPlayerContentView: View {
                     items: danmakuLoader.items,
                     currentTime: controller.currentTimeSeconds,
                     isPlaying: controller.isPlaying,
-                    playbackRate: Double(controller.playbackRate))
+                    playbackRate: Double(controller.effectivePlaybackRate))
             }
         }
         .overlay {
