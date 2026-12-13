@@ -11,6 +11,7 @@ struct BadgeRowView: View {
 
     @ObservedObject private var store = BadgeStore.shared
     @State private var badges: [MediaBadge] = []
+    @State private var images: [String: PlatformImage] = [:]
 
     private var taskKey: String {
         Self.stableTaskKey(sources: sources, revision: store.revision)
@@ -41,20 +42,16 @@ struct BadgeRowView: View {
     }
 
     var body: some View {
-        // 照 YMBox：后台 match → Row 直接 AsyncImage 图标，
-        // 本地预渲染 PNG 直显，无 generation/渲染管线。
+        // 后台 match → 逐枚取图（本地预渲染 PNG / 远程 SVG
+        // 渲染转 PNG 缓存 / 远程位图直解，BadgeSVGRenderer）。
+        // 旧版只显本地 PNG 命中的徽章，其他包图标全被过滤；
+        // 且 frame(maxWidth:132) 让每枚占满 132 宽、间距看似
+        // 很开。现按图片真实宽高比定宽，间距恒 4。
         // 恒占高 22 保证 .task 挂载。
         HStack(alignment: .bottom, spacing: 4) {
             ForEach(badges) { badge in
-                if let url = BadgeSVGRenderer.localPNGURL(for: badge.imageURL) {
-                    AsyncImage(url: url) { image in
-                        image.resizable().aspectRatio(contentMode: .fit)
-                    } placeholder: {
-                        Color.clear
-                    }
-                    .frame(height: 22)
-                    .frame(maxWidth: 132, alignment: .leading)
-                    .accessibilityLabel(badge.name)
+                if let image = images[badge.id] {
+                    badgeImage(image, name: badge.name)
                 }
             }
             Spacer(minLength: 0)
@@ -62,8 +59,23 @@ struct BadgeRowView: View {
         .frame(height: 22, alignment: .bottomLeading)
         .clipped()
         .task(id: taskKey) {
-            badges = await BadgeStore.shared.matchBadges(candidates: sources)
+            let matched = await BadgeStore.shared.matchBadges(candidates: sources)
+            badges = matched
+            // 逐枚取图上屏：本地 PNG 立即命中，远程 SVG
+            // 下载+渲染转 PNG 后补上（渲染器内有内存/磁盘缓存）。
+            for badge in matched {
+                if Task.isCancelled { return }
+                if let image = await BadgeSVGRenderer.shared.image(for: badge.imageURL) {
+                    images[badge.id] = image
+                }
+            }
         }
+    }
+
+    /// 显示宽按真实宽高比（高 22，上限 132=高×6 同 Android）。
+    private static func displayWidth(for image: PlatformImage) -> CGFloat {
+        guard image.size.height > 0 else { return 22 }
+        return min(132, max(8, 22 * image.size.width / image.size.height))
     }
 
     @ViewBuilder

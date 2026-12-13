@@ -89,6 +89,11 @@ final class SpiderGatewayService {
     /// 线程活着时是空转，自愈假成功、队列永远不清）。
     private let bundleLock = NSLock()
     private var lastBundleURL: String?
+    /// 最近一次引擎应答时刻：隔夜/长后台后首个请求先健康
+    /// 检查，监听 socket 已死时先真重启再发请求，不再让
+    /// 搜索/详情各自撞 cannotConnect 后才自愈（且旧自愈
+    /// 连 restart 端点都够不着，永远救不回）。
+    private var lastEngineOKAt: Date?
 
     private init() {}
 
@@ -429,6 +434,19 @@ final class SpiderGatewayService {
         let connection = SpiderGatewaySettings.connection
 #endif
 
+        // 请求前健康检查：距上次引擎应答超过 90 秒（隔夜
+        // 后台/长挂起）先探活，死了先真重启再发本请求。
+        // 并发首批共用 healGate 一次探活/重启。
+        if action != "player", engineStale {
+            _ = await healGate.heal { [self] in
+                if await self.engineHealth().ok {
+                    self.markEngineOK()
+                    return true
+                }
+                return await self.restartEngineSession(bundleURL: jar)
+            }
+        }
+
         let request = SpiderInvokeRequest(
             version: 1,
             action: action,
@@ -441,10 +459,13 @@ final class SpiderGatewayService {
             ),
             arguments: .dict(arguments)
         )
-        let endpoint = connection.baseURL + "/v1/spider/invoke"
-        let headers = connection.token.isEmpty
+        // 预检重启可能换了监听端口，连接信息重读。
+        let liveConnection = SpiderGatewaySettings.connection.baseURL.isEmpty
+            ? connection : SpiderGatewaySettings.connection
+        let endpoint = liveConnection.baseURL + "/v1/spider/invoke"
+        let headers = liveConnection.token.isEmpty
             ? nil
-            : ["Authorization": "Bearer \(connection.token)"]
+            : ["Authorization": "Bearer \(liveConnection.token)"]
         let response: String
         do {
             response = try await network.postJSON(
@@ -488,6 +509,7 @@ final class SpiderGatewayService {
                 longTimeout: true
             )
         }
+        markEngineOK()
         guard let data = response.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw SpiderGatewayError.invalidResponse
@@ -538,6 +560,19 @@ final class SpiderGatewayService {
     /// 网关本身连不上时退回 ensureStarted 拉起。成功与否以
     /// 重启后 /health 实测为准——旧版 ensureStarted 线程活着
     /// 时直接返回陈旧 URL 且报成功，自愈假成功后重试照样死。
+    private var engineStale: Bool {
+        bundleLock.lock()
+        defer { bundleLock.unlock() }
+        guard let lastEngineOKAt else { return true }
+        return Date().timeIntervalSince(lastEngineOKAt) > 90
+    }
+
+    private func markEngineOK() {
+        bundleLock.lock()
+        lastEngineOKAt = Date()
+        bundleLock.unlock()
+    }
+
     private func restartEngineSession(bundleURL: String?) async -> Bool {
         let bundle = bundleURL ?? rememberedBundle
         if let bundle {
@@ -552,17 +587,30 @@ final class SpiderGatewayService {
                     maxRetries: 0,
                     longTimeout: true
                 )
-                return await engineHealth().ok
+                if await engineHealth().ok {
+                    markEngineOK()
+                    return true
+                }
             } catch {
-                // fall through to ensureStarted
+                // 监听已死时 restart 端点本身连不上，走原生信号真重启。
             }
         }
-        do {
-            try await prepareGatewayIfNeeded(bundleURL: bundle)
-            return await engineHealth().ok
-        } catch {
-            return false
+        // 真重启：通知 JS 看门狗重监听+重置会话（HTTP 通道
+        // 已死，只能走原生桥），轮询健康直到恢复（看门狗
+        // 2 秒一拍，含重监听与会话重建预留 15 秒）。
+        #if os(iOS)
+        MobileSpiderGateway.shared.requestEngineRestart()
+        #endif
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline {
+            try? await prepareGatewayIfNeeded(bundleURL: bundle)
+            if await engineHealth().ok {
+                markEngineOK()
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
         }
+        return false
     }
 
     private func prepareGatewayIfNeeded(

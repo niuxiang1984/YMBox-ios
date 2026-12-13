@@ -7,6 +7,7 @@ static NSThread *engineThread;
 static NSString *configurationJSON;
 static NSString *listeningURL;
 static NSString *startupError;
+static BOOL restartRequested;
 
 static napi_value configuration(napi_env env, napi_callback_info info) {
     @synchronized (TVBoxNodeRuntime.class) {
@@ -41,6 +42,17 @@ static napi_value ready(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
+static napi_value restartPending(napi_env env, napi_callback_info info) {
+    BOOL pending;
+    @synchronized (TVBoxNodeRuntime.class) {
+        pending = restartRequested;
+        restartRequested = NO;
+    }
+    napi_value value;
+    napi_get_boolean(env, pending, &value);
+    return value;
+}
+
 static napi_value failed(napi_env env, napi_callback_info info) {
     // Do not forward provider URLs, credentials or arbitrary exception text.
     @synchronized (TVBoxNodeRuntime.class) { startupError = @"手机内置脚本引擎启动失败，请重新启动 App"; }
@@ -57,9 +69,10 @@ static napi_value initializeBridge(napi_env env, napi_value exports) {
     napi_property_descriptor methods[] = {
         { "configuration", NULL, configuration, NULL, NULL, NULL, napi_default, NULL },
         { "ready", NULL, ready, NULL, NULL, NULL, napi_default, NULL },
-        { "failed", NULL, failed, NULL, NULL, NULL, napi_default, NULL }
+        { "failed", NULL, failed, NULL, NULL, NULL, napi_default, NULL },
+        { "restartPending", NULL, restartPending, NULL, NULL, NULL, napi_default, NULL }
     };
-    napi_define_properties(env, exports, 3, methods);
+    napi_define_properties(env, exports, 4, methods);
     return exports;
 }
 
@@ -135,4 +148,5 @@ static napi_value initializeBridge(napi_env env, napi_value exports) {
 
 + (NSString *)listeningURL { @synchronized (self) { return listeningURL; } }
 + (NSString *)startupError { @synchronized (self) { return startupError; } }
++ (void)requestRestart { @synchronized (self) { restartRequested = YES; } }
 @end

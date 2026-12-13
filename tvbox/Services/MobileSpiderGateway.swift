@@ -65,6 +65,13 @@ final class MobileSpiderGateway {
         throw MobileSpiderError.startupTimedOut
     }
 
+    /// 隔夜挂起后监听 socket 已死但引擎线程还活着，
+    /// ensureStarted 只会回陈旧端口；通知 JS 看门狗重监听
+    /// 并重置会话，ready 回调会更新 listeningURL。
+    nonisolated func requestEngineRestart() {
+        TVBoxNodeRuntime.requestRestart()
+    }
+
     nonisolated static func allowedBundleURLs(for reference: String?) -> [String] {
         var values = [SourceBean.cloudPanBundleURL, SourceBean.cloudPanBundleURL + ".md5"]
         guard let reference, var url = URLComponents(

@@ -242,6 +242,26 @@ export function createGateway(config, dependencies = {}) {
       });
       return server.address();
     },
+    // Overnight suspension kills the listening socket while the
+    // Node thread/event loop survive: clients get cannotConnect
+    // forever and the restart endpoint is unreachable too. Close
+    // and re-listen (same port when possible) + drop CatVod
+    // sessions whose sockets died with the suspension.
+    async relisten() {
+      const previousPort = server.address()?.port || config.port || 0;
+      try { server.closeAllConnections?.(); } catch {}
+      if (server.listening) {
+        await new Promise((resolve) => server.close(() => resolve()));
+      }
+      if (typeof catVod.reset === "function") catVod.reset();
+      try {
+        config.port = previousPort;
+        return await this.listen();
+      } catch {
+        config.port = 0;
+        return await this.listen();
+      }
+    },
     async close() {
       workers.close();
       catVod.close();

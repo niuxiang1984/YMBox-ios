@@ -33,8 +33,49 @@ export async function startMobileGateway(bridge, dependencies = {}) {
       config.token = current.token;
     }
   });
-  const address = await gateway.listen();
+  let address = await gateway.listen();
   bridge.ready(`http://127.0.0.1:${address.port}`);
+  // Suspension watchdog: after overnight backgrounding the
+  // listening socket is dead but this event loop resumes, so a
+  // timer can still self-heal. Native side also flags
+  // restartPending() when its health check cannot connect
+  // (the HTTP restart endpoint is unreachable in that state).
+  let relistening = false;
+  let lastRelistenAt = 0;
+  let healthFailures = 0;
+  const watchdog = setInterval(async () => {
+    if (relistening) return;
+    let needed = false;
+    try { needed = bridge.restartPending?.() === true; } catch {}
+    if (!needed) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${address.port}/health`,
+          { signal: AbortSignal.timeout(1_500) });
+        needed = !response.ok;
+        healthFailures = needed ? healthFailures + 1 : 0;
+        needed = healthFailures >= 2;
+      } catch {
+        healthFailures += 1;
+        needed = healthFailures >= 2;
+      }
+    }
+    if (!needed || Date.now() - lastRelistenAt < 10_000) return;
+    relistening = true;
+    lastRelistenAt = Date.now();
+    healthFailures = 0;
+    try {
+      address = await gateway.relisten();
+      bridge.ready(`http://127.0.0.1:${address.port}`);
+    } catch {
+      try {
+        address = await gateway.relisten();
+        bridge.ready(`http://127.0.0.1:${address.port}`);
+      } catch {}
+    } finally {
+      relistening = false;
+    }
+  }, 2_000);
+  watchdog.unref?.();
   return gateway;
 }
 

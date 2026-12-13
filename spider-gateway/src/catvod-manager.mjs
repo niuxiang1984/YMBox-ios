@@ -449,6 +449,24 @@ export class CatVodManager {
     }
   }
 
+  // Full session reset for overnight-suspension recovery: the
+  // worker/session sockets die with the suspended process while
+  // the manager object survives; close() is terminal, reset()
+  // drops every session/queue and lets the next invoke rebuild.
+  reset() {
+    const waiters = this.invokeWaiters;
+    this.invokeWaiters = [];
+    for (const waiter of waiters) waiter.reject(
+      new GatewayError("CATVOD_STOPPED", "CatVod stopped", 502));
+    for (const session of this.startingSessions) session.close();
+    this.startingSessions.clear();
+    for (const session of this.sessions.values()) session.close();
+    this.sessions.clear();
+    this.creating.clear();
+    this.activeInvokes = 0;
+    this.closed = false;
+  }
+
   close() {
     if (this.closed) return;
     this.closed = true;

@@ -12,6 +12,9 @@ NS_ASSUME_NONNULL_BEGIN
     NS_SWIFT_NAME(start(script:assetsDirectory:runtimeDirectory:configDirectory:configuration:));
 + (nullable NSString *)listeningURL;
 + (nullable NSString *)startupError;
+/// Ask the JS watchdog to re-listen + reset sessions (suspension
+/// killed the socket while the engine thread survived).
++ (void)requestRestart;
 @end
 
 NS_ASSUME_NONNULL_END

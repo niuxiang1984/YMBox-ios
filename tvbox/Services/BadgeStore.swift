@@ -157,13 +157,20 @@ final class BadgeStore: ObservableObject {
         out.reserveCapacity(filters.count)
         for (index, item) in filters.enumerated() {
             if let enabled = item["isEnabled"] as? Bool, !enabled { continue }
-            let pattern = item["pattern"] as? String ?? ""
+            if let enabled = item["isEnabled"] as? NSNumber, !enabled.boolValue { continue }
+            if let enabled = item["enabled"] as? Bool, !enabled { continue }
+            let pattern = (item["pattern"] as? String)
+                ?? (item["regex"] as? String) ?? ""
             if pattern.isEmpty { continue }
+            // 图标字段各包不一：imageURL/imageUrl/icon/image/url。
+            let imageURL = ["imageURL", "imageUrl", "icon", "image", "url"]
+                .compactMap { item[$0] as? String }
+                .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? ""
             out.append(MediaBadge(
                 id: item["id"] as? String ?? "badge_\(index)",
                 name: item["name"] as? String ?? "",
                 groupId: item["groupId"] as? String ?? "",
-                imageURL: item["imageURL"] as? String ?? "",
+                imageURL: imageURL.trimmingCharacters(in: .whitespaces),
                 pattern: pattern))
         }
         return out
@@ -280,7 +287,18 @@ final class BadgeStore: ObservableObject {
             + "\n断点: Row直显本地PNG · 本地图标可读 "
             + "\(BadgeSVGRenderer.bundledIconCount)/\(BadgeSVGRenderer.bundledIconNames.count)"
             + "\n候选: " + list.map { String($0.prefix(120)) }.joined(separator: " | ")
-        return matched
+        // 相对图标地址按徽章包来源 URL 解析（自定义包常见）。
+        let base = URL(string: sourceURL)
+        return matched.map { badge in
+            guard !badge.imageURL.isEmpty,
+                  URL(string: badge.imageURL)?.scheme == nil,
+                  let base,
+                  let resolved = URL(string: badge.imageURL, relativeTo: base)?.absoluteString
+            else { return badge }
+            return MediaBadge(id: badge.id, name: badge.name,
+                              groupId: badge.groupId, imageURL: resolved,
+                              pattern: badge.pattern)
+        }
     }
 
     /// 渲染结果续写诊断（仅最新代次，防旧任务覆盖）；逐枚
