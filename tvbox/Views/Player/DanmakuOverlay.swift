@@ -410,9 +410,11 @@ private final class DanmakuEngine {
         }
         if diagnosedFingerprint != fingerprint, !items.isEmpty {
             diagnosedFingerprint = fingerprint
-            AppDiagnosticStore.shared.danmakuSection +=
-                " · 渲染 活跃\(active.count) 容器\(Int(config.width))x\(Int(config.height))"
+            let note = " · 渲染 活跃\(active.count) 容器\(Int(config.width))x\(Int(config.height))"
                 + " 本地时\(String(format: "%.1f", now)) 条数\(items.count)"
+            Task { @MainActor in
+                AppDiagnosticStore.shared.danmakuSection += note
+            }
         }
         if dropped.count > 4000 { dropped.removeAll() }
     }
