@@ -64,6 +64,10 @@ struct HeroCarouselView: View {
     /// 是否已回传过任一底色：未命中缓存时只在首帧回传种子色
     /// 垫底，之后保持上一张取色等新色算好，滑动途中不闪种子红。
     @State private var hasReportedColor = false
+    /// 跟手底色已回传的量化步（进场页+进度步）：进度量化
+    /// 1/90 步回传，背景层三团径向渐变不逐 pan 事件重栅格，
+    /// 色阶步进在深色底上不可见。
+    @State private var lastBlendedColorStep: String = ""
     /// 吸附滑动动画进行中：期间 TMDB 结果先挂起、预取延后，
     /// 不与滑动动画抢主线程/解码。
     @State private var isSettling = false
@@ -416,8 +420,11 @@ struct HeroCarouselView: View {
             isSettling = false
             onSlideStateChange(true)
         }
-        let clamped = min(max(dx, -pageWidth), pageWidth)
-        if abs(clamped - dragOffset) > 0.01 { dragOffset = clamped }
+        // 跟手位移量化到 0.5pt：pan 事件频率可高于刷新率，
+        // 亚像素抖动逐事件写 @State 只会多触发整页 diff，
+        // 画面上看不出 0.5pt 以下差别。
+        let clamped = (min(max(dx, -pageWidth), pageWidth) * 2).rounded() / 2
+        if clamped != dragOffset { dragOffset = clamped }
         reportBlendedColor()
     }
 
@@ -468,6 +475,7 @@ struct HeroCarouselView: View {
             return
         }
         isSettling = true
+        lastBlendedColorStep = ""
         onSlideStateChange(true)
         // 吸附/弹回/自动：底色动画到目标页取色，时长与滑动
         // 同步（跟手段已按进度插值到中途色，动画从中途色续走）。
@@ -657,8 +665,10 @@ struct HeroCarouselView: View {
             let data = pageData(for: videos[index])
             if let url = data.url { urls.append(url) }
             if let logoURL = data.logoURL { logoURLs.append(logoURL) }
-            // 本片预取图（站点图）一并预取低档，高清未到时垫底。
-            if let site = URL.posterURL(from: videos[index].pic) { previewURLs.append(site) }
+            // 本片预取图（站点图/TMDB w500）一并预取低档并
+            // 立即解码进缓存（ShouldCacheImmediately），
+            // 高清未到时垫底、滑入帧不现解码。
+            previewURLs.append(contentsOf: data.previewURLs)
         }
         ImageLoader.shared.prefetch(urls: urls, maxPixelSize: 1600)
         ImageLoader.shared.prefetch(urls: previewURLs, maxPixelSize: 540)
@@ -750,7 +760,11 @@ struct HeroCarouselView: View {
         }
         let incoming = (currentIndex + (dragOffset < 0 ? 1 : -1)
                         + videos.count) % videos.count
-        let progress = Double(min(abs(dragOffset) / pageWidth, 1))
+        let rawProgress = Double(min(abs(dragOffset) / pageWidth, 1))
+        let progress = (rawProgress * 90).rounded() / 90
+        let stepKey = "\(incoming)|\(Int(progress * 90))"
+        if stepKey == lastBlendedColorStep { return }
+        lastBlendedColorStep = stepKey
         let from = cachedColor(for: currentIndex)
         let to = cachedColor(for: incoming)
         for index in [currentIndex, incoming]
@@ -1051,9 +1065,10 @@ private struct HeroPageView: View, Equatable {
                 .allowsHitTesting(false)
             }
             .frame(width: width, height: height)
-            // 整页合成一层：横滑逐帧只平移图层，海报蒙版/
-            // caption 阴影/Logo 不逐帧参与合成。
-            .compositingGroup()
+            // 整页栅格化成一张纹理：横滑逐帧只做 GPU 平移，
+            // 海报羽化蒙版/亮度饱和滤镜/caption 阴影/Logo
+            // 全部烘焙进纹理，不逐帧参与合成与离屏滤镜。
+            .drawingGroup(opaque: false)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -384,6 +384,9 @@ struct PlayerChromeActions {
     var onScreenshot: (() -> Void)? = nil
     /// 进入音频模式（唱片页）；nil 不渲染入口（下载/直播等）。
     var onShowAudioMode: (() -> Void)? = nil
+    /// 画中画开关（顶栏按钮，用户 2026-12-13 要求恢复）；
+    /// nil 不渲染（内核/路线不支持时不放假按钮）。
+    var onTogglePictureInPicture: (() -> Void)? = nil
     var onRotate: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     var onSwitchEngine: (() -> Void)? = nil
@@ -609,6 +612,20 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             PlayerRoutePickerView()
                 .frame(width: 48, height: 48)
                 .accessibilityLabel("投屏")
+            if let onTogglePictureInPicture = actions.onTogglePictureInPicture {
+                Button {
+                    actions.onInteract()
+                    onTogglePictureInPicture()
+                } label: {
+                    Image(systemName: "pip.enter")
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("画中画")
+            }
             #endif
             if actions.onSelectSubtitleTrack != nil {
                 Button {

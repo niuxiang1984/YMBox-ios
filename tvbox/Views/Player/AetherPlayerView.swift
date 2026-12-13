@@ -6,6 +6,7 @@ import AetherEngine
 #endif
 #if os(iOS)
 import UIKit
+import AVKit
 #elseif os(macOS)
 import AppKit
 #endif
@@ -47,6 +48,14 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published var netSpeedText = "0B/s"
     @Published var badgeRuntimeSources: [String] = []
     @Published private(set) var surfaceRevision = 0
+    /// 画中画可用（原生路线有 nativePlayerLayer 或软件
+    /// 路线有 softwarePiPSource）：顶栏按钮据此渲染，
+    /// 不可用不放假按钮。
+    @Published private(set) var pictureInPictureAvailable = false
+    #if os(iOS)
+    private var pictureInPictureController: AVPictureInPictureController?
+    private var pictureInPictureDelegate: AetherPiPDelegate?
+    #endif
 
     var isActuallyPlaying: Bool { isPlaying }
 
@@ -467,6 +476,58 @@ final class AetherPlayerSessionController: ObservableObject {
         }
     }
 
+    /// 画中画开关（顶栏按钮）：已开则关，未开则开。
+    /// 开前重申音频会话 .playback/.moviePlayback（默认
+    /// route-sharing policy）：AE 旧版 longFormAudio 策略
+    /// 会让 isPictureInPicturePossible 恒 false。
+    func togglePictureInPicture() {
+        #if os(iOS)
+        guard isOwner else { return }
+        rebuildPictureInPictureController()
+        guard let pip = pictureInPictureController else { return }
+        if pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+        } else if pip.isPictureInPicturePossible {
+            PlayerAudioSession.activate()
+            pip.startPictureInPicture()
+        }
+        #endif
+    }
+
+    /// 按当前路线重建 PiP 控制器（AE 宿主契约）：原生
+    /// 路线绕引擎 nativePlayerLayer 建，软件路线用
+    /// softwarePiPSource.makePictureInPictureController()，
+    /// source 每次变化必须重建；delegate 回报
+    /// pictureInPictureActive 保后台管线存活。
+    private func rebuildPictureInPictureController() {
+        #if os(iOS)
+        guard AVPictureInPictureController.isPictureInPictureSupported(),
+              let engine else {
+            pictureInPictureAvailable = false
+            return
+        }
+        let pip: AVPictureInPictureController?
+        if let layer = engine.nativePlayerLayer {
+            pip = AVPictureInPictureController(playerLayer: layer)
+        } else if let source = engine.softwarePiPSource {
+            pip = source.makePictureInPictureController()
+        } else {
+            pip = nil
+        }
+        guard let pip else {
+            pictureInPictureController = nil
+            pictureInPictureAvailable = false
+            return
+        }
+        let delegate = AetherPiPDelegate(engine: engine)
+        pictureInPictureDelegate = delegate
+        pip.delegate = delegate
+        pip.canStartPictureInPictureAutomaticallyFromInline = true
+        pictureInPictureController = pip
+        pictureInPictureAvailable = true
+        #endif
+    }
+
     private func subscribe(_ engine: AetherEngine) {
         engine.$state
             .sink { [weak self] state in
@@ -599,8 +660,17 @@ final class AetherPlayerSessionController: ObservableObject {
                 guard let self, self.isOwner else { return }
                 if route == .audio { self.isAudioOnly = true }
                 self.refreshTracksAndFacts()
+                self.rebuildPictureInPictureController()
             }
             .store(in: &cancellables)
+        #if os(iOS)
+        engine.$softwarePiPSource
+            .sink { [weak self] _ in
+                guard let self, self.isOwner else { return }
+                self.rebuildPictureInPictureController()
+            }
+            .store(in: &cancellables)
+        #endif
         engine.diagnostics.$liveTelemetry
             .sink { [weak self] telemetry in
                 guard let self, self.isOwner else { return }
@@ -636,6 +706,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 首帧已出画再重申一次设定倍速，兜 load 返回
                 // 与内部起播时序交错时 setRate 被覆盖的窗口。
                 if self.wantsPlay { self.applyPlaybackRate() }
+                self.rebuildPictureInPictureController()
                 self.recordFirstFrame()
             }
             .store(in: &cancellables)
@@ -857,6 +928,7 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published var netSpeedText = "0B/s"
     @Published var badgeRuntimeSources: [String] = []
     @Published private(set) var surfaceRevision = 0
+    @Published private(set) var pictureInPictureAvailable = false
     var isActuallyPlaying: Bool { false }
 
     func play(url: URL, startPosition: Double, headers: [String: String] = [:],
@@ -878,8 +950,33 @@ final class AetherPlayerSessionController: ObservableObject {
     func selectSubtitleTrack(id: Int?) {}
     func scrubPreviewImage(seconds: Double) async -> PlatformImage? { nil }
     func applyPlayScale(_ mode: PlayScaleMode) {}
+    func togglePictureInPicture() {}
 }
 
+#endif
+
+#if os(iOS) && canImport(AetherEngine)
+/// PiP delegate：willStart 置 engine.pictureInPictureActive
+/// 保后台管线/软件路线合成字幕，didStop/failed 清除
+/// （AE 宿主契约，failed 也必须清否则软件层卡 PiP 形态）。
+private final class AetherPiPDelegate: NSObject,
+    AVPictureInPictureControllerDelegate {
+    private weak var engine: AetherEngine?
+    init(engine: AetherEngine) { self.engine = engine }
+    func pictureInPictureControllerWillStartPictureInPicture(
+        _ controller: AVPictureInPictureController) {
+        engine?.pictureInPictureActive = true
+    }
+    func pictureInPictureControllerDidStopPictureInPicture(
+        _ controller: AVPictureInPictureController) {
+        engine?.pictureInPictureActive = false
+    }
+    func pictureInPictureController(
+        _ controller: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: Error) {
+        engine?.pictureInPictureActive = false
+    }
+}
 #endif
 
 // MARK: - 字幕自绘 overlay（AE subtitleCues 宿主自绘）
@@ -1275,6 +1372,11 @@ struct AetherPlayerContentView: View {
         actions.onRetry = onRetry
         actions.onSwitchEngine = onSwitchEngine
         actions.onShowAudioMode = audioInfo == nil ? nil : onShowAudioMode
+        #if os(iOS)
+        actions.onTogglePictureInPicture =
+            controller.pictureInPictureAvailable
+                ? { controller.togglePictureInPicture() } : nil
+        #endif
         actions.onInteract = { chrome.wake() }
         return actions
     }

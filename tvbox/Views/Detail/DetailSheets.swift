@@ -54,6 +54,11 @@ struct DetailEpisodeSheet: View {
     @State private var dragOffset: CGFloat = 0
     /// 各集提取的集号（与 episodes 同序，nil = 提取不到按序位）。
     @State private var episodeNumbers: [Int?] = []
+    /// 显示顺序/列表列数缓存：旧版 orderedIndices 与
+    /// listColumnCount 在 body 里逐帧重算（全集 map/reverse），
+    /// 抽屉滑入动画每帧都陪跑；只在打开/切线路/正倒序时算。
+    @State private var orderedIndicesCache: [Int] = []
+    @State private var listColumnsCache: (drawer: Int, sheet: Int) = (2, 4)
 
     private var isGraphic: Bool { mode != "list" }
 
@@ -68,19 +73,26 @@ struct DetailEpisodeSheet: View {
         max(1, (episodes.count + groupSize - 1) / groupSize)
     }
 
-    /// 显示顺序的绝对集索引（倒序时反转）。
+    /// 显示顺序的绝对集索引（倒序时反转，缓存见 prepare）。
     private var orderedIndices: [Int] {
-        let indices = Array(episodes.indices)
-        return descending ? indices.reversed() : indices
+        orderedIndicesCache.isEmpty
+            ? (descending ? Array(episodes.indices.reversed())
+                          : Array(episodes.indices))
+            : orderedIndicesCache
     }
 
     /// 列表模式列数（Android 口径）：最长集名 ≤4 字时右侧抽屉
     /// 2 列、底部 4 列；≤12 字 2 列；更长 1 列。
     private func listColumnCount(slideFromEnd: Bool) -> Int {
+        slideFromEnd ? listColumnsCache.drawer : listColumnsCache.sheet
+    }
+
+    private static func computeListColumns(
+        episodes: [VodInfo.Episode]) -> (drawer: Int, sheet: Int) {
         let longest = episodes.map { $0.name.count }.max() ?? 0
-        if longest <= 4 { return slideFromEnd ? 2 : 4 }
-        if longest <= 12 { return 2 }
-        return 1
+        if longest <= 4 { return (2, 4) }
+        if longest <= 12 { return (2, 2) }
+        return (1, 1)
     }
 
     // MARK: 颜色口径（横屏抽屉播放器之上白字 / 其余主题字，选中种子色）
@@ -119,7 +131,11 @@ struct DetailEpisodeSheet: View {
                 if reduceMotion {
                     appeared = true
                 } else {
-                    DispatchQueue.main.async { appeared = true }
+                    DispatchQueue.main.async {
+                        withAnimation(.easeOut(duration: 0.28)) {
+                            appeared = true
+                        }
+                    }
                 }
             }
         }
@@ -127,15 +143,26 @@ struct DetailEpisodeSheet: View {
             prepare()
         }
         .onChange(of: descending) { _, _ in
+            orderedIndicesCache = descending
+                ? Array(episodes.indices.reversed())
+                : Array(episodes.indices)
             currentGroup = group(of: selectedIndex)
         }
     }
 
-    /// 打开/切线路时定位当前组并重提取集号。
+    /// 打开/切线路时定位当前组并重提取集号。集号正则全集
+    /// 提取放后台（千集剧主线程逐集正则正卡在抽屉滑入首帧），
+    /// 到达前 numberAt 按序位兜底；顺序/列数同步缓存。
     private func prepare() {
+        orderedIndicesCache = descending
+            ? Array(episodes.indices.reversed())
+            : Array(episodes.indices)
+        listColumnsCache = Self.computeListColumns(episodes: episodes)
         currentGroup = group(of: selectedIndex)
-        episodeNumbers = episodes.map {
-            Self.extractEpisodeNumber(from: $0.name)
+        let names = episodes.map(\.name)
+        Task.detached(priority: .userInitiated) {
+            let numbers = names.map { Self.extractEpisodeNumber(from: $0) }
+            await MainActor.run { episodeNumbers = numbers }
         }
     }
 
@@ -183,10 +210,11 @@ struct DetailEpisodeSheet: View {
                     )
             }
             .frame(width: full.width, height: full.height)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.28),
-                       value: appeared)
-            .animation(reduceMotion ? nil : .easeIn(duration: 0.26),
-                       value: closing)
+            // 不在容器挂 .animation：旧版滑入动画作用域覆盖
+            // 整个抽屉，列表布局/图片上图/scrollTo 定位全被
+            // 卷进动画逐帧插值。动画只挂在 appeared/closing
+            // 状态变更处（withAnimation），只动面板 offset
+            // 与遮罩 opacity。
         }
     }
 
@@ -201,7 +229,9 @@ struct DetailEpisodeSheet: View {
             return
         }
         guard !closing else { return }
-        closing = true
+        withAnimation(reduceMotion ? nil : .easeIn(duration: 0.26)) {
+            closing = true
+        }
         action?()
         if reduceMotion {
             onClose()
@@ -277,8 +307,10 @@ struct DetailEpisodeSheet: View {
                        trailingPad: trailingPad,
                        panelWidth: panelWidth, panelHeight: panelHeight)
         .modifier(EpisodePanelGlass(shape: shape, overPlayer: overPlayer))
-        .shadow(color: Color.black.opacity(0.25), radius: 24,
-                x: slideFromEnd ? -8 : 0, y: slideFromEnd ? 0 : -8)
+        // 阴影半径收小：大半径阴影在玻璃面板逐帧平移时
+        // 每帧重栅格整块面板轮廓，是抽屉卡帧一环。
+        .shadow(color: Color.black.opacity(0.25), radius: 12,
+                x: slideFromEnd ? -4 : 0, y: slideFromEnd ? 0 : -4)
     }
 
     @ViewBuilder
@@ -347,7 +379,10 @@ struct DetailEpisodeSheet: View {
                 .onChanged { value in
                     let translation = slideFromEnd
                         ? value.translation.width : value.translation.height
-                    dragOffset = max(0, translation)
+                    // 拖拽位移量化 1pt：逐事件写状态重算整抽屉
+                    // body，亚像素变化只添 diff 不添跟手感。
+                    let quantized = max(0, translation).rounded()
+                    if quantized != dragOffset { dragOffset = quantized }
                 }
                 .onEnded { value in
                     let dimension = slideFromEnd ? panelWidth : panelHeight
@@ -464,9 +499,13 @@ struct DetailEpisodeSheet: View {
             }
         }
         .onAppear {
-            // 打开定位当前集（分组行高亮已由 currentGroup 定位当前组）。
+            // 打开定位当前集：等抽屉滑入动画落位再定位，
+            // 旧版滑入同帧 scrollTo 触发整列布局+图片上图，
+            // 与玻璃面板平移抢帧。系统 sheet 无滑入动画，
+            // 短延迟即可。
             guard episodes.indices.contains(selectedIndex) else { return }
-            DispatchQueue.main.async {
+            let delay = inSystemSheet ? 0.05 : 0.32
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 proxy.scrollTo("episode-\(selectedIndex)", anchor: .center)
             }
         }
@@ -522,7 +561,7 @@ struct DetailEpisodeSheet: View {
         } label: {
             HStack(alignment: .top, spacing: 10) {
                 ZStack(alignment: .topLeading) {
-                    CachedAsyncImage(url: meta?.stillURL, maxPixelSize: 480) { image in
+                    CachedAsyncImage(url: meta?.stillURL, maxPixelSize: 320) { image in
                         image.resizable().aspectRatio(contentMode: .fill)
                     } placeholder: {
                         Rectangle()
