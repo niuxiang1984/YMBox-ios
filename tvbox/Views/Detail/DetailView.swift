@@ -91,6 +91,7 @@ struct DetailView: View {
     /// 光碟进出场转场：进场覆盖层 / 出场覆盖层 / 出场后详情页放大长开。
     @State private var discEntering = false
     @State private var discExiting = false
+    @State private var discRevealing = false
     /// TMDB 匹配（背景/Logo/评分/演职员头像增强，失败回退站点数据）。
     @State private var tmdbMatch: TmdbMatch?
     /// 详情头图轮播下标（海报样式=轮播时 4 秒轮换 TMDB 海报组，
@@ -296,6 +297,12 @@ struct DetailView: View {
                         self.removedToastText = nil
                     }
                     .zIndex(4)
+                }
+                if discRevealing {
+                    DiscRevealOverlay(
+                        posterURL: URL.posterURL(from: displayPic)
+                    ) { discRevealing = false }
+                    .zIndex(6)
                 }
                 if discEntering {
                     DetailDiscTransitionOverlay(
@@ -620,10 +627,13 @@ struct DetailView: View {
         #if os(iOS)
         .fullScreenCover(isPresented: $showFullScreen, onDismiss: {
             isFullScreenDismissing = false
+            let wasDiscExit = discExiting
             discExiting = false
-            // 返回详情不再整页 0.56→1 放大长开：真机表现为
-            // 详情二次进入式缩放跳动（用户 2026-12-13），
-            // 光碟退出动画在 cover 内完成，详情几何保持稳定。
+            // 光碟变详情页后段恢复（只动光碟覆盖层放大变
+            // 海报），详情内容不整页缩放、无跳动。
+            if wasDiscExit, !reduceMotion {
+                discRevealing = true
+            }
         }) {
             fullScreenCoverContent
         }

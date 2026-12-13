@@ -596,6 +596,40 @@ struct DetailDiscTransitionOverlay: View {
     }
 }
 
+/// 出场交棒后段：光碟在详情页上放大变海报（只动光碟
+/// 覆盖层，详情内容几何不动，不恢复整页 0.56 缩放跳动）。
+struct DiscRevealOverlay: View {
+    let posterURL: URL?
+    let onFinished: () -> Void
+    @State private var progress: CGFloat = 0
+
+    var body: some View {
+        GeometryReader { geometry in
+            let w = geometry.size.width
+            let h = geometry.size.height
+            let startSize = DetailDiscTransitionOverlay.handOverSize(width: w, height: h)
+            let startY = DetailDiscTransitionOverlay.handOverCenterY(width: w, height: h)
+            let size = startSize + (w - startSize) * progress
+            let centerY = startY + (w * 0.75 - startY) * progress
+            DiscCard(posterURL: posterURL, gloss: 1 - progress)
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(
+                    cornerRadius: size * 0.5 * (1 - progress)))
+                .position(x: w / 2, y: centerY)
+                .opacity(1 - progress * 0.85)
+        }
+        .allowsHitTesting(false)
+        .onAppear {
+            withAnimation(.timingCurve(0.2, 0, 0, 1, duration: 0.24)) {
+                progress = 1
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
+                onFinished()
+            }
+        }
+    }
+}
+
 /// 光碟：封面 + 黑胶光泽 + 中心孔（Android DiscCard/DiscGloss 同规格）。
 private struct DiscCard: View {
     let posterURL: URL?
