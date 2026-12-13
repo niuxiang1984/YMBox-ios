@@ -464,9 +464,9 @@ struct FollowRemovedToast: View {
 // 交棒后 reveal 200ms CubicBezier(0.18,0.92,0.22,1)：窗口
 // 宽 disc→屏宽、高度 disc→屏高（t^0.62 略快）、中心交棒点
 // →屏中、圆角 50%→20%（前 35%）→0；光碟覆盖层 40ms 线性
-// 淡出与之交叉（此处光泽 40ms 淡掉、窗口内容为海报，
-// Android 窗口内是等比放大的详情页本体——覆盖层拿不到
-// 页面快照，终帧由详情页接管，见交付说明）。
+// 淡出与之交叉：窗口本身就是详情页本体（进场前捕获的
+// 整屏快照等比放大、顶部对齐），黑底上放大到整屏，
+// 不是露出底下预置的详情页（用户 2026-12-13 澄清）。
 // 图层与裁剪照 Android：机身在最底层，托盘/光碟只在入口
 // 缝中线以下可见（越线裁掉=钻进机身），reveal 段不裁。
 // Android 的 ReturnMs=360 在其源码中已无引用（死常量），
@@ -671,11 +671,12 @@ struct DetailDiscTransitionOverlay: View {
             let k2 = clamp01((r - 0.35) / 0.65)
             let corner = (50 - 30 * k1) * (1 - k2)
             cornerRadius = corner / 100 * min(discW, discH)
-            // 光碟覆盖层 40ms 线性淡出交叉：光泽先消失，
-            // 窗口内容（海报）留到终帧交详情页接管；
-            // 窗口外纯黑（Android reveal 黑底同口径）。
+            // 窗口本身就是详情页本体（快照等比放大，见下）：
+            // 光碟 40ms 淡出与详情窗口交叉，窗口外纯黑，
+            // 不是露出底下预置的详情页（用户 2026-12-13）。
+            // 无快照时才保留海报窗口兜底。
             gloss = 1 - clamp01(CGFloat((t - Self.handOverTime) / 0.04))
-            discAlpha = 1
+            discAlpha = detailSnapshot == nil ? 1 : gloss
             baseAlpha = 1
             dimAlpha = 0
         }
@@ -729,25 +730,31 @@ struct DetailDiscTransitionOverlay: View {
                         y: discCenterY - discBase * 0.5)
                 .opacity(discAlpha)
 
-                // reveal 窗口内容 = 详情页本体快照：整屏图
-                // GPU 缩放到窗口几何，40ms 与光碟交叉淡入，
-                // 窗口长满整屏即详情页本体，终帧真页接管无跳变。
+                // reveal 窗口本身 = 详情页本体：整屏快照
+                // 等比缩放（scale=窗口宽/屏宽，顶部对齐，
+                // 不非等比拉伸变形），窗口圆角裁剪，黑底上
+                // 放大到整屏即详情页，终帧真页同位接管。
                 if revealing, let detailSnapshot {
-                    #if os(macOS)
-                    Image(nsImage: detailSnapshot)
-                        .resizable()
-                    #else
-                    Image(uiImage: detailSnapshot)
-                        .resizable()
-                    #endif
-                        .frame(width: w, height: h)
-                        .clipShape(RoundedRectangle(
-                            cornerRadius: cornerRadius * w
-                                / max(discW, 1)))
-                        .scaleEffect(x: discW / w, y: discH / h)
-                        .offset(x: 0, y: discCenterY - h * 0.5)
-                        .opacity(clamp01(CGFloat(
-                            (t - Self.handOverTime) / 0.04)))
+                    ZStack(alignment: .topLeading) {
+                        #if os(macOS)
+                        Image(nsImage: detailSnapshot)
+                            .resizable()
+                        #else
+                        Image(uiImage: detailSnapshot)
+                            .resizable()
+                        #endif
+                            .frame(width: w, height: h)
+                            .scaleEffect(discW / w,
+                                         anchor: .topLeading)
+                    }
+                    .frame(width: discW, height: discH,
+                           alignment: .topLeading)
+                    .clipShape(RoundedRectangle(
+                        cornerRadius: cornerRadius))
+                    .offset(x: (w - discW) * 0.5,
+                            y: discCenterY - discH * 0.5)
+                    .opacity(clamp01(CGFloat(
+                        (t - Self.handOverTime) / 0.04)))
                 }
             }
             // 裁剪改 clipped 容器（旧版全屏 mask 逐帧合成）：

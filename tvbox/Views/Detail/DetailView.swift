@@ -262,9 +262,10 @@ struct DetailView: View {
                 // （Yimi Music 原色）；文字/图标在播放/四键行过
                 // 屏幕中线时直接切换，不随底色插值（见
                 // pageTextColor）。
-                // 出场 reveal 期间详情本体不预置在黑底之下
-                // （用户 2026-12-13）：整页隐藏，窗口放大到
-                // 整屏后才露出；同时省掉雾背景逐帧合成抢帧。
+                // 出场窗口本身就是详情页本体快照在黑底上
+                // 放大到整屏（用户 2026-12-13），不是露出
+                // 底下预置的详情页：真页隐藏至终帧同位接管，
+                // 同时省掉雾背景逐帧合成抢帧。
                 AnimatedMistBackground(heroColor: backdropTintColor,
                                        heroProgress: (scrollProgress(size: containerSize) * 48).rounded() / 48,
                                        // 上滑后终点背景上加 YMMusic 两团雾随进度淡入（同首页，用户 2026-12-12）。
