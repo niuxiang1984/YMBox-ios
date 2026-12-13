@@ -1068,7 +1068,7 @@ struct AetherPlayerContentView: View {
             loadDanmaku()
             chrome.wake()
             chrome.setPlaying(controller.isPlaying)
-            if interactive { beginNowPlaying() }
+            // 前台不写 Now Playing（灵动岛不显示），切后台才写。
         }
         .onChange(of: urlString) { _, _ in
             endBoost()
@@ -1076,7 +1076,6 @@ struct AetherPlayerContentView: View {
             startPlayback()
             loadDanmaku()
             chrome.wake()
-            if interactive { beginNowPlaying() }
         }
         .onChange(of: headers) { _, _ in
             startPlayback()
@@ -1094,7 +1093,14 @@ struct AetherPlayerContentView: View {
             updateNowPlaying()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { controller.refreshSurface() }
+            if phase == .active {
+                controller.refreshSurface()
+                // 回前台清除灵动岛（视频/音频前台均不显示）。
+                PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
+            } else if interactive {
+                // 切后台才写 Now Playing，灵动岛/锁屏显示。
+                beginNowPlaying()
+            }
         }
         .onDisappear {
             endBoost()
@@ -1307,6 +1313,7 @@ struct AetherPlayerContentView: View {
     }
 
     private func updateNowPlaying() {
+        guard scenePhase != .active else { return }
         PlayerNowPlaying.shared.update(
             owner: sleepPreventionOwner,
             isPlaying: controller.isPlaying,
