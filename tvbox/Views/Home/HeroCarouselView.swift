@@ -368,8 +368,11 @@ struct HeroCarouselView: View {
             }
             guard page.relative == incomingRelative else { return nil }
             var incoming = page
+            // 左滑 drag<0 下一张自右入：offset=width+drag；
+            // 右滑上一张自左入：offset=-width+drag。旧版减号
+            // 方向反了，进场页从错误一侧压入、半屏空白。
             incoming.offset = dragOffset
-                - CGFloat(incomingRelative) * width
+                + CGFloat(incomingRelative) * width
             return incoming
         }
     }
@@ -568,7 +571,7 @@ struct HeroCarouselView: View {
         }
         // 羽化带 220→380（用户真机见硬边）：终点仍在海报
         // 底，起点上移拉长过渡，亮海报无硬边。
-        let start = min(max(1 - 380 / max(height, 1), 0.20), 0.62)
+        let start = min(max(1 - 460 / max(height, 1), 0.20), 0.62) // 460: 海报内标题在 Logo 区前淡出，防双标题重叠
         let gradient = longFeatherMask(start: start)
         cachedFeatherMask = (height, gradient)
         return gradient
