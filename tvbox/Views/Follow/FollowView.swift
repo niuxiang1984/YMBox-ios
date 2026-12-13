@@ -514,8 +514,7 @@ struct FollowView: View {
     private func refresh(item: FollowItem, force: Bool) async {
         // 站源备注（有更新标记）。
         if let source = await ApiConfig.shared.getSource(key: item.sourceKey),
-           let info = try? await SourceService.shared.getDetail(sourceBean: source, vodId: item.vodId),
-           let info {
+           let info = try? await SourceService.shared.getDetail(sourceBean: source, vodId: item.vodId) {
             store.applyCheck(id: item.id, newNote: info.note, newPic: info.pic)
         }
         // TMDB 排期：已有排期且 6 小时内同步过则跳过（非强制）。
