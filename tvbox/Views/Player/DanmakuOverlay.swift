@@ -382,9 +382,12 @@ private final class DanmakuEngine {
     }
 
     private func freezeAnimatedLayers() {
-        for entry in active.values {
-            for layer in entry.animated { freeze(layer) }
-        }
+        // 冻结容器下全部图层（root 位移/base 阴影/icon/花式
+        // 粒子/果冻描边）：旧版只冻结 animated 装饰层，暂停
+        // 后阴影残影仍走——base/root 不在 animated 名单里，
+        // 倍速重锚改过其 beginTime/speed 后容器 speed=0
+        // 压不住个别层。整树逐层 speed=0 才真冻结。
+        container.sublayers?.forEach(freeze)
     }
 
     private func freeze(_ layer: CALayer) {
@@ -400,9 +403,7 @@ private final class DanmakuEngine {
 
     private func resumeAnimatedLayers() {
         guard !frozenSpeeds.isEmpty else { return }
-        for entry in active.values {
-            for layer in entry.animated { resume(layer) }
-        }
+        container.sublayers?.forEach(resume)
         frozenSpeeds.removeAll()
     }
 
@@ -517,6 +518,7 @@ private final class DanmakuEngine {
         heldTime = nil
         sameTimeSince = nil
         lastReported = nil
+        frozenSpeeds.removeAll()
         clearActive()
     }
 
@@ -750,7 +752,7 @@ private final class DanmakuEngine {
         }
         container.addSublayer(root)
         if !playing {
-            for layer in animated { freeze(layer) }
+            freeze(root)
         }
         active[item.id] = Active(root: root, base: base, animated: animated,
                                  start: item.time, end: end,
