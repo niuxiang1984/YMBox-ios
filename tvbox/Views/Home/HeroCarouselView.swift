@@ -25,7 +25,8 @@ struct HeroCarouselView: View {
     var scrollOffset: CGFloat = 0
     /// 下拉位移（Rex 口径）：只放大海报图层并上移抵消位移盖住
     /// 屏幕顶，不露取色底；Logo/年份/评分/圆点不放大只下移。
-    /// 松手后首页传 0，海报立即还原不等待刷新。
+    /// 首页始终传滚动视图真实位移：松手后随 UIKit 回弹同步
+    /// 还原（不等待刷新），海报顶全程贴屏幕顶不露底。
     var pullDistance: CGFloat = 0
     /// 松手后内容保持下移的补偿偏移（刷新完成才回弹，首页驱动）。
     var contentHoldOffset: CGFloat = 0
@@ -143,6 +144,14 @@ struct HeroCarouselView: View {
     }
     private var blurRadius: CGFloat { min(18, max(0, scrollOffset) / 14) }
     private var parallax: CGFloat { min(max(scrollOffset, -80), 240) * 0.35 }
+    /// 下拉安全余量：scrollOffset 经 KVO 异步上报，比 UIKit
+    /// 实际位移滞后约一帧；快速下拉时裁剪顶/暗渐变顶按
+    /// 滞后值算会短暂离开屏幕顶露出底色。余量随下拉渐入
+    /// （无跳变）、上限 18pt 盖住一帧滞后；海报图本身有
+    /// 40pt 顶部余量（frame 高 +80 上移 40），无需再加。
+    private var pullSafety: CGFloat { min(max(pullDistance, 0), 18) }
+    /// 顶部扩展裁剪量：下拉位移 + 安全余量 + 2。
+    private var clipExtra: CGFloat { pullDistance + pullSafety + 2 }
 
     var body: some View {
         GeometryReader { geometry in
@@ -153,15 +162,30 @@ struct HeroCarouselView: View {
                     let index = (currentIndex + relative + videos.count) % max(videos.count, 1)
                     if videos.indices.contains(index) {
                         let video = videos[index]
+                        let match = tmdbCache[video.resourceID]
                         Button {
                             guard !isDragging else { return }
                             onTap(video)
                         } label: {
                             ZStack(alignment: .bottom) {
                                 page(video, width: geometry.size.width)
-                                caption(video)
-                                    .offset(y: contentHoldOffset)
-                                    .allowsHitTesting(false)
+                                // caption 抽 Equatable：下拉/回弹逐帧
+                                // 只有 offset 变，Logo/文字/阴影不重排。
+                                HeroCaptionView(
+                                    video: video,
+                                    logoURL: match?.logoURL,
+                                    yearText: Self.yearText(
+                                        from: video.year,
+                                        tmdbReleaseDate: match?.releaseDate),
+                                    tmdbRating: match?.ratingText,
+                                    captionColor: captionColor,
+                                    containerWidth: containerWidth,
+                                    isDark: colorScheme == .dark,
+                                    bottomPadding: videos.count > 1 ? 25 : 10
+                                )
+                                .equatable()
+                                .offset(y: contentHoldOffset)
+                                .allowsHitTesting(false)
                             }
                             .frame(width: geometry.size.width, height: height)
                             .contentShape(Rectangle())
@@ -181,13 +205,13 @@ struct HeroCarouselView: View {
                 }
             }
             .frame(width: geometry.size.width, height: height)
-            .clipShape(TopExtendedClip(extra: pullDistance + 2))
+            .clipShape(TopExtendedClip(extra: clipExtra))
             .contentShape(Rectangle())
             .onAppear { pageWidth = geometry.size.width }
             .onChange(of: geometry.size.width) { _, width in pageWidth = width }
         }
         .frame(height: height)
-        .clipShape(TopExtendedClip(extra: pullDistance + 2))
+        .clipShape(TopExtendedClip(extra: clipExtra))
         .overlay(alignment: .bottom) {
             if videos.count > 1 {
                 // Rex 圆点：10 个等大圆点直径 5、圆心距约 14，
@@ -369,17 +393,12 @@ struct HeroCarouselView: View {
         ZStack {
             // Android 口径：竖屏 Hero 用竖版海报 FULL(original)，横屏才用
             // backdrop w1280；旧版竖屏裁 backdrop 横图必然糊。解码 1600。
-            CachedAsyncImage(url: heroImageURL(video, width: width), maxPixelSize: 1600,
-                             keepPreviousOnURLChange: true,
-                             previewURLs: heroPreviewURLs(video)) { image in
-                image.resizable().aspectRatio(contentMode: .fill)
-            } placeholder: {
-                // 无本片缓存图就空着，只露整页取色底，
-                // 不放图标不借图，文字信息照常显示本片。
-                Color.clear
-            }
-            .frame(width: width, height: height + 80)
-            .clipped()
+            // 图层抽 Equatable：下拉/回弹逐帧只有外层变换变，
+            // 图片视图 body 不重算（URL/预取列表不变即跳过）。
+            HeroPosterImageView(url: heroImageURL(video, width: width),
+                                previewURLs: heroPreviewURLs(video),
+                                width: width, height: height)
+            .equatable()
             .offset(y: parallax - 40)
             .blur(radius: blurRadius)
             .brightness(0.03)
@@ -388,14 +407,18 @@ struct HeroCarouselView: View {
             // 长羽化蒙版：海报细节自盒高约 40–46% 起缓入缓出淡进取色底，
             // 盒底完全透明，下方分区与羽化尾部同色，不露硬边（Android vc117）。
             .mask(featherMask)
+            // 羽化蒙版/模糊先合成一层，之后放大/位移只做图层
+            // 变换由 GPU 完成，不逐帧重栅格蒙版海报（回弹卡顿）。
+            .compositingGroup()
             // Rex 下拉：仅海报放大（顶锚），同时上移 pullDistance
             // 抵消滚动下移，海报顶始终贴屏幕顶不露取色底/雾层；
             // caption/圆点不在此图层，不放大只随滚动下移。
+            // 不挂单独动画：pullDistance 即滚动真实位移，松手
+            // 随 UIKit 回弹逐帧同步还原；旧版 0.25s easeOut
+            // 与回弹曲线不一致，海报先还原露出顶部底色。
             .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 160) / 640,
                          anchor: .top)
             .offset(y: -pullDistance)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.25),
-                       value: pullDistance == 0)
 
             // 顶栏可读性：仅顶部一层极淡暗渐变，不压海报主体。
             // 同长羽化缓动曲线（原单段线性尾端有拐点横线）。
@@ -403,19 +426,18 @@ struct HeroCarouselView: View {
             // 旧版遮罩静止随页下移，海报却上移盖顶，遮罩上边缘
             // 在屏幕中上部形成灰带硬线横切海报（用户截图）。
             // 同变换后遮罩顶始终贴屏幕顶，无静止硬边。
-            Self.longFeatherMask(start: 0, color: .black,
-                                 peakOpacity: 0.10, exponent: 1)
+            Self.topShadeGradient
                 .frame(height: height / 2)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 160) / 640,
                              anchor: .top)
-                .offset(y: -pullDistance)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.25),
-                           value: pullDistance == 0)
+                // 多上移 pullSafety 盖住一帧上报滞后，暗渐变
+                // 顶全程贴屏幕顶跟随海报（规格口径）。
+                .offset(y: -(pullDistance + pullSafety))
                 .allowsHitTesting(false)
         }
         .frame(width: width, height: height)
-        .clipShape(TopExtendedClip(extra: pullDistance + 2))
+        .clipShape(TopExtendedClip(extra: clipExtra))
         .contentShape(Rectangle())
     }
 
@@ -425,12 +447,26 @@ struct HeroCarouselView: View {
     /// 曲线（见 longFeatherMask）：24 段采样缓动、起止斜率
     /// 归零，尾部整段完全透明，底部露出与下方分区完全相同
     /// 的取色底，不留硬切分割线。
+    /// 羽化渐变单-entry 缓存（按 Hero 高）：26 档 stop 含
+    /// pow 运算，旧实现三页每帧各算一遍；高度不变直接复用。
+    /// 仅主线程视图 body 访问。羽化带 380 口径不变。
+    private static var cachedFeatherMask: (height: CGFloat,
+                                           gradient: LinearGradient)?
     private var featherMask: LinearGradient {
+        if let cached = Self.cachedFeatherMask, cached.height == height {
+            return cached.gradient
+        }
         // 羽化带 220→380（用户真机见硬边）：终点仍在海报
         // 底，起点上移拉长过渡，亮海报无硬边。
         let start = min(max(1 - 380 / max(height, 1), 0.20), 0.62)
-        return Self.longFeatherMask(start: start)
+        let gradient = Self.longFeatherMask(start: start)
+        Self.cachedFeatherMask = (height, gradient)
+        return gradient
     }
+
+    /// 顶部暗渐变（参数恒定）：静态复用，不逐帧重算 26 档。
+    private static let topShadeGradient = longFeatherMask(
+        start: 0, color: .black, peakOpacity: 0.10, exponent: 1)
 
     /// 首页/详情共用长羽化蒙版（用户 2026-12-12：两处同口径
     /// 拉长消硬边）。底色覆盖度 = smoothstep(t)^1.5：t 为羽化
@@ -463,104 +499,19 @@ struct HeroCarouselView: View {
         return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
     }
 
-    /// 底部信息块（随页滑动）：Logo/标题（110 高占位居中）→ 年份
-    /// → 评分行；圆点固定在外层 overlay，底距给圆点留位。
-    @ViewBuilder
-    private func caption(_ video: Movie.Video) -> some View {
-            VStack(spacing: 0) {
-                // TMDB Logo 优先，无 Logo 回退文字标题（110 高占位不变）。
-                // Rex 规格：Logo 宽上限屏宽 70%、高约 110，是画面主角。
-                if let logoURL = tmdbCache[video.resourceID]?.logoURL {
-                    CachedAsyncImage(url: logoURL, maxPixelSize: 800) { image in
-                        image.resizable().aspectRatio(contentMode: .fit)
-                    } placeholder: {
-                        // Logo 加载中/失败先显文字标题，不留空白（真机反馈时有时无）。
-                        Text(video.name)
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundStyle(captionColor)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: containerWidth * 0.70, maxHeight: 110)
-                    // 白 Logo 在浅色羽化底上靠暗投影保可读（内容仍 YMBox 规格）。
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.28),
-                            radius: 6, y: 1)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 110)
-                    .padding(.horizontal, 24)
-                } else {
-                    Text(video.name)
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundStyle(captionColor)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 110)
-                }
-                // 年份行（Rex 元信息：Logo 下年份→评分→圆点）：
-                // 热门推荐（豆瓣目录源）条目 vod_year 常为空，
-                // 必须以 TMDB 上映日期兜底，否则年份行恒为空占位
-                // （真机 2026-12-12 报告评分上没年份）；两者都无
-                // 时留空占位，轮播时圆点不跳。
-                Text(Self.yearText(from: video.year,
-                                   tmdbReleaseDate: tmdbCache[video.resourceID]?.releaseDate))
-                    .font(.system(size: 17, weight: .regular))
-                    .foregroundStyle(captionColor)
-                    .lineLimit(1)
-                    .frame(height: 22)
-                    .padding(.top, 2)
-                ratingRow(video)
-                    .padding(.top, 4)
-            }
-            .padding(.bottom, videos.count > 1 ? 25 : 10)
-            .allowsHitTesting(false)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(video.name)
-    }
-
-    /// 评分行（Android ScoreBadges）：豆瓣 + TMDB 双徽标，图标高 11、字 12 medium；
-    /// iOS 无 TMDB 数据，TMDB 只显徽标（同 Android 无分时形态），豆瓣分取备注解析。
-    @ViewBuilder
-    private func ratingRow(_ video: Movie.Video) -> some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 3) {
-                Text("豆")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 11, height: 11)
-                    .background(RoundedRectangle(cornerRadius: 2.5).fill(Color(.sRGB, red: 0, green: 0.71, blue: 0.11, opacity: 1)))
-                if let rating = Self.rating(from: video.note) {
-                    Text(String(format: "%.1f", rating))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(captionColor)
-                }
-            }
-            HStack(spacing: 3) {
-                Text("TMDB")
-                    .font(.system(size: 7, weight: .heavy))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 3)
-                    .frame(height: 11)
-                    .background(RoundedRectangle(cornerRadius: 2.5).fill(Color(.sRGB, red: 0.05, green: 0.72, blue: 0.65, opacity: 1)))
-                if let tmdbRating = tmdbCache[video.resourceID]?.ratingText {
-                    Text(tmdbRating)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(captionColor)
-                }
-            }
-        }
-        .frame(height: 13)
-    }
-
     /// 年份文案：优先 vod_year 首个四位年份，空时取 TMDB
     /// 上映日期（yyyy-MM-dd）年份兜底，都无则留空占位。
+    private static let yearRegex = try? NSRegularExpression(
+        pattern: #"[12][0-9]{3}"#)
+    private static let ratingRegex = try? NSRegularExpression(
+        pattern: #"(?<![0-9.])(10(?:\.0)?|[0-9]\.[0-9])(?![0-9])"#)
+
     static func yearText(from year: String, tmdbReleaseDate: String? = nil) -> String {
         for candidate in [year, tmdbReleaseDate ?? ""] {
             let trimmed = candidate.trimmingCharacters(in: .whitespaces)
-            if let range = trimmed.range(of: #"[12][0-9]{3}"#, options: .regularExpression) {
+            if let match = yearRegex?.firstMatch(
+                in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+               let range = Range(match.range, in: trimmed) {
                 return String(trimmed[range])
             }
         }
@@ -569,8 +520,7 @@ struct HeroCarouselView: View {
 
     /// 从 note 解析评分数字（如 "8.5分"、"豆瓣 8.5"）；无合理数字返回 nil。
     static func rating(from note: String) -> Double? {
-        let pattern = #"(?<![0-9.])(10(?:\.0)?|[0-9]\.[0-9])(?![0-9])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
+        guard let regex = ratingRegex,
               let match = regex.firstMatch(in: note, range: NSRange(note.startIndex..., in: note)),
               let range = Range(match.range(at: 1), in: note),
               let value = Double(note[range]), value > 0, value <= 10 else { return nil }
@@ -732,6 +682,131 @@ struct HeroCarouselView: View {
     private static func averageColor(of image: PlatformImage) -> Color? {
         guard let vivid = vividColor(of: image) else { return nil }
         return backdropTint(of: vivid)
+    }
+}
+
+/// Hero 海报图层（Equatable 隔离）：下拉/回弹逐帧只有外层
+/// offset/blur/蒙版/放大在变，URL 与预取列表不变时跳过
+/// CachedAsyncImage body 重算；图片自身加载状态独立刷新。
+private struct HeroPosterImageView: View, Equatable {
+    let url: URL?
+    let previewURLs: [URL]
+    let width: CGFloat
+    let height: CGFloat
+
+    var body: some View {
+        CachedAsyncImage(url: url, maxPixelSize: 1600,
+                         keepPreviousOnURLChange: true,
+                         previewURLs: previewURLs) { image in
+            image.resizable().aspectRatio(contentMode: .fill)
+        } placeholder: {
+            // 无本片缓存图就空着，只露整页取色底，
+            // 不放图标不借图，文字信息照常显示本片。
+            Color.clear
+        }
+        .frame(width: width, height: height + 80)
+        .clipped()
+    }
+}
+
+/// Hero 底部信息块（随页滑动，Equatable 隔离）：Logo/标题
+/// （110 高占位居中）→ 年份 → 评分行；圆点固定在外层
+/// overlay，底距给圆点留位。下拉/回弹逐帧只有外层 offset
+/// 变，输入不变时 Logo/文字/阴影不重排。
+private struct HeroCaptionView: View, Equatable {
+    let video: Movie.Video
+    let logoURL: URL?
+    let yearText: String
+    let tmdbRating: String?
+    let captionColor: Color
+    let containerWidth: CGFloat
+    let isDark: Bool
+    let bottomPadding: CGFloat
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // TMDB Logo 优先，无 Logo 回退文字标题（110 高占位不变）。
+            // Rex 规格：Logo 宽上限屏宽 70%、高约 110，是画面主角。
+            if let logoURL {
+                CachedAsyncImage(url: logoURL, maxPixelSize: 800) { image in
+                    image.resizable().aspectRatio(contentMode: .fit)
+                } placeholder: {
+                    // Logo 加载中/失败先显文字标题，不留空白（真机反馈时有时无）。
+                    Text(video.name)
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(captionColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: containerWidth * 0.70, maxHeight: 110)
+                // 白 Logo 在浅色羽化底上靠暗投影保可读（内容仍 YMBox 规格）。
+                .shadow(color: .black.opacity(isDark ? 0.35 : 0.28),
+                        radius: 6, y: 1)
+                .frame(maxWidth: .infinity)
+                .frame(height: 110)
+                .padding(.horizontal, 24)
+            } else {
+                Text(video.name)
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(captionColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 110)
+            }
+            // 年份行（Rex 元信息：Logo 下年份→评分→圆点）：
+            // 热门推荐（豆瓣目录源）条目 vod_year 常为空，
+            // 首页以 TMDB 上映日期兜底算好传入；两者都无时
+            // 留空占位，轮播时圆点不跳。
+            Text(yearText)
+                .font(.system(size: 17, weight: .regular))
+                .foregroundStyle(captionColor)
+                .lineLimit(1)
+                .frame(height: 22)
+                .padding(.top, 2)
+            ratingRow
+                .padding(.top, 4)
+        }
+        .padding(.bottom, bottomPadding)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(video.name)
+    }
+
+    /// 评分行（Android ScoreBadges）：豆瓣 + TMDB 双徽标，图标高 11、字 12 medium；
+    /// TMDB 分取匹配结果，豆瓣分取备注解析。
+    private var ratingRow: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 3) {
+                Text("豆")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 11, height: 11)
+                    .background(RoundedRectangle(cornerRadius: 2.5).fill(Color(.sRGB, red: 0, green: 0.71, blue: 0.11, opacity: 1)))
+                if let rating = HeroCarouselView.rating(from: video.note) {
+                    Text(String(format: "%.1f", rating))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(captionColor)
+                }
+            }
+            HStack(spacing: 3) {
+                Text("TMDB")
+                    .font(.system(size: 7, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 3)
+                    .frame(height: 11)
+                    .background(RoundedRectangle(cornerRadius: 2.5).fill(Color(.sRGB, red: 0.05, green: 0.72, blue: 0.65, opacity: 1)))
+                if let tmdbRating {
+                    Text(tmdbRating)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(captionColor)
+                }
+            }
+        }
+        .frame(height: 13)
     }
 }
 

@@ -458,15 +458,25 @@ enum DiscTransitionMode {
 }
 
 struct DetailDiscTransitionOverlay: View {
+    /// 进/出场时长（详情页所有者计时与覆盖层共用，防两处漂移）。
+    static let enterDuration: Double = 0.98
+    static let exitDuration: Double = 0.64
+
     let posterURL: URL?
     let mode: DiscTransitionMode
     var onFinished: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var startDate: Date?
+    /// 插入即起算：旧版 startDate 在 .task 里才置，首帧进场
+    /// 进度返回 1（末帧黑屏无碟）；且完成只靠 .task sleep，
+    /// 任务被取消（视图身份变动/重建）时 try? 吞掉取消错误
+    /// 直接落到 onFinished，动画瞬间结束（真机入场整个没了）。
+    /// 现完成计时归详情页所有者（DispatchQueue，不随覆盖层
+    /// 身份取消），此处 sleep 仅作同口径兜底且取消不误报完成。
+    @State private var startDate = Date()
 
     private var isExit: Bool { mode == .exit }
-    private var duration: Double { isExit ? 0.64 : 0.98 }
+    private var duration: Double { isExit ? Self.exitDuration : Self.enterDuration }
 
     var body: some View {
         GeometryReader { geometry in
@@ -477,20 +487,25 @@ struct DetailDiscTransitionOverlay: View {
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .task {
-            startDate = Date()
             if reduceMotion {
                 onFinished()
                 return
             }
-            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
+            do {
+                try await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
+            } catch {
+                // 被取消（覆盖层移除/重建）不算播完，绝不提前
+                // onFinished；所有者计时到点仍会正常收尾呈现。
+                return
+            }
             onFinished()
         }
     }
 
     /// 进场 p 0→1 线性；出场两段：0~430ms p 1→0.55，430~640ms p 0.55→0。
     private func progress(at date: Date) -> CGFloat {
-        guard let startDate, !reduceMotion else { return isExit ? 0 : 1 }
-        let t = date.timeIntervalSince(startDate)
+        guard !reduceMotion else { return isExit ? 0 : 1 }
+        let t = max(date.timeIntervalSince(startDate), 0)
         if isExit {
             if t < 0.43 { return 1 - 0.45 * CGFloat(t / 0.43) }
             return max(0.55 * (1 - CGFloat((t - 0.43) / 0.21)), 0)
@@ -620,8 +635,12 @@ struct DiscRevealOverlay: View {
         }
         .allowsHitTesting(false)
         .onAppear {
-            withAnimation(.timingCurve(0.2, 0, 0, 1, duration: 0.24)) {
-                progress = 1
+            // 下一 runloop 再起动画：与插入同事务置值时
+            // withAnimation 可能被吞成瞬变（光碟不放大直接消失）。
+            DispatchQueue.main.async {
+                withAnimation(.timingCurve(0.2, 0, 0, 1, duration: 0.24)) {
+                    progress = 1
+                }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
                 onFinished()

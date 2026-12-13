@@ -27,7 +27,7 @@ import UIKit
 ///   叠三团同色柔光（alpha 0.22/0.16/0.12，深色全量、
 ///   浅色 0.55 倍，随上滑淡出，90 秒线性漂移）。
 /// - 开启「减弱动态效果」时红雾静止。
-struct AnimatedMistBackground: View {
+struct AnimatedMistBackground: View, Equatable {
     /// Hero 海报取色底（已按 Android heroBackdropTintOf 拉亮收饱和）。
     /// 非 nil 时整页只有这一层底色：Hero 羽化尾部与下方分区同色，无硬边。
     var heroColor: Color? = nil
@@ -36,6 +36,21 @@ struct AnimatedMistBackground: View {
     /// 首页/详情（用户 2026-12-12）：上滑后的终点背景上叠
     /// YMMusic 红绿两团雾，随上滑进度淡入，停顶海报区不出现。
     var scrollMists: Bool = false
+    /// 暂停雾气漂移（首页下拉/刷新/回弹期间）：三团大半径径向
+    /// 渐变 20fps 重栅格与回弹逐帧重绘抢主线程/ GPU，90 秒
+    /// 漂移周期暂停一两秒肉眼无感，恢复时相位只前进暂停时长。
+    var mistPaused: Bool = false
+
+    /// 只比输入值（@Environment 不参与）：首页下拉/回弹逐帧
+    /// 重绘时底色/进度不变，配合 .equatable() 跳过整层重算；
+    /// colorScheme/reduceMotion 变化仍由环境依赖单独失效。
+    static func == (lhs: AnimatedMistBackground,
+                    rhs: AnimatedMistBackground) -> Bool {
+        lhs.heroColor == rhs.heroColor
+            && lhs.heroProgress == rhs.heroProgress
+            && lhs.scrollMists == rhs.scrollMists
+            && lhs.mistPaused == rhs.mistPaused
+    }
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -45,10 +60,12 @@ struct AnimatedMistBackground: View {
     /// Hero 柔光漂移周期（秒，Android HeroBackdropGlow 90 秒）。
     private static let heroGlowPeriod: Double = 90
 
-    init(heroColor: Color? = nil, heroProgress: Double = 0, scrollMists: Bool = false) {
+    init(heroColor: Color? = nil, heroProgress: Double = 0,
+         scrollMists: Bool = false, mistPaused: Bool = false) {
         self.heroColor = heroColor
         self.heroProgress = min(max(heroProgress, 0), 1)
         self.scrollMists = scrollMists
+        self.mistPaused = mistPaused
     }
 
     var body: some View {
@@ -163,7 +180,8 @@ struct AnimatedMistBackground: View {
         if reduceMotion {
             mistContent(size: size, phase: 0.18)
         } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 20.0,
+                                    paused: mistPaused)) { timeline in
                 let elapsed = timeline.date.timeIntervalSinceReferenceDate
                 let phase = elapsed.truncatingRemainder(dividingBy: period) / period
                 mistContent(size: size, phase: phase)

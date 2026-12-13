@@ -26,7 +26,7 @@ private enum DanmakuPanelStyle {
 /// 近全高透明 sheet：面板在其中居中浮动，面板外是暗色 scrim
 /// （点按关闭，对齐 Android PlayerDialog）。高度取可用上限的
 /// 94%，横屏不再被固定高度撑满全屏。
-private struct DanmakuPanelDetent: PresentationDetent {
+private struct DanmakuPanelDetent: CustomPresentationDetent {
     static func height(in context: Context) -> CGFloat? {
         context.maxDetentValue * 0.94
     }

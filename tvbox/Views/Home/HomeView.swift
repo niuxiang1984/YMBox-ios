@@ -72,8 +72,16 @@ struct HomeView: View {
                         heroColor: isImmersive ? heroColor : nil,
                         heroProgress: isImmersive ? heroBackdropProgress(containerHeight: containerSize.height) : 0,
                         // 上滑后终点背景上加 YMMusic 两团雾随进度淡入。
-                        scrollMists: isImmersive
+                        scrollMists: isImmersive,
+                        // 下拉/刷新保持/回弹期间暂停雾气漂移，
+                        // 不与回弹逐帧重绘抢帧（90 秒周期无感）。
+                        mistPaused: isImmersive
+                            && (pullDistance > 0.5 || isPullRefreshing
+                                || holdOffset > 0.5)
                     )
+                        // 下拉/回弹逐帧重绘时底色/进度恒定，
+                        // 跳过背景层 body 重算（取色插值/柔光渐变）。
+                        .equatable()
                         .ignoresSafeArea()
                         .id(seedColorHex)
                     content(containerSize: containerSize)
@@ -246,17 +254,30 @@ struct HomeView: View {
     /// ≈ 46.5，一半 ≈ 23。无继续观看时首个分区标题/卡片
     /// 几何相同，等效口径不变。真机可微调此值。
     private static let pullRefreshThreshold: CGFloat = 23
-    /// 海报下拉放大位移：按住时跟手，松手（已触发刷新）立即
-    /// 归零还原，不等待刷新完成。
-    private var heroPullDistance: CGFloat {
-        (pullTriggered && !isScrollDragging && isPullRefreshing) ? 0 : pullDistance
-    }
+    /// 海报下拉放大位移：始终跟随滚动视图的真实下拉位移。
+    /// 松手后海报随 UIKit 回弹同步还原（不等待刷新完成，
+    /// Logo 以下仍由 contentHoldOffset 保持下移），全程海报
+    /// 顶贴屏幕顶。旧实现松手瞬间把此值归零、靠 Hero 内
+    /// 0.25s easeOut 单独动画还原，与 UIKit 回弹曲线/时长
+    /// 不一致：海报还原跑在回弹前面时海报顶离开屏幕顶、
+    /// 裁剪区又瞬间收缩，顶部露出取色底（用户真机报告）。
+    private var heroPullDistance: CGFloat { pullDistance }
     /// 内容保持下移补偿：松手后滚动视图自然弹回（pullDistance
     /// 归零），以 holdOffset-pullDistance 抵消，Logo/圆点/以下
     /// 内容停在松手位置；刷新完成 holdOffset spring 归零回弹。
     private var contentHoldOffset: CGFloat {
         guard holdOffset > 0 else { return 0 }
         return max(0, holdOffset - pullDistance)
+    }
+
+    /// Hero 以下空态种类（分区为空且非加载/无错误时）。
+    private func belowHeroEmptyKind(
+        sections: [HomeRecommendationSection]
+    ) -> HomeBelowHeroView.EmptyKind {
+        guard sections.isEmpty,
+              !viewModel.isLoadingHome, !viewModel.isLoading,
+              viewModel.errorMessage == nil else { return .none }
+        return viewModel.heroVideos.isEmpty ? .wholePage : .sectionsOnly
     }
 
     /// 开始下拉刷新：20s 超时兜底回弹，刷新失败/超时不卡死
@@ -608,7 +629,8 @@ struct HomeView: View {
                         onTap: searchSimilar
                     )
                     // Rex 下拉：放大只作用海报图层（Hero 内部），
-                    // Logo/圆点不放大只下移，松手海报立即还原。
+                    // Logo/圆点不放大只下移；松手海报随滚动回弹
+                    // 同步还原（不单独动画抢跑，防顶部露底）。
                 } else if viewModel.isLoadingHome || viewModel.isLoading {
                     heroSkeleton(containerHeight: containerSize.height)
                 } else if let error = viewModel.errorMessage {
@@ -618,46 +640,23 @@ struct HomeView: View {
 
                 // 「推荐」分类只作 Hero 轮播（20 张），下方分区不再重复展示。
                 // 松手后刷新期间保持下移，刷新完成回弹（contentHoldOffset）。
-                Group {
-                ContinueWatchingRow(containerWidth: containerSize.width)
-                    .padding(.top, 4)
-                    .padding(.bottom, 6)
-
-                ForEach(viewModel.visibleRecommendationSections) { section in
-                    // 配置中心分类（标题为 127.0.0.1:9988/website）：
-                    // 点标题或「全部」都进引擎配置页，不进分类列表。
-                    let isConfigCenter = ConfigCenterLink
-                        .isConfigCenterCategory(name: section.title)
-                    HomeRecommendationSectionView(
-                        section: section,
-                        more: isConfigCenter ? { activeSheet = .cloudDrive } : {},
-                        retry: { viewModel.retrySection(section.id) },
-                        favoriteKeys: favoriteKeys,
-                        onToggleFavorite: toggleFavorite,
-                        onSearchSimilar: searchSimilar,
-                        allRoute: isConfigCenter ? nil
-                            : HomeCategoryRoute(sort: section.sort, filters: section.filters),
-                        onTitleTap: isConfigCenter
-                            ? { activeSheet = .cloudDrive } : nil
-                    )
-                    .onAppear { viewModel.loadSectionIfNeeded(section.id) }
-                }
-
-                if viewModel.visibleRecommendationSections.isEmpty
-                    && !viewModel.isLoadingHome && !viewModel.isLoading
-                    && viewModel.errorMessage == nil {
-                    if viewModel.heroVideos.isEmpty {
-                        // 数据为空且无错误时也不能整页空白：给空态与重试/换站入口。
-                        emptyState(text: "暂无首页内容")
-                            .padding(.top, 160)
-                    } else {
-                        Text("暂无分类内容")
-                            .font(.system(size: 13)).foregroundStyle(.secondary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                    }
-                }
-                }
+                // 分区抽成 Equatable 子视图：下拉/回弹逐帧只有
+                // offset 在变，分区数据不变时跳过整片货架 body
+                // 重算（旧实现每帧重建全部卡片，是回弹卡顿主因）。
+                let belowSections = viewModel.visibleRecommendationSections
+                HomeBelowHeroView(
+                    sections: belowSections,
+                    favoriteKeys: favoriteKeys,
+                    containerWidth: containerSize.width,
+                    emptyKind: belowHeroEmptyKind(sections: belowSections),
+                    onConfigCenter: { activeSheet = .cloudDrive },
+                    onRetrySection: { viewModel.retrySection($0) },
+                    onSectionAppear: { viewModel.loadSectionIfNeeded($0) },
+                    onToggleFavorite: toggleFavorite,
+                    onSearchSimilar: searchSimilar,
+                    onReload: { Task { await viewModel.refresh() } }
+                )
+                .equatable()
                 .offset(y: contentHoldOffset)
             }
             .padding(.bottom, 24)
@@ -934,6 +933,95 @@ struct HomeView: View {
             return
         }
         activeSheet = .search(HomeSearchRequest(keyword: video.name, searchOnAppear: true))
+    }
+}
+
+/// Hero 以下内容（继续观看 + 分类货架 + 空态），Equatable
+/// 隔离下拉/回弹逐帧重绘：父视图每帧因 scrollOffset/
+/// holdOffset 重算时，本视图输入（分区数据/收藏/容器宽/
+/// 空态）不变即跳过 body，全部货架卡片不重建；下移/回弹
+/// 只剩外层 offset 图层变换。回调闭包不参与等值比较——
+/// 它们捕获的 viewModel 为引用、@State 经存储共享，旧闭包
+/// 仍有效；favoriteKeys 参与比较，收藏变化必重建闭包。
+/// ContinueWatchingRow 自带 @Query，记录变化仍独立刷新；
+/// homeHeroTextColor 环境变化由环境依赖单独失效。
+private struct HomeBelowHeroView: View, Equatable {
+    enum EmptyKind: Equatable { case none, wholePage, sectionsOnly }
+
+    let sections: [HomeRecommendationSection]
+    let favoriteKeys: Set<String>
+    let containerWidth: CGFloat
+    let emptyKind: EmptyKind
+    var onConfigCenter: () -> Void
+    var onRetrySection: (String) -> Void
+    var onSectionAppear: (String) -> Void
+    var onToggleFavorite: (Movie.Video) -> Void
+    var onSearchSimilar: (Movie.Video) -> Void
+    var onReload: () -> Void
+
+    static func == (lhs: HomeBelowHeroView, rhs: HomeBelowHeroView) -> Bool {
+        guard lhs.containerWidth == rhs.containerWidth,
+              lhs.emptyKind == rhs.emptyKind,
+              lhs.favoriteKeys == rhs.favoriteKeys,
+              lhs.sections.count == rhs.sections.count else { return false }
+        return zip(lhs.sections, rhs.sections).allSatisfy { a, b in
+            a.sort == b.sort && a.filters == b.filters
+                && a.contributingSorts == b.contributingSorts
+                && a.videos == b.videos
+                && a.isLoading == b.isLoading
+                && a.errorMessage == b.errorMessage
+                && a.hasLoaded == b.hasLoaded
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ContinueWatchingRow(containerWidth: containerWidth)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
+
+            ForEach(sections) { section in
+                // 配置中心分类（标题为 127.0.0.1:9988/website）：
+                // 点标题或「全部」都进引擎配置页，不进分类列表。
+                let isConfigCenter = ConfigCenterLink
+                    .isConfigCenterCategory(name: section.title)
+                HomeRecommendationSectionView(
+                    section: section,
+                    more: isConfigCenter ? onConfigCenter : {},
+                    retry: { onRetrySection(section.id) },
+                    favoriteKeys: favoriteKeys,
+                    onToggleFavorite: onToggleFavorite,
+                    onSearchSimilar: onSearchSimilar,
+                    allRoute: isConfigCenter ? nil
+                        : HomeCategoryRoute(sort: section.sort, filters: section.filters),
+                    onTitleTap: isConfigCenter ? onConfigCenter : nil
+                )
+                .onAppear { onSectionAppear(section.id) }
+            }
+
+            switch emptyKind {
+            case .none:
+                EmptyView()
+            case .wholePage:
+                // 数据为空且无错误时也不能整页空白：给空态与重试入口。
+                VStack(spacing: 12) {
+                    Image(systemName: "film.stack")
+                        .font(.largeTitle).foregroundStyle(.secondary)
+                    Text("暂无首页内容")
+                        .font(.system(size: 14)).foregroundStyle(.secondary)
+                    Button("重新加载", action: onReload)
+                        .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 160)
+            case .sectionsOnly:
+                Text("暂无分类内容")
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

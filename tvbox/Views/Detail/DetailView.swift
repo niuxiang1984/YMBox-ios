@@ -310,8 +310,7 @@ struct DetailView: View {
                     DetailDiscTransitionOverlay(
                         posterURL: URL.posterURL(from: displayPic), mode: .enter
                     ) {
-                        discEntering = false
-                        presentFullScreenPlayer()
+                        finishDiscEnter()
                     }
                     .zIndex(5)
                 }
@@ -736,10 +735,7 @@ struct DetailView: View {
                 DetailDiscTransitionOverlay(
                     posterURL: URL.posterURL(from: displayPic), mode: .exit
                 ) {
-                    isFullScreenDismissing = true
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) { showFullScreen = false }
+                    finishDiscExit()
                 }
                 .zIndex(10)
             }
@@ -2015,6 +2011,8 @@ struct DetailView: View {
     }
 
     /// 出场：先在全屏内放光碟倒放（托盘带碟滑出→落到交棒点），再无动画关 cover。
+    /// 完成计时归所有者（DispatchQueue）：覆盖层 .task 被取消
+    /// 不再提前关 cover 吞掉出场动画（同入场修复）。
     private func startDiscExit() {
         #if os(iOS)
         if reduceMotion {
@@ -2022,11 +2020,27 @@ struct DetailView: View {
             showFullScreen = false
             return
         }
+        guard !discExiting else { return }
         discExiting = true
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + DetailDiscTransitionOverlay.exitDuration
+        ) {
+            finishDiscExit()
+        }
         #else
         isFullScreenDismissing = true
         showFullScreen = false
         #endif
+    }
+
+    /// 出场播完（覆盖层兜底与所有者计时谁先到谁执行，状态位防双发）：
+    /// 无动画关 cover，onDismiss 凭 discExiting 接光碟放大变详情页。
+    private func finishDiscExit() {
+        guard discExiting, showFullScreen else { return }
+        isFullScreenDismissing = true
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { showFullScreen = false }
     }
 
     // MARK: - 动作
@@ -2476,6 +2490,27 @@ struct DetailView: View {
         #endif
     }
 
+    /// 入场：置覆盖层并由所有者计时收尾呈现播放器。旧版完成
+    /// 只靠覆盖层 .task sleep，任务被取消即瞬间 onFinished
+    /// 直达播放器（真机光碟出场动画整个没了）；DispatchQueue
+    /// 计时不随覆盖层身份取消，时长必满 980ms。
+    private func startDiscEnter() {
+        guard !discEntering, !showFullScreen else { return }
+        discEntering = true
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + DetailDiscTransitionOverlay.enterDuration
+        ) {
+            finishDiscEnter()
+        }
+    }
+
+    /// 入场播完（覆盖层兜底与所有者计时谁先到谁执行，状态位防双发）。
+    private func finishDiscEnter() {
+        guard discEntering else { return }
+        discEntering = false
+        presentFullScreenPlayer()
+    }
+
     private func openFullScreenPlayer(afterSheetDismiss: Bool = false) {
         #if os(iOS)
         if reduceMotion {
@@ -2483,10 +2518,10 @@ struct DetailView: View {
         } else if afterSheetDismiss {
             // 等选集弹窗收起后再放光碟进场，避免呈现冲突被吞。
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                discEntering = true
+                startDiscEnter()
             }
         } else {
-            discEntering = true
+            startDiscEnter()
         }
         #else
         guard viewModel.playUrl != nil else { return }
