@@ -2242,7 +2242,16 @@ struct DetailView: View {
         viewModel.errorMessage = nil
         defer { isResolvingFallback = false }
 
-        let results = await SourceService.shared.searchAll(keyword: name)
+        // 早停：同名候选一出现就停全站搜（旧版等 93 站全搜完
+        // 才验详情，继续观看进详情一直加载）；结果增量到达。
+        let results = await SourceService.shared.searchAll(
+            keyword: name,
+            shouldStop: { videos in
+                videos.contains {
+                    $0.sourceKey != target.sourceKey
+                        && Self.normalizedTitle($0.name) == Self.normalizedTitle(name)
+                }
+            })
         guard !Task.isCancelled else { return false }
         let normalizedName = Self.normalizedTitle(name)
         let targetYear = Self.yearDigits(target.year)
@@ -2259,15 +2268,32 @@ struct DetailView: View {
                 if lhsYearMatch != rhsYearMatch { return lhsYearMatch }
                 return false
             }
-        for candidate in candidates.prefix(6) {
-            guard !Task.isCancelled else { return false }
-            guard let candidateSource = ApiConfig.shared.getSource(key: candidate.sourceKey),
-                  let detail = try? await SourceService.shared.getDetail(
-                      sourceBean: candidateSource, vodId: candidate.id),
-                  !detail.playFlags.isEmpty,
-                  detail.playUrlMap.values.contains(where: { !$0.isEmpty })
-            else { continue }
-            switchSource(to: candidate)
+        // 候选详情并行验（最多 6 个同批），首个有剧集者胜出，
+        // 不再逐个串行等单站超时。
+        let shortlist = Array(candidates.prefix(6))
+        let verified = await withTaskGroup(of: (Int, Movie.Video?).self) { group in
+            for (index, candidate) in shortlist.enumerated() {
+                group.addTask {
+                    guard let candidateSource = ApiConfig.shared.getSource(key: candidate.sourceKey),
+                          let detail = try? await SourceService.shared.getDetail(
+                              sourceBean: candidateSource, vodId: candidate.id),
+                          !detail.playFlags.isEmpty,
+                          detail.playUrlMap.values.contains(where: { !$0.isEmpty })
+                    else { return (index, nil) }
+                    return (index, candidate)
+                }
+            }
+            var best: (Int, Movie.Video)?
+            for await (index, candidate) in group {
+                if let candidate, best == nil || index < best!.0 {
+                    best = (index, candidate)
+                    if index == 0 { group.cancelAll(); break }
+                }
+            }
+            return best?.1
+        }
+        if let verified, !Task.isCancelled {
+            switchSource(to: verified)
             return true
         }
         viewModel.errorMessage = "未在其他来源找到《\(name)》，请换源或搜索"

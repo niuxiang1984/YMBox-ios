@@ -593,8 +593,8 @@ final class SpiderGatewayTests: XCTestCase {
             ),
             12_000_000_000
         )
-        XCTAssertEqual(SourceService.searchMaxConcurrency, 4)
-        XCTAssertEqual(SourceService.searchHTTPMaxConcurrency, 8)
+        XCTAssertEqual(SourceService.searchMaxConcurrency, 3)
+        XCTAssertEqual(SourceService.searchHTTPMaxConcurrency, 6)
     }
 
     func testGlobalSearchCoversAllSearchableSourcesWithoutLimit() {

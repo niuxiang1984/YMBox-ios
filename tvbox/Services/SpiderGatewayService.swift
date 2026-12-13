@@ -83,6 +83,7 @@ final class SpiderGatewayService {
     private let network = NetworkManager.shared
     /// 详情/播放/首页等高优先调用与搜索的准入门控（见 SpiderInvokePriorityGate）。
     private let priorityGate = SpiderInvokePriorityGate()
+    private let healGate = EngineHealGate()
 
     private init() {}
 
@@ -438,39 +439,27 @@ final class SpiderGatewayService {
         } catch NetworkError.serverError(_, let message) {
             throw SpiderGatewayError.remote(message)
         } catch let error as URLError where [
-            .timedOut, .cannotConnectToHost, .networkConnectionLost,
-            .notConnectedToInternet,
+            .cannotConnectToHost, .networkConnectionLost,
         ].contains(error.code) {
-            // 引擎会话自愈：超时/连不上疑似引擎假死（旧版只能
-            // 杀后台恢复），重新 ensureStarted 拉起引擎后重试
-            // 一次；仍失败才抛错。播放动作不重试防重复消费
-            // 一次性地址。
+            // 引擎断连自愈：只对连不上（worker 崩溃/会话被杀）
+            // 自愈，超时是单站慢不重启。并发断连共用一次自愈
+            // （旧版每站各重试两次，93 站搜索中途断连即重试
+            // 风暴把刚拉起的引擎再压死，剩余站全 Could not
+            // connect）。播放不重试防重复消费一次性地址。
             guard action != "player" else { throw error }
-            // 断连自愈覆盖搜索/详情/历史入口：重拉引擎自动
-            // 重试两次（间隔递增），仍失败才抛错。
-            var lastError: Error = error
-            var healedResponse: String?
-            for attempt in 0..<2 {
-                try? await Task.sleep(
-                    nanoseconds: UInt64(attempt + 1) * 500_000_000)
-                do {
-                    try await prepareGatewayIfNeeded(bundleURL: jar)
-                    let healed = SpiderGatewaySettings.connection
-                    healedResponse = try await network.postJSON(
-                        to: healed.baseURL + "/v1/spider/invoke",
-                        body: request,
-                        headers: healed.token.isEmpty
-                            ? nil : ["Authorization": "Bearer \(healed.token)"],
-                        maxRetries: 0,
-                        longTimeout: true
-                    )
-                    break
-                } catch {
-                    lastError = error
-                }
+            let healed = await healGate.heal { [self] in
+                await self.restartEngineSession(bundleURL: jar)
             }
-            guard let healedResponse else { throw lastError }
-            response = healedResponse
+            guard healed else { throw error }
+            let healedConnection = SpiderGatewaySettings.connection
+            response = try await network.postJSON(
+                to: healedConnection.baseURL + "/v1/spider/invoke",
+                body: request,
+                headers: healedConnection.token.isEmpty
+                    ? nil : ["Authorization": "Bearer \(healedConnection.token)"],
+                maxRetries: 0,
+                longTimeout: true
+            )
         }
         guard let data = response.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -480,6 +469,51 @@ final class SpiderGatewayService {
             throw SpiderGatewayError.remote(message)
         }
         return object
+    }
+
+    /// 引擎心跳：GET /health 2 秒内应答即健康；不应答走
+    /// 共用自愈（重启 CatVod 会话）。搜索分批批间调用。
+    func heartbeatOrHeal() async {
+        let connection = SpiderGatewaySettings.connection
+        guard !connection.baseURL.isEmpty,
+              let url = URL(string: connection.baseURL + "/health") else { return }
+        var request = URLRequest(url: url, timeoutInterval: 2)
+        if let data = try? await URLSession.shared.data(for: request).0,
+           String(data: data, encoding: .utf8)?.contains("\"ok\"") == true {
+            return
+        }
+        _ = await healGate.heal { [self] in
+            await self.restartEngineSession(bundleURL: nil)
+        }
+    }
+
+    /// 重启引擎 CatVod 会话：优先网关 restart 端点（只换
+    /// worker 会话，配置中心凭据在持久目录不丢）；网关本身
+    /// 连不上时退回 ensureStarted 拉起。
+    private func restartEngineSession(bundleURL: String?) async -> Bool {
+        if let bundleURL {
+            do {
+                try await prepareGatewayIfNeeded(bundleURL: bundleURL)
+                let connection = SpiderGatewaySettings.connection
+                _ = try await network.postJSON(
+                    to: connection.baseURL + "/v1/catvod/restart",
+                    body: CatVodCatalogRequest(bundle: bundleURL),
+                    headers: connection.token.isEmpty
+                        ? nil : ["Authorization": "Bearer \(connection.token)"],
+                    maxRetries: 0,
+                    longTimeout: true
+                )
+                return true
+            } catch {
+                // fall through to ensureStarted
+            }
+        }
+        do {
+            try await prepareGatewayIfNeeded(bundleURL: bundleURL)
+            return SpiderGatewaySettings.isConfigured
+        } catch {
+            return false
+        }
     }
 
     private func prepareGatewayIfNeeded(
@@ -601,6 +635,35 @@ private struct SpiderInvokeRequest: Encodable {
 
 private struct CatVodCatalogRequest: Encodable {
     let bundle: String
+}
+
+/// 引擎自愈门控：并发断连只跑一次自愈，其余等同一结果；
+/// 自愈失败 10 秒内不重复尝试，防重试风暴压死新会话。
+final class EngineHealGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inFlight: Task<Bool, Never>?
+    private var lastFailureAt: Date?
+
+    func heal(_ operation: @escaping @Sendable () async -> Bool) async -> Bool {
+        lock.lock()
+        if let inFlight {
+            lock.unlock()
+            return await inFlight.value
+        }
+        if let lastFailureAt, Date().timeIntervalSince(lastFailureAt) < 10 {
+            lock.unlock()
+            return false
+        }
+        let task = Task { await operation() }
+        inFlight = task
+        lock.unlock()
+        let result = await task.value
+        lock.lock()
+        inFlight = nil
+        if !result { lastFailureAt = Date() }
+        lock.unlock()
+        return result
+    }
 }
 
 /// Spider 调用优先级门控：高优先（详情/播放/首页/分类）不设上限直接放行，

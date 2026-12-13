@@ -121,6 +121,7 @@ class DetailViewModel: ObservableObject {
         var spiderQualityOptions: [SpiderPlaybackQualityOption]
         var qualityBaseURL: String
         var diagnostic: String?
+        var preparedAt = Date()
     }
     private var preparedPlaybacks: [String: PreparedPlayback] = [:]
     private var detailPreloadTask: Task<Void, Never>?
@@ -724,7 +725,11 @@ class DetailViewModel: ObservableObject {
         // 直接起播不重复解析（详情预加载/预载下一集）。
         let key = preparedKey(flag: flag, index: selectedEpisodeIndex,
                               episodeID: episodeID)
-        if let prepared = preparedPlaybacks[key] {
+        // 预载地址过期（>10 分钟，一次性 token/时效签名已失效）
+        // 不消费，落到正式解析拿新鲜地址——自动切集黑屏 0x0
+        // 卡住即消费了过期预载地址且引擎不报错。
+        if let prepared = preparedPlaybacks[key],
+           Date().timeIntervalSince(prepared.preparedAt) < 600 {
             preparedPlaybacks.removeValue(forKey: key)
             playbackHeaders = prepared.headers
             sourceSubtitles = prepared.subtitles

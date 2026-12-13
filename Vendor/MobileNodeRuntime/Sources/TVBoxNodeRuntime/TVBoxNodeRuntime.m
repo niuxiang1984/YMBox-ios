@@ -68,7 +68,13 @@ static napi_value initializeBridge(napi_env env, napi_value exports) {
 + (void)startWithScript:(NSString *)script assetsDirectory:(NSString *)assetsDirectory runtimeDirectory:(NSString *)directory configDirectory:(NSString *)configDirectory configuration:(NSString *)configuration {
     @synchronized (self) {
         configurationJSON = [configuration copy];
-        if (engineThread) return;
+        if (engineThread && engineThread.isExecuting) return;
+        // Engine thread exited (worker crash/OOM): allow a fresh
+        // start instead of returning forever with a stale URL —
+        // that left search/detail dead until the app was killed.
+        engineThread = nil;
+        listeningURL = nil;
+        startupError = nil;
         // kLinked (0x02) makes this built-in binding available without loading
         // native addons from disk. The stable N-API avoids a V8 C++ ABI dependency.
         static napi_module bridge = { NAPI_MODULE_VERSION, 0x02, NULL, initializeBridge, "tvbox_mobile", NULL, { NULL } };
@@ -115,6 +121,7 @@ static napi_value initializeBridge(napi_env env, napi_value exports) {
                 node_start((int)arguments.count, argv);
                 free(argv); free(storage);
                 @synchronized (self) {
+                    engineThread = nil;
                     listeningURL = nil;
                     startupError = @"手机内置脚本引擎已停止，请重新启动 App";
                 }

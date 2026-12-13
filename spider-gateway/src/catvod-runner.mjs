@@ -341,6 +341,7 @@ export async function runCatVod(bundlePath, options = {}) {
       }
       return { listen: globalThis.__catvodListenStatus };
     }
+    if (message.type === "ping") return { pong: true };
     if (message.type !== "invoke") throw new Error("Unsupported runner request");
     const site = message.site;
     const initKey = `${site.api}\0${site.ext || ""}`;
@@ -372,7 +373,7 @@ export async function runCatVod(bundlePath, options = {}) {
   const lines = readline.createInterface({ input: options.input || process.stdin, crlfDelay: Infinity });
   const active = new Set();
   const enqueueSiteRequest = createSiteRequestQueue();
-  const maximumConcurrentRequests = 6;
+  const maximumConcurrentRequests = 3;
   for await (const line of lines) {
     const task = (async () => {
       let message;

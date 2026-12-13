@@ -57,6 +57,7 @@ class CatVodSession {
     this.lastUsedAt = Date.now();
     this.closed = false;
     this.degraded = false;
+    this.consecutiveTimeouts = 0;
     this.degradedReason = "";
     this.listenStatus = null;
     this.lines = attachBoundedLineReader(processValue.stdio[3], {
@@ -93,8 +94,13 @@ class CatVodSession {
       const timer = setTimeout(() => {
         this.lastUsedAt = Date.now();
         this.pending.delete(id);
+        this.consecutiveTimeouts += 1;
         reject(new GatewayError("CATVOD_TIMEOUT", "CatVod execution timed out", 504));
-        this.close();
+        // One slow provider must not kill the shared session and fail
+        // every other in-flight search/detail (93-site search died at
+        // ~40/93 this way). Only restart when this was the sole pending
+        // request (worker truly hung) or timeouts keep repeating.
+        if (this.pending.size === 0 || this.consecutiveTimeouts >= 3) this.close();
       }, this.options.timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       this.process.stdin.write(`${JSON.stringify({ id, ...payload })}\n`, (error) => {
@@ -114,6 +120,7 @@ class CatVodSession {
     }
     const pending = this.pending.get(message.id);
     if (!pending) return;
+    this.consecutiveTimeouts = 0;
     this.lastUsedAt = Date.now();
     clearTimeout(pending.timer);
     this.pending.delete(message.id);
@@ -158,6 +165,12 @@ export class CatVodManager {
     this.responseCaches = new WeakMap();
     this.responseCacheOptions = options.responseCacheOptions;
     this.createProcess = options.createProcess;
+    // Single resident worker serves every site: cap in-flight invokes
+    // so a 93-site search cannot flood it (memory/event-loop overload),
+    // and let detail/player jump queued searches.
+    this.maxConcurrentInvokes = options.catVodMaxConcurrentInvokes ?? 3;
+    this.activeInvokes = 0;
+    this.invokeWaiters = [];
     this.persistentRuntime = options.catVodPersistentRuntime === true;
     // idleMs <= 0: resident session (engine /website config center must
     // stay reachable at 127.0.0.1:9988 while the app is foreground).
@@ -211,7 +224,52 @@ export class CatVodManager {
     }
   }
 
+  status() {
+    return {
+      sessions: this.sessions.size,
+      activeInvokes: this.activeInvokes,
+      queuedInvokes: this.invokeWaiters.length,
+      pending: [...this.sessions.values()].reduce((sum, s) => sum + s.pending.size, 0),
+      memory: process.memoryUsage()
+    };
+  }
+
+  async restart(artifact) {
+    const existing = this.sessions.get(artifact.digest);
+    if (existing) { existing.close(); this.sessions.delete(artifact.digest); }
+    const session = await this.#session(artifact);
+    return { restarted: true, degraded: session.degraded === true };
+  }
+
+  async #acquireInvoke(action) {
+    if (this.activeInvokes < this.maxConcurrentInvokes) {
+      this.activeInvokes += 1;
+      return;
+    }
+    const priority = action === "search" ? 0 : 1;
+    // Slot is handed over by #releaseInvoke (active count unchanged).
+    await new Promise((resolve) => {
+      this.invokeWaiters.push({ priority, resolve });
+      this.invokeWaiters.sort((a, b) => b.priority - a.priority);
+    });
+  }
+
+  #releaseInvoke() {
+    const next = this.invokeWaiters.shift();
+    if (next) { next.resolve(); return; }
+    this.activeInvokes = Math.max(0, this.activeInvokes - 1);
+  }
+
   async invoke(artifact, site, action, argumentsValue) {
+    await this.#acquireInvoke(action);
+    try {
+      return await this.#invokeInner(artifact, site, action, argumentsValue);
+    } finally {
+      this.#releaseInvoke();
+    }
+  }
+
+  async #invokeInner(artifact, site, action, argumentsValue) {
     // The parent resolves site.jar; it may contain private bundle credentials.
     // Remote code needs only the provider route and its initialization value.
     const runnerSite = { key: site.key, api: site.api, ext: site.ext || "" };

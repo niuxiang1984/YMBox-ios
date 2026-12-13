@@ -91,11 +91,12 @@ export function createGateway(config, dependencies = {}) {
           status: "ok",
           protocol: 1,
           workerConfigured: Boolean(config.workerCommand),
-          catVodConfigured: true
+          catVodConfigured: true,
+          catVod: typeof catVod.status === "function" ? catVod.status() : null
         });
         return;
       }
-      if (request.method !== "POST" || !["/v1/spider/invoke", "/v1/catvod/catalog", "/v1/catvod/config-center"].includes(url.pathname)) {
+      if (request.method !== "POST" || !["/v1/spider/invoke", "/v1/catvod/catalog", "/v1/catvod/config-center", "/v1/catvod/restart"].includes(url.pathname)) {
         throw new GatewayError("NOT_FOUND", "Route not found", 404);
       }
       if (!tokenMatches(request.headers.authorization, config.token)) {
@@ -107,6 +108,12 @@ export function createGateway(config, dependencies = {}) {
         const catalog = validateCatalogRequest(body);
         const artifact = await nodeBundleCache.resolve(catalog.bundle);
         sendJSON(response, 200, await catVod.ensureListen(artifact));
+        return;
+      }
+      if (url.pathname === "/v1/catvod/restart") {
+        const catalog = validateCatalogRequest(body);
+        const artifact = await nodeBundleCache.resolve(catalog.bundle);
+        sendJSON(response, 200, await catVod.restart(artifact));
         return;
       }
       if (url.pathname === "/v1/catvod/catalog") {

@@ -78,6 +78,7 @@ final class AetherPlayerSessionController: ObservableObject {
     private var didReportEnded = false
     private var loadGeneration = 0
     private var loadTask: Task<Void, Never>?
+    private var firstFrameWatchdogTask: Task<Void, Never>?
     private var seekTask: Task<Void, Never>?
     private var loadStartedAt: Date?
     private var loadReturnedAt: Date?
@@ -149,7 +150,14 @@ final class AetherPlayerSessionController: ObservableObject {
         }
         let wasOwner = isOwner
         Self.activeController = self
-        if wasOwner, currentURLString == url.absoluteString,
+        // 已播完（ended）同地址再 play 必须重载：复用 ended
+        // 会话只 play() 不出画，自动切集同址/回放黑屏 0x0。
+        let engineEnded: Bool = {
+            if let engine, case .ended = engine.state { return true }
+            return false
+        }()
+        if wasOwner, !engineEnded,
+           currentURLString == url.absoluteString,
            currentHeaders == headers, currentIsLive == isLive,
            playbackError == nil {
             surfaceRevision += 1
@@ -271,6 +279,19 @@ final class AetherPlayerSessionController: ObservableObject {
                 self.reportFailure(message: error.localizedDescription)
             }
         }
+        // 首帧看门狗：load 不报错也不出画（过期预载地址/
+        // 切集解析到死链）时黑屏 0x0 无限卡住。15 秒无首帧
+        // 且未播放即报失败，走自动换线/新鲜地址重试链。
+        firstFrameWatchdogTask?.cancel()
+        firstFrameWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard let self, !Task.isCancelled,
+                  self.loadGeneration == generation, self.isOwner,
+                  self.wantsPlay, !self.currentIsLive,
+                  self.firstFrameRecordedGeneration != generation,
+                  !self.isPlaying else { return }
+            self.reportFailure(message: "起播超时（15 秒无首帧），已自动重试")
+        }
     }
 
     /// 起播探针分档（见 startLoad 注释）。probesize 单位
@@ -330,6 +351,7 @@ final class AetherPlayerSessionController: ObservableObject {
 
     func stop() {
         loadTask?.cancel(); loadTask = nil
+        firstFrameWatchdogTask?.cancel(); firstFrameWatchdogTask = nil
         seekTask?.cancel(); seekTask = nil
         #if os(iOS)
         if let pip = pictureInPictureController, pip.isPictureInPictureActive {

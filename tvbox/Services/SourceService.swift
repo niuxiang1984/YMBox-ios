@@ -561,13 +561,13 @@ class SourceService {
     /// 保持 4 路滑动窗口，超时从真正开跑时起算。全局搜索已改全站搜
     /// （不再优先截断 12 个），靠限流+单站超时+流式 partial 保证
     /// 慢站只占自己那一路，不拖死整轮。
-    static let searchMaxConcurrency = 4
+    static let searchMaxConcurrency = 3
 
     /// 普通 HTTP 源（type 0/1/4，不走网关）单独车道上限：不与
     /// Spider 抢网关队列，CMS 配置全站搜不必被 4 路卡住；
     /// 8 路仍在 URLSession 常规并发量级内，不对单站形成压力
     /// （每站只发 1 个请求）。
-    static let searchHTTPMaxConcurrency = 8
+    static let searchHTTPMaxConcurrency = 6
 
     /// 整轮搜索看门狗时限：按最坏情况（全是 Spider 源、每波都
     /// 吃满 25 秒单站超时）推导，站数越多时限越长，全站搜不会被
@@ -587,10 +587,12 @@ class SourceService {
     func searchAll(
         keyword: String,
         sources explicitSources: [SourceBean]? = nil,
-        onPartialResults: @escaping @MainActor ([Movie.Video]) -> Void = { _ in }
+        onPartialResults: @escaping @MainActor ([Movie.Video]) -> Void = { _ in },
+        shouldStop: @escaping @MainActor ([Movie.Video]) -> Bool = { _ in false }
     ) async -> [Movie.Video] {
         await searchAllOutcome(
-            keyword: keyword, sources: explicitSources, onPartialResults: onPartialResults
+            keyword: keyword, sources: explicitSources,
+            onPartialResults: onPartialResults, shouldStop: shouldStop
         ).videos
     }
 
@@ -598,7 +600,8 @@ class SourceService {
         keyword: String,
         sources explicitSources: [SourceBean]? = nil,
         onPartialResults: @escaping @MainActor ([Movie.Video]) -> Void = { _ in },
-        onProgress: @escaping @MainActor (_ completed: Int, _ total: Int) -> Void = { _, _ in }
+        onProgress: @escaping @MainActor (_ completed: Int, _ total: Int) -> Void = { _, _ in },
+        shouldStop: @escaping @MainActor ([Movie.Video]) -> Bool = { _ in false }
     ) async -> SearchOutcome {
         // 全站搜：候选为全部可搜索站源（或调用方勾选范围），
         // prioritizedSearchSources 只排调度次序+去重+剔除不可搜假站，
@@ -621,7 +624,13 @@ class SourceService {
             // （直连不经网关）。哪一路先空哪一路先补，排在前面的
             // Spider 慢站不会挡住后面的 HTTP 站，反之亦然；
             // 每站超时从进窗口开跑起算，排队不计入。
-            var pending = sources
+            // 分批搜索：每批 24 站，批间做引擎心跳/自愈检查，
+            // 93 站不再一口气全压单 worker；批内双车道滑动窗口，
+            // 结果仍增量上屏（partial）。
+            let batchSize = 24
+            var batchStart = 0
+            var pending = Array(sources.prefix(batchSize))
+            var completedInBatch = 0
             var spiderInFlight = 0
             var httpInFlight = 0
             func fillLanes() {
@@ -686,6 +695,21 @@ class SourceService {
                 if outcome.videos.count >= Self.searchTotalResultLimit {
                     group.cancelAll()
                     break
+                }
+                if await shouldStop(outcome.videos) {
+                    group.cancelAll()
+                    break
+                }
+                completedInBatch += 1
+                if completedInBatch >= batchSize, pending.isEmpty,
+                   spiderInFlight == 0, httpInFlight == 0 {
+                    batchStart += batchSize
+                    guard batchStart < sources.count else { break }
+                    pending = Array(sources[batchStart..<min(batchStart + batchSize, sources.count)])
+                    completedInBatch = 0
+                    // 批间心跳：引擎断连先自愈再进下一批，
+                    // 不让剩余站全报 Could not connect。
+                    await SpiderGatewayService.shared.heartbeatOrHeal()
                 }
                 fillLanes()
             }

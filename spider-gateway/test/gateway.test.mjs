@@ -1006,7 +1006,9 @@ test("Gateway executes requests through a persistent worker session", async (t) 
   });
 
   const health = await fetch(`${baseURL}/health`).then((response) => response.json());
-  assert.deepEqual(health, { status: "ok", protocol: 1, workerConfigured: true, catVodConfigured: true });
+  assert.equal(health.status, "ok");
+  assert.equal(health.catVodConfigured, true);
+  assert.equal(typeof health.catVod.pending, "number");
 
   const home = await post(`${baseURL}/v1/spider/invoke`, request(`${jarBaseURL}/spider.jar`));
   assert.equal(home.status, 200);
