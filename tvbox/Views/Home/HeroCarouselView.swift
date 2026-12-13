@@ -1126,6 +1126,13 @@ private struct HeroPosterImageView: View, Equatable {
             // 撑满高盒过度裁剪（人物头被切）；盒内剩余区域
             // 露整页取色底 + 羽化衔接。
             image.resizable().aspectRatio(contentMode: .fit)
+                // 预取/占位图与正式图同羽化：按图片自身高度
+                // 底部渐隐，fit 图底不再硬边（外层羽化按盒高，
+                // 图底在羽化带上方时盖不住）。
+                .mask(LinearGradient(
+                    stops: [.init(color: .black, location: 0.55),
+                            .init(color: .clear, location: 1)],
+                    startPoint: .top, endPoint: .bottom))
         } placeholder: {
             // 无本片缓存图就空着，只露整页取色底，
             // 不放图标不借图，文字信息照常显示本片。
