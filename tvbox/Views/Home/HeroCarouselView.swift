@@ -7,7 +7,7 @@ import UIKit
 
 /// Hero 轮播（对齐 Rex，用户 2026-12-12 视频实证）：
 /// 全宽、高 = 屏高×0.58 钳制 360–560 + 178 底部信息块，16s 自动无限循环；
-/// 切换为层叠滑入——当前页静止垫底、进场页压上层跟手滑入覆盖、
+/// 切换为层叠滑入——当前页垫底以一半速率视差慢退、进场页压上层跟手滑入覆盖、
 /// 松手按位移/速度吸附切张，自动轮播同样滑动过渡（原交叉淡入
 /// 太不明显，用户要求改 Rex 同款）；Logo/年份/评分随页滑动，
 /// 圆点固定同步选中态，取色底随切张过渡；点击进
@@ -191,13 +191,16 @@ struct HeroCarouselView: View {
     var body: some View {
         GeometryReader { geometry in
             // Rex 层叠滑入（2026-12-13 录屏逐帧实测，用户纠正）：
-            // 不是整页平移推挤——当前页静止垫底，进场页压在上层
-            // 从一侧滑入覆盖（左滑下一张自右入、右滑上一张自左
-            // 入），两页交界是进场页的硬边；caption 随进场页走、
-            // 旧 caption 被覆盖，圆点/下方内容不动，整页底色随
-            // 滑动进度在两页取色间连续插值。
+            // 不是整页平移推挤——进场页压在上层从一侧滑入覆盖
+            // （左滑下一张自右入、右滑上一张自左入），两页交界
+            // 是进场页的硬边；垫底旧页不是静止，而是同向以一半
+            // 速率视差慢退（用户补充后逐帧实测：四次横滑 62 个
+            // 采样点旧页位移/进场页位移 = 0.500，残差均值
+            // 0.8px）；caption 随各自页走、旧 caption 被覆盖，
+            // 圆点/下方内容不动，整页底色随滑动进度在两页取色
+            // 间连续插值。
             ZStack {
-                // 整页 Equatable 隔离：跟手逐帧只有进场页外层
+                // 整页 Equatable 隔离：跟手逐帧只有两页外层
                 // offset 变，当前/进场两页的海报/蒙版/羽化/
                 // caption 修饰链不重建、不重 diff。
                 ForEach(stackedPages(width: geometry.size.width)) { rendered in
@@ -336,14 +339,20 @@ struct HeroCarouselView: View {
         let relative: Int
         let video: Movie.Video
         let id: String
-        /// 层叠偏移：当前页恒 0（静止垫底），进场页按
-        /// dragOffset 自屏外滑入覆盖。
+        /// 层叠偏移：当前页 dragOffset×0.5 视差慢退（Rex
+        /// 录屏逐帧实测速率比 0.500），进场页按 dragOffset
+        /// 自屏外滑入覆盖。
         var offset: CGFloat = 0
     }
 
     /// 层叠渲染页：当前页 + 进场页（滑动方向决定前/后页）。
     /// 进场页偏移 = dragOffset ∓ 页宽：左滑（dragOffset<0）
-    /// 下一张自右入，右滑上一张自左入；静止时只渲染当前页。
+    /// 下一张自右入，右滑上一张自左入；垫底当前页同向偏移
+    /// dragOffset×0.5 视差慢退（Rex 录屏逐帧实测速率比
+    /// 0.500）。吸附落位时 dragOffset=∓页宽、进场页偏移归
+    /// 零与新当前页同位，旧页偏移 ±页宽/2 已被整页覆盖，
+    /// 下标轮换无跳变；弹回/自动轮播同公式跟随。静止时只
+    /// 渲染当前页。
     private func stackedPages(width: CGFloat) -> [RenderedPage] {
         let pages = renderedPagesCache.isEmpty
             ? makeRenderedPages() : renderedPagesCache
@@ -352,7 +361,11 @@ struct HeroCarouselView: View {
         }
         let incomingRelative = dragOffset < 0 ? 1 : -1
         return pages.compactMap { page in
-            if page.relative == 0 { return page }
+            if page.relative == 0 {
+                var current = page
+                current.offset = dragOffset * 0.5
+                return current
+            }
             guard page.relative == incomingRelative else { return nil }
             var incoming = page
             incoming.offset = dragOffset
