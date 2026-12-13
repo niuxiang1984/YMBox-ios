@@ -68,7 +68,10 @@ final class AetherPlayerSessionController: ObservableObject {
     private var didReportEnded = false
     private var loadGeneration = 0
     private var loadStartedAt: Date?
+    private var loadReturnedAt: Date?
     private var firstFrameRecordedGeneration = 0
+    private var lastBadgeFactsRefreshAt: Date?
+    private var lastNetSpeedUpdateAt: Date?
     private var startupProfileNote = ""
     /// 当前 load 是否走了 nativeRemoteHLS（AVPlayer 直交，
     /// remoteBypass）：真机 nativeItemFailed 首帧未到时自动
@@ -197,11 +200,13 @@ final class AetherPlayerSessionController: ObservableObject {
         // 丢晚解析的音轨/字幕轨，故分档保守收紧：
         // - 网盘原画/直链大文件：8MiB/5s（FFmpeg 常规量级，
         //   多音轨 MKV 头部+首包足够解析主轨）；
-        // - 采集远程 m3u8：2MiB/2s + nativeRemoteHLS 直交
-        //   AVPlayer（无 demux 探针，ingest 回退默认开，
-        //   401/403/承载不符自动回环路摄取）；
-        // - 本地净化/预缓冲代理 m3u8：2MiB/2s，不走
-        //   nativeRemoteHLS（非远程 master）；
+        // - m3u8（采集远程/本地净化/预缓冲代理）：2MiB/2s，
+        //   摄取/demux 优先，不走 nativeRemoteHLS。AE 刚换
+        //   时摄取路径起播快；后加的 native 直交 AVPlayer
+        //   真机 nativeItemFailed 且能播资源普遍起播变慢
+        //   （AVPlayer 自有缓冲判定 + 失败后回退摄取双倍
+        //   等待），回退摄取优先，native 回退代码保留待
+        //   将来有对照数据再开；
         // - 纯音频：2MiB/2s；直播保持默认（50MiB/15s +
         //   fps 探针上限，TS 中途入流需余量）。
         // progressiveSegmentDelivery 文档默认 true（边写边
@@ -226,6 +231,8 @@ final class AetherPlayerSessionController: ObservableObject {
         startupProfileNote = profile.note
             + (forceIngest ? " · 回退摄取nativeRemoteHLS=关" : "")
         loadStartedAt = Date()
+        loadReturnedAt = nil
+        lastBadgeFactsRefreshAt = nil
         Task { @MainActor [weak self] in
             do {
                 _ = try await engine.load(
@@ -234,6 +241,7 @@ final class AetherPlayerSessionController: ObservableObject {
                     options: options)
                 guard let self, self.loadGeneration == generation,
                       self.isOwner else { return }
+                self.loadReturnedAt = Date()
                 // 用当前设定档（加载期间用户改档不被旧捕获值
                 // 覆盖）；load 返回可能早于引擎内部真正起播，
                 // 内部 play() 会把速率重置回 1x，故 .playing
@@ -261,7 +269,7 @@ final class AetherPlayerSessionController: ObservableObject {
         var note: String
     }
 
-    static func startupProfile(url: URL, isLive: Bool) -> StartupProfile {
+    nonisolated static func startupProfile(url: URL, isLive: Bool) -> StartupProfile {
         let ext = url.pathExtension.lowercased()
         let audioExtensions = ["mp3", "m4a", "aac", "flac", "wav",
                                "ogg", "oga", "opus", "wma"]
@@ -281,17 +289,14 @@ final class AetherPlayerSessionController: ObservableObject {
             || lower.contains("/m3u8/") || lower.contains("getm3u8")
             || lower.contains("type=m3u8") || lower.contains("format=m3u8")
         if isHLS {
-            let host = url.host?.lowercased() ?? ""
-            let isRemote = (url.scheme == "http" || url.scheme == "https")
-                && !host.isEmpty && host != "localhost"
-                && host != "127.0.0.1" && host != "::1"
+            // 摄取优先（见 startLoad 注释）：远程采集 m3u8
+            // 也不直交 AVPlayer，避免 native 缓冲判定 +
+            // 失败回退摄取的双倍等待拖慢起播。
             return StartupProfile(
                 probesize: 2 * 1024 * 1024,
                 maxAnalyzeDurationMicroseconds: 2_000_000,
-                nativeRemoteHLS: isRemote,
-                note: isRemote
-                    ? "采集m3u8 probesize=2MiB analyze=2s nativeRemoteHLS=开"
-                    : "本地/代理m3u8 probesize=2MiB analyze=2s nativeRemoteHLS=关")
+                nativeRemoteHLS: false,
+                note: "m3u8 probesize=2MiB analyze=2s 摄取优先nativeRemoteHLS=关")
         }
         return StartupProfile(
             probesize: 8 * 1024 * 1024,
@@ -599,11 +604,25 @@ final class AetherPlayerSessionController: ObservableObject {
         engine.diagnostics.$liveTelemetry
             .sink { [weak self] telemetry in
                 guard let self, self.isOwner else { return }
-                if let mbps = telemetry?.networkThroughputMbps, mbps > 0 {
-                    self.netSpeedText = NetSpeedFormat.display(
-                        bytesPerSecond: mbps * 1_000_000 / 8)
-                } else if self.isPlaying {
-                    self.netSpeedText = "0B/s"
+                // 遥测高频推送：网速文案 1s 节流且值变才写，
+                // 否则 @Published 逐 tick 驱动整页 chrome
+                // 重渲染，起播期与首帧抢主线程。
+                let now = Date()
+                if self.lastNetSpeedUpdateAt.map({
+                    now.timeIntervalSince($0) >= 1
+                }) ?? true {
+                    self.lastNetSpeedUpdateAt = now
+                    let text: String?
+                    if let mbps = telemetry?.networkThroughputMbps,
+                       mbps > 0 {
+                        text = NetSpeedFormat.display(
+                            bytesPerSecond: mbps * 1_000_000 / 8)
+                    } else {
+                        text = self.isPlaying ? "0B/s" : nil
+                    }
+                    if let text, text != self.netSpeedText {
+                        self.netSpeedText = text
+                    }
                 }
                 self.refreshBadgeFacts(telemetry: telemetry)
             }
@@ -670,6 +689,22 @@ final class AetherPlayerSessionController: ObservableObject {
 
     private func refreshBadgeFacts(telemetry: LiveTelemetry?) {
         guard let engine else { return }
+        // 徽章运行时事实首帧后再算：起播期 tracks/尺寸/格式/
+        // 遥测每个 sink 都触发候选生成 + 徽章行重匹配 +
+        // WKWebView 渲染，与首帧抢主线程/CPU。首帧前徽章行
+        // 只用标题/地址候选；首帧后 2s 节流（码率/帧率抖动
+        // 不值得逐 tick 重算，候选为空时不节流尽快补齐）。
+        guard loadGeneration > 0,
+              firstFrameRecordedGeneration == loadGeneration else {
+            return
+        }
+        let now = Date()
+        if !badgeRuntimeSources.isEmpty,
+           let last = lastBadgeFactsRefreshAt,
+           now.timeIntervalSince(last) < 2 {
+            return
+        }
+        lastBadgeFactsRefreshAt = now
         var facts = BadgeRuntimeFacts()
         facts.width = Int(engine.sourceVideoWidth)
         facts.height = Int(engine.sourceVideoHeight)
@@ -706,20 +741,31 @@ final class AetherPlayerSessionController: ObservableObject {
         }
     }
 
-    /// load 到首帧计时进诊断，方便真机对照起播参数。
+    /// 起播分段计时进诊断：解析/净化代理段由详情页写入
+    /// startupTimingNote，探活耗时在解析诊断里，这里补
+    /// load 调用→load 返回→首帧，真机可定位慢在哪一段。
     private func recordFirstFrame() {
         guard let loadStartedAt,
               firstFrameRecordedGeneration != loadGeneration else { return }
         firstFrameRecordedGeneration = loadGeneration
-        let elapsedMs = Int(Date().timeIntervalSince(loadStartedAt) * 1000)
+        let now = Date()
+        let elapsedMs = Int(now.timeIntervalSince(loadStartedAt) * 1000)
+        let loadMs = loadReturnedAt.map {
+            Int($0.timeIntervalSince(loadStartedAt) * 1000)
+        }
+        let afterLoadMs = loadReturnedAt.map {
+            Int(now.timeIntervalSince($0) * 1000)
+        }
         let urlString = currentURLString ?? ""
         AppDiagnosticStore.shared.playbackSection = """
         地址 \(AppDiagnosticStore.maskedURL(urlString))
         起播 \(startupProfileNote) · progressiveSegmentDelivery=开 · forwardBufferSegments=6
-        首帧 \(elapsedMs)ms（load→hasFirstFrameReadyForDisplay）
+        分段 \(AppDiagnosticStore.shared.startupTimingNote.isEmpty ? "解析段未记录（直连/下载/直播）" : AppDiagnosticStore.shared.startupTimingNote) · load调用→load返回 \(loadMs.map { "\($0)ms" } ?? "首帧先于load返回") · load返回→首帧 \(afterLoadMs.map { "\($0)ms" } ?? "—") · load→首帧 \(elapsedMs)ms
         AetherEngine 7.82.0 · videoRoute=\(engine.map { "\($0.videoRoute.rawValue)" } ?? "无") · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无") · 尺寸 \(Int(videoSize.width))x\(Int(videoSize.height))
         \(nativeFallbackNote.isEmpty ? "原生HLS回退 未触发" : nativeFallbackNote + " · 回退后首帧成功")
         """
+        // 首帧已出，补算被起播期推迟的徽章运行时事实。
+        refreshBadgeFacts(telemetry: engine?.liveTelemetry)
     }
 
     private func reportFailure(message: String) {
@@ -780,6 +826,7 @@ final class AetherPlayerSessionController: ObservableObject {
         AetherEngine 7.82.0 · state=\(engine.map { "\($0.state)" } ?? "无") · errorInfo.kind=\(kind) · videoRoute=\(route) · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无")
         尺寸 \(Int(videoSize.width))x\(Int(videoSize.height)) · 音轨 \(audioTracks.count) · 字幕轨 \(subtitleTracks.count) · 倍速 \(playbackRate)x · prebuffer=\(AppSettings.prebufferToFile)
         起播 \(startupProfileNote) · progressiveSegmentDelivery=开 · forwardBufferSegments=6 · 首帧未到（load 后 \(loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1)ms 失败）
+        分段 \(AppDiagnosticStore.shared.startupTimingNote.isEmpty ? "解析段未记录（直连/下载/直播）" : AppDiagnosticStore.shared.startupTimingNote) · load返回 \(loadReturnedAt == nil ? "未返回" : "已返回")
         \(nativeFallbackNote.isEmpty ? "原生HLS回退 未触发（非native路径或已出首帧）" : nativeFallbackNote + " · 回退后仍失败")
         单发直连（原生HLS回退外无重试梯队/看门狗，防重复消费一次性地址）
         """
@@ -934,6 +981,8 @@ struct AetherPlayerContentView: View {
     @State private var videoZoomScale: CGFloat = 1.0
     @State private var isBoosting = false
     @State private var showDanmakuSettings = false
+    @State private var danmakuPending = false
+    @State private var danmakuDelayTask: Task<Void, Never>?
 
     private var controller: AetherPlayerSessionController {
         sharedController ?? ownedController
@@ -1062,12 +1111,12 @@ struct AetherPlayerContentView: View {
             }
         }
         #endif
-        .onChange(of: danmakuTitle) { _, _ in loadDanmaku() }
-        .onChange(of: danmakuEpisode) { _, _ in loadDanmaku() }
+        .onChange(of: danmakuTitle) { _, _ in scheduleDanmaku() }
+        .onChange(of: danmakuEpisode) { _, _ in scheduleDanmaku() }
         // TMDB 匹配迟到/集映射补齐：以校正档重拉（旧弹幕保留
         // 至新结果落地，Loader key 含校正信息防同 key 吞掉）。
-        .onChange(of: danmakuCorrectedTitle) { _, _ in loadDanmaku() }
-        .onChange(of: danmakuEpisodeNumber) { _, _ in loadDanmaku() }
+        .onChange(of: danmakuCorrectedTitle) { _, _ in scheduleDanmaku() }
+        .onChange(of: danmakuEpisodeNumber) { _, _ in scheduleDanmaku() }
         .onAppear {
             #if os(iOS)
             if isFullScreen {
@@ -1081,7 +1130,7 @@ struct AetherPlayerContentView: View {
             }
             #endif
             startPlayback()
-            loadDanmaku()
+            scheduleDanmaku()
             chrome.wake()
             chrome.setPlaying(controller.isPlaying)
             // 前台不写 Now Playing（灵动岛不显示），切后台才写。
@@ -1090,7 +1139,7 @@ struct AetherPlayerContentView: View {
             endBoost()
             scrubPreviewImage = nil
             startPlayback()
-            loadDanmaku()
+            scheduleDanmaku()
             chrome.wake()
         }
         .onChange(of: headers) { _, _ in
@@ -1098,6 +1147,11 @@ struct AetherPlayerContentView: View {
             chrome.wake()
         }
         .onChange(of: controller.isPlaying) { _, playing in
+            if playing, danmakuPending {
+                danmakuPending = false
+                danmakuDelayTask?.cancel()
+                loadDanmaku()
+            }
             chrome.setPlaying(playing)
             PlayerIdleTimer.shared.setActive(playing, owner: sleepPreventionOwner)
             updateNowPlaying()
@@ -1121,6 +1175,7 @@ struct AetherPlayerContentView: View {
         .onDisappear {
             endBoost()
             scrubTask?.cancel()
+            danmakuDelayTask?.cancel()
             danmakuLoader.cancel()
             PlayerIdleTimer.shared.end(owner: sleepPreventionOwner)
             PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
@@ -1222,6 +1277,28 @@ struct AetherPlayerContentView: View {
         actions.onShowAudioMode = audioInfo == nil ? nil : onShowAudioMode
         actions.onInteract = { chrome.wake() }
         return actions
+    }
+
+    /// 弹幕让起播：未起播时只挂 pending，playing 后再拉
+    /// （多源并行抓取与首帧抢带宽/CPU，旧版 onAppear 即拉
+    /// +固定延迟 1.5s，慢起播时仍在首帧窗口内竞争）；
+    /// 8s 未起播（失败/暂停）兜底照常拉，状态文案不缺席。
+    /// 已在播（切集/TMDB 校正迟到）立即拉。
+    private func scheduleDanmaku() {
+        if controller.isPlaying {
+            danmakuPending = false
+            danmakuDelayTask?.cancel()
+            loadDanmaku()
+            return
+        }
+        danmakuPending = true
+        danmakuDelayTask?.cancel()
+        danmakuDelayTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled, danmakuPending else { return }
+            danmakuPending = false
+            loadDanmaku()
+        }
     }
 
     private func loadDanmaku() {

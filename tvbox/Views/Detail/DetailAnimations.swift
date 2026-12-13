@@ -447,25 +447,33 @@ struct FollowRemovedToast: View {
     }
 }
 
-// MARK: - 光碟进出场转场（Rex 录屏逐帧实测，2026-12-13）
+// MARK: - 光碟进出场转场（逐项重搬 YMBox Android
+// DetailDiscTransition.kt + DetailScreen.kt reveal 段）
 //
-// 实测录屏（720x1564@30fps，用户 2026-12-13 新发）：
-// 入场（首页继续观看→播放器）2.53s 起、3.43s 光碟没入
-// 槽口，共约 0.90s：0~0.24 页面放大+黑底渐入，圆碟以
-// >屏宽直径在屏高 0.44 处出现；0.34 碟径 0.58x屏宽、
-// 中心 0.44H；0.37~0.57 碟径 0.45→0.30x屏宽、中心
-// 0.40H→0.14H 飞入顶部托盘（托盘宽 0.38x屏宽、顶
-// 0.056H，碟径终 0.29x屏宽）；0.57~0.67 碟在托盘内
-// 短暂停留；0.67~0.90 碟上滑没入槽口、托盘淡出。
-// 出场（播放器→首页）7.40s 起、7.87s 海报全屏，共约
-// 0.47s，明显快于入场：0.03 槽口出现，0.07~0.17 碟
-// 从托盘下降（中心 0.13H→0.23H、碟径 0.28x屏宽），
-// 0.20 起在 0.24H 处变形放大（不经屏中），0.23 宽
-// 0.39x屏宽、0.27 宽 0.50x屏宽，0.47 全屏。缓动为
-// 前快后慢（ease-out 长尾），无过冲回弹。
-// 本实现适配详情页海报头进出：关键帧/时长/几何照实测，
-// 单时钟 Catmull-Rom 样条保证速度连续；出场交棒点改
-// 为实测变形点（0.24H 附近），reveal 覆盖层同钟预置。
+// 进场 980ms 线性一条时间轴：前段 480ms 海报 smoothstep
+// 收成屏中光碟（中心 0.40H→0.50H、碟径 introStart→0.56u、
+// 圆角/光泽在 introT 0.28→0.58 长出、黑底 0.34→0.84 压下），
+// 后段 q 0→1：0→0.25 空托盘弹出、0.25→0.50 光碟飞入托盘
+// （中心 fly² 加速、碟径线性 0.56u→0.36u）、0.50→0.85 带碟
+// 托盘缩回、0.88→1 碟机与光碟淡出。另有 dim 黑层
+// 0.94×(q/0.15) 叠在 baseAlpha 黑层之上（Android 两层）。
+// 出场倒放后段：p 1→0.55 用 430ms、0.55→0 用 210ms 均线性，
+// q=0.20+p×0.80；托盘带碟弹出（q 1→0.64，fly 恒 1 光碟躺
+// 托盘里）、q 0.64→0.20 光碟线性落到交棒点（托盘弹出中心
+// +0.45u、碟径 0.56u），同时空托盘收回、碟机淡出。
+// 交棒后 reveal 200ms CubicBezier(0.18,0.92,0.22,1)：窗口
+// 宽 disc→屏宽、高度 disc→屏高（t^0.62 略快）、中心交棒点
+// →屏中、圆角 50%→20%（前 35%）→0；光碟覆盖层 40ms 线性
+// 淡出与之交叉（此处光泽 40ms 淡掉、窗口内容为海报，
+// Android 窗口内是等比放大的详情页本体——覆盖层拿不到
+// 页面快照，终帧由详情页接管，见交付说明）。
+// 图层与裁剪照 Android：机身在最底层，托盘/光碟只在入口
+// 缝中线以下可见（越线裁掉=钻进机身），reveal 段不裁。
+// Android 的 ReturnMs=360 在其源码中已无引用（死常量），
+// 上一版误用它做 360ms smootherstep 放大到海报头，已废弃。
+// 进场详情页本体 1→1.25 放大（480ms FastOutSlowIn）在
+// Android 调用方 DetailScreen，iOS 调用方尚无此段，
+// 本文件只动光碟覆盖层，差异在交付说明中单列。
 
 enum DiscTransitionMode {
     case enter
@@ -473,20 +481,20 @@ enum DiscTransitionMode {
 }
 
 struct DetailDiscTransitionOverlay: View {
-    /// 入场总时长（详情页所有者计时与覆盖层共用，防漂移）。
+    /// 入场总时长 EnterMs（详情页所有者计时与覆盖层共用）。
     static let enterDuration: Double = 0.98
-    /// 出场在全屏 cover 内的时长：到点关 cover，reveal
-    /// 覆盖层凭同一时钟继续后段（见 exitTotalDuration）。
+    /// 出场在全屏 cover 内的时长 DiscExitOutMs+DiscExitTailMs：
+    /// 到点关 cover，reveal 覆盖层凭同一时钟继续后段。
     static let exitDuration: Double = 0.64
-    /// 出场全程（推出→屏中交棒→放大成详情海报头）。
-    static let exitTotalDuration: Double = 1.0
-    /// 交棒时刻：光碟下降到变形点开始放大成海报头。
+    /// 出场全程：出碟 640ms + reveal 200ms。
+    static let exitTotalDuration: Double = 0.84
+    /// 交棒时刻：光碟落到交棒点、reveal 开始。
     static let handOverTime: Double = 0.64
 
     let posterURL: URL?
     let mode: DiscTransitionMode
-    /// 详情海报头高（详情页按其容器口径传入，入场收碟起点
-    /// 与出场放大终点与真海报头同几何；nil 时按屏高估算）。
+    /// 调用方兼容保留：reveal 已按 Android 长到整屏，
+    /// 不再以海报头高为放大终点，本参数不再参与几何。
     var posterHeight: CGFloat?
     /// 共享时钟起点：出场 cover 内覆盖层与详情页 reveal
     /// 覆盖层传同一 startDate，两处几何逐帧一致。入场传
@@ -545,24 +553,32 @@ struct DetailDiscTransitionOverlay: View {
         }
     }
 
-    // 不用 @ViewBuilder：本函数先算几何（let 无初值 + if/else
-    // 赋值）再返回单个 ZStack，builder 变换下 some View 会被
-    // 误推断成 AccessibilityRotorContent；普通函数 + 显式
-    // return 让不透明类型只从返回表达式推断。
+    // 不用 @ViewBuilder：本函数先算几何再返回单个 ZStack，
+    // builder 变换下 some View 会被误推断成
+    // AccessibilityRotorContent；普通函数 + 显式 return
+    // 让不透明类型只从返回表达式推断。
     private func scene(size: CGSize, time t: Double) -> some View {
         let w = size.width
         let h = size.height
-        let unit = min(w, h)
-        // 海报头几何与详情页同口径（0.71×屏高钳 460~700）；
-        // 横屏时按竖屏目标算，交棒后旋转不改放大终点。
-        let portraitH = max(w, h)
-        let posterH = posterHeight
-            ?? min(700, max(460, portraitH * 0.903 * 0.71))
-        let posterCenterY = posterH * 0.5
+        // 出场在横屏 cover 内起播、交棒时关 cover 回竖屏详情：
+        // Android 是先转回竖屏再放倒放动画，整段竖屏几何。
+        // iPhone 横屏时按竖屏参考尺寸算几何（短边/长边互换），
+        // 关 cover 前后逐帧同位，不跳位；iPad/竖屏用实际尺寸。
+        #if os(iOS)
+        let phoneLandscape = isExit && w > h
+            && UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        let phoneLandscape = false
+        #endif
+        let refW = phoneLandscape ? h : w
+        let refH = phoneLandscape ? w : h
+        let unit = min(refW, refH)
 
+        // 机身/托盘几何（Android 同式）：机身顶部细长条，
+        // 托盘顶端停在入口缝竖向中线。
         let bodyW = unit * 0.58
         let bodyH = unit * 0.05
-        let bodyTop = h * 0.022
+        let bodyTop = refH * 0.022
         let slotCenterY = bodyTop + bodyH * 0.5
         let trayW = unit * 0.40
         let trayH = unit * 0.34
@@ -572,138 +588,146 @@ struct DetailDiscTransitionOverlay: View {
         let bodyX = (w - bodyW) * 0.5
         let trayX = (w - trayW) * 0.5
 
-        // 关键帧样条：碟宽/高/中心 Y 同钟连续，交棒不减速。
-        let discW: CGFloat
-        let discH: CGFloat
-        let discCenterY: CGFloat
-        let bgAlpha: CGFloat
-        let discAlpha: CGFloat
-        let cornerFrac: CGFloat
-        let gloss: CGFloat
-        let trayOut: CGFloat
-        let machineAlpha: CGFloat
-        // 全套回退 YMBox Android DetailDiscTransition 参数
-        // （用户 2026-12-13：全部换回 YMBox 那套，慢慢修）：
-        // 进场 980ms（前段 480ms 海报收碟、后段托盘时间轴
-        // q 0→1），出场出碟段 430ms + 交棒段 210ms 两段
-        // 线性倒放，交棒后详情放大 360ms（ReturnMs）。
         func clamp01(_ x: CGFloat) -> CGFloat { min(max(x, 0), 1) }
-        let discInCard = unit * 0.56
-        let discInTray = unit * 0.36
+
+        // 一条时间轴，进/出严格互逆（Android 同式逐项）：
+        // 进场 p 线性 0→1（980ms），前段 introT、后段 q=flyP；
+        // 出场 p 两段线性 1→0.55（430ms）→0（210ms），
+        // q=0.20+p×0.80，introT 恒 1。
+        let p: CGFloat
         if isExit {
-            // p: 1→0.55（430ms）→0（210ms），q=0.20+p*0.80
-            let p: CGFloat = t < 0.43
+            p = t < 0.43
                 ? 1 - 0.45 * CGFloat(t / 0.43)
                 : max(0.55 - 0.55 * CGFloat((t - 0.43) / 0.21), 0)
-            let q = 0.20 + p * 0.80
-            let exitFadeIn = clamp01((1 - q) / 0.14)
-            machineAlpha = exitFadeIn * clamp01((q - 0.20) / 0.14)
-            trayOut = clamp01((1 - q) / 0.36) * clamp01((q - 0.20) / 0.14)
-            let fly = clamp01((q - 0.20) / 0.44)
-            let handOverY = trayOutY + unit * 0.45
-            let trayCY = lerp(trayInsideY, trayOutY, trayOut)
-            if t <= Self.handOverTime {
-                discW = lerp(discInCard, discInTray, fly)
-                discH = discW
-                discCenterY = lerp(handOverY, trayCY, fly)
-                bgAlpha = 1
-                discAlpha = exitFadeIn
-                cornerFrac = 0.5
-                gloss = 1
-            } else {
-                // 交棒后放大成海报头（ReturnMs 360ms smoothstep）
-                let r = segment(t, Self.handOverTime, Self.exitTotalDuration)
-                discW = lerp(discInCard, w, r)
-                discH = lerp(discInCard, posterH, r)
-                discCenterY = lerp(handOverY, posterCenterY, r)
-                bgAlpha = 1 - r
-                discAlpha = 1 - segment(t, 0.88, Self.exitTotalDuration)
-                cornerFrac = 0.5 * (1 - r)
-                gloss = 1 - r
-            }
         } else {
-            let p = CGFloat(min(t / Self.enterDuration, 1))
-            let introFrac: CGFloat = 480.0 / 980.0
-            let introT = clamp01(p / introFrac)
-            let flyP = clamp01((p - introFrac) / (1 - introFrac))
-            let introEase = introT * introT * (3 - 2 * introT)
-            let q = flyP
-            machineAlpha = clamp01(q / 0.08)
-                * (1 - clamp01((q - 0.88) / 0.12))
-            trayOut = clamp01(q / 0.25)
-                * (1 - clamp01((q - 0.50) / 0.35))
-            let fly = clamp01((q - 0.25) / 0.25)
-            let introStart = min(unit * 1.06, (h * 0.40 - slotCenterY) * 2)
-            let baseSize = lerp(introStart, discInCard, introEase)
-            let baseY = lerp(h * 0.40, h * 0.50, introEase)
-            let trayCY = lerp(trayInsideY, trayOutY, trayOut)
-            discW = lerp(baseSize, discInTray, fly)
-            discH = discW
-            discCenterY = lerp(baseY, trayCY, fly * fly)
-            bgAlpha = clamp01((introT - 0.34) / 0.50)
-            discAlpha = clamp01((introT - 0.28) / 0.30)
-                * (1 - clamp01((q - 0.88) / 0.12))
-            cornerFrac = 0.5 * clamp01((introT - 0.28) / 0.30)
-            gloss = clamp01((introT - 0.28) / 0.30)
+            p = CGFloat(min(t / Self.enterDuration, 1))
         }
+        let introFrac: CGFloat = 480.0 / 980.0
+        let introT = isExit ? 1 : clamp01(p / introFrac)
+        let flyP = isExit ? p : clamp01((p - introFrac) / (1 - introFrac))
+        let introEase = introT * introT * (3 - 2 * introT)
+        let q = isExit ? 0.20 + p * 0.80 : flyP
+
+        let morph = clamp01(q / 0.15)
+        let exitFadeIn = clamp01((1 - q) / 0.14)
+        let machineAlpha = isExit
+            ? exitFadeIn * clamp01((q - 0.20) / 0.14)
+            : clamp01(q / 0.08) * (1 - clamp01((q - 0.88) / 0.12))
+        let trayOut = isExit
+            ? clamp01((1 - q) / 0.36) * clamp01((q - 0.20) / 0.14)
+            : clamp01(q / 0.25) * (1 - clamp01((q - 0.50) / 0.35))
         let trayCenterY = lerp(trayInsideY, trayOutY, trayOut)
-        let cornerRadius = min(discW, discH) * cornerFrac
+
+        let discInCard = unit * 0.56
+        let discInTray = unit * 0.36
+        let fly = isExit
+            ? clamp01((q - 0.20) / 0.44)
+            : clamp01((q - 0.25) / 0.25)
+        // 进场飞入中心二次加速；出场线性落交棒点（到位带速度）。
+        let flyEase = isExit ? fly : fly * fly
+        let handOverY = trayOutY + unit * 0.45
+        let introStart = min(unit * 1.06, (refH * 0.40 - slotCenterY) * 2)
+        let baseSize = isExit ? discInCard
+            : lerp(introStart, discInCard, introEase)
+        let baseCenterY = isExit ? handOverY
+            : lerp(refH * 0.40, refH * 0.50, introEase)
+
+        var discW = lerp(baseSize, discInTray, fly)
+        var discH = discW
+        var discCenterY = lerp(baseCenterY, trayCenterY, flyEase)
+        var discAlpha = isExit
+            ? exitFadeIn
+            : clamp01((introT - 0.28) / 0.30)
+                * (1 - clamp01((q - 0.88) / 0.12))
+        var baseAlpha: CGFloat = isExit
+            ? 1 : clamp01((introT - 0.34) / 0.50)
+        var dimAlpha = 0.94 * morph
+        // Android 圆角百分比取整（RoundedCornerShape percent
+        // 传 Int）：进场 0→50 整数步进，出场恒 50。
+        let cornerPercent = isExit
+            ? 50 : Int(50 * clamp01((introT - 0.28) / 0.30))
+        var cornerRadius = min(discW, discH) * CGFloat(cornerPercent) / 100
+        var gloss = CGFloat(cornerPercent) / 50
+        let revealing = isExit && t > Self.handOverTime
+        if revealing {
+            // 交棒后 reveal（Android DetailScreen 同式）：
+            // 200ms CubicBezier(0.18,0.92,0.22,1) 起手带速度、
+            // 尾巴极短；窗口长到整屏，圆角 50→20→0 两段。
+            let raw = min(max((t - Self.handOverTime) / 0.20, 0), 1)
+            let r = cubicBezierY(raw, 0.18, 0.92, 0.22, 1)
+            discW = discInCard + (w - discInCard) * r
+            discH = discInCard + (h - discInCard) * pow(r, 0.62)
+            discCenterY = handOverY * (1 - r) + h * 0.5 * r
+            let k1 = clamp01(r / 0.35)
+            let k2 = clamp01((r - 0.35) / 0.65)
+            let corner = (50 - 30 * k1) * (1 - k2)
+            cornerRadius = corner / 100 * min(discW, discH)
+            // 光碟覆盖层 40ms 线性淡出交叉：光泽先消失，
+            // 窗口内容（海报）留到终帧交详情页接管；
+            // 窗口外纯黑（Android reveal 黑底同口径）。
+            gloss = 1 - clamp01(CGFloat((t - Self.handOverTime) / 0.04))
+            discAlpha = 1
+            baseAlpha = 1
+            dimAlpha = 0
+        }
 
         return ZStack(alignment: .topLeading) {
-            Color.black.opacity(bgAlpha)
+            Color.black.opacity(baseAlpha)
+            Color.black.opacity(dimAlpha)
 
-            DiscTray(glow: trayOut)
-                .frame(width: trayW, height: trayH)
-                .offset(x: trayX, y: trayCenterY - trayH * 0.5)
-                .opacity(machineAlpha)
-
-            DiscCard(posterURL: posterURL, gloss: gloss)
-                .frame(width: discW, height: discH)
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-                .offset(x: (w - discW) * 0.5, y: discCenterY - discH * 0.5)
-                .opacity(discAlpha)
-
-            // 机身画在光碟之上：托盘/光碟缩回时上沿被机身
-            // 盖住即钻进入口，不再用 mask 硬切（旧 mask 在
-            // 入场海报段还会切掉碟顶）。
+            // 机身画在最底层：托盘压在它上面，像从机身中间
+            // 的胶囊口进出（Android 图层序）。
             DiscMachineBody(open: trayOut, slotWidth: slotW)
                 .frame(width: bodyW, height: bodyH)
                 .offset(x: bodyX, y: bodyTop)
                 .opacity(machineAlpha)
+
+            // 托盘/光碟只从入口中线往下可见：越线裁掉，
+            // 等于钻进机身内部；reveal 段窗口长满整屏不裁。
+            ZStack(alignment: .topLeading) {
+                DiscTray(glow: trayOut)
+                    .frame(width: trayW, height: trayH)
+                    .offset(x: trayX, y: trayCenterY - trayH * 0.5)
+                    .opacity(machineAlpha)
+
+                DiscCard(posterURL: posterURL, gloss: gloss)
+                    .frame(width: discW, height: discH)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                    .offset(x: (w - discW) * 0.5, y: discCenterY - discH * 0.5)
+                    .opacity(discAlpha)
+            }
+            .frame(width: w, height: h, alignment: .topLeading)
+            .mask(alignment: .topLeading) {
+                if revealing {
+                    Rectangle().frame(width: w, height: h)
+                } else {
+                    Rectangle()
+                        .frame(width: w, height: max(h - slotCenterY, 0))
+                        .offset(y: slotCenterY)
+                }
+            }
         }
         .frame(width: w, height: h, alignment: .topLeading)
     }
 
-    /// smootherstep 分段：[a,b] 内 0→1，起止一二阶导数皆零。
-    private func segment(_ t: Double, _ a: Double, _ b: Double) -> CGFloat {
-        let x = min(max((t - a) / (b - a), 0), 1)
-        return CGFloat(x * x * x * (x * (x * 6 - 15) + 10))
-    }
-
-    /// Catmull-Rom 速度的 Hermite 样条：穿过全部关键帧且
-    /// 速度连续；首尾速度为零（起于静止、终于静止），
-    /// 中间关键帧速度取相邻弦斜率均值，交棒不减速。
-    private func spline(_ t: Double,
-                        _ keys: [(Double, CGFloat)]) -> CGFloat {
-        guard let first = keys.first, let last = keys.last else { return 0 }
-        if t <= first.0 { return first.1 }
-        if t >= last.0 { return last.1 }
-        var i = 0
-        while i < keys.count - 2, t > keys[i + 1].0 { i += 1 }
-        let (t0, v0) = keys[i]
-        let (t1, v1) = keys[i + 1]
-        let dt = t1 - t0
-        let m0: CGFloat = i == 0 ? 0
-            : (v1 - keys[i - 1].1) / CGFloat(t1 - keys[i - 1].0)
-        let m1: CGFloat = i == keys.count - 2 ? 0
-            : (keys[i + 2].1 - v0) / CGFloat(keys[i + 2].0 - t0)
-        let x = CGFloat((t - t0) / dt)
-        let x2 = x * x
-        let x3 = x2 * x
-        return (2 * x3 - 3 * x2 + 1) * v0
-            + (x3 - 2 * x2 + x) * CGFloat(dt) * m0
-            + (-2 * x3 + 3 * x2) * v1
-            + (x3 - x2) * CGFloat(dt) * m1
+    /// CubicBezierEasing 求值：给定 x 解贝塞尔参数再取 y
+    /// （Android reveal 的 CubicBezier(0.18,0.92,0.22,1)）。
+    private func cubicBezierY(_ x: Double, _ x1: Double, _ y1: Double,
+                              _ x2: Double, _ y2: Double) -> CGFloat {
+        if x <= 0 { return 0 }
+        if x >= 1 { return 1 }
+        var lo = 0.0
+        var hi = 1.0
+        var u = x
+        for _ in 0..<24 {
+            let v = 1 - u
+            let bx = 3 * v * v * u * x1 + 3 * v * u * u * x2 + u * u * u
+            if abs(bx - x) < 0.0001 { break }
+            if bx < x { lo = u } else { hi = u }
+            u = (lo + hi) * 0.5
+        }
+        let v = 1 - u
+        return CGFloat(3 * v * v * u * y1 + 3 * v * u * u * y2 + u * u * u)
     }
 }
 
@@ -754,7 +778,7 @@ private struct DiscGloss: View {
                 arc,
                 with: .conicGradient(
                     Gradient(colors: [.white.opacity(0), .white.opacity(0.24), .white.opacity(0)]),
-                    center: center, angle: .degrees(-70)
+                    center: center, angle: .degrees(0)
                 ),
                 style: StrokeStyle(lineWidth: r * 0.16)
             )

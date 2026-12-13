@@ -23,10 +23,15 @@ struct BadgeRowView: View {
     /// 被反复取消，徽章永远落不了地、诊断永远「匹配中」。
     /// 真正的事实变化（分辨率/编码/声道/标题）仍触发重匹配，
     /// 匹配本身仍用完整候选。
+    /// 易变数值正则只编译一次：taskKey 在 body 求值时算，
+    /// 播放中 body 随进度 tick 高频重算，逐次编译正则
+    /// 是纯主线程浪费（起播期尤甚）。
+    private static let volatileRegex = try? NSRegularExpression(
+        pattern: #"[0-9]+(\.[0-9]+)?\s*(Mbps|kbps|fps)"#,
+        options: [.caseInsensitive])
+
     static func stableTaskKey(sources: [String], revision: Int) -> String {
-        let volatile = try? NSRegularExpression(
-            pattern: #"[0-9]+(\.[0-9]+)?\s*(Mbps|kbps|fps)"#,
-            options: [.caseInsensitive])
+        let volatile = volatileRegex
         let normalized = sources.map { source -> String in
             guard let volatile else { return source }
             return volatile.stringByReplacingMatches(
