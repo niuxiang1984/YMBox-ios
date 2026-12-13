@@ -153,7 +153,7 @@ final class AetherPlayerSessionController: ObservableObject {
         // 已播完（ended）同地址再 play 必须重载：复用 ended
         // 会话只 play() 不出画，自动切集同址/回放黑屏 0x0。
         let engineEnded: Bool = {
-            if let engine, case .ended = engine.state { return true }
+            if case .ended = engine.state { return true }
             return false
         }()
         if wasOwner, !engineEnded,
