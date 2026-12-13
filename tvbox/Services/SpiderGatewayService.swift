@@ -446,16 +446,31 @@ final class SpiderGatewayService {
             // 一次；仍失败才抛错。播放动作不重试防重复消费
             // 一次性地址。
             guard action != "player" else { throw error }
-            try await prepareGatewayIfNeeded(bundleURL: jar)
-            let healed = SpiderGatewaySettings.connection
-            response = try await network.postJSON(
-                to: healed.baseURL + "/v1/spider/invoke",
-                body: request,
-                headers: healed.token.isEmpty
-                    ? nil : ["Authorization": "Bearer \(healed.token)"],
-                maxRetries: 0,
-                longTimeout: true
-            )
+            // 断连自愈覆盖搜索/详情/历史入口：重拉引擎自动
+            // 重试两次（间隔递增），仍失败才抛错。
+            var lastError: Error = error
+            var healedResponse: String?
+            for attempt in 0..<2 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(attempt + 1) * 500_000_000)
+                do {
+                    try await prepareGatewayIfNeeded(bundleURL: jar)
+                    let healed = SpiderGatewaySettings.connection
+                    healedResponse = try await network.postJSON(
+                        to: healed.baseURL + "/v1/spider/invoke",
+                        body: request,
+                        headers: healed.token.isEmpty
+                            ? nil : ["Authorization": "Bearer \(healed.token)"],
+                        maxRetries: 0,
+                        longTimeout: true
+                    )
+                    break
+                } catch {
+                    lastError = error
+                }
+            }
+            guard let healedResponse else { throw lastError }
+            response = healedResponse
         }
         guard let data = response.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
