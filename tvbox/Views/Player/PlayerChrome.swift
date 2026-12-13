@@ -864,7 +864,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         .foregroundStyle(.white)
     }
 
-    /// 传输行胶囊：黑半透明底（Android OVERLAY_PILL_ALPHA 0.2），
+    /// 传输行：无底胶囊（用户删灰色阴影胶囊），
     /// 顺序对齐 Android：后退10 / 播放暂停 / 前进10 / 上一集 / 下一集。
     private var transportCapsule: some View {
         HStack(spacing: 4) {
@@ -893,9 +893,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 .opacity(canPlayNext ? 1 : 0.4)
             }
         }
-        .padding(.horizontal, 10)
         .padding(.vertical, 2)
-        .background(Color.black.opacity(0.2), in: Capsule())
     }
 
     // 上下集经 context 注入下一集动作（与上一集同源），见 PlayerChromeNextEpisode 环境值。

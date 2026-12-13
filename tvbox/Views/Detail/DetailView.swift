@@ -164,6 +164,47 @@ struct DetailView: View {
         ApiConfig.shared.getSource(key: effectiveVideo.sourceKey)?.isDanmakuEnabled ?? true
     }
 
+    private var danmakuPreloadKey: String {
+        let context = fullScreenHostContext
+        return [displayName, context.episodeName,
+                context.danmakuCorrectedTitle,
+                "\(context.danmakuSeason)",
+                "\(context.danmakuEpisodeNumber)",
+                "\(viewModel.selectedEpisodeIndex)",
+                "\(viewModel.currentEpisodes.count)"]
+            .joined(separator: "|")
+    }
+
+    private func preloadDanmaku() async {
+        let danmakuOn = UserDefaults.standard.object(
+            forKey: HawkConfig.DANMAKU_ON) as? Bool ?? true
+        guard danmakuOn, danmakuSiteEnabled,
+              !viewModel.currentEpisodes.isEmpty else { return }
+        // 让详情首屏/海报先占带宽，稍延后预载。
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        guard !Task.isCancelled else { return }
+        let context = fullScreenHostContext
+        await DanmakuService.preload(
+            title: displayName, episode: context.episodeName,
+            correctedTitle: context.danmakuCorrectedTitle,
+            season: context.danmakuSeason,
+            episodeNumber: context.danmakuEpisodeNumber)
+        // 下一集顺带预载，切集免等。
+        let nextIndex = viewModel.selectedEpisodeIndex + 1
+        guard viewModel.currentEpisodes.indices.contains(nextIndex),
+              !Task.isCancelled else { return }
+        let nextName = viewModel.currentEpisodes[nextIndex].name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        await DanmakuService.preload(
+            title: displayName,
+            episode: nextName.isEmpty
+                ? "第\(nextIndex + 1)集" : nextName,
+            correctedTitle: context.danmakuCorrectedTitle,
+            season: context.danmakuSeason,
+            episodeNumber: context.danmakuEpisodeNumber > 0
+                ? context.danmakuEpisodeNumber + 1 : 0)
+    }
+
     /// 头图当前海报 URL：按海报展示样式取 TMDB 海报组——固定取首张、
     /// 随机按片名稳定取一张、轮播按 4 秒轮换下标取（仅详情页）；
     /// 无 TMDB 海报组回退背景图/站点海报。
@@ -535,6 +576,12 @@ struct DetailView: View {
         }
         .task(id: "\(tmdbMatch?.id ?? 0)|\(viewModel.currentEpisodes.count)") {
             await loadTmdbMetadata()
+        }
+        // 弹幕预载：进详情后台抓当前集+下一集进缓存，点播放
+        // 直接上屏；TMDB 校正/集映射补齐后 key 变化自动补抓
+        // （在途合并+缓存去重，不重复打源站）。
+        .task(id: danmakuPreloadKey) {
+            await preloadDanmaku()
         }
         .onAppear { DockVisibilityStore.shared.hide(dockToken) }
         .onChange(of: viewModel.errorMessage) { _, message in

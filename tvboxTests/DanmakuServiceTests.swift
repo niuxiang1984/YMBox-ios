@@ -164,4 +164,31 @@ final class DanmakuServiceTests: XCTestCase {
         XCTAssertFalse(DanmakuService.isValidAPIURL("example.com/danmaku"))
         XCTAssertFalse(DanmakuService.isValidAPIURL("ftp://example.com"))
     }
+
+    func testExtractURLPrefersMatchingNameAndEpisode() {
+        let body = """
+        {"data":[
+          {"name":"别的剧 第1集","url":"https://example.com/wrong.xml"},
+          {"name":"狂飙 第5集","url":"https://example.com/right.xml"},
+          {"name":"狂飙 第6集","url":"https://example.com/next.xml"}
+        ]}
+        """
+        XCTAssertEqual(
+            DanmakuService.extractURL(from: body, name: "狂飙",
+                                      episode: "第5集"),
+            "https://example.com/right.xml")
+    }
+
+    func testMatchEpisodeAlternatives() {
+        let body = """
+        {"animes":[{"animeTitle":"某剧","episodes":[
+          {"episodeId":105,"episodeTitle":"第5集"}]}]}
+        """
+        // TMDB 映射集号对不上时，站内集名候选兜底命中。
+        XCTAssertEqual(
+            DanmakuService.matchEpisode(
+                inSearchBody: body, name: "某剧",
+                episodes: ["第99集", "第5集"]),
+            "105")
+    }
 }

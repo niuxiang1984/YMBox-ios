@@ -1464,20 +1464,12 @@ struct AetherPlayerContentView: View {
     /// 8s 未起播（失败/暂停）兜底照常拉，状态文案不缺席。
     /// 已在播（切集/TMDB 校正迟到）立即拉。
     private func scheduleDanmaku() {
-        if controller.isPlaying {
-            danmakuPending = false
-            danmakuDelayTask?.cancel()
-            loadDanmaku()
-            return
-        }
-        danmakuPending = true
+        // 立即加载：详情预载缓存命中即上屏，未命中并行竞速
+        // 不阻塞起播。旧版等 isPlaying 或 8s 超时才查，起播
+        // 慢时弹幕首载再叠加数秒。
+        danmakuPending = false
         danmakuDelayTask?.cancel()
-        danmakuDelayTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard !Task.isCancelled, danmakuPending else { return }
-            danmakuPending = false
-            loadDanmaku()
-        }
+        loadDanmaku()
     }
 
     private func loadDanmaku() {
