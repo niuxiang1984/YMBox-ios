@@ -493,6 +493,10 @@ struct DetailDiscTransitionOverlay: View {
 
     let posterURL: URL?
     let mode: DiscTransitionMode
+    /// 详情页本体快照（进场前捕获）：出场 reveal 窗口
+    /// 本身就是详情页，黑底上窗口放大成详情页本体，
+    /// 不是露出底下预置的详情页（用户 2026-12-13 澄清）。
+    var detailSnapshot: PlatformImage?
     /// 调用方兼容保留：reveal 已按 Android 长到整屏，
     /// 不再以海报头高为放大终点，本参数不再参与几何。
     var posterHeight: CGFloat?
@@ -724,6 +728,27 @@ struct DetailDiscTransitionOverlay: View {
                 .offset(x: (w - discBase) * 0.5,
                         y: discCenterY - discBase * 0.5)
                 .opacity(discAlpha)
+
+                // reveal 窗口内容 = 详情页本体快照：整屏图
+                // GPU 缩放到窗口几何，40ms 与光碟交叉淡入，
+                // 窗口长满整屏即详情页本体，终帧真页接管无跳变。
+                if revealing, let detailSnapshot {
+                    #if os(macOS)
+                    Image(nsImage: detailSnapshot)
+                        .resizable()
+                    #else
+                    Image(uiImage: detailSnapshot)
+                        .resizable()
+                    #endif
+                        .frame(width: w, height: h)
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: cornerRadius * w
+                                / max(discW, 1)))
+                        .scaleEffect(x: discW / w, y: discH / h)
+                        .offset(x: 0, y: discCenterY - h * 0.5)
+                        .opacity(clamp01(CGFloat(
+                            (t - Self.handOverTime) / 0.04)))
+                }
             }
             // 裁剪改 clipped 容器（旧版全屏 mask 逐帧合成）：
             // 容器只占入口中线以下，内层反向偏移保持绝对坐标；

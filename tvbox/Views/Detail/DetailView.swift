@@ -96,6 +96,9 @@ struct DetailView: View {
     /// 覆盖层同传此值，关 cover 交棒逐帧同几何（见
     /// DetailDiscTransitionOverlay）。
     @State private var discExitStartDate = Date()
+    /// 进场前捕获的详情页本体快照：出场 reveal 窗口
+    /// 本身就是详情页（黑底上放大成详情页本体）。
+    @State private var discDetailSnapshot: PlatformImage?
     /// 光碟转场海报头高：与详情海报头同口径（容器高
     /// 0.71 钳 460~700），容器未量到时传 nil 走估算。
     private var discPosterHeight: CGFloat? {
@@ -322,6 +325,7 @@ struct DetailView: View {
                     DetailDiscTransitionOverlay(
                         posterURL: URL.posterURL(from: displayPic),
                         mode: .exit,
+                        detailSnapshot: discDetailSnapshot,
                         posterHeight: discPosterHeight,
                         startDate: discExitStartDate,
                         suspended: showFullScreen,
@@ -759,6 +763,7 @@ struct DetailView: View {
                 DetailDiscTransitionOverlay(
                     posterURL: URL.posterURL(from: displayPic),
                     mode: .exit,
+                    detailSnapshot: discDetailSnapshot,
                     posterHeight: discPosterHeight,
                     startDate: discExitStartDate
                 ) {
@@ -2556,6 +2561,7 @@ struct DetailView: View {
     /// 与转场末帧黑底衔接不跳帧。
     private func presentFullScreenPlayer(afterSheetDismiss: Bool = false) {
         #if os(iOS)
+        captureDiscDetailSnapshot()
         let present = {
             var transaction = Transaction()
             transaction.disablesAnimations = true
@@ -2575,8 +2581,29 @@ struct DetailView: View {
     /// 只靠覆盖层 .task sleep，任务被取消即瞬间 onFinished
     /// 直达播放器（真机光碟出场动画整个没了）；DispatchQueue
     /// 计时不随覆盖层身份取消，时长必满入场总时长。
+    /// 捕获详情页本体快照（覆盖层出现前、详情可见时）：
+    /// 出场窗口放大显示的就是这张详情页本体。
+    private func captureDiscDetailSnapshot() {
+        #if os(iOS)
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow) else { return }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = min(window.screen.scale, 2)
+        format.opaque = true
+        discDetailSnapshot = UIGraphicsImageRenderer(
+            bounds: window.bounds, format: format
+        ).image { _ in
+            window.drawHierarchy(in: window.bounds,
+                                 afterScreenUpdates: false)
+        }
+        #endif
+    }
+
     private func startDiscEnter() {
         guard !discEntering, !showFullScreen else { return }
+        captureDiscDetailSnapshot()
         discEntering = true
         DispatchQueue.main.asyncAfter(
             deadline: .now() + DetailDiscTransitionOverlay.enterDuration
