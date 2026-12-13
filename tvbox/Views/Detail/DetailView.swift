@@ -252,14 +252,26 @@ struct DetailView: View {
             keepPreviousOnURLChange: true
         ) { image in
             image.resizable().aspectRatio(contentMode: .fill)
+                .mask(LinearGradient(
+                    stops: [.init(color: .black, location: 0.55),
+                            .init(color: .clear, location: 1)],
+                    startPoint: .top, endPoint: .bottom))
         } placeholder: {
             // 首帧先顶卡片小图缓存（540 档同步命中），大图就绪替换。
             if let seed = CachedAsyncImage<AnyView, AnyView>.cachedImage(
                 url: URL.posterURL(from: effectiveVideo.pic), maxPixelSize: 540) {
                 #if os(macOS)
                 Image(nsImage: seed).resizable().aspectRatio(contentMode: .fill)
+                .mask(LinearGradient(
+                    stops: [.init(color: .black, location: 0.55),
+                            .init(color: .clear, location: 1)],
+                    startPoint: .top, endPoint: .bottom))
                 #else
                 Image(uiImage: seed).resizable().aspectRatio(contentMode: .fill)
+                .mask(LinearGradient(
+                    stops: [.init(color: .black, location: 0.55),
+                            .init(color: .clear, location: 1)],
+                    startPoint: .top, endPoint: .bottom))
                 #endif
             } else {
                 Rectangle().fill(backdropTintColor)
