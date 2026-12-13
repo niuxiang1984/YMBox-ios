@@ -521,7 +521,12 @@ struct DetailDiscTransitionOverlay: View {
 
     var body: some View {
         GeometryReader { geometry in
-            TimelineView(.animation) { context in
+            // suspended 期间暂停时钟：旧版仍逐帧重建黑底，
+            // 与 cover 内覆盖层双份抢帧。出场全程纯黑底
+            // （用户 2026-12-13：中间过程底色一直黑屏，
+            // 底下不预置详情页），不透明黑层铺满全屏。
+            TimelineView(.animation(minimumInterval: 1.0 / 120.0,
+                                    paused: suspended)) { context in
                 if suspended {
                     Color.black
                 } else {
@@ -671,13 +676,17 @@ struct DetailDiscTransitionOverlay: View {
             dimAlpha = 0
         }
 
+        // 两层黑合并为一层等效 alpha，少一层全屏合成。
+        let blackAlpha = isExit ? 1
+            : 1 - (1 - baseAlpha) * (1 - dimAlpha)
         return ZStack(alignment: .topLeading) {
-            Color.black.opacity(baseAlpha)
-            Color.black.opacity(dimAlpha)
+            Color.black.opacity(blackAlpha)
+                .frame(width: w, height: h)
 
             // 机身画在最底层：托盘压在它上面，像从机身中间
             // 的胶囊口进出（Android 图层序）。
-            DiscMachineBody(open: trayOut, slotWidth: slotW)
+            DiscMachineBody(open: 1, slotWidth: slotW)
+                .drawingGroup()
                 .frame(width: bodyW, height: bodyH)
                 .offset(x: bodyX, y: bodyTop)
                 .opacity(machineAlpha)
@@ -685,27 +694,47 @@ struct DetailDiscTransitionOverlay: View {
             // 托盘/光碟只从入口中线往下可见：越线裁掉，
             // 等于钻进机身内部；reveal 段窗口长满整屏不裁。
             ZStack(alignment: .topLeading) {
-                DiscTray(glow: trayOut)
+                DiscTray(glow: 1)
+                    .drawingGroup()
                     .frame(width: trayW, height: trayH)
                     .offset(x: trayX, y: trayCenterY - trayH * 0.5)
                     .opacity(machineAlpha)
 
-                DiscCard(posterURL: posterURL, gloss: gloss)
-                    .frame(width: discW, height: discH)
-                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-                    .offset(x: (w - discW) * 0.5, y: discCenterY - discH * 0.5)
-                    .opacity(discAlpha)
-            }
-            .frame(width: w, height: h, alignment: .topLeading)
-            .mask(alignment: .topLeading) {
-                if revealing {
-                    Rectangle().frame(width: w, height: h)
-                } else {
-                    Rectangle()
-                        .frame(width: w, height: max(h - slotCenterY, 0))
-                        .offset(y: slotCenterY)
+                // 光碟按交棒径固定尺寸栅格化一次，逐帧只做
+                // GPU scale/offset 变换：旧版每帧改 frame，
+                // 海报图逐帧重采样+光泽 Canvas 逐帧重绘，
+                // 进出场掉帧。圆角按基准径换算后随 scale 缩放。
+                // 基准径取本段最大碟径（进场海报径/出场交棒径），
+                // 栅格不放大糊图；光泽单独栅格、opacity 在组外，
+                // 淡入淡出不触发重栅格。
+                let discBase = isExit ? max(discInCard, w) : introStart
+                ZStack {
+                    DiscCard(posterURL: posterURL, gloss: 0)
+                        .drawingGroup()
+                    DiscGloss()
+                        .drawingGroup()
+                        .opacity(gloss)
                 }
+                .frame(width: discBase, height: discBase)
+                .clipShape(RoundedRectangle(
+                    cornerRadius: cornerRadius
+                        * discBase / max(min(discW, discH), 1)))
+                .scaleEffect(x: discW / discBase,
+                             y: discH / discBase)
+                .offset(x: (w - discBase) * 0.5,
+                        y: discCenterY - discBase * 0.5)
+                .opacity(discAlpha)
             }
+            // 裁剪改 clipped 容器（旧版全屏 mask 逐帧合成）：
+            // 容器只占入口中线以下，内层反向偏移保持绝对坐标；
+            // reveal 段 slot 归零即整屏不裁。
+            .frame(width: w, height: h, alignment: .topLeading)
+            .offset(y: revealing ? 0 : -slotCenterY)
+            .frame(width: w,
+                   height: revealing ? h : max(h - slotCenterY, 0),
+                   alignment: .topLeading)
+            .clipped()
+            .offset(y: revealing ? 0 : slotCenterY)
         }
         .frame(width: w, height: h, alignment: .topLeading)
     }
