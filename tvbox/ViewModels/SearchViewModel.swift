@@ -36,8 +36,12 @@ class SearchViewModel: ObservableObject {
     /// 当前搜索任务；新搜索会取消旧任务，避免后台继续占用连接。
     private var searchTask: Task<Void, Never>?
     /// 整轮搜索总时限看门狗：单源超时已竞速兜底，这里再防整轮
-    /// （12 源滑动窗口）极端情况下无限转圈，到时保留已到结果并报错可重试。
+    /// 极端情况下无限转圈，到时保留已到结果并报错可重试。时限按
+    /// 站数缩放（全站搜站数不限），不再固定 60 秒腰斩慢站排队。
     private var searchWatchdogTask: Task<Void, Never>?
+    /// 上次流式结果上屏时刻：全站搜 partial 可达数十次，合并刷新
+    /// 避免列表反复重排；首批结果立即上屏，尾批由最终 outcome 兜底。
+    private var lastPartialAt: Date?
     private var suggestTask: Task<Void, Never>?
     
     /// 初始化时同步加载本地历史记录，确保搜索页首次渲染即可展示。
@@ -48,7 +52,8 @@ class SearchViewModel: ObservableObject {
     }
 
     /// 提交搜索并取消尚未完成的旧请求。`sources` 非 nil 时只搜指定站源
-    /// （首页搜索设置勾选），与全量搜索共用同一条 4 路限并发/超时/错误回传路径。
+    /// （首页搜索设置勾选），nil 时搜全部可搜索站源；两条路径共用同一条
+    /// 双车道限并发/单站超时/流式结果/错误回传路径，不再截断站数。
     func submitSearch(sources: [SourceBean]? = nil) {
         let requestId = UUID()
         latestSearchRequestId = requestId
@@ -57,8 +62,10 @@ class SearchViewModel: ObservableObject {
         searchTask = Task { [weak self] in
             await self?.search(sources: sources, requestId: requestId)
         }
+        let sourceCount = sources?.count ?? ApiConfig.shared.getSearchableSources().count
+        let watchdogNanoseconds = SourceService.searchWatchdogNanoseconds(sourceCount: sourceCount)
         searchWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            try? await Task.sleep(nanoseconds: watchdogNanoseconds)
             guard let self, !Task.isCancelled,
                   requestId == self.latestSearchRequestId, self.isSearching else { return }
             self.latestSearchRequestId = UUID()
@@ -93,6 +100,7 @@ class SearchViewModel: ObservableObject {
         isSearching = true
         errorMessage = nil
         results = []
+        lastPartialAt = nil
         resourceKind = .all
 
         // 搜索一旦触发就先落历史，保持行为与移动端常见搜索体验一致。
@@ -102,6 +110,15 @@ class SearchViewModel: ObservableObject {
             keyword: trimmed, sources: sources
         ) { [weak self] partialResults in
             guard let self, requestId == self.latestSearchRequestId else { return }
+            // 流式上屏合并：首批立即显示，之后至多约 6 次/秒刷新，
+            // 全站搜数十站陆续返回不反复重排列表；被合并掉的尾批
+            // 由下方最终 outcome 一次性补齐，不丢结果。
+            let now = Date()
+            if let lastPartialAt = self.lastPartialAt,
+               now.timeIntervalSince(lastPartialAt) < 0.15 {
+                return
+            }
+            self.lastPartialAt = now
             self.results = partialResults
         }
         guard requestId == latestSearchRequestId, !Task.isCancelled else { return }

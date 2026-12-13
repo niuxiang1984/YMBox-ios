@@ -1,4 +1,10 @@
 import SwiftUI
+import QuartzCore
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 /// 弹幕渲染层：滚动弹幕按播放时间定位（暂停即冻结、拖动即跳位），
 /// 顶部/底部弹幕居中停留。轨道贪心分配，溢出丢弃防糊屏。
@@ -6,6 +12,17 @@ import SwiftUI
 /// 弹幕键，与设置页、播放器弹幕设置弹窗同键同步。
 /// 速度口径对齐 Android：speed 为时长因子（超慢 2.4/慢 1.8/
 /// 适中 1.5/快 1.0），值越大越慢；默认 1.5 时与旧版同速。
+///
+/// 性能架构（14463 条真机卡顿修复）：旧版 TimelineView 60fps 每帧
+/// 重建全部可见弹幕的 SwiftUI 视图树（每条 ZStack+2×Canvas+Image+
+/// Text+shadow），且每条挂 drawingGroup、elapsed 每帧变化使离屏
+/// 栅格化缓存失效——等于每帧最多 60 次离屏渲染+路径重绘+文本排版，
+/// 上轮 30→60fps 又把成本翻倍，故越改越卡。新版每条弹幕只在进场
+/// 前预渲染一次为图片图层，位移/粒子/果冻描边全部由 Core
+/// Animation 在 GPU 上驱动；容器图层本地时间恒等于播放时间
+/// （speed=播放/暂停、timeOffset/beginTime 对齐），暂停冻结、seek
+/// 跳位、动画相位都自动跟随。CPU 只在 0.2s 调度 tick 里做可见
+/// 窗口的增删层，总条数不进逐帧路径。
 struct DanmakuOverlay: View {
     let items: [DanmakuItem]
     /// 当前播放时间（秒）。
@@ -21,194 +38,557 @@ struct DanmakuOverlay: View {
     @AppStorage(HawkConfig.DANMAKU_ICON) private var icon = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// 轨道分配缓存：items/尺寸/设置变化时重算，避免逐帧贪心。
-    @State private var lanes: [Int: Int] = [:]
-    @State private var layouts: [Int: DanmakuLayout] = [:]
-    @State private var laneKey = ""
-    /// 时间插值锚点：currentTime 上层低频更新（约 0.5s），
-    /// 直接定位表现为弹幕一顿一顿；TimelineView 内按
-    /// 墙钟插值到 60fps 平滑滚动，锚点随 currentTime 校准。
-    @State private var anchorTime: Double = 0
-    @State private var anchorDate = Date()
-
     var body: some View {
         GeometryReader { geometry in
-            let width = geometry.size.width
-            let height = geometry.size.height
-            let fontSize = Self.fontSize(height: height, scale: sizeScale)
-            // 默认 1.5 与旧版 width/12*1.5 同速；因子越大越慢（Android 口径）。
-            let speedPx = max(width, 1) / 8 * CGFloat(1.5 / max(speed, 0.2))
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isPlaying)) { context in
-                let effectiveTime = isPlaying
-                    ? anchorTime + context.date.timeIntervalSince(anchorDate)
-                    : currentTime
-                ZStack(alignment: .topLeading) {
-                    ForEach(activeItems(width: width, fontSize: fontSize,
-                                        speedPx: speedPx, at: effectiveTime),
-                            id: \.item.id) { entry in
-                        DanmakuItemView(
-                            item: entry.item,
-                            layout: entry.layout,
-                            textColor: color(of: entry.item),
-                            alpha: min(max(alpha, 0.1), 1),
-                            elapsed: effectiveTime - entry.item.time,
-                            reduceMotion: reduceMotion)
-                        .drawingGroup()
-                        .offset(x: entry.x,
-                                y: entry.y(fontSize: fontSize, height: height)
-                                    - entry.layout.extraTop)
-                    }
-                }
-                .frame(width: width, height: height, alignment: .topLeading)
-            }
-            .onAppear {
-                anchorTime = currentTime
-                anchorDate = Date()
-                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
-            }
-            .onChange(of: currentTime) { _, newValue in
-                // 偏差超 0.35s（拖动/校准）才重锚，避免每帧跳。
-                let predicted = anchorTime + Date().timeIntervalSince(anchorDate)
-                if abs(newValue - predicted) > 0.35 || !isPlaying {
-                    anchorTime = newValue
-                    anchorDate = Date()
-                }
-            }
-            .onChange(of: items) { _, _ in
-                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
-            }
-            .onChange(of: width) { _, _ in
-                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
-            }
-            .onChange(of: maxLine) { _, _ in
-                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
-            }
-            .onChange(of: fancy) { _, _ in
-                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
-            }
-            .onChange(of: icon) { _, _ in
-                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
-            }
-            .onChange(of: sizeScale) { _, _ in
-                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
-            }
-            .onChange(of: speed) { _, _ in
-                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
-            }
+            DanmakuRepresentable(
+                items: items, currentTime: currentTime, isPlaying: isPlaying,
+                config: DanmakuConfig(
+                    width: geometry.size.width, height: geometry.size.height,
+                    alpha: min(max(alpha, 0.1), 1), sizeScale: sizeScale,
+                    speed: speed, maxLine: maxLine, randomColor: randomColor,
+                    fancy: fancy, icon: icon, reduceMotion: reduceMotion))
         }
         .allowsHitTesting(false)
         .clipped()
     }
+}
 
-    private static func fontSize(height: CGFloat, scale: Double) -> CGFloat {
-        min(24, max(13, height * 0.052)) * CGFloat(min(max(scale, 0.6), 2.0)) / 0.8
+private struct DanmakuConfig {
+    var width: CGFloat
+    var height: CGFloat
+    var alpha: Double
+    var sizeScale: Double
+    var speed: Double
+    var maxLine: Int
+    var randomColor: Bool
+    var fancy: Bool
+    var icon: Bool
+    var reduceMotion: Bool
+
+    var fontSize: CGFloat {
+        min(24, max(13, height * 0.052)) *
+            CGFloat(min(max(sizeScale, 0.6), 2.0)) / 0.8
+    }
+    /// 默认 1.5 与旧版 width/12*1.5 同速；因子越大越慢（Android 口径）。
+    var speedPx: CGFloat {
+        max(width, 1) / 8 * CGFloat(1.5 / max(speed, 0.2))
+    }
+    var lineCount: Int { min(max(maxLine, 1), 15) }
+
+    /// 除透明度外任一变化都要重排轨道/重渲染（透明度只改图层 opacity）。
+    func sameRender(as other: DanmakuConfig) -> Bool {
+        width == other.width && height == other.height &&
+            sizeScale == other.sizeScale && speed == other.speed &&
+            maxLine == other.maxLine && randomColor == other.randomColor &&
+            fancy == other.fancy && icon == other.icon &&
+            reduceMotion == other.reduceMotion
+    }
+}
+
+// MARK: - 平台宿主视图
+
+#if os(iOS)
+private struct DanmakuRepresentable: UIViewRepresentable {
+    let items: [DanmakuItem]
+    let currentTime: Double
+    let isPlaying: Bool
+    let config: DanmakuConfig
+
+    func makeUIView(context: Context) -> DanmakuHostView { DanmakuHostView() }
+
+    func updateUIView(_ view: DanmakuHostView, context: Context) {
+        let scale = view.traitCollection.displayScale > 0
+            ? view.traitCollection.displayScale : UIScreen.main.scale
+        view.engine.attach(to: view.layer)
+        view.engine.update(items: items, currentTime: currentTime,
+                           isPlaying: isPlaying, config: config, scale: scale)
     }
 
-    private func color(of item: DanmakuItem) -> Color {
-        if randomColor {
+    static func dismantleUIView(_ view: DanmakuHostView, coordinator: ()) {
+        view.engine.stop()
+    }
+}
+
+private final class DanmakuHostView: UIView {
+    let engine = DanmakuEngine()
+
+    init() {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        layer.masksToBounds = true
+        engine.attach(to: layer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
+}
+#else
+private struct DanmakuRepresentable: NSViewRepresentable {
+    let items: [DanmakuItem]
+    let currentTime: Double
+    let isPlaying: Bool
+    let config: DanmakuConfig
+
+    func makeNSView(context: Context) -> DanmakuHostView { DanmakuHostView() }
+
+    func updateNSView(_ view: DanmakuHostView, context: Context) {
+        let scale = view.window?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor ?? 2
+        if let layer = view.layer { view.engine.attach(to: layer) }
+        view.engine.update(items: items, currentTime: currentTime,
+                           isPlaying: isPlaying, config: config, scale: scale)
+    }
+
+    static func dismantleNSView(_ view: DanmakuHostView, coordinator: ()) {
+        view.engine.stop()
+    }
+}
+
+private final class DanmakuHostView: NSView {
+    let engine = DanmakuEngine()
+
+    override var isFlipped: Bool { true }
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        if let layer { engine.attach(to: layer) }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
+}
+#endif
+
+// MARK: - 图层引擎
+
+/// 容器图层本地时间 = 播放时间；每条可见弹幕一个图层组
+/// （静态图片层 + 图标层 + 动画装饰层），位移动画 beginTime=
+/// item.time、时长=穿越时长，全部由 Core Animation 推进。
+/// 调度 tick（0.2s，仅播放时）只处理可见窗口：提前 2.5s 预渲染
+/// 进场、过期删层；轨道贪心按需增量推进，seek/切集/改设置时从
+/// 当前窗口前重起一轮，不再全量测 14463 条。
+private final class DanmakuEngine {
+    /// 同屏上限（对齐旧版 60；默认 3 行时实际远低于此）。
+    private static let maxActive = 60
+    /// 进场预渲染提前量（秒），把栅格化摊到进场前。
+    private static let lookahead = 2.5
+    private static let imageCacheLimit = 96
+
+    private let container = CALayer()
+    private weak var hostLayer: CALayer?
+    private var timer: Timer?
+
+    private var items: [DanmakuItem] = []
+    private var fingerprint = ""
+    private var config: DanmakuConfig?
+    private var scale: CGFloat = 2
+    private var playing = false
+    private var alpha: Float = 1
+
+    // 轨道分配（增量游标 + 当前轮次起点）
+    private var lanes: [Int: Int] = [:]
+    private var layouts: [Int: DanmakuLayout] = [:]
+    private var cursor = 0
+    private var epochStart = Double.infinity
+    private var processedUntil = -Double.infinity
+    private var laneFreeAt: [Double] = []
+    private var fixedFreeAt: [Double] = []
+    private var epochValid = false
+
+    /// 文字宽实测缓存（id → 宽+当时字号），跨设置变更按字号比缩放复用。
+    private var widthCache: [Int: (width: CGFloat, fontSize: CGFloat)] = [:]
+    private var imageCache: [Int: CGImage] = [:]
+    private var imageOrder: [Int] = []
+    private var dropped: Set<Int> = []
+
+    private struct Active {
+        let root: CALayer
+        let base: CALayer
+        let animated: [CALayer]
+        let start: Double
+        let end: Double
+    }
+    private var active: [Int: Active] = [:]
+    private var lastTickNow: Double?
+    private var lastResetAt: Date?
+    private var pendingReset: DispatchWorkItem?
+
+    func attach(to layer: CALayer) {
+        hostLayer = layer
+        if container.superlayer !== layer {
+            container.removeFromSuperlayer()
+            container.masksToBounds = true
+            layer.addSublayer(container)
+        }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        pendingReset?.cancel()
+        pendingReset = nil
+    }
+
+    func update(items: [DanmakuItem], currentTime: Double, isPlaying: Bool,
+                config: DanmakuConfig, scale: CGFloat) {
+        var reset = false
+        var itemsChanged = false
+        let fp = Self.fingerprint(of: items)
+        if fp != fingerprint {
+            itemsChanged = true
+            fingerprint = fp
+            self.items = items
+            widthCache.removeAll()
+            imageCache.removeAll()
+            imageOrder.removeAll()
+            reset = true
+        }
+        if let old = self.config {
+            if !config.sameRender(as: old) || scale != self.scale {
+                imageCache.removeAll()
+                imageOrder.removeAll()
+                reset = true
+            }
+        } else {
+            reset = true
+        }
+        self.config = config
+        self.scale = scale
+        if Float(config.alpha) != alpha {
+            alpha = Float(config.alpha)
+            applyAlpha()
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        container.frame = CGRect(x: 0, y: 0, width: config.width,
+                                 height: config.height)
+        CATransaction.commit()
+        syncTime(currentTime: currentTime, isPlaying: isPlaying)
+        if reset {
+            // 旋转/拖滑杆会连续触发重建：150ms 内合并，单次改动仍即时，
+            // 连续改动在停下后 ≤150ms 落地，避免逐帧重渲染可见弹幕。
+            let now = Date()
+            if itemsChanged || lastResetAt == nil ||
+                now.timeIntervalSince(lastResetAt!) > 0.15 {
+                performReset()
+            } else if pendingReset == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.pendingReset = nil
+                    self.performReset()
+                    self.tick(force: true)
+                }
+                pendingReset = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15,
+                                              execute: work)
+            }
+        }
+        updateTimer()
+        tick(force: true)
+    }
+
+    // MARK: 时间映射（容器本地时间 = 播放时间）
+
+    private func localTime() -> Double {
+        container.convertTime(CACurrentMediaTime(), from: nil)
+    }
+
+    private func syncTime(currentTime: Double, isPlaying: Bool) {
+        let local = localTime()
+        // 播放中漂移超 0.35s（拖动/校准/倍速）才重锚，避免跳动；
+        // 暂停时精确冻结在 currentTime（拖动 scrub 即时跟随）。
+        let drift = abs(local - currentTime)
+        if isPlaying != playing || drift > 0.35 || (!isPlaying && drift > 0.01) {
+            setLocalTime(currentTime, playing: isPlaying)
+        }
+        playing = isPlaying
+    }
+
+    private func setLocalTime(_ time: Double, playing: Bool) {
+        let parentNow = hostLayer?.convertTime(CACurrentMediaTime(), from: nil)
+            ?? CACurrentMediaTime()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if playing {
+            container.speed = 1
+            container.timeOffset = 0
+            container.beginTime = parentNow - time
+        } else {
+            container.speed = 0
+            container.timeOffset = time
+            container.beginTime = 0
+        }
+        CATransaction.commit()
+    }
+
+    private func performReset() {
+        pendingReset?.cancel()
+        pendingReset = nil
+        lastResetAt = Date()
+        epochValid = false
+        clearActive()
+    }
+
+    private func updateTimer() {
+        if playing, timer == nil {
+            let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+                self?.tick(force: false)
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+        } else if !playing {
+            stop()
+        }
+    }
+
+    // MARK: 调度（只处理可见窗口）
+
+    private func tick(force: Bool) {
+        guard let config, config.width > 0, config.height > 0,
+              !items.isEmpty else {
+            if !active.isEmpty { clearActive() }
+            return
+        }
+        let now = localTime()
+        if !force, !playing, lastTickNow == now { return }
+        lastTickNow = now
+        let traverse = Double(config.width + 1200) / Double(config.speedPx)
+        // 轮次失效（seek 出已处理范围/切集/改设置）：从当前窗口前
+        // 重起贪心。只看窗口前 traverse+12s 内条目即可保持同轨
+        // 不重叠不变量，不必从 0 处理全量。
+        if !epochValid || now < epochStart - 2 ||
+            now > processedUntil + traverse + 15 {
+            resetEpoch(now: now, config: config, traverse: traverse)
+            clearActive()
+        }
+        extendLanes(until: now + Self.lookahead, config: config)
+
+        let windowStart = now - traverse - 1
+        let windowEnd = now + Self.lookahead
+        let expired = active.filter {
+            $0.value.end < now - 0.25 || $0.value.start > windowEnd + 0.5
+        }
+        for (id, entry) in expired {
+            entry.root.removeFromSuperlayer()
+            active[id] = nil
+        }
+        var index = lowerBound(windowStart)
+        while index < items.count, items[index].time <= windowEnd {
+            let item = items[index]
+            index += 1
+            guard active[item.id] == nil, !dropped.contains(item.id),
+                  let lane = lanes[item.id], lane >= 0,
+                  let layout = layouts[item.id] else { continue }
+            let end = endTime(of: item, layout: layout, config: config)
+            guard end >= now - 0.25 else { continue }
+            guard active.count < Self.maxActive else {
+                // 同屏已满：整条丢弃且不回头补（防中途弹出）。
+                dropped.insert(item.id)
+                continue
+            }
+            addLayer(item: item, layout: layout, lane: lane, end: end,
+                     config: config)
+        }
+        if dropped.count > 4000 { dropped.removeAll() }
+    }
+
+    private func addLayer(item: DanmakuItem, layout: DanmakuLayout, lane: Int,
+                          end: Double, config: DanmakuConfig) {
+        let image = cachedImage(item: item, layout: layout, config: config)
+        let root = CALayer()
+        root.bounds = CGRect(x: 0, y: 0, width: layout.spanWidth,
+                             height: layout.spanHeight)
+        let base = CALayer()
+        base.frame = root.bounds
+        base.contents = image
+        base.contentsScale = scale
+        base.opacity = alpha
+        root.addSublayer(base)
+        if let tag = layout.tag, tag.iconIndex >= 0, layout.iconSize > 0 {
+            // 图标独立图层且不乘透明度（对齐 Android 口径）。
+            let iconLayer = CALayer()
+            iconLayer.frame = CGRect(
+                x: layout.padX,
+                y: layout.baseline + (-layout.ascent + layout.descent) / 2
+                    - layout.iconSize / 2,
+                width: layout.iconSize, height: layout.iconSize)
+            iconLayer.contents = DanmakuRenderer.iconImage(index: tag.iconIndex)
+            iconLayer.contentsGravity = .resize
+            iconLayer.contentsScale = scale
+            root.addSublayer(iconLayer)
+        }
+        let animated = DanmakuRenderer.makeAnimatedLayers(
+            item: item, layout: layout, alpha: alpha,
+            reduceMotion: config.reduceMotion)
+        for layer in animated { root.addSublayer(layer) }
+
+        let y = laneY(item: item, lane: lane, layout: layout, config: config)
+        let centerY = y + layout.spanHeight / 2
+        if item.mode == 4 || item.mode == 5 {
+            root.position = CGPoint(
+                x: max((config.width - layout.spanWidth) / 2, 0)
+                    + layout.spanWidth / 2,
+                y: centerY)
+            // 停留 4s 硬进硬出（对齐旧口径），提前进场时 opacity=0。
+            let fade = CAKeyframeAnimation(keyPath: "opacity")
+            fade.values = [0, 1, 1, 0]
+            fade.keyTimes = [0, 0.01, 0.99, 1]
+            fade.duration = 4
+            fade.beginTime = item.time
+            fade.fillMode = .both
+            fade.isRemovedOnCompletion = false
+            root.add(fade, forKey: "fixed")
+        } else {
+            let startX = config.width + layout.spanWidth / 2
+            root.position = CGPoint(x: startX, y: centerY)
+            let move = CABasicAnimation(keyPath: "position.x")
+            move.fromValue = startX
+            move.toValue = -layout.spanWidth / 2
+            move.duration = Double(config.width + layout.spanWidth)
+                / Double(config.speedPx)
+            move.beginTime = item.time
+            move.fillMode = .both
+            move.isRemovedOnCompletion = false
+            root.add(move, forKey: "move")
+        }
+        container.addSublayer(root)
+        active[item.id] = Active(root: root, base: base, animated: animated,
+                                 start: item.time, end: end)
+    }
+
+    private func cachedImage(item: DanmakuItem, layout: DanmakuLayout,
+                             config: DanmakuConfig) -> CGImage? {
+        if let cached = imageCache[item.id] { return cached }
+        let image = DanmakuRenderer.renderBase(
+            item: item, layout: layout,
+            textColor: color(of: item, config: config), scale: scale)
+        if let image {
+            imageCache[item.id] = image
+            imageOrder.append(item.id)
+            while imageCache.count > Self.imageCacheLimit,
+                  let oldest = imageOrder.first {
+                imageOrder.removeFirst()
+                if active[oldest] == nil { imageCache[oldest] = nil }
+            }
+        }
+        return image
+    }
+
+    private func color(of item: DanmakuItem, config: DanmakuConfig) -> CGColor {
+        if config.randomColor {
             return DanmakuFancy.randomColor(text: item.text, time: item.time)
         }
-        guard let rgb = item.colorRGB else { return .white }
-        return Color(
-            red: Double((rgb >> 16) & 0xFF) / 255,
-            green: Double((rgb >> 8) & 0xFF) / 255,
-            blue: Double(rgb & 0xFF) / 255)
+        guard let rgb = item.colorRGB else { return CGColor(gray: 1, alpha: 1) }
+        return CGColor(red: CGFloat((rgb >> 16) & 0xFF) / 255,
+                       green: CGFloat((rgb >> 8) & 0xFF) / 255,
+                       blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
     }
 
-    private struct ActiveEntry {
-        let item: DanmakuItem
-        let layout: DanmakuLayout
-        let x: CGFloat
-        let lane: Int
-        let isFixed: Bool
+    private func applyAlpha() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for entry in active.values {
+            entry.base.opacity = alpha
+            for layer in entry.animated { layer.opacity = alpha }
+        }
+        CATransaction.commit()
+    }
 
-        func y(fontSize: CGFloat, height: CGFloat) -> CGFloat {
-            let lineHeight = fontSize * 1.35
-            if isFixed {
-                return item.mode == 4
-                    ? height - lineHeight * CGFloat(lane + 1) - 8
-                    : 8 + lineHeight * CGFloat(lane)
+    private func clearActive() {
+        for entry in active.values { entry.root.removeFromSuperlayer() }
+        active.removeAll()
+    }
+
+    // MARK: 轨道分配（增量贪心）
+
+    private func resetEpoch(now: Double, config: DanmakuConfig,
+                            traverse: Double) {
+        cursor = lowerBound(now - traverse - 12)
+        epochStart = cursor < items.count ? items[cursor].time : now
+        processedUntil = epochStart
+        laneFreeAt = [Double](repeating: -Double.infinity,
+                              count: config.lineCount)
+        fixedFreeAt = [Double](repeating: -Double.infinity, count: 4)
+        lanes.removeAll()
+        layouts.removeAll()
+        dropped.removeAll()
+        epochValid = true
+    }
+
+    /// 同轨上一条完全入屏（尾部离开右边缘）后才放下一条，
+    /// 跨度含图标与装饰额外宽（口径同旧版）。
+    private func extendLanes(until time: Double, config: DanmakuConfig) {
+        while cursor < items.count, items[cursor].time <= time {
+            let item = items[cursor]
+            cursor += 1
+            processedUntil = item.time
+            let cachedWidth = widthCache[item.id].map {
+                $0.width * config.fontSize / $0.fontSize
             }
-            return 6 + lineHeight * CGFloat(lane)
+            let layout = DanmakuLayout.measure(
+                item: item, fontSize: config.fontSize, fancy: config.fancy,
+                icon: config.icon, cachedTextWidth: cachedWidth)
+            if cachedWidth == nil {
+                widthCache[item.id] = (layout.textWidth, config.fontSize)
+            }
+            layouts[item.id] = layout
+            if item.mode == 4 || item.mode == 5 {
+                if let lane = fixedFreeAt.firstIndex(where: { $0 <= item.time }) {
+                    fixedFreeAt[lane] = item.time + 4
+                    lanes[item.id] = lane
+                } else {
+                    lanes[item.id] = -1
+                }
+                continue
+            }
+            let enterDuration = Double(layout.spanWidth + 24)
+                / Double(max(config.speedPx, 1))
+            if let lane = laneFreeAt.firstIndex(where: { $0 <= item.time }) {
+                laneFreeAt[lane] = item.time + enterDuration
+                lanes[item.id] = lane
+            } else {
+                lanes[item.id] = -1
+            }
         }
     }
 
-    private func activeItems(width: CGFloat, fontSize: CGFloat,
-                             speedPx: CGFloat, at now: Double) -> [ActiveEntry] {
-        guard !items.isEmpty, width > 0 else { return [] }
-        let traverse = Double(width + 1200) / Double(speedPx)
-        let windowStart = now - max(traverse, 4)
-        // items 已按时间排序，二分找窗口起点。
+    private func laneY(item: DanmakuItem, lane: Int, layout: DanmakuLayout,
+                       config: DanmakuConfig) -> CGFloat {
+        let lineHeight = config.fontSize * 1.35
+        let y: CGFloat
+        if item.mode == 4 {
+            y = config.height - lineHeight * CGFloat(lane + 1) - 8
+        } else if item.mode == 5 {
+            y = 8 + lineHeight * CGFloat(lane)
+        } else {
+            y = 6 + lineHeight * CGFloat(lane)
+        }
+        return y - layout.extraTop
+    }
+
+    private func endTime(of item: DanmakuItem, layout: DanmakuLayout,
+                         config: DanmakuConfig) -> Double {
+        if item.mode == 4 || item.mode == 5 { return item.time + 4 }
+        return item.time + Double(config.width + layout.spanWidth)
+            / Double(config.speedPx)
+    }
+
+    /// items 已按时间排序，二分找窗口起点。
+    private func lowerBound(_ time: Double) -> Int {
         var low = 0
         var high = items.count
         while low < high {
             let mid = (low + high) / 2
-            if items[mid].time < windowStart { low = mid + 1 } else { high = mid }
+            if items[mid].time < time { low = mid + 1 } else { high = mid }
         }
-        var result: [ActiveEntry] = []
-        var index = low
-        while index < items.count, items[index].time <= now {
-            let item = items[index]
-            index += 1
-            guard let lane = lanes[item.id], lane >= 0 else { continue }
-            guard let layout = layouts[item.id] else { continue }
-            if item.mode == 4 || item.mode == 5 {
-                guard now - item.time <= 4 else { continue }
-                result.append(ActiveEntry(
-                    item: item, layout: layout,
-                    x: max((width - layout.spanWidth) / 2, 0),
-                    lane: lane, isFixed: true))
-            } else {
-                let x = width - CGFloat(now - item.time) * speedPx
-                guard x > -layout.spanWidth - 40 else { continue }
-                result.append(ActiveEntry(
-                    item: item, layout: layout, x: x,
-                    lane: lane, isFixed: false))
-            }
-            if result.count >= 60 { break }
-        }
-        return result
+        return low
     }
 
-    /// 贪心分轨：同轨上一条完全入屏（尾部离开右边缘）后才放下一条，
-    /// 跨度含图标与装饰额外宽。
-    private func recomputeLanes(width: CGFloat, fontSize: CGFloat, speedPx: CGFloat) {
-        // 指纹含首尾时间与中段文本：切集后条数相同也不能复用旧轨道。
-        let fingerprint = items.isEmpty ? "empty"
-            : "\(items.count)|\(items.first?.time ?? 0)|\(items.last?.time ?? 0)"
-                + "|\(items[items.count / 2].text.hashValue)"
-        let key = "\(fingerprint)|\(Int(width))|\(maxLine)|\(speed)|\(fancy)|\(icon)|\(sizeScale)"
-        guard key != laneKey, width > 0 else { return }
-        laneKey = key
-        let lineCount = min(max(maxLine, 1), 15)
-        var laneFreeAt = [Double](repeating: -Double.infinity, count: lineCount)
-        var fixedFreeAt = [Double](repeating: -Double.infinity, count: 4)
-        var assigned: [Int: Int] = [:]
-        assigned.reserveCapacity(items.count)
-        var measured: [Int: DanmakuLayout] = [:]
-        measured.reserveCapacity(items.count)
-        for item in items {
-            measured[item.id] = DanmakuLayout.measure(
-                item: item, fontSize: fontSize, fancy: fancy, icon: icon)
-            if item.mode == 4 || item.mode == 5 {
-                if let lane = fixedFreeAt.firstIndex(where: { $0 <= item.time }) {
-                    fixedFreeAt[lane] = item.time + 4
-                    assigned[item.id] = lane
-                } else {
-                    assigned[item.id] = -1
-                }
-                continue
-            }
-            let layout = measured[item.id]!
-            let enterDuration = Double(layout.spanWidth + 24) / Double(max(speedPx, 1))
-            if let lane = laneFreeAt.firstIndex(where: { $0 <= item.time }) {
-                laneFreeAt[lane] = item.time + enterDuration
-                assigned[item.id] = lane
-            } else {
-                assigned[item.id] = -1
-            }
-        }
-        lanes = assigned
-        layouts = measured
+    /// 指纹含首尾时间与中段文本：切集后条数相同也不能复用旧轨道。
+    private static func fingerprint(of items: [DanmakuItem]) -> String {
+        items.isEmpty ? "empty"
+            : "\(items.count)|\(items.first?.time ?? 0)|\(items.last?.time ?? 0)" +
+                "|\(items[items.count / 2].text.hashValue)"
     }
 }

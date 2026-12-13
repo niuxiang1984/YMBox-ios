@@ -115,7 +115,11 @@ final class PrebufferCacheService {
         guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else {
             return false
         }
-        if lower.contains("127.0.0.1") { return false }
+        // 本机地址一律不二次代理：127 是自家预缓冲代理，
+        // localhost:9988 是猫源引擎网盘代理（UC 等），
+        // 再套一层会消费一次性 pst/token 且端口对不上。
+        if lower.contains("127.0.0.1") || lower.contains("://localhost")
+            || lower.contains("://[::1]") { return false }
         return lower.contains(".m3u8") || lower.contains(".m3u")
             || lower.contains("/m3u8/") || lower.contains("getm3u8")
             || lower.contains("type=hls") || lower.contains("format=hls")

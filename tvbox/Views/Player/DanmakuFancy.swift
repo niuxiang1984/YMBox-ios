@@ -1,4 +1,6 @@
 import SwiftUI
+import QuartzCore
+import CoreText
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -12,7 +14,8 @@ import AppKit
 /// 命中且图标开时 icon = floorMod(hash, 图标数)，普通弹幕无图标。
 /// 图标边长 1.35×字号、间距 2、左置垂直居中、不乘透明度。
 /// 动画四样式（果冻彩虹/金点/金星/花瓣）相位按播放时间算：
-/// elapsed = currentTime - item.time，暂停冻结、拖动跳位即跳相位。
+/// 由 DanmakuRenderer 采样为 Core Animation 关键帧（beginTime 以
+/// 播放时间为轴），暂停冻结、拖动跳位即跳相位，逐帧零 CPU 绘制。
 enum DanmakuFancyStyle: Int {
     case bubble = 0
     case wave = 1
@@ -94,12 +97,12 @@ enum DanmakuFancy {
     private static let styleWeights = [7, 5, 2, 2, 2, 2, 2, 2, 2, 2, 2]
 
     /// 随机颜色 16 色（对齐 Android DanmuSettingsState.PALETTE）。
-    static let palette: [Color] = [
+    static let palette: [CGColor] = [
         0xFFFFFFFF, 0xFF70F3FF, 0xFF44CEF6, 0xFF3EEDE7,
         0xFF00E079, 0xFF2EDFA3, 0xFFBCE672, 0xFFFFF143,
         0xFFFFA631, 0xFFFF7500, 0xFFFF4E20, 0xFFFF2D51,
         0xFFEF7A82, 0xFFFF0097, 0xFFB0A4E3, 0xFF4B5CC4,
-    ].map { Color(argb: $0) }
+    ].map { CGColor.argb($0) }
 
     /// Java String.hashCode()：UTF-16 code unit、Int32 溢出语义。
     static func javaHashCode(_ text: String) -> Int32 {
@@ -141,7 +144,7 @@ enum DanmakuFancy {
     }
 
     /// 随机颜色按稳定 hash 取色（同一条弹幕不变色）。
-    static func randomColor(text: String, time: Double) -> Color {
+    static func randomColor(text: String, time: Double) -> CGColor {
         let seed = hash(text: text, timeMs: Int64((time * 1000).rounded()))
         return palette[Int(floorMod(seed, Int32(palette.count)))]
     }
@@ -216,6 +219,31 @@ enum DanmakuFancy {
     }
 }
 
+/// NSValue 点包装（iOS cgPoint / macOS point 两套 API 统一）。
+func danmakuPointValue(_ point: CGPoint) -> NSValue {
+    #if os(iOS)
+    return NSValue(cgPoint: point)
+    #else
+    return NSValue(point: point)
+    #endif
+}
+
+extension CGColor {
+    /// 0xAARRGGBB 字面量（Android 颜色口径）。
+    static func argb(_ value: UInt32) -> CGColor {
+        CGColor(red: CGFloat((value >> 16) & 0xFF) / 255,
+                green: CGFloat((value >> 8) & 0xFF) / 255,
+                blue: CGFloat(value & 0xFF) / 255,
+                alpha: CGFloat((value >> 24) & 0xFF) / 255)
+    }
+}
+
+#if os(iOS)
+typealias DanmakuPlatformFont = UIFont
+#else
+typealias DanmakuPlatformFont = NSFont
+#endif
+
 /// 单条弹幕的布局量（文字宽按平台字体实测，供轨道分配与跨度共用）。
 struct DanmakuLayout {
     let tag: DanmakuTag?
@@ -239,189 +267,452 @@ struct DanmakuLayout {
     /// 基线相对跨度顶端的偏移。
     var baseline: CGFloat { extraTop + ascent }
 
+    static func platformFont(size: CGFloat) -> DanmakuPlatformFont {
+        DanmakuPlatformFont.systemFont(ofSize: size, weight: .semibold)
+    }
+
+    /// cachedTextWidth：同条弹幕在旧字号下实测的文字宽（已按字号比缩放），
+    /// 传入时跳过文本测量——字号/速度等设置变更重排轨道不再全量测字。
     static func measure(item: DanmakuItem, fontSize: CGFloat,
-                        fancy: Bool, icon: Bool) -> DanmakuLayout {
+                        fancy: Bool, icon: Bool,
+                        cachedTextWidth: CGFloat? = nil) -> DanmakuLayout {
         let tag = DanmakuFancy.assign(text: item.text, time: item.time,
                                       fancy: fancy, icon: icon)
-        #if os(iOS)
-        let font = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
-        let ascent = font.ascender
-        let descent = -font.descender
-        #else
-        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
-        let ascent = font.ascender
-        let descent = -font.descender
-        #endif
-        let width = (item.text as NSString)
-            .size(withAttributes: [.font: font]).width
+        let font = platformFont(size: fontSize)
+        let width = cachedTextWidth ?? ceil(
+            (item.text as NSString).size(withAttributes: [.font: font]).width)
         return DanmakuLayout(
-            tag: tag, textWidth: ceil(width), fontSize: fontSize,
-            ascent: ascent, descent: descent,
+            tag: tag, textWidth: width, fontSize: fontSize,
+            ascent: font.ascender, descent: -font.descender,
             iconSize: (tag?.iconIndex ?? -1) >= 0 ? 1.35 * fontSize : 0)
     }
 }
 
-/// 单条弹幕渲染：背景装饰 → 图标 → 文字 → 前景/动画装饰，
-/// 绘制参数逐项对齐 Android FancyDanmakuStuffer。
-struct DanmakuItemView: View {
-    let item: DanmakuItem
-    let layout: DanmakuLayout
-    let textColor: Color
-    let alpha: Double
-    /// 动画相位（秒）：currentTime - item.time，暂停时由上层冻结。
-    let elapsed: Double
-    let reduceMotion: Bool
+/// 单条弹幕预渲染：静态部分（背景装饰+文字+前景静态装饰）一次栅格化为
+/// CGImage，之后只由 CALayer 合成；动画四样式拆为独立图层用 Core
+/// Animation 关键帧驱动。逐帧零 SwiftUI 视图重建、零 Canvas 重绘、
+/// 零离屏 drawingGroup。透明度不烘焙进图片（图标不乘透明度口径靠
+/// 图标独立图层保持），由图层 opacity 乘，改透明度即时生效不重渲染。
+enum DanmakuRenderer {
+    private static var iconCache: [Int: CGImage] = [:]
+    private static var starImage: CGImage?
+    private static var petalImage: CGImage?
 
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            if let tag = layout.tag {
-                Canvas { context, _ in
-                    drawBackground(context: &context, tag: tag)
-                }
-                .frame(width: layout.spanWidth, height: layout.spanHeight)
-            }
-            if let tag = layout.tag, tag.iconIndex >= 0, layout.iconSize > 0 {
-                // 图标不乘透明度（对齐 Android）。
-                Image("DanmakuIcons/\(DanmakuFancy.iconNames[tag.iconIndex])")
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: layout.iconSize, height: layout.iconSize)
-                    .offset(x: layout.padX,
-                            y: layout.baseline + (-layout.ascent + layout.descent) / 2
-                                - layout.iconSize / 2)
-            }
-            Text(item.text)
-                .font(.system(size: layout.fontSize, weight: .semibold))
-                .foregroundStyle(textColor.opacity(alpha))
-                .shadow(color: .black.opacity(0.75 * alpha), radius: 1, x: 0, y: 1)
-                .lineLimit(1)
-                .fixedSize()
-                .offset(x: layout.textOffsetX, y: layout.extraTop)
-            if let tag = layout.tag {
-                Canvas { context, _ in
-                    drawForeground(context: &context, tag: tag)
-                }
-                .frame(width: layout.spanWidth, height: layout.spanHeight)
-            }
-        }
-        .frame(width: layout.spanWidth, height: layout.spanHeight,
-               alignment: .topLeading)
+    static func iconImage(index: Int) -> CGImage? {
+        if let cached = iconCache[index] { return cached }
+        let name = "DanmakuIcons/\(DanmakuFancy.iconNames[index])"
+        #if os(iOS)
+        let image = UIImage(named: name)?.cgImage
+        #else
+        let image = NSImage(named: NSImage.Name(name))?
+            .cgImage(forProposedRect: nil, context: nil, hints: nil)
+        #endif
+        if let image { iconCache[index] = image }
+        return image
     }
+
+    /// 静态层图片（不含图标、不含动画装饰）。
+    static func renderBase(item: DanmakuItem, layout: DanmakuLayout,
+                           textColor: CGColor, scale: CGFloat) -> CGImage? {
+        makeImage(pointSize: CGSize(width: layout.spanWidth,
+                                    height: layout.spanHeight),
+                  scale: scale) { ctx in
+            DanmakuCanvas(ctx: ctx, layout: layout, textColor: textColor)
+                .draw(item: item)
+        }
+    }
+
+    /// 动画装饰图层（果冻描边/金点/金星/花瓣），beginTime 以播放时间
+    /// 为轴（= item.time 起），与容器图层本地时间=播放时间的映射对齐：
+    /// 暂停冻结、seek 跳相位都由容器 speed/timeOffset 自动完成。
+    /// 返回图层 opacity 已设为 alpha，改透明度时上层直接改 opacity。
+    static func makeAnimatedLayers(item: DanmakuItem, layout: DanmakuLayout,
+                                   alpha: Float,
+                                   reduceMotion: Bool) -> [CALayer] {
+        guard let tag = layout.tag, tag.style.isAnimated else { return [] }
+        switch tag.style {
+        case .jellyRainbow:
+            return [jellyLayer(item: item, layout: layout,
+                               alpha: alpha, reduceMotion: reduceMotion)]
+        case .goldDots, .goldStars, .petals:
+            let container = CALayer()
+            container.frame = CGRect(x: 0, y: 0, width: layout.spanWidth,
+                                     height: layout.spanHeight)
+            container.opacity = alpha
+            for layer in particleLayers(item: item, layout: layout, tag: tag,
+                                        reduceMotion: reduceMotion) {
+                container.addSublayer(layer)
+            }
+            return [container]
+        default:
+            return []
+        }
+    }
+
+    // MARK: 果冻彩虹描边（conic 渐变层 + 描边蒙版，endPoint 绕圈动画）
+
+    private static func jellyLayer(item: DanmakuItem, layout: DanmakuLayout,
+                                   alpha: Float, reduceMotion: Bool) -> CALayer {
+        let top = layout.extraTop
+        let rect = CGRect(x: 0, y: top - 3, width: layout.spanWidth,
+                          height: layout.textHeight + 6)
+        let gradient = CAGradientLayer()
+        gradient.type = .conic
+        gradient.colors = [0xFFFF4D4D, 0xFFFF9F2E, 0xFFFFE14D, 0xFF4DE66C,
+                           0xFF2E9BE6, 0xFF9B5CF6, 0xFFFF4D4D]
+            .map { CGColor.argb($0) }
+        gradient.locations = (0...6).map { NSNumber(value: Double($0) / 6) }
+        gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
+        gradient.endPoint = CGPoint(x: 1, y: 0.5)
+        gradient.frame = CGRect(x: 0, y: 0, width: layout.spanWidth,
+                                height: layout.spanHeight)
+        gradient.opacity = alpha
+        let mask = CAShapeLayer()
+        mask.frame = gradient.bounds
+        let path = CGMutablePath()
+        path.addRoundedRect(in: rect, cornerWidth: rect.height / 2,
+                            cornerHeight: rect.height / 2)
+        mask.path = path
+        mask.fillColor = CGColor(gray: 0, alpha: 0)
+        mask.strokeColor = CGColor(gray: 1, alpha: 1)
+        mask.lineWidth = 2.2
+        gradient.mask = mask
+        if !reduceMotion {
+            // 六色角渐变 4 秒旋转一圈（对齐旧逐帧绘制口径）。
+            let values = (0...24).map { step -> NSValue in
+                let angle = Double(step) / 24 * 2 * Double.pi
+                return danmakuPointValue(CGPoint(
+                    x: 0.5 + 0.5 * cos(angle), y: 0.5 + 0.5 * sin(angle)))
+            }
+            gradient.add(keyframes("endPoint", values,
+                                   duration: 4, begin: item.time),
+                         forKey: "jelly")
+        }
+        return gradient
+    }
+
+    // MARK: 粒子（金点/金星/花瓣）：每粒子一图层，位置/透明度/旋转
+    // 按旧逐帧公式采样为关键帧，GPU 插值，CPU 逐帧零开销。
+
+    private struct ParticleSample {
+        var point: CGPoint
+        var opacity: Float
+        var rotation: CGFloat = 0
+    }
+
+    private static func particleLayers(item: DanmakuItem, layout: DanmakuLayout,
+                                       tag: DanmakuTag,
+                                       reduceMotion: Bool) -> [CALayer] {
+        let top = layout.extraTop
+        switch tag.style {
+        case .goldDots:
+            let params = DanmakuFancy.particleParams(seed: tag.seed, count: 20,
+                                                     saltBase: 1)
+            return (0..<20).map { i in
+                let o = i * 5
+                let cycle = 2.4 + params[o] * 1.6
+                let radius = 1.1 + CGFloat(params[o + 4]) * 1.5
+                let layer = CALayer()
+                layer.bounds = CGRect(x: 0, y: 0, width: radius * 2,
+                                      height: radius * 2)
+                layer.cornerRadius = radius
+                layer.backgroundColor = CGColor.argb(
+                    i % 3 == 0 ? 0xFFFFE9A8 : 0xFFFFC93E)
+                animate(layer, item: item, cycle: cycle, offset: params[o + 1],
+                        reduceMotion: reduceMotion) { phase, _ in
+                    ParticleSample(
+                        point: CGPoint(
+                            x: layout.spanWidth * CGFloat(1 - phase),
+                            y: top + CGFloat(params[o + 2]) * layout.textHeight
+                                + CGFloat(sin(phase * 2 * .pi
+                                              + params[o + 3] * 6.28)) * 1.6),
+                        opacity: Float(sin(phase * .pi)))
+                }
+                return layer
+            }
+        case .goldStars:
+            let params = DanmakuFancy.particleParams(seed: tag.seed, count: 18,
+                                                     saltBase: 11)
+            return (0..<18).map { i in
+                let o = i * 5
+                let cycle = 3.0 + params[o] * 1.8
+                let radius = 2.4 + CGFloat(params[o + 4]) * 2.4
+                let layer = CALayer()
+                layer.bounds = CGRect(x: 0, y: 0, width: radius * 2,
+                                      height: radius * 2)
+                layer.contents = sharedStarImage()
+                layer.contentsGravity = .resize
+                animate(layer, item: item, cycle: cycle, offset: params[o + 1],
+                        reduceMotion: reduceMotion) { phase, elapsedMs in
+                    let twinkle = 0.45 + 0.55 * abs(
+                        sin(elapsedMs / 280 + Double(i) * 1.7))
+                    return ParticleSample(
+                        point: CGPoint(
+                            x: layout.spanWidth * CGFloat(1 - phase),
+                            y: top + CGFloat(params[o + 2]) * layout.textHeight
+                                + CGFloat(sin(phase * 2 * .pi
+                                              + params[o + 3] * 6.28)) * 2),
+                        opacity: Float(sin(phase * .pi) * twinkle),
+                        rotation: CGFloat(phase * 2 * .pi))
+                }
+                return layer
+            }
+        case .petals:
+            let params = DanmakuFancy.particleParams(seed: tag.seed, count: 5,
+                                                     saltBase: 21)
+            return (0..<5).map { i in
+                let o = i * 5
+                let cycle = 3.0 + params[o] * 1.4
+                let layer = CALayer()
+                layer.bounds = CGRect(x: 0, y: 0, width: 9, height: 9)
+                layer.contents = sharedPetalImage()
+                layer.contentsGravity = .resize
+                animate(layer, item: item, cycle: cycle, offset: params[o + 1],
+                        reduceMotion: reduceMotion) { phase, _ in
+                    let rotation = phase * 360 *
+                        (params[o + 3] > 0.5 ? 1 : -1) + params[o + 4] * 360
+                    return ParticleSample(
+                        point: CGPoint(
+                            x: layout.spanWidth * CGFloat(Double(i) + 0.5) / 5
+                                + CGFloat(sin(phase * 2 * .pi
+                                              + params[o + 2] * 6.28)) * 6,
+                            y: top - 3 + CGFloat(phase)
+                                * (layout.textHeight + 6)),
+                        opacity: Float(sin(phase * .pi) * 0.9),
+                        rotation: CGFloat(rotation * .pi / 180))
+                }
+                return layer
+            }
+        default:
+            return []
+        }
+    }
+
+    /// 采样一周期为 25 个关键帧循环播放；相位偏移折进 beginTime。
+    /// Reduce Motion 时只摆静态帧（elapsed=0 的相位，对齐旧口径）。
+    private static func animate(
+        _ layer: CALayer, item: DanmakuItem, cycle: Double, offset: Double,
+        reduceMotion: Bool,
+        sample: (Double, Double) -> ParticleSample) {
+        if reduceMotion {
+            let still = sample(offset, 0)
+            layer.position = still.point
+            layer.opacity = still.opacity
+            layer.transform = CATransform3DMakeRotation(still.rotation, 0, 0, 1)
+            return
+        }
+        let steps = 24
+        var points: [NSValue] = []
+        var opacities: [NSNumber] = []
+        var rotations: [NSNumber] = []
+        for step in 0...steps {
+            let phase = Double(step) / Double(steps)
+            // 与旧公式 elapsed 对齐：phase=(elapsed+offset*cycle)/cycle。
+            let elapsedMs = (phase - offset) * cycle * 1000
+            let value = sample(phase, elapsedMs)
+            points.append(danmakuPointValue(value.point))
+            opacities.append(NSNumber(value: value.opacity))
+            rotations.append(NSNumber(value: Double(value.rotation)))
+        }
+        let begin = item.time - offset * cycle
+        layer.position = sample(0, -offset * cycle * 1000).point
+        layer.opacity = 0
+        layer.add(keyframes("position", points, duration: cycle, begin: begin),
+                  forKey: "pos")
+        layer.add(keyframes("opacity", opacities, duration: cycle, begin: begin),
+                  forKey: "fade")
+        layer.add(keyframes("transform.rotation.z", rotations,
+                            duration: cycle, begin: begin),
+                  forKey: "rot")
+    }
+
+    private static func keyframes(_ keyPath: String, _ values: [Any],
+                                  duration: Double,
+                                  begin: Double) -> CAKeyframeAnimation {
+        let animation = CAKeyframeAnimation(keyPath: keyPath)
+        animation.values = values
+        animation.keyTimes = (0..<values.count).map {
+            NSNumber(value: Double($0) / Double(values.count - 1))
+        }
+        animation.duration = duration
+        animation.beginTime = begin
+        animation.repeatCount = .infinity
+        animation.calculationMode = .linear
+        animation.fillMode = .both
+        animation.isRemovedOnCompletion = false
+        return animation
+    }
+
+    private static func sharedStarImage() -> CGImage? {
+        if let starImage { return starImage }
+        starImage = makeImage(pointSize: CGSize(width: 24, height: 24),
+                              scale: 2) { ctx in
+            ctx.setFillColor(CGColor.argb(0xFFFFD23E))
+            ctx.addPath(DanmakuCanvas.polygon(
+                DanmakuCanvas.starPoints(),
+                CGAffineTransform(scaleX: 11, y: 11)
+                    .concatenating(CGAffineTransform(translationX: 12, y: 12))))
+            ctx.fillPath()
+        }
+        return starImage
+    }
+
+    private static func sharedPetalImage() -> CGImage? {
+        if let petalImage { return petalImage }
+        petalImage = makeImage(pointSize: CGSize(width: 12, height: 12),
+                               scale: 3) { ctx in
+            ctx.setFillColor(CGColor.argb(0xFFFF9EC4))
+            ctx.addPath(DanmakuCanvas.petalPath(
+                CGAffineTransform(scaleX: 11, y: 11)
+                    .concatenating(CGAffineTransform(translationX: 6, y: 6))))
+            ctx.fillPath()
+        }
+        return petalImage
+    }
+
+    /// y 向下坐标系的离屏位图（与图层坐标一致）。
+    static func makeImage(pointSize: CGSize, scale: CGFloat,
+                          draw: (CGContext) -> Void) -> CGImage? {
+        let width = max(1, Int((pointSize.width * scale).rounded(.up)))
+        let height = max(1, Int((pointSize.height * scale).rounded(.up)))
+        guard let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        ctx.translateBy(x: 0, y: pointSize.height * scale)
+        ctx.scaleBy(x: scale, y: -scale)
+        draw(ctx)
+        return ctx.makeImage()
+    }
+}
+
+/// 静态层绘制（背景装饰 → 文字阴影/文字 → 前景静态装饰），
+/// 参数逐项对齐旧 DanmakuItemView / Android FancyDanmakuStuffer；
+/// 透明度不在此乘（图层 opacity 统一乘，含阴影 0.75 系数）。
+private struct DanmakuCanvas {
+    let ctx: CGContext
+    let layout: DanmakuLayout
+    let textColor: CGColor
 
     private var top: CGFloat { layout.extraTop }
     private var bottom: CGFloat { layout.extraTop + layout.textHeight }
-    private var centerY: CGFloat { layout.baseline + (-layout.ascent + layout.descent) / 2 }
+    private var centerY: CGFloat {
+        layout.baseline + (-layout.ascent + layout.descent) / 2
+    }
+
+    func draw(item: DanmakuItem) {
+        if let tag = layout.tag { drawBackground(tag: tag) }
+        // 阴影：黑 0.75 下移 1pt（旧 SwiftUI shadow radius 1 近似）。
+        drawText(item.text, color: CGColor(gray: 0, alpha: 0.75),
+                 baselineY: layout.baseline + 1)
+        drawText(item.text, color: textColor, baselineY: layout.baseline)
+        if let tag = layout.tag { drawForeground(tag: tag) }
+    }
+
+    private func drawText(_ text: String, color: CGColor, baselineY: CGFloat) {
+        let font = DanmakuLayout.platformFont(size: layout.fontSize)
+        let attributed = NSAttributedString(string: text, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String):
+                font as CTFont,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String):
+                color,
+        ])
+        let line = CTLineCreateWithAttributedString(attributed)
+        ctx.saveGState()
+        ctx.translateBy(x: layout.textOffsetX, y: baselineY)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.textPosition = .zero
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
+    }
 
     // MARK: 背景层（气泡/粉条/星爆/果冻黑底）
 
-    private func drawBackground(context: inout GraphicsContext, tag: DanmakuTag) {
+    private func drawBackground(tag: DanmakuTag) {
         switch tag.style {
         case .bubble:
-            let rect = CGRect(x: 0, y: top - 2,
-                              width: layout.spanWidth,
+            let rect = CGRect(x: 0, y: top - 2, width: layout.spanWidth,
                               height: layout.textHeight + 4)
-            context.stroke(
-                Path(roundedRect: rect, cornerRadius: rect.height / 2),
-                with: .color(textColor.opacity(alpha)), lineWidth: 1.2)
+            stroke(roundedRect(rect), color: textColor, width: 1.2)
         case .pinkBar:
-            drawPinkBar(context: &context)
+            drawPinkBar()
         case .starburst:
-            drawStarburst(context: &context)
+            drawStarburst()
         case .jellyRainbow:
-            let rect = CGRect(x: 0, y: top - 3,
-                              width: layout.spanWidth,
+            let rect = CGRect(x: 0, y: top - 3, width: layout.spanWidth,
                               height: layout.textHeight + 6)
-            context.fill(
-                Path(roundedRect: rect, cornerRadius: rect.height / 2),
-                with: .color(.black.opacity(0.55 * alpha)))
+            fill(roundedRect(rect), color: CGColor(gray: 0, alpha: 0.55))
         default:
             break
         }
     }
 
-    private func drawPinkBar(context: inout GraphicsContext) {
-        let rect = CGRect(x: 0, y: top - 2.5,
-                          width: layout.spanWidth,
+    private func drawPinkBar() {
+        let rect = CGRect(x: 0, y: top - 2.5, width: layout.spanWidth,
                           height: layout.textHeight + 5)
-        context.fill(
-            Path(roundedRect: rect, cornerRadius: rect.height / 2),
-            with: .color(Color(argb: 0x59FF7BAC).opacity(alpha)))
+        fill(roundedRect(rect), color: CGColor.argb(0x59FF7BAC))
         let square = rect.height * 0.42
-        context.fill(
-            Path(CGRect(x: 2, y: rect.midY - square / 2,
-                        width: square, height: square)),
-            with: .color(Color(argb: 0xFFFF5C8A).opacity(alpha)))
+        fill(rectPath(CGRect(x: 2, y: rect.midY - square / 2,
+                             width: square, height: square)),
+             color: CGColor.argb(0xFFFF5C8A))
         let textEndX = layout.textOffsetX + layout.textWidth
         let heartSize: CGFloat = 13
-        var heart = Self.heartUnitPath()
-        heart = heart.applying(
+        fill(Self.heartPath(
             CGAffineTransform(scaleX: heartSize, y: heartSize)
                 .concatenating(CGAffineTransform(
-                    translationX: textEndX + heartSize / 2 + 1, y: rect.midY)))
-        context.fill(heart, with: .color(Color(argb: 0xFFFF5C8A).opacity(alpha)))
-        var star = Self.starUnitPath()
-        star = star.applying(
+                    translationX: textEndX + heartSize / 2 + 1, y: rect.midY))),
+             color: CGColor.argb(0xFFFF5C8A))
+        fill(Self.polygon(
+            Self.starPoints(),
             CGAffineTransform(scaleX: 4.5, y: 4.5)
                 .concatenating(CGAffineTransform(
-                    translationX: textEndX + heartSize + 1, y: rect.minY + 1)))
-        context.fill(star, with: .color(Color(argb: 0xFFFFD23E).opacity(alpha)))
+                    translationX: textEndX + heartSize + 1, y: rect.minY + 1))),
+             color: CGColor.argb(0xFFFFD23E))
     }
 
-    private func drawStarburst(context: inout GraphicsContext) {
-        var path = Self.starburstUnitPath()
-        path = path.applying(
+    private func drawStarburst() {
+        let path = Self.polygon(
+            Self.starburstPoints(),
             CGAffineTransform(scaleX: layout.spanWidth / 2,
                               y: layout.textHeight / 2 + 6)
                 .concatenating(CGAffineTransform(
                     translationX: layout.spanWidth / 2, y: centerY)))
-        context.fill(path, with: .color(Color(argb: 0xE6FF8A1E).opacity(alpha)))
-        context.stroke(path, with: .color(Color(argb: 0xFF8A4A00).opacity(alpha)),
-                       lineWidth: 1.2)
+        fill(path, color: CGColor.argb(0xE6FF8A1E))
+        stroke(path, color: CGColor.argb(0xFF8A4A00), width: 1.2)
         for cx in [CGFloat(3.5), layout.spanWidth - 3.5] {
-            context.fill(
-                Path(ellipseIn: CGRect(x: cx - 1.6, y: centerY - 1.6,
-                                       width: 3.2, height: 3.2)),
-                with: .color(.white.opacity(alpha)))
+            fill(ellipse(CGRect(x: cx - 1.6, y: centerY - 1.6,
+                                width: 3.2, height: 3.2)),
+                 color: CGColor(gray: 1, alpha: 1))
         }
     }
 
-    // MARK: 前景层（波浪/拖尾/闪电 + 动画四样式）
+    // MARK: 前景静态层（波浪/拖尾/闪电；动画四样式走图层）
 
-    private func drawForeground(context: inout GraphicsContext, tag: DanmakuTag) {
-        let phase = reduceMotion ? 0 : max(elapsed, 0)
+    private func drawForeground(tag: DanmakuTag) {
         switch tag.style {
         case .wave:
-            drawWave(context: &context)
+            drawWave()
         case .trailTeal:
-            drawTrail(context: &context,
-                      start: Color(argb: 0xFF2EE6A8),
-                      end: Color(argb: 0xFF2E9BE6))
+            drawTrail(start: CGColor.argb(0xFF2EE6A8),
+                      end: CGColor.argb(0xFF2E9BE6))
         case .trailViolet:
-            drawTrail(context: &context,
-                      start: Color(argb: 0xFF7B6CF6),
-                      end: Color(argb: 0xFFE66CF6))
+            drawTrail(start: CGColor.argb(0xFF7B6CF6),
+                      end: CGColor.argb(0xFFE66CF6))
         case .lightning:
-            drawLightning(context: &context)
-        case .jellyRainbow:
-            drawJellyOutline(context: &context, elapsed: phase)
-        case .goldDots:
-            drawGoldDots(context: &context, tag: tag, elapsed: phase)
-        case .goldStars:
-            drawGoldStars(context: &context, tag: tag, elapsed: phase)
-        case .petals:
-            drawPetals(context: &context, tag: tag, elapsed: phase)
+            drawLightning()
         default:
             break
         }
     }
 
-    private func drawWave(context: inout GraphicsContext) {
+    private func drawWave() {
         let width = layout.textWidth
         guard width > 0 else { return }
         let waveY = bottom + 1.5
         let halfWave: CGFloat = 3.5
         let amplitude: CGFloat = 1.2
-        var path = Path()
+        let path = CGMutablePath()
         path.move(to: CGPoint(x: layout.textOffsetX, y: waveY))
         var up = true
         var cx: CGFloat = 0
@@ -434,231 +725,167 @@ struct DanmakuItemView: View {
             cx = nextX
             up.toggle()
         }
-        context.stroke(path, with: .color(textColor.opacity(alpha)),
-                       style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+        stroke(path, color: textColor, width: 1.5, cap: .round)
     }
 
-    private func drawTrail(context: inout GraphicsContext,
-                           start: Color, end: Color) {
+    private func drawTrail(start: CGColor, end: CGColor) {
         let startX = layout.textOffsetX
         let endX = startX + layout.textWidth + 20
         let trailY = bottom + 3
-        var line = Path()
-        line.move(to: CGPoint(x: startX, y: trailY))
-        line.addLine(to: CGPoint(x: endX, y: trailY))
-        context.stroke(
-            line,
-            with: .linearGradient(
-                Gradient(colors: [start.opacity(alpha), end.opacity(0)]),
-                startPoint: CGPoint(x: startX, y: trailY),
-                endPoint: CGPoint(x: endX, y: trailY)),
-            style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-        context.fill(
-            Path(ellipseIn: CGRect(x: startX - 2.6, y: trailY - 2.6,
-                                   width: 5.2, height: 5.2)),
-            with: .color(start.opacity(alpha)))
+        // 渐变线：描边转填充路径后裁剪刷线性渐变（尾端透明）。
+        ctx.saveGState()
+        ctx.setLineWidth(2.2)
+        ctx.setLineCap(.round)
+        ctx.move(to: CGPoint(x: startX, y: trailY))
+        ctx.addLine(to: CGPoint(x: endX, y: trailY))
+        ctx.replacePathWithStrokedPath()
+        ctx.clip()
+        if let gradient = CGGradient(
+            colorsSpace: CGColorSpaceCreateDeviceRGB(),
+            colors: [start, end.copy(alpha: 0) ?? end] as CFArray,
+            locations: [0, 1]) {
+            ctx.drawLinearGradient(
+                gradient,
+                start: CGPoint(x: startX, y: trailY),
+                end: CGPoint(x: endX, y: trailY),
+                options: [])
+        }
+        ctx.restoreGState()
+        fill(ellipse(CGRect(x: startX - 2.6, y: trailY - 2.6,
+                            width: 5.2, height: 5.2)), color: start)
         let endRadius: CGFloat = 2.6 * 0.55
-        context.fill(
-            Path(ellipseIn: CGRect(x: endX - endRadius, y: trailY - endRadius,
-                                   width: endRadius * 2, height: endRadius * 2)),
-            with: .color(start.opacity(alpha)))
+        fill(ellipse(CGRect(x: endX - endRadius, y: trailY - endRadius,
+                            width: endRadius * 2, height: endRadius * 2)),
+             color: start)
     }
 
-    private func drawLightning(context: inout GraphicsContext) {
+    private func drawLightning() {
         let boltWidth: CGFloat = 11
         let bx = layout.textOffsetX + layout.textWidth + 2
-        var bolt = Self.boltUnitPath()
-        bolt = bolt.applying(
+        let bolt = Self.polygon(
+            Self.boltPoints(),
             CGAffineTransform(scaleX: boltWidth, y: layout.textHeight)
                 .concatenating(CGAffineTransform(translationX: bx, y: top)))
-        context.fill(bolt, with: .color(Color(argb: 0xFFFFE14D).opacity(alpha)))
-        context.stroke(bolt, with: .color(Color(argb: 0xFF4DA3FF).opacity(alpha)),
-                       lineWidth: 1)
+        fill(bolt, color: CGColor.argb(0xFFFFE14D))
+        stroke(bolt, color: CGColor.argb(0xFF4DA3FF), width: 1)
         let arcY = bottom + 2.5
         let segment = max(CGFloat(9), layout.textWidth / 6)
         var cx = layout.textOffsetX
         let limit = layout.textOffsetX + layout.textWidth
-        var dashes = Path()
+        let dashes = CGMutablePath()
         while cx < limit {
             let nextX = min(cx + segment * 0.72, limit)
             dashes.move(to: CGPoint(x: cx, y: arcY))
             dashes.addLine(to: CGPoint(x: nextX, y: arcY))
             cx += segment
         }
-        context.stroke(dashes,
-                       with: .color(Color(argb: 0xFF4DA3FF).opacity(alpha)),
-                       style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+        stroke(dashes, color: CGColor.argb(0xFF4DA3FF), width: 1.6, cap: .round)
     }
 
-    /// 果冻彩虹描边：六色角渐变 4 秒旋转一圈。
-    private func drawJellyOutline(context: inout GraphicsContext, elapsed: Double) {
-        let rect = CGRect(x: 0, y: top - 3,
-                          width: layout.spanWidth,
-                          height: layout.textHeight + 6)
-        let colors: [Color] = [0xFFFF4D4D, 0xFFFF9F2E, 0xFFFFE14D,
-                               0xFF4DE66C, 0xFF2E9BE6, 0xFF9B5CF6,
-                               0xFFFF4D4D].map { Color(argb: $0).opacity(alpha) }
-        let angle = elapsed.truncatingRemainder(dividingBy: 4) / 4 * 360
-        context.stroke(
-            Path(roundedRect: rect, cornerRadius: rect.height / 2),
-            with: .conicGradient(
-                Gradient(colors: colors),
-                center: CGPoint(x: rect.midX, y: rect.midY),
-                angle: .degrees(angle)),
-            lineWidth: 2.2)
+    // MARK: 路径工具
+
+    private func fill(_ path: CGPath, color: CGColor) {
+        ctx.setFillColor(color)
+        ctx.addPath(path)
+        ctx.fillPath()
     }
 
-    private func drawGoldDots(context: inout GraphicsContext,
-                              tag: DanmakuTag, elapsed: Double) {
-        let params = DanmakuFancy.particleParams(seed: tag.seed, count: 20, saltBase: 1)
-        let elapsedMs = elapsed * 1000
-        for i in 0..<20 {
-            let o = i * 5
-            let cycleMs = 2400 + params[o] * 1600
-            let phase = (elapsedMs + params[o + 1] * cycleMs)
-                .truncatingRemainder(dividingBy: cycleMs) / cycleMs
-            let px = layout.spanWidth * CGFloat(1 - phase)
-            let py = top + CGFloat(params[o + 2]) * layout.textHeight
-                + CGFloat(sin(phase * 2 * .pi + params[o + 3] * 6.28)) * 1.6
-            let fade = sin(phase * .pi)
-            let color = i % 3 == 0
-                ? Color(argb: 0xFFFFE9A8) : Color(argb: 0xFFFFC93E)
-            let radius = 1.1 + CGFloat(params[o + 4]) * 1.5
-            context.fill(
-                Path(ellipseIn: CGRect(x: px - radius, y: py - radius,
-                                       width: radius * 2, height: radius * 2)),
-                with: .color(color.opacity(alpha * fade)))
-        }
+    private func stroke(_ path: CGPath, color: CGColor, width: CGFloat,
+                        cap: CGLineCap = .butt) {
+        ctx.setStrokeColor(color)
+        ctx.setLineWidth(width)
+        ctx.setLineCap(cap)
+        ctx.addPath(path)
+        ctx.strokePath()
     }
 
-    private func drawGoldStars(context: inout GraphicsContext,
-                               tag: DanmakuTag, elapsed: Double) {
-        let params = DanmakuFancy.particleParams(seed: tag.seed, count: 18, saltBase: 11)
-        let elapsedMs = elapsed * 1000
-        for i in 0..<18 {
-            let o = i * 5
-            let cycleMs = 3000 + params[o] * 1800
-            let phase = (elapsedMs + params[o + 1] * cycleMs)
-                .truncatingRemainder(dividingBy: cycleMs) / cycleMs
-            let px = layout.spanWidth * CGFloat(1 - phase)
-            let py = top + CGFloat(params[o + 2]) * layout.textHeight
-                + CGFloat(sin(phase * 2 * .pi + params[o + 3] * 6.28)) * 2
-            let twinkle = 0.45 + 0.55 * abs(sin(elapsedMs / 280 + Double(i) * 1.7))
-            let fade = sin(phase * .pi)
-            let radius = 2.4 + CGFloat(params[o + 4]) * 2.4
-            var star = Self.starUnitPath()
-            star = star.applying(
-                CGAffineTransform(scaleX: radius, y: radius)
-                    .concatenating(CGAffineTransform(
-                        rotationAngle: CGFloat(phase * 2 * .pi)))
-                    .concatenating(CGAffineTransform(translationX: px, y: py)))
-            context.fill(star, with: .color(
-                Color(argb: 0xFFFFD23E).opacity(alpha * fade * twinkle)))
-        }
+    private func roundedRect(_ rect: CGRect) -> CGPath {
+        let path = CGMutablePath()
+        path.addRoundedRect(in: rect, cornerWidth: rect.height / 2,
+                            cornerHeight: rect.height / 2)
+        return path
     }
 
-    private func drawPetals(context: inout GraphicsContext,
-                            tag: DanmakuTag, elapsed: Double) {
-        let params = DanmakuFancy.particleParams(seed: tag.seed, count: 5, saltBase: 21)
-        let elapsedMs = elapsed * 1000
-        let petalTop = top - 3
-        let height = layout.textHeight + 6
-        for i in 0..<5 {
-            let o = i * 5
-            let cycleMs = 3000 + params[o] * 1400
-            let phase = (elapsedMs + params[o + 1] * cycleMs)
-                .truncatingRemainder(dividingBy: cycleMs) / cycleMs
-            let px = layout.spanWidth * CGFloat(Double(i) + 0.5) / 5
-                + CGFloat(sin(phase * 2 * .pi + params[o + 2] * 6.28)) * 6
-            let py = petalTop + CGFloat(phase) * height
-            let fade = sin(phase * .pi)
-            let rotation = phase * 360 * (params[o + 3] > 0.5 ? 1 : -1)
-                + params[o + 4] * 360
-            var petal = Self.petalUnitPath()
-            petal = petal.applying(
-                CGAffineTransform(scaleX: 9, y: 9)
-                    .concatenating(CGAffineTransform(
-                        rotationAngle: CGFloat(rotation * .pi / 180)))
-                    .concatenating(CGAffineTransform(translationX: px, y: py)))
-            context.fill(petal, with: .color(
-                Color(argb: 0xFFFF9EC4).opacity(alpha * fade * 0.9)))
-        }
+    private func rectPath(_ rect: CGRect) -> CGPath {
+        let path = CGMutablePath()
+        path.addRect(rect)
+        return path
+    }
+
+    private func ellipse(_ rect: CGRect) -> CGPath {
+        let path = CGMutablePath()
+        path.addEllipse(in: rect)
+        return path
     }
 
     // MARK: 单位空间形状（对齐 Android companion 路径）
 
-    private static func starUnitPath() -> Path {
-        var path = Path()
-        for i in 0..<10 {
+    static func polygon(_ points: [CGPoint],
+                        _ transform: CGAffineTransform) -> CGPath {
+        let path = CGMutablePath()
+        for (index, point) in points.enumerated() {
+            let transformed = point.applying(transform)
+            if index == 0 {
+                path.move(to: transformed)
+            } else {
+                path.addLine(to: transformed)
+            }
+        }
+        path.closeSubpath()
+        return path
+    }
+
+    static func starPoints() -> [CGPoint] {
+        (0..<10).map { i in
             let angle = -Double.pi / 2 + Double(i) * Double.pi / 5
             let r = i % 2 == 0 ? 1.0 : 0.45
-            let point = CGPoint(x: cos(angle) * r, y: sin(angle) * r)
-            if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
+            return CGPoint(x: cos(angle) * r, y: sin(angle) * r)
         }
-        path.closeSubpath()
-        return path
     }
 
-    private static func heartUnitPath() -> Path {
-        var path = Path()
-        path.move(to: CGPoint(x: 0, y: 0.425))
-        path.addCurve(to: CGPoint(x: 0, y: -0.19),
-                      control1: CGPoint(x: -0.625, y: 0),
-                      control2: CGPoint(x: -0.36, y: -0.5))
-        path.addCurve(to: CGPoint(x: 0, y: 0.425),
-                      control1: CGPoint(x: 0.36, y: -0.5),
-                      control2: CGPoint(x: 0.625, y: 0))
-        path.closeSubpath()
-        return path
+    static func boltPoints() -> [CGPoint] {
+        [CGPoint(x: 0.62, y: 0), CGPoint(x: 0.08, y: 0.58),
+         CGPoint(x: 0.44, y: 0.58), CGPoint(x: 0.30, y: 1),
+         CGPoint(x: 0.95, y: 0.40), CGPoint(x: 0.58, y: 0.40)]
     }
 
-    private static func boltUnitPath() -> Path {
-        var path = Path()
-        path.move(to: CGPoint(x: 0.62, y: 0))
-        path.addLine(to: CGPoint(x: 0.08, y: 0.58))
-        path.addLine(to: CGPoint(x: 0.44, y: 0.58))
-        path.addLine(to: CGPoint(x: 0.30, y: 1))
-        path.addLine(to: CGPoint(x: 0.95, y: 0.40))
-        path.addLine(to: CGPoint(x: 0.58, y: 0.40))
-        path.closeSubpath()
-        return path
-    }
-
-    private static func petalUnitPath() -> Path {
-        let w: CGFloat = 4.6 / 9
-        var path = Path()
-        path.move(to: CGPoint(x: 0, y: -0.5))
-        path.addCurve(to: CGPoint(x: 0, y: 0.5),
-                      control1: CGPoint(x: w, y: -0.25),
-                      control2: CGPoint(x: w, y: 0.25))
-        path.addCurve(to: CGPoint(x: 0, y: -0.5),
-                      control1: CGPoint(x: -w, y: 0.25),
-                      control2: CGPoint(x: -w, y: -0.25))
-        path.closeSubpath()
-        return path
-    }
-
-    private static func starburstUnitPath() -> Path {
-        var path = Path()
+    static func starburstPoints() -> [CGPoint] {
         let points = 28
-        for i in 0..<(points * 2) {
+        return (0..<(points * 2)).map { i in
             let angle = Double(i) * Double.pi / Double(points)
             let scale = i % 2 == 0 ? 1.0 : 0.86
-            let point = CGPoint(x: cos(angle) * scale, y: sin(angle) * scale)
-            if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
+            return CGPoint(x: cos(angle) * scale, y: sin(angle) * scale)
         }
+    }
+
+    static func heartPath(_ transform: CGAffineTransform) -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 0, y: 0.425).applying(transform))
+        path.addCurve(
+            to: CGPoint(x: 0, y: -0.19).applying(transform),
+            control1: CGPoint(x: -0.625, y: 0).applying(transform),
+            control2: CGPoint(x: -0.36, y: -0.5).applying(transform))
+        path.addCurve(
+            to: CGPoint(x: 0, y: 0.425).applying(transform),
+            control1: CGPoint(x: 0.36, y: -0.5).applying(transform),
+            control2: CGPoint(x: 0.625, y: 0).applying(transform))
         path.closeSubpath()
         return path
     }
-}
 
-extension Color {
-    /// 0xAARRGGBB 字面量（Android 颜色口径）。
-    init(argb: UInt32) {
-        self.init(
-            red: Double((argb >> 16) & 0xFF) / 255,
-            green: Double((argb >> 8) & 0xFF) / 255,
-            blue: Double(argb & 0xFF) / 255,
-            opacity: Double((argb >> 24) & 0xFF) / 255)
+    static func petalPath(_ transform: CGAffineTransform) -> CGPath {
+        let w: CGFloat = 4.6 / 9
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 0, y: -0.5).applying(transform))
+        path.addCurve(
+            to: CGPoint(x: 0, y: 0.5).applying(transform),
+            control1: CGPoint(x: w, y: -0.25).applying(transform),
+            control2: CGPoint(x: w, y: 0.25).applying(transform))
+        path.addCurve(
+            to: CGPoint(x: 0, y: -0.5).applying(transform),
+            control1: CGPoint(x: -w, y: 0.25).applying(transform),
+            control2: CGPoint(x: -w, y: -0.25).applying(transform))
+        path.closeSubpath()
+        return path
     }
 }

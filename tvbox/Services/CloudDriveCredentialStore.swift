@@ -59,28 +59,66 @@ enum CloudDriveCredentialStore {
         return values
     }
 
-    /// 诊断用凭据有无（不含值）。
+    /// 诊断用凭据有无+来源（不含值）：区分原生设置保存与
+    /// 引擎配置页扫描补齐，定位「配了却读不到」卡在哪一层。
     static var presenceSummary: String {
-        let values = gatewayValues
-        return CloudDriveProvider.allCases.map {
-            "\($0.title)=\(values[$0.gatewayKey]?.isEmpty == false ? "有" : "无")"
+        let stored = fileStore.values()
+        let engine = engineConfigValues()
+        return CloudDriveProvider.allCases.map { provider in
+            let native = provider.credential
+                .flatMap { stored[$0.rawValue] }?.isEmpty == false
+            let scanned = engine[provider.gatewayKey]?.isEmpty == false
+            let source = native ? "有(原生)" : (scanned ? "有(引擎扫描)" : "无")
+            return "\(provider.title)=\(source)"
         }.joined(separator: " ")
     }
 
+    /// 引擎配置键别名（归一化后比较：小写、去 _/-/空格）。
+    /// 猫源 /website 落盘 db.json 的键名各包不一：夸克有
+    /// quarkCookie/quark_cookie/cookie_quark/quarkCookies 等
+    /// 形态，值也可能是 {cookie:...} 对象或 [{name,value}]
+    /// 数组；只认单一键名+字符串值正是夸克读不到的原因之一。
     private static let engineKeyAliases: [String: [String]] = [
-        "quarkCookie": ["quarkCookie", "quark_cookie", "quarkcookie"],
-        "baiduCookie": ["baiduCookie", "baidu_cookie", "baiducookie"],
-        "ucCookie": ["ucCookie", "uc_cookie", "uccookie"],
-        "pan115Cookie": ["pan115Cookie", "115Cookie", "115_cookie", "cookie115"],
-        "tianyiCookie": ["tianyiCookie", "tianyi_cookie", "189Cookie"],
-        "xunleiToken": ["xunleiToken", "xunlei_token", "thunderToken"],
-        "aliToken": ["aliToken", "ali_token", "aliRefreshToken", "aliyunToken"],
-        "pan123Cookie": ["pan123Cookie", "123Cookie", "123_cookie"]
+        "quarkCookie": ["quarkCookie", "quark_cookie", "cookie_quark",
+                        "quarkCookies", "夸克Cookie", "quark"],
+        "baiduCookie": ["baiduCookie", "baidu_cookie", "cookie_baidu",
+                        "baiduCookies", "百度Cookie", "baidu"],
+        "ucCookie": ["ucCookie", "uc_cookie", "cookie_uc",
+                     "ucCookies", "UC Cookie", "uc"],
+        "pan115Cookie": ["pan115Cookie", "115Cookie", "115_cookie",
+                         "cookie115", "cookie_115", "pan115"],
+        "tianyiCookie": ["tianyiCookie", "tianyi_cookie", "189Cookie",
+                         "cookie_189", "tianyi"],
+        "xunleiToken": ["xunleiToken", "xunlei_token", "thunderToken",
+                        "xunleiCookie", "xunlei"],
+        "aliToken": ["aliToken", "ali_token", "aliRefreshToken",
+                     "aliyunToken", "alipanToken", "ali"],
+        "pan123Cookie": ["pan123Cookie", "123Cookie", "123_cookie",
+                         "cookie_123", "pan123"]
     ]
 
-    /// 扫描引擎配置目录（Application Support/TVBox/
-    /// MobileSpiderConfig + Caches runtime）JSON 文件，
-    /// 递归找凭据键。文件数/大小设限防卡启动。
+    private static func normalizedKey(_ key: String) -> String {
+        key.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    private static let normalizedAliases: [String: Set<String>] = {
+        engineKeyAliases.mapValues { Set($0.map(normalizedKey)) }
+    }()
+
+    /// 扫描缓存：按候选文件路径+大小+修改时间签名失效，
+    /// 避免每次 invoke 全量解析 db.json（可达数 MB）。
+    private static var scanCache: (signature: String, values: [String: String])?
+    private static let scanLock = NSLock()
+
+    /// 扫描引擎配置目录。真实结构（catvod-manager/mobile-entry）：
+    /// Application Support/TVBox/MobileSpiderConfig/runtime/
+    /// <bundle digest>/db.json（引擎 /website 凭据落盘处），
+    /// 旧版在 Caches/TVBox/MobileSpider/runtime/<digest>/。
+    /// 旧扫描三处硬伤：db.json 上限 2MB（首页缓存+配置常
+    /// 超过，整文件跳过）、200 文件上限按枚举序可能先耗在
+    /// 缓存文件上、多 digest 目录旧文件先命中顶替新配置。
+    /// 现口径：db.json/config* 优先、db.json 上限 16MB、
+    /// 同键取修改时间最新文件的值。
     static func engineConfigValues() -> [String: String] {
         let fm = FileManager.default
         let roots = [
@@ -91,55 +129,177 @@ enum CloudDriveCredentialStore {
             fm.urls(for: .cachesDirectory, in: .userDomainMask)
                 .first?.appendingPathComponent("TVBox/SpiderGateway/runtime")
         ].compactMap { $0 }
-        var found: [String: String] = [:]
-        var scanned = 0
+        var candidates: [(url: URL, size: Int, modified: Date, priority: Int)] = []
         for root in roots {
             guard let enumerator = fm.enumerator(
-                at: root, includingPropertiesForKeys: [.fileSizeKey],
+                at: root,
+                includingPropertiesForKeys: [.fileSizeKey,
+                                            .contentModificationDateKey,
+                                            .isDirectoryKey],
                 options: [.skipsHiddenFiles]) else { continue }
             for case let file as URL in enumerator {
-                if scanned >= 200 { break }
+                let name = file.lastPathComponent.lowercased()
                 let ext = file.pathExtension.lowercased()
-                guard ["json", "db", "txt", ""].contains(ext),
-                      let size = try? file.resourceValues(
-                          forKeys: [.fileSizeKey]).fileSize,
-                      size > 0, size <= 2 * 1024 * 1024,
-                      let data = try? Data(contentsOf: file),
-                      let text = String(data: data, encoding: .utf8)
+                let isDB = name == "db.json"
+                guard isDB || name.hasPrefix("config")
+                        || ["json", "db", "txt"].contains(ext),
+                      let values = try? file.resourceValues(
+                          forKeys: [.fileSizeKey,
+                                    .contentModificationDateKey,
+                                    .isDirectoryKey]),
+                      values.isDirectory != true,
+                      let size = values.fileSize, size > 0,
+                      size <= (isDB ? 16 : 2) * 1024 * 1024
                 else { continue }
-                scanned += 1
-                collectEngineValues(from: text, into: &found)
-                if found.count >= engineKeyAliases.count { return found }
+                candidates.append((file, size,
+                                   values.contentModificationDate ?? .distantPast,
+                                   isDB ? 0 : (name.hasPrefix("config") ? 1 : 2)))
             }
         }
+        // db.json 优先、同级新文件优先；上限 60 个候选防卡。
+        candidates.sort {
+            ($0.priority, -$0.modified.timeIntervalSince1970)
+                < ($1.priority, -$1.modified.timeIntervalSince1970)
+        }
+        candidates = Array(candidates.prefix(60))
+        let signature = candidates.map {
+            "\($0.url.path)|\($0.size)|\($0.modified.timeIntervalSince1970)"
+        }.joined(separator: ";")
+        scanLock.lock()
+        if let cache = scanCache, cache.signature == signature {
+            let values = cache.values
+            scanLock.unlock()
+            return values
+        }
+        scanLock.unlock()
+        var found: [String: String] = [:]
+        // 从旧到新收集，新文件的值覆盖旧 digest 目录的残留。
+        for candidate in candidates.reversed() {
+            guard let data = try? Data(contentsOf: candidate.url),
+                  let text = String(data: data, encoding: .utf8)
+            else { continue }
+            collectEngineValues(from: text, into: &found)
+        }
+        scanLock.lock()
+        scanCache = (signature, found)
+        scanLock.unlock()
         return found
     }
 
     private static func collectEngineValues(
         from text: String, into found: inout [String: String]
     ) {
-        // JSON 形态 "key":"value" / "key": "value"，值内转义还原。
-        for (canonical, aliases) in engineKeyAliases where found[canonical] == nil {
+        if let data = text.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) {
+            collectEngineValues(fromJSON: root, into: &found, depth: 0)
+            return
+        }
+        // 非 JSON 文本兜底："key":"value" 正则形态。
+        for (canonical, aliases) in engineKeyAliases {
             for alias in aliases {
-                let pattern = "\"\(alias)\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\""
+                let pattern = "\"\(NSRegularExpression.escapedPattern(for: alias))\""
+                    + "\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\""
                 guard let regex = try? NSRegularExpression(
                     pattern: pattern, options: [.caseInsensitive]),
                       let match = regex.firstMatch(
                           in: text, range: NSRange(text.startIndex..., in: text)),
                       let range = Range(match.range(at: 1), in: text)
                 else { continue }
-                let raw = String(text[range])
-                let value = raw
-                    .replacingOccurrences(of: "\\/", with: "/")
-                    .replacingOccurrences(of: "\\\"", with: "\"")
-                    .replacingOccurrences(of: "\\\\", with: "\\")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !value.isEmpty, value.count <= 32 * 1024 {
+                let value = unescapeJSONString(String(text[range]))
+                if isPlausibleCredential(value, for: canonical) {
                     found[canonical] = value
                     break
                 }
             }
         }
+    }
+
+    private static func unescapeJSONString(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\\/", with: "/")
+            .replacingOccurrences(of: "\\\"", with: "\"")
+            .replacingOccurrences(of: "\\\\", with: "\\")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 裸键名（quark/uc/baidu 等）只在值确像凭据时采信，
+    /// 避免把站点名/开关值误当 Cookie。
+    private static func isPlausibleCredential(
+        _ value: String, for canonical: String
+    ) -> Bool {
+        guard !value.isEmpty, value.count <= 32 * 1024 else { return false }
+        if value.contains("=") { return true }
+        // token 形态（阿里/迅雷 refresh token 无等号）。
+        return ["aliToken", "xunleiToken"].contains(canonical)
+            && value.count >= 16 && !value.contains(" ")
+    }
+
+    private static func collectEngineValues(
+        fromJSON node: Any, into found: inout [String: String], depth: Int
+    ) {
+        guard depth <= 8 else { return }
+        if let object = node as? [String: Any] {
+            for (key, raw) in object {
+                let normalized = normalizedKey(key)
+                for (canonical, aliases) in normalizedAliases
+                where aliases.contains(normalized) {
+                    if let value = credentialString(from: raw),
+                       isPlausibleCredential(value, for: canonical) {
+                        found[canonical] = value
+                    }
+                }
+                collectEngineValues(fromJSON: raw, into: &found,
+                                    depth: depth + 1)
+            }
+        } else if let array = node as? [Any] {
+            for item in array {
+                collectEngineValues(fromJSON: item, into: &found,
+                                    depth: depth + 1)
+            }
+        }
+    }
+
+    /// 凭据值形态：字符串 / {cookie|token|value:...} 对象 /
+    /// [{name,value}] 或 {名:值} 的 Cookie 键值集合。
+    private static func credentialString(from raw: Any) -> String? {
+        if let text = raw as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let object = raw as? [String: Any] {
+            for key in ["cookie", "token", "value", "refreshToken",
+                        "refresh_token"] {
+                if let value = object[key] as? String,
+                   !value.trimmingCharacters(
+                       in: .whitespacesAndNewlines).isEmpty {
+                    return value.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                }
+            }
+            // 键值集合形态只认全字符串、键名像 Cookie 名的
+            // 小对象，防把站点配置对象误拼成 Cookie。
+            guard object.count <= 24,
+                  object.values.allSatisfy({ $0 is String }) else { return nil }
+            let pairs = object.compactMap { key, value -> String? in
+                guard let text = value as? String, !text.isEmpty,
+                      key.range(of: "^[A-Za-z0-9_.-]+$",
+                                options: .regularExpression) != nil
+                else { return nil }
+                return "\(key)=\(text)"
+            }
+            guard pairs.count == object.count else { return nil }
+            return pairs.isEmpty ? nil : pairs.sorted().joined(separator: "; ")
+        }
+        if let array = raw as? [Any] {
+            let pairs = array.compactMap { item -> String? in
+                guard let object = item as? [String: Any],
+                      let name = object["name"] as? String,
+                      let value = object["value"] as? String,
+                      !name.isEmpty, !value.isEmpty else { return nil }
+                return "\(name)=\(value)"
+            }
+            return pairs.isEmpty ? nil : pairs.joined(separator: "; ")
+        }
+        return nil
     }
 
     private static var defaultFileURL: URL {

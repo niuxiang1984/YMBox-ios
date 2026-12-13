@@ -666,12 +666,12 @@ struct HeroCarouselView: View {
             if hue < 0 { hue += 360 }
         }
         let saturation = maxC == 0 ? 0 : delta / maxC
-        // Rex 鲜活口径（用户对比截图）：旧 sat 上限 0.38、
-        // 明度 0.30-0.52 底色灰棕发闷。改饱和下限 0.55、
-        // 上限 0.88（×1.7），明度 0.40-0.62 压暗减少；
-        // 深色底白字可读性不变。
-        let value = min(max(maxC * 1.25, 0.40), 0.62)
-        let sat = min(max(saturation * 1.7, 0.55), 0.88)
+        // Rex 深红棕/金棕口径（用户两轮对比）：旧 sat 上限
+        // 0.38 灰棕发闷，sat 下限 0.55/上限 0.88 又大红
+        // 太艳。取中间：饱和 ×1.25、下限 0.42、上限 0.62，
+        // 明度 ×1.05 钳 0.34-0.52；深色底白字可读不变。
+        let value = min(max(maxC * 1.05, 0.34), 0.52)
+        let sat = min(max(saturation * 1.25, 0.42), 0.62)
         let c = value * sat
         let x = c * (1 - abs((hue / 60).truncatingRemainder(dividingBy: 2) - 1))
         let m = value - c

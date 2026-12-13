@@ -745,10 +745,15 @@ extension View {
 
 // MARK: - 换源弹窗
 
-/// 换源弹窗（对齐 Android）：底部 62% 屏高可上滑全屏（半屏
-/// 玻璃→全屏流光壁纸），左栏 152 站源勾选列表，
-/// 右栏结果卡（海报 64×64 圆角 12、片名 16 SemiBold、备注 12）。
-/// 用 `SourceService.searchAll` 搜勾选站源，点结果切源重载详情。
+/// 换源弹窗：底部 62% 屏高可上滑全屏（半屏玻璃→全屏流光
+/// 壁纸，detailSheetStyle 不变）。与搜索页一样全站搜索
+/// （`SourceService.searchAll` 不传站源=全部可搜索站，并发
+/// 限流+单站超时+流式 partial 先到先出），不再勾选站点；
+/// 左栏同搜索页站源栏（宽 140、过滤框、「全部」默认选中、
+/// 其后为已有结果的站点按首现顺序流式增长，选中种子色底
+/// 白字），点选左站只过滤右侧结果（全部=所有站结果），
+/// 不重搜。右栏结果卡不变（海报 64×64 圆角 12、片名 16
+/// SemiBold、备注 12、来源名），点结果切源重载详情。
 struct DetailSourceSwitchSheet: View {
     let keyword: String
     let currentVideo: Movie.Video
@@ -756,12 +761,48 @@ struct DetailSourceSwitchSheet: View {
     let onSelect: (Movie.Video) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var sources: [SourceBean] = []
-    @State private var checkedKeys: Set<String> = []
     @State private var results: [Movie.Video] = []
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>?
     @State private var searchGeneration = 0
+    @State private var hasStartedSearch = false
+    /// 左栏选定站点 key；nil=「全部」（默认，同搜索页）。
+    @State private var selectedSource: String?
+    @State private var siteQuery = ""
+
+    /// 结果中出现的站点（按首现顺序，即到达顺序，同搜索页
+    /// SourceSection）；只列已有结果的站，流式到达时左栏增长。
+    private struct SourceSection: Identifiable {
+        let key: String
+        let name: String
+        let isCloud: Bool
+        let count: Int
+        var id: String { key }
+    }
+
+    private var sections: [SourceSection] {
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        for video in results {
+            if counts[video.sourceKey] == nil { order.append(video.sourceKey) }
+            counts[video.sourceKey, default: 0] += 1
+        }
+        return order.map { key in
+            let bean = ApiConfig.shared.getSource(key: key)
+            return SourceSection(
+                key: key,
+                name: bean?.name ?? key,
+                isCloud: bean?.isSearchOnly ?? (key == SourceBean.cloudPanKey),
+                count: counts[key] ?? 0
+            )
+        }
+    }
+
+    /// 右侧结果：全部=所有站结果，选站=该站结果（纯过滤，不重搜）。
+    private var filteredResults: [Movie.Video] {
+        guard let selectedSource else { return results }
+        return results.filter { $0.sourceKey == selectedSource }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -784,8 +825,8 @@ struct DetailSourceSwitchSheet: View {
                         .background(primary, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(isSearching || checkedKeys.isEmpty)
-                .opacity(checkedKeys.isEmpty ? 0.45 : 1)
+                .disabled(isSearching)
+                .opacity(isSearching ? 0.45 : 1)
 
                 Button { dismiss() } label: {
                     Image(systemName: "xmark")
@@ -803,9 +844,9 @@ struct DetailSourceSwitchSheet: View {
             Divider()
 
             HStack(alignment: .top, spacing: 0) {
-                sourceList
-                    .frame(width: 152)
-                Divider()
+                sourceRail
+                    .frame(width: 140)
+                Divider().padding(.top, 8).padding(.bottom, 12)
                 resultList
                     .frame(maxWidth: .infinity)
             }
@@ -816,15 +857,10 @@ struct DetailSourceSwitchSheet: View {
         .frame(minWidth: 640, idealWidth: 760, minHeight: 460, idealHeight: 580)
         #endif
         .onAppear {
-            guard sources.isEmpty else { return }
-            let searchable = ApiConfig.shared.getSearchableSources()
-                .filter { $0.isSupportedInSwift }
-            sources = searchable
-            // 用户选定：默认全选所有可搜站并自动搜索（不再
-            // 只优先 12 个）；取消勾选后点搜索按勾选范围。
-            // searchAll 并发限流+单站超时+流式 partial，
-            // 全选不卡死、结果先到先出。
-            checkedKeys = Set(searchable.map(\.key))
+            // 打开即全站搜（同搜索页默认口径）；detent 变化等
+            // 重复 onAppear 不重搜，重搜走顶部「搜索」按钮。
+            guard !hasStartedSearch else { return }
+            hasStartedSearch = true
             startSearch()
         }
         .onDisappear {
@@ -832,40 +868,97 @@ struct DetailSourceSwitchSheet: View {
         }
     }
 
-    private var sourceList: some View {
-        ScrollView(showsIndicators: false) {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(sources) { source in
-                    let checked = checkedKeys.contains(source.key)
-                    Button {
-                        if checked {
-                            checkedKeys.remove(source.key)
-                        } else {
-                            checkedKeys.insert(source.key)
-                        }
-                    } label: {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: checked ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 17))
-                                .foregroundStyle(checked ? primary : Color.secondary)
-                            Text(source.name)
-                                .font(.system(size: 14, weight: checked ? .semibold : .regular))
-                                .foregroundStyle(Color.primary)
-                                .multilineTextAlignment(.leading)
-                                .lineLimit(2)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .contentShape(Rectangle())
+    // MARK: 左栏（同搜索页站源栏：过滤框 + 全部 + 有结果站点）
+
+    private var sourceRail: some View {
+        let query = siteQuery.trimmingCharacters(in: .whitespaces)
+        let visibleSites = query.isEmpty
+            ? sections
+            : sections.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        return ScrollView(showsIndicators: false) {
+            LazyVStack(spacing: 4) {
+                railFilterField
+                railItem(name: "全部", icon: "square.grid.2x2",
+                         count: results.count,
+                         isSelected: selectedSource == nil) {
+                    selectedSource = nil
+                }
+                ForEach(visibleSites) { section in
+                    railItem(name: section.name,
+                             icon: section.isCloud ? "externaldrive" : nil,
+                             count: section.count,
+                             isSelected: selectedSource == section.key) {
+                        selectedSource = section.key
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(checked ? [.isSelected] : [])
                 }
             }
-            .padding(.vertical, 8)
+            .padding(.leading, 12)
+            .padding(.trailing, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 12)
         }
     }
+
+    private var railFilterField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "line.3.horizontal.decrease")
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+            TextField("过滤", text: $siteQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 14, weight: .medium))
+                .submitLabel(.search)
+                #if os(iOS)
+                .autocapitalization(.none)
+                .autocorrectionDisabled()
+                #endif
+            if !siteQuery.isEmpty {
+                Button { siteQuery = "" } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空过滤")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 44)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func railItem(name: String, icon: String?, count: Int,
+                          isSelected: Bool,
+                          action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let icon {
+                    Image(systemName: icon).font(.system(size: 13))
+                }
+                Text(name)
+                    .font(.system(size: 14, weight: .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(isSelected ? Color.white.opacity(0.75) : Color.secondary)
+                }
+            }
+            .foregroundStyle(isSelected ? Color.white : Color.primary)
+            .padding(.leading, 10)
+            .padding(.trailing, 8)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isSelected ? primary : Color.primary.opacity(0.05),
+                        in: RoundedRectangle(cornerRadius: 16))
+            .contentShape(RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    // MARK: 右栏（选定站点资源，全部=所有站）
 
     @ViewBuilder
     private var resultList: some View {
@@ -882,10 +975,16 @@ struct DetailSourceSwitchSheet: View {
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if filteredResults.isEmpty {
+            // 选定站结果只增不减，正常不会走到；兜底同搜索页文案。
+            Text("该站点暂无结果")
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 10) {
-                    ForEach(results, id: \.resourceID) { result in
+                    ForEach(filteredResults, id: \.resourceID) { result in
                         resultCard(result)
                     }
                     if isSearching {
@@ -895,6 +994,7 @@ struct DetailSourceSwitchSheet: View {
                 }
                 .padding(12)
             }
+            .scrollDismissesKeyboard(.immediately)
         }
     }
 
@@ -946,18 +1046,20 @@ struct DetailSourceSwitchSheet: View {
     }
 
     private func startSearch() {
-        let checked = sources.filter { checkedKeys.contains($0.key) }
-        guard !checked.isEmpty else { return }
         searchTask?.cancel()
         searchGeneration += 1
         let generation = searchGeneration
         isSearching = true
         results = []
+        // 重搜回到「全部」并清站点过滤（同搜索页提交重置选站）。
+        selectedSource = nil
+        siteQuery = ""
         let currentID = currentVideo.resourceID
         searchTask = Task { @MainActor in
+            // 不传站源=全站搜（同搜索页默认）：searchAll 内部
+            // 双车道并发限流、单站超时、流式 partial。
             let found = await SourceService.shared.searchAll(
-                keyword: keyword,
-                sources: checked
+                keyword: keyword
             ) { partial in
                 guard searchGeneration == generation else { return }
                 results = Self.otherSources(partial, excluding: currentID)

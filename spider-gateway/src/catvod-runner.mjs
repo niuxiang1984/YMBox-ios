@@ -152,6 +152,42 @@ export async function listenCatVodServer(server, basePort = 9988, hosts = ["0.0.
   });
 }
 
+// 引擎网盘（UC 等）播放地址是本机代理形态
+// http://localhost:9988/proxy/<uuid>?pst=...，端口写死在
+// 引擎生成的地址里。监听因占用递增（9989+）或降级未监听
+// 时地址必连不上（探活 -1004），播放器只报 avformat 打不开。
+// 返回前按实际监听端口归一；未监听则先重试绑定，仍失败
+// 明确报错而不是把死地址喂给播放器。
+export function normalizeLocalProxyURL(value, listenStatus) {
+  if (typeof value !== "string") return value;
+  let url;
+  try { url = new URL(value); } catch { return value; }
+  if (!["localhost", "127.0.0.1", "::1"].includes(url.hostname)) return value;
+  if (!listenStatus?.listening || !listenStatus.port) return value;
+  url.hostname = "127.0.0.1";
+  url.port = String(listenStatus.port);
+  return url.toString();
+}
+
+export function hasLocalProxyURL(result) {
+  const values = Array.isArray(result?.url) ? result.url : [result?.url];
+  return values.some((value) => {
+    if (typeof value !== "string") return false;
+    try {
+      return ["localhost", "127.0.0.1", "::1"]
+        .includes(new URL(value).hostname);
+    } catch { return false; }
+  });
+}
+
+export function normalizePlayerLocalProxy(result, listenStatus) {
+  if (!result || typeof result !== "object") return result;
+  const url = Array.isArray(result.url)
+    ? result.url.map((value) => normalizeLocalProxyURL(value, listenStatus))
+    : normalizeLocalProxyURL(result.url, listenStatus);
+  return url === result.url ? result : { ...result, url };
+}
+
 export function actionRequest(site, action, args) {
   const base = site.api.replace(/\/$/, "");
   switch (action) {
@@ -318,9 +354,19 @@ export async function runCatVod(bundlePath, options = {}) {
     }
     const request = actionRequest(site, message.action, message.arguments);
     const result = await inject("post", request.path, request.payload);
-    return message.action === "player"
-      ? await resolvePlayerResult(site, result, message.arguments.id)
-      : result;
+    if (message.action !== "player") return result;
+    const resolved = await resolvePlayerResult(site, result, message.arguments.id);
+    if (!hasLocalProxyURL(resolved)) return resolved;
+    if (!options.disableListen && !globalThis.__catvodListenStatus?.listening) {
+      const hosts = globalThis.__catvodListenHosts || ["0.0.0.0", "127.0.0.1"];
+      await listenCatVodServer(server, 9988, hosts);
+    }
+    const status = globalThis.__catvodListenStatus;
+    if (!status?.listening) {
+      throw new Error("引擎本地代理未监听，网盘地址无法播放"
+        + `（${status?.error || "未知原因"}），请进配置页重试或重启 App`);
+    }
+    return normalizePlayerLocalProxy(resolved, status);
   }
 
   const lines = readline.createInterface({ input: options.input || process.stdin, crlfDelay: Infinity });

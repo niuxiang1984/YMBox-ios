@@ -83,8 +83,15 @@ extension View {
 
 /// 全屏 cover 页左边缘右滑关闭（搜索全屏页用；
 /// 播放器内不启用，避免与播放手势冲突）。
+/// 必须挂在 cover 内导航栈的根页上，不能挂 cover 根视图：
+/// 挂根上时手势识别器在整栈视图的祖先链上，push 出的详情页
+/// 右滑会同时触发 interactivePop 与本手势的 dismiss，整层
+/// cover 被关掉、直接落回呈现方（搜索→详情右滑回首页，
+/// 2026-12-13 报告）。挂根页时详情页触摸不经过根页视图，
+/// 右滑只 pop 回根页。
 private struct EdgeSwipeToDismissModifier: ViewModifier {
     @Environment(\.dismiss) private var dismiss
+    let enabled: Bool
 
     func body(content: Content) -> some View {
         content.simultaneousGesture(
@@ -96,19 +103,20 @@ private struct EdgeSwipeToDismissModifier: ViewModifier {
                     if value.startLocation.x < 28, dx > 70, dy < dx * 0.6 {
                         dismiss()
                     }
-                }
+                },
+            including: enabled ? .all : .none
         )
     }
 }
 
 extension View {
-    func edgeSwipeToDismiss() -> some View {
-        modifier(EdgeSwipeToDismissModifier())
+    func edgeSwipeToDismiss(enabled: Bool = true) -> some View {
+        modifier(EdgeSwipeToDismissModifier(enabled: enabled))
     }
 }
 #else
 extension View {
     func enableSwipeBack() -> some View { self }
-    func edgeSwipeToDismiss() -> some View { self }
+    func edgeSwipeToDismiss(enabled: Bool = true) -> some View { self }
 }
 #endif

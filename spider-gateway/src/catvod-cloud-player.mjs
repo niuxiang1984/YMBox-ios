@@ -49,56 +49,144 @@ function parseCatVodBaiduEpisode(id) {
   let token;
   try { token = JSON.parse(episode.playToken); } catch { invalidEpisode(); }
   if (!token || typeof token !== "object" || Array.isArray(token)) invalidEpisode();
+  // tplconfig 要短链 surl（/s/1xxxx 去掉首位 1），不是数字
+  // shareid；旧实现优先 episode.shareId，shareId 为数字 id
+  // 时 surl 必错、签名必空。优先 token 里的 surl/分享链接。
+  const shareURL = String(token.shareUrl || token.shareURL || token.url || "");
+  const surlFromURL = shareURL.match(/\/s\/1?([A-Za-z0-9_-]+)/)?.[1] || "";
+  const surl = String(token.surl || token.shorturl || surlFromURL
+    || episode.surl || "").replace(/^1(?=[A-Za-z])/, "");
   return {
-    shareId: String(episode.shareId || token.shareId || token.surl || ""),
+    surl,
+    shareId: String(token.shareid || token.shareId || episode.shareId || ""),
     fsId: String(token.fsId || token.fs_id || episode.fileId || ""),
-    uk: String(token.uk || ""),
-    pwd: String(token.pwd || "")
+    uk: String(token.uk || episode.uk || ""),
+    pwd: String(token.pwd || token.password || episode.pwd || "")
   };
 }
+
+function baiduCookieHeader(raw) {
+  const cookie = String(raw || "").trim();
+  // 用户只贴了 BDUSS 值（无键名）时补键名，否则百度当未登录。
+  return cookie && !cookie.includes("=") ? `BDUSS=${cookie}` : cookie;
+}
+
+function mergeSetCookie(cookie, response) {
+  const setCookie = typeof response.headers.getSetCookie === "function"
+    ? response.headers.getSetCookie().join("; ")
+    : response.headers.get("set-cookie") || "";
+  let merged = cookie;
+  for (const pair of setCookie.matchAll(/(?:^|[,;]\s*)([A-Za-z0-9_]+)=([^;,]*)/g)) {
+    const [, name, value] = pair;
+    if (["expires", "path", "domain", "max-age"].includes(name.toLowerCase())) continue;
+    const pattern = new RegExp(`(^|;\\s*)${name}=[^;]*`);
+    merged = pattern.test(merged)
+      ? merged.replace(pattern, `$1${name}=${value}`)
+      : `${merged}; ${name}=${value}`;
+  }
+  return merged;
+}
+
+const BAIDU_COMMON_QUERY = "channel=chunlei&web=1&app_id=250528&clienttype=0";
 
 async function playBaiduEpisode(file, credentials, fetchValue) {
   if (!credentials.baiduCookie) {
     throw new GatewayError("CLOUD_AUTH_REQUIRED",
       "请先在配置页或设置→网盘设置保存百度网盘 Cookie", 401);
   }
-  const headers = { cookie: credentials.baiduCookie, referer: "https://pan.baidu.com/",
-                    "user-agent": BAIDU_UA, accept: "application/json, text/plain, */*" };
-  const surl = file.shareId.replace(/^1/, "");
-  const tpl = await fetchValue(
-    `https://pan.baidu.com/share/tplconfig?surl=${encodeURIComponent(surl)}&fields=sign,timestamp,shareid,uk`,
-    { headers, signal: AbortSignal.timeout(15_000) });
-  const tplBody = await tpl.json().catch(() => null);
-  const data = tplBody?.data || {};
+  if (!file.fsId) {
+    throw new GatewayError("CLOUD_PLAYBACK_FAILED",
+      "百度播放地址解析失败（剧集缺少文件 id），请重新打开资源详情", 502);
+  }
+  if (!file.surl && !file.shareId) {
+    throw new GatewayError("CLOUD_PLAYBACK_FAILED",
+      "百度播放地址解析失败（剧集缺少分享短链），请重新打开资源详情", 502);
+  }
+  let cookie = baiduCookieHeader(credentials.baiduCookie);
+  const referer = file.surl
+    ? `https://pan.baidu.com/s/1${file.surl}` : "https://pan.baidu.com/";
+  const headers = () => ({ cookie, referer,
+    "user-agent": BAIDU_UA, accept: "application/json, text/plain, */*" });
+
+  // 带提取码且 Cookie 无 BDCLND 时先 verify 换 sekey，
+  // 否则 tplconfig/sharedownload 会以未验证分享拒绝。
+  if (file.pwd && file.surl && !/(?:^|;\s*)BDCLND=/.test(cookie)) {
+    try {
+      const verify = await fetchValue(
+        `https://pan.baidu.com/share/verify?surl=${encodeURIComponent(file.surl)}`
+        + `&t=${Date.now()}&${BAIDU_COMMON_QUERY}`,
+        { method: "POST",
+          headers: { ...headers(),
+            "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ pwd: file.pwd, vcode: "", vcode_str: "" }),
+          signal: AbortSignal.timeout(15_000) });
+      cookie = mergeSetCookie(cookie, verify);
+      await verify.body?.cancel().catch(() => {});
+    } catch { /* verify 失败继续走 tplconfig，错误在签名步报 */ }
+  }
+
+  const surl = file.surl || file.shareId.replace(/^1(?=[A-Za-z])/, "");
+  let tplBody = null, tplStatus = 0;
+  try {
+    const tpl = await fetchValue(
+      `https://pan.baidu.com/share/tplconfig?surl=${encodeURIComponent(surl)}`
+      + `&fields=sign,timestamp,shareid,uk&${BAIDU_COMMON_QUERY}`,
+      { headers: headers(), signal: AbortSignal.timeout(15_000) });
+    tplStatus = tpl.status;
+    cookie = mergeSetCookie(cookie, tpl);
+    tplBody = await tpl.json().catch(() => null);
+  } catch (error) {
+    throw new GatewayError("CLOUD_PLAYBACK_FAILED",
+      `百度播放地址解析失败（签名请求网络错误：${error?.name || "fetch"}），请稍后重试`, 502);
+  }
+  const data = tplBody?.data || tplBody || {};
   const sign = data.sign, timestamp = data.timestamp;
   const shareid = data.shareid || file.shareId;
   const uk = data.uk || file.uk;
-  if (!sign || !timestamp || !file.fsId) {
-    throw new GatewayError("CLOUD_PLAYBACK_FAILED",
-      "百度播放地址解析失败（分享签名未取到），请重新打开资源详情", 502);
+  if (!sign || !timestamp) {
+    const errno = tplBody?.errno;
+    const auth = errno === -6 || errno === 2 || tplStatus === 401;
+    throw new GatewayError(auth ? "CLOUD_AUTH_REQUIRED" : "CLOUD_PLAYBACK_FAILED",
+      auth ? "百度登录已失效，请更新百度网盘 Cookie"
+        : `百度播放地址解析失败（分享签名未取到：HTTP ${tplStatus}`
+          + `${errno !== undefined ? `，errno ${errno}` : ""}`
+          + `${file.surl ? "" : "，剧集无短链仅有 shareId"}），请重新打开资源详情`,
+      auth ? 401 : 502);
   }
+  const sekey = cookie.match(/(?:^|;\s*)BDCLND=([^;]+)/)?.[1] || "";
   const body = new URLSearchParams({
     encrypt: "0", product: "share", uk: String(uk),
     primaryid: String(shareid), fid_list: `[${file.fsId}]`,
-    ...(file.pwd ? { extra: JSON.stringify({ sekey: file.pwd }) } : {})
+    ...(sekey ? { extra: JSON.stringify({
+        sekey: decodeURIComponent(sekey) }) }
+      : file.pwd ? { extra: JSON.stringify({ sekey: file.pwd }) } : {})
   });
-  const response = await fetchValue(
-    `https://pan.baidu.com/api/sharedownload?sign=${encodeURIComponent(sign)}&timestamp=${encodeURIComponent(timestamp)}`,
-    { method: "POST", headers: { ...headers,
-        "content-type": "application/x-www-form-urlencoded" },
-      body, signal: AbortSignal.timeout(15_000) });
-  const result = await response.json().catch(() => null);
+  let response, result;
+  try {
+    response = await fetchValue(
+      `https://pan.baidu.com/api/sharedownload?sign=${encodeURIComponent(sign)}`
+      + `&timestamp=${encodeURIComponent(timestamp)}&${BAIDU_COMMON_QUERY}`,
+      { method: "POST", headers: { ...headers(),
+          "content-type": "application/x-www-form-urlencoded" },
+        body, signal: AbortSignal.timeout(15_000) });
+    result = await response.json().catch(() => null);
+  } catch (error) {
+    throw new GatewayError("CLOUD_PLAYBACK_FAILED",
+      `百度播放地址解析失败（下载地址请求网络错误：${error?.name || "fetch"}），请稍后重试`, 502);
+  }
   const link = result?.list?.[0]?.dlink;
   if (!link) {
-    const auth = result?.errno === -6 || result?.errno === 2;
+    const errno = result?.errno;
+    const auth = errno === -6 || errno === 2;
     throw new GatewayError(auth ? "CLOUD_AUTH_REQUIRED" : "CLOUD_PLAYBACK_FAILED",
       auth ? "百度登录已失效，请更新百度网盘 Cookie"
-           : "百度播放地址解析失败，请重新打开资源详情或稍后重试",
+        : `百度播放地址解析失败（sharedownload HTTP ${response.status}`
+          + `${errno !== undefined ? `，errno ${errno}` : ""}），请重新打开资源详情或稍后重试`,
       auth ? 401 : 502);
   }
   return { parse: 0, jx: 0, url: link,
            header: { "User-Agent": BAIDU_UA, Referer: "https://pan.baidu.com/",
-                     Cookie: credentials.baiduCookie } };
+                     Cookie: cookie } };
 }
 
 export async function resolveCatVodCloudPlayer(argumentsValue, credentials, fetchValue) {

@@ -91,3 +91,25 @@ test("Baidu episodes require Baidu cookie and resolve via sharedownload", async 
   assert.equal(result.header.Cookie, "BDUSS=fixture");
   assert.equal(calls.length, 2);
 });
+
+test("Baidu tplconfig uses surl from token, not numeric shareId, and reports errno", async () => {
+  const id = encode({ providerId: "baidu", shareId: "123456789", fileId: "42",
+    playToken: JSON.stringify({ fsId: "42", surl: "abcXYZ", uk: "7", pwd: "" }) });
+  const calls = [];
+  await assert.rejects(resolveCatVodCloudPlayer({ id },
+    { baiduCookie: "BDUSS=fixture" }, async (url) => {
+      calls.push(String(url));
+      return Response.json({ errno: -9, data: {} });
+    }), { code: "CLOUD_PLAYBACK_FAILED",
+      message: /分享签名未取到：HTTP 200，errno -9/ });
+  assert.match(calls[0], /tplconfig\?surl=abcXYZ&/);
+});
+
+test("Baidu missing fsId is not misreported as missing signature", async () => {
+  const id = encode({ providerId: "baidu", shareId: "s", fileId: "",
+    playToken: JSON.stringify({ surl: "abc" }) });
+  await assert.rejects(resolveCatVodCloudPlayer({ id },
+    { baiduCookie: "BDUSS=fixture" },
+    () => assert.fail("no fetch without fsId")),
+    { message: /缺少文件 id/ });
+});

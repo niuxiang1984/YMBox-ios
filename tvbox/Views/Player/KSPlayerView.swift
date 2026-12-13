@@ -617,7 +617,9 @@ final class KSPlayerSessionController: NSObject, ObservableObject, KSPlayerLayer
         // 截图定位，不泄露完整 token 地址。
         let urlString = currentURLString ?? ""
         let stage = urlString.contains("127.0.0.1")
-            ? "代理" : (urlString.hasPrefix("file://") ? "净化" : "直连")
+            ? "预缓冲代理"
+            : (urlString.contains("://localhost") ? "引擎代理"
+               : (urlString.hasPrefix("file://") ? "净化" : "直连"))
         let parsed = URL(string: urlString)
         let host = parsed?.host ?? "本地文件"
         // 完整打码域名：保留 TLD 与标签数，首标签打码。

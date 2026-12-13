@@ -29,7 +29,20 @@ final class AppDiagnosticStore: ObservableObject {
         }.joined(separator: ".")
         let queryKeys = URLComponents(url: url, resolvingAgainstBaseURL: false)?
             .queryItems?.map(\.name).joined(separator: ",") ?? ""
-        return "\(url.scheme ?? "?")://\(maskedHost)\(url.path.suffix(32))"
+        // 端口与路径首段必须保留：旧版只拼 host+路径尾 32 字，
+        // 引擎代理 http://localhost:9988/proxy/<uuid> 被打码成
+        // http://localhost<uuid 尾>，看起来像地址拼接丢了端口。
+        let port = url.port.map { ":\($0)" } ?? ""
+        let segments = url.path.split(separator: "/").map(String.init)
+        let pathNote: String
+        if segments.isEmpty {
+            pathNote = url.path.isEmpty ? "" : "/"
+        } else if segments.count == 1 {
+            pathNote = "/\(segments[0].prefix(24))"
+        } else {
+            pathNote = "/\(segments[0])/…\(segments.last!.suffix(12))"
+        }
+        return "\(url.scheme ?? "?")://\(maskedHost)\(port)\(pathNote)"
             + (queryKeys.isEmpty ? "" : "?键:\(queryKeys)")
     }
 

@@ -12,7 +12,7 @@ import { JarCache } from "../src/jar-cache.mjs";
 import { isPrivateAddress, parseJarReference } from "../src/jar-reference.mjs";
 import { NodeBundleCache } from "../src/node-bundle-cache.mjs";
 import { createGateway } from "../src/server.mjs";
-import { actionRequest, createSiteRequestQueue, listenCatVodServer, normalizePlayerResult, patchBundle, resolvePlayerResult } from "../src/catvod-runner.mjs";
+import { actionRequest, createSiteRequestQueue, hasLocalProxyURL, listenCatVodServer, normalizeLocalProxyURL, normalizePlayerLocalProxy, normalizePlayerResult, patchBundle, resolvePlayerResult } from "../src/catvod-runner.mjs";
 import {
   CatVodManager,
   catVodFilePermissionArguments,
@@ -1105,4 +1105,19 @@ test("CatVod site queue keeps other sources responsive and recovers after failur
   const recovered = enqueue("/spider/slow/3", async () => "recovered");
   await assert.rejects(failed, /fixture failure/);
   assert.equal(await recovered, "recovered");
+});
+
+test("engine local proxy URL port follows actual listen port", () => {
+  const status = { listening: true, host: "0.0.0.0", port: 9989 };
+  assert.equal(
+    normalizeLocalProxyURL("http://localhost:9988/proxy/uuid-1?pst=x", status),
+    "http://127.0.0.1:9989/proxy/uuid-1?pst=x");
+  assert.equal(
+    normalizeLocalProxyURL("https://cdn.example.com/a.m3u8", status),
+    "https://cdn.example.com/a.m3u8");
+  assert.equal(hasLocalProxyURL({ url: "http://localhost:9988/proxy/u?pst=x" }), true);
+  assert.equal(hasLocalProxyURL({ url: "https://cdn.example.com/a.mp4" }), false);
+  assert.deepEqual(
+    normalizePlayerLocalProxy({ url: ["http://localhost:9988/proxy/u"] }, status),
+    { url: ["http://127.0.0.1:9989/proxy/u"] });
 });

@@ -542,13 +542,30 @@ class SourceService {
         case timedOut
     }
 
-    /// 同时在途的搜索路数上限。旧版 12 路齐发会把单会话网关队列塞满，
-    /// 后排源在队列里耗尽超时、详情也被饿死；降为 4 路滑动窗口，
-    /// 总站源数不变（优先截断仍 12 个），超时从真正开跑时起算。
+    /// Spider（type=3）同时在途的搜索路数上限。旧版 12 路齐发会把
+    /// 单会话网关队列塞满，后排源在队列里耗尽超时、详情也被饿死；
+    /// 保持 4 路滑动窗口，超时从真正开跑时起算。全局搜索已改全站搜
+    /// （不再优先截断 12 个），靠限流+单站超时+流式 partial 保证
+    /// 慢站只占自己那一路，不拖死整轮。
     static let searchMaxConcurrency = 4
 
-    /// 多源并发搜索。`sources` 非 nil 时只搜指定站源（详情页换源勾选），
-    /// 不做优先截断；nil 时搜全部可搜索站源并按优先策略截断到 12 个。
+    /// 普通 HTTP 源（type 0/1/4，不走网关）单独车道上限：不与
+    /// Spider 抢网关队列，CMS 配置全站搜不必被 4 路卡住；
+    /// 8 路仍在 URLSession 常规并发量级内，不对单站形成压力
+    /// （每站只发 1 个请求）。
+    static let searchHTTPMaxConcurrency = 8
+
+    /// 整轮搜索看门狗时限：按最坏情况（全是 Spider 源、每波都
+    /// 吃满 25 秒单站超时）推导，站数越多时限越长，全站搜不会被
+    /// 旧 60 秒固定看门狗腰斩；下限保留 60 秒防极端卡死无限转圈。
+    static func searchWatchdogNanoseconds(sourceCount: Int) -> UInt64 {
+        let waves = max(1, (max(0, sourceCount) + searchMaxConcurrency - 1) / searchMaxConcurrency)
+        return max(60_000_000_000, UInt64(waves) * 25_000_000_000 + 15_000_000_000)
+    }
+
+    /// 多源并发搜索。`sources` 非 nil 时只搜指定站源（详情页换源勾选、
+    /// 搜索设置选定站源）；nil 时搜全部可搜索站源。两条路径都不再
+    /// 截断站数，只按优先顺序排调度次序（见 prioritizedSearchSources）。
     func searchAll(
         keyword: String,
         sources explicitSources: [SourceBean]? = nil,
@@ -564,32 +581,51 @@ class SourceService {
         sources explicitSources: [SourceBean]? = nil,
         onPartialResults: @escaping @MainActor ([Movie.Video]) -> Void = { _ in }
     ) async -> SearchOutcome {
-        let sources: [SourceBean]
+        // 全站搜：候选为全部可搜索站源（或调用方勾选范围），
+        // prioritizedSearchSources 只排调度次序+去重+剔除不可搜假站，
+        // 不再截断到 12 个；勾选范围同样排序，避免配置顺序把
+        // 网盘/分享目录排在前面堵满窗口。
+        let candidateSources: [SourceBean]
         if let explicitSources {
-            sources = explicitSources.filter { $0.isSearchable && $0.isSupportedInSwift }
+            candidateSources = explicitSources
         } else {
-            let searchableSources = await ApiConfig.shared.getSearchableSources()
-            let homeSource = await ApiConfig.shared.homeSourceBean
-            sources = Self.prioritizedSearchSources(searchableSources, homeSource: homeSource)
+            candidateSources = await ApiConfig.shared.getSearchableSources()
         }
+        let homeSource = await ApiConfig.shared.homeSourceBean
+        let sources = Self.prioritizedSearchSources(candidateSources, homeSource: homeSource)
 
         var outcome = SearchOutcome(searchedSourceCount: sources.count)
         guard !sources.isEmpty else { return outcome }
 
-        await withTaskGroup(of: SourceSearchResult.self) { group in
-            var nextIndex = 0
-            func enqueueNext() {
-                guard nextIndex < sources.count else { return }
-                let source = sources[nextIndex]
-                nextIndex += 1
-                group.addTask { [self] in
-                    await self.searchWithTimeout(source: source, keyword: keyword)
+        await withTaskGroup(of: (isSpider: Bool, result: SourceSearchResult).self) { group in
+            // 双车道滑动窗口：Spider 4 路（护网关队列）+ HTTP 8 路
+            // （直连不经网关）。哪一路先空哪一路先补，排在前面的
+            // Spider 慢站不会挡住后面的 HTTP 站，反之亦然；
+            // 每站超时从进窗口开跑起算，排队不计入。
+            var pending = sources
+            var spiderInFlight = 0
+            var httpInFlight = 0
+            func fillLanes() {
+                while spiderInFlight < Self.searchMaxConcurrency,
+                      let index = pending.firstIndex(where: { $0.type == 3 }) {
+                    let source = pending.remove(at: index)
+                    spiderInFlight += 1
+                    group.addTask { [self] in
+                        (isSpider: true, result: await self.searchWithTimeout(source: source, keyword: keyword))
+                    }
+                }
+                while httpInFlight < Self.searchHTTPMaxConcurrency,
+                      let index = pending.firstIndex(where: { $0.type != 3 }) {
+                    let source = pending.remove(at: index)
+                    httpInFlight += 1
+                    group.addTask { [self] in
+                        (isSpider: false, result: await self.searchWithTimeout(source: source, keyword: keyword))
+                    }
                 }
             }
-            for _ in 0..<min(Self.searchMaxConcurrency, sources.count) {
-                enqueueNext()
-            }
-            for await result in group {
+            fillLanes()
+            for await (isSpider, result) in group {
+                if isSpider { spiderInFlight -= 1 } else { httpInFlight -= 1 }
                 if Task.isCancelled {
                     group.cancelAll()
                     break
@@ -598,6 +634,7 @@ class SourceService {
                 case .success(let videos):
                     if !videos.isEmpty {
                         outcome.videos.append(contentsOf: videos)
+                        // 流式结果：先到先出，不等全站搜完。
                         await onPartialResults(outcome.videos)
                     }
                 case .failure(let message):
@@ -606,21 +643,28 @@ class SourceService {
                 case .timedOut:
                     outcome.timedOutCount += 1
                 }
-                enqueueNext()
+                fillLanes()
             }
         }
         return outcome
     }
 
-    /// 主页源优先，并在网盘源与在线影视源之间保留搜索名额，避免任一类型挤满并发队列。
+    /// 全站搜的调度排序（不再截断站数）：主页源最先，其余在线影视源
+    /// 与网盘源按 2:1 交错排队——网盘聚合靠前露面，但一类慢站
+    /// （网盘/分享目录）堵不满并发窗口，快站结果先流式到达。
+    /// `limit` 非 nil 时保留旧的名额分配口径（仅测试/显式限量调用），
+    /// 全局与勾选搜索都传 nil 搜全部。
     static func prioritizedSearchSources(
         _ sources: [SourceBean],
         homeSource: SourceBean?,
-        limit: Int = 12
+        limit: Int? = nil
     ) -> [SourceBean] {
-        let maximumCount = max(1, limit)
+        // 同 key 只搜一次：结果按 sourceKey 归属，重复 key 的第二站
+        // 结果点开会落到第一站，搜了也是错位；保留首个合格站。
+        var seenKeys = Set<String>()
         let eligible = sources.enumerated().filter {
             $0.element.isSearchable && $0.element.isSupportedInSwift && ($0.element.type == 3 || $0.element.isHttpApi)
+                && seenKeys.insert($0.element.key).inserted
         }
         let homeKey = homeSource?.key
         var selected: [SourceBean] = []
@@ -645,8 +689,8 @@ class SourceService {
         }
 
         // 分享目录与网盘聚合不同：它们可提供首页，但仍依赖网盘登录。
-        // 若配置将大量分享目录排在前面，按 2:1 取普通影视与分享目录，
-        // 避免 12 个搜索名额全部落到同一类需要登录的资源上。
+        // 若配置将大量分享目录排在前面，按 2:1 交错普通影视与分享目录，
+        // 避免窗口前排全部落到同一类需要登录的资源上。
         let shareCatalogs = regularSources.filter(\.element.isCloudShareCatalog)
         let streamingSources = regularSources.filter { !$0.element.isCloudShareCatalog }
         var balancedRegularSources: [SourceBean] = []
@@ -657,10 +701,30 @@ class SourceService {
             if index < shareCatalogs.count { balancedRegularSources.append(shareCatalogs[index].element) }
         }
 
+        guard let limit else {
+            // 全站搜：全部合格站都进队列，在线影视与网盘按 2:1 交错，
+            // 网盘聚合（pan 队首）至多排在第 4 位开跑，不被在线站淹没，
+            // 网盘慢站也只占窗口的约 1/3。
+            var regularIndex = 0
+            var panIndex = 0
+            while regularIndex < balancedRegularSources.count || panIndex < panSources.count {
+                for _ in 0..<2 where regularIndex < balancedRegularSources.count {
+                    selected.append(balancedRegularSources[regularIndex])
+                    regularIndex += 1
+                }
+                if panIndex < panSources.count {
+                    selected.append(panSources[panIndex].element)
+                    panIndex += 1
+                }
+            }
+            return selected
+        }
+
+        let maximumCount = max(1, limit)
         var available = maximumCount - selected.count
         guard available > 0 else { return Array(selected.prefix(maximumCount)) }
 
-        // 正常的 12 路扇出最多先给网盘源 1/3；极小 limit 下仍保证至少有一个网盘入口。
+        // 限量口径最多先给网盘源 1/3；极小 limit 下仍保证至少有一个网盘入口。
         let initialPanCount = panSources.isEmpty ? 0 : min(panSources.count, max(1, available / 3))
         selected.append(contentsOf: panSources.prefix(initialPanCount).map(\.element))
         available = maximumCount - selected.count

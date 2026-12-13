@@ -117,8 +117,9 @@ struct SearchView: View {
             viewModel.submitSearch()
             return
         }
-        // 勾选站源 + 网盘聚合源（始终保留），与全量搜索共用 ViewModel 的
-        // 4 路限并发/超时对齐/错误回传路径，不再自起扇出吞错误。
+        // 勾选站源 + 网盘聚合源（始终保留），与全站搜索共用 ViewModel 的
+        // 双车道限并发/单站超时/流式结果/错误回传路径，不再自起扇出吞错误。
+        // 未勾选（selected 为空）走全站搜：所有可搜站都搜，不再优先 12 个。
         // 勾选 key 若已全部失效（换配置未及时清理），只剩网盘源仍搜它；
         // 连网盘都没有时 outcome 为 0 站源，空态明确提示无可用站点。
         let sources = ApiConfig.shared.sourceBeanList.filter {
@@ -169,6 +170,11 @@ struct SearchView: View {
         .toolbar(.hidden, for: .navigationBar)
         #endif
         .enableSwipeBack()
+        // 左缘右滑关闭全屏搜索只挂栈根页（本页）：push 进详情后
+        // 本页不在命中链上，详情右滑只走 interactivePop 回本页
+        // （搜索词/结果/滚动原样保留），不再连带 dismiss 整层
+        // cover 落回首页。嵌进外层栈时不启用，返回走外层栈。
+        .edgeSwipeToDismiss(enabled: !embeddedInNavigationStack)
     }
 
     /// 搜索结果行点击直达详情，不再经资源检查列表中间页；

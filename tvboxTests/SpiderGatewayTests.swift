@@ -577,6 +577,51 @@ final class SpiderGatewayTests: XCTestCase {
             12_000_000_000
         )
         XCTAssertEqual(SourceService.searchMaxConcurrency, 4)
+        XCTAssertEqual(SourceService.searchHTTPMaxConcurrency, 8)
+    }
+
+    func testGlobalSearchCoversAllSearchableSourcesWithoutLimit() {
+        // 全站搜：远超旧 12 个上限的站源一个不落，主页源排最前。
+        let home = SourceBean(key: "home", api: "https://example.com/home", type: 1)
+        let online = (0..<40).map {
+            SourceBean(key: "online-\($0)", api: "https://example.com/\($0)",
+                       quickSearch: 1, type: 1)
+        }
+        let pan = (0..<10).map {
+            SourceBean(key: "pan-\($0)", api: SourceBean.panSearchAPI, quickSearch: 1,
+                       type: 3, ext: #"{"engine":"kuafu"}"#, jar: SourceBean.cloudPanBundleURL)
+        }
+        let sources = SourceService.prioritizedSearchSources(
+            pan + online + [.kkPanSearch, .cloudPan, home], homeSource: home
+        )
+        XCTAssertEqual(sources.count, 53)
+        XCTAssertEqual(Set(sources.map(\.key)).count, 53)
+        XCTAssertEqual(sources.first?.key, "home")
+        // 网盘聚合靠前开跑（主页 + 2 在线之后），不被在线站淹没；
+        // 网盘队首按 cloudPan > kkPanSearch 优先。
+        XCTAssertEqual(sources[3].key, SourceBean.cloudPanKey)
+        XCTAssertEqual(sources[6].key, SourceBean.kkPanSearchKey)
+    }
+
+    func testGlobalSearchDeduplicatesSameKeyAndDropsIneligible() {
+        let first = SourceBean(key: "dup", api: "https://example.com/first", type: 1)
+        let second = SourceBean(key: "dup", api: "https://example.com/second", type: 1)
+        let disabled = SourceBean(key: "disabled", api: "https://example.com/off",
+                                  searchable: 0, type: 1)
+        let invalid = SourceBean(key: "invalid", api: "relative/path", type: 1)
+        let sources = SourceService.prioritizedSearchSources(
+            [first, second, disabled, invalid], homeSource: nil
+        )
+        XCTAssertEqual(sources.map(\.key), ["dup"])
+        XCTAssertEqual(sources.first?.api, "https://example.com/first")
+    }
+
+    func testSearchWatchdogScalesWithSourceCount() {
+        // 小站数保留 60 秒下限；全站搜按波次推导，不被固定时限腰斩。
+        XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 0), 60_000_000_000)
+        XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 4), 60_000_000_000)
+        XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 12), 90_000_000_000)
+        XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 60), 390_000_000_000)
     }
 
     func testRecommendationAndUpdateCatalogsAreNotHomeEligible() {

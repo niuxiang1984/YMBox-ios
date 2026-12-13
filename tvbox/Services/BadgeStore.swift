@@ -156,12 +156,27 @@ final class BadgeStore: ObservableObject {
 
     /// 用候选串匹配徽章（后台线程，最多 8 枚，对齐 Android match）。
     func match(candidates: [String]) async -> [MediaBadge] {
-        warmUp()
-        await loadTask?.value
         let list = candidates
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard !list.isEmpty else { return [] }
+        // 诊断入口即写：旧版只在 1650 条规则编译+匹配完成后
+        // 写，播放失败先复制诊断时永远是初始「（未匹配）」，
+        // 分不清没调用、候选空还是规则没编译完。
+        AppDiagnosticStore.shared.badgeSection =
+            "匹配中 · 候选 \(list.count) · 包 \(pack.label)"
+        guard !list.isEmpty else {
+            AppDiagnosticStore.shared.badgeSection =
+                "候选为空 · 包 \(pack.label)（标题/备注/运行时事实均未传入）"
+            return []
+        }
+        warmUp()
+        await loadTask?.value
+        if count == 0 {
+            AppDiagnosticStore.shared.badgeSection =
+                "规则 0 · 候选 \(list.count) · 包 \(pack.label)"
+                + "（徽章包未加载/内置 JSON 缺失）"
+            return []
+        }
         let box = entriesBox
         let matched = await Task.detached(priority: .userInitiated) {
             box.match(candidates: list, limit: BadgeStore.maxMatch)

@@ -72,7 +72,9 @@ enum M3u8Purifier {
             || lower.contains("type=hls") || lower.contains("format=hls")
             || lower.contains("type=m3u8") || lower.contains("format=m3u8")
         guard isHLS else { return false }
-        guard !lower.contains("127.0.0.1"), !urlString.contains("url=") else { return false }
+        guard !lower.contains("127.0.0.1"),
+              !lower.contains("://localhost"),
+              !urlString.contains("url=") else { return false }
         return true
     }
 

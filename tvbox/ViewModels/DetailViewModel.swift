@@ -340,7 +340,9 @@ class DetailViewModel: ObservableObject {
             guard let self, !Task.isCancelled,
                   self.purifyToken == token else { return }
             let stage = finalURL.contains("127.0.0.1")
-                ? "代理" : (finalURL.hasPrefix("file://") ? "净化" : "直连")
+                ? "预缓冲代理"
+                : (finalURL.contains("://localhost") ? "引擎代理"
+                   : (finalURL.hasPrefix("file://") ? "净化" : "直连"))
             self.playbackDiagnostic = Self.diagnostic(
                 stage: stage, urlString: finalURL)
             self.playUrl = finalURL

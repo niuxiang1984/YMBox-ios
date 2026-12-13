@@ -105,8 +105,11 @@ struct HomeView: View {
                     // fullScreenCover 挂同一视图会互相吞呈现，真机表现为
                     // 点搜索按钮无反应（2026-12-12 报告）。
                     .fullScreenCover(item: searchCoverBinding) { request in
+                        // 左缘右滑关闭挂在 SearchView 栈根页内，不挂
+                        // cover 根：挂根上时手势是整栈祖先，详情页
+                        // 右滑会同时触发 pop 与 dismiss 整层搜索，
+                        // 直接落回首页（2026-12-13 报告）。
                         SearchView(initialKeyword: request.keyword, searchOnAppear: request.searchOnAppear)
-                            .edgeSwipeToDismiss()
                     }
                     #endif
                 }
