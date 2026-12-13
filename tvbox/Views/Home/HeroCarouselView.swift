@@ -193,7 +193,7 @@ struct HeroCarouselView: View {
     /// 滞后值算会短暂离开屏幕顶露出底色。余量随下拉渐入
     /// （无跳变）、上限 18pt 盖住一帧滞后；海报图本身有
     /// 40pt 顶部余量（frame 高 +80 上移 40），无需再加。
-    private var pullSafety: CGFloat { min(max(pullDistance, 0), 28) }
+    private var pullSafety: CGFloat { min(max(pullDistance, 0), 14) }
     /// 顶部扩展裁剪量：下拉位移 + 安全余量 + 2。
     private var clipExtra: CGFloat { pullDistance + pullSafety + 2 }
 
