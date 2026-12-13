@@ -630,7 +630,18 @@ struct DetailDiscTransitionOverlay: View {
         let trayOut = isExit
             ? clamp01((1 - q) / 0.36) * clamp01((q - 0.20) / 0.14)
             : clamp01(q / 0.25) * (1 - clamp01((q - 0.50) / 0.35))
-        let trayCenterY = lerp(trayInsideY, trayOutY, trayOut)
+        // 出场编舞（用户 2026-12-13）：碟机顶部出现→托盘
+        // 光碟出来→光碟下飞交棒点（托盘退回碟机消失）→
+        // 光碟放大成详情页；全程黑屏只有动画。
+        let exitMachineAlpha = isExit
+            ? clamp01(CGFloat(t / 0.08))
+                * (1 - clamp01(CGFloat((t - 0.45) / 0.15)))
+            : machineAlpha
+        let exitTrayOut = isExit
+            ? clamp01(CGFloat((t - 0.05) / 0.20))
+                * (1 - clamp01(CGFloat((t - 0.40) / 0.18)))
+            : trayOut
+        let trayCenterY = lerp(trayInsideY, trayOutY, exitTrayOut)
 
         let discInCard = unit * 0.56
         let discInTray = unit * 0.36
@@ -650,7 +661,7 @@ struct DetailDiscTransitionOverlay: View {
         var discH = discW
         var discCenterY = lerp(baseCenterY, trayCenterY, flyEase)
         var discAlpha = isExit
-            ? exitFadeIn
+            ? clamp01(CGFloat(t / 0.15))
             : clamp01((introT - 0.28) / 0.30)
                 * (1 - clamp01((q - 0.88) / 0.12))
         var baseAlpha: CGFloat = isExit
@@ -699,7 +710,7 @@ struct DetailDiscTransitionOverlay: View {
                 .drawingGroup()
                 .frame(width: bodyW, height: bodyH)
                 .offset(x: bodyX, y: bodyTop)
-                .opacity(machineAlpha)
+                .opacity(exitMachineAlpha)
 
             // 托盘/光碟只从入口中线往下可见：越线裁掉，
             // 等于钻进机身内部；reveal 段窗口长满整屏不裁。
@@ -708,7 +719,7 @@ struct DetailDiscTransitionOverlay: View {
                     .drawingGroup()
                     .frame(width: trayW, height: trayH)
                     .offset(x: trayX, y: trayCenterY - trayH * 0.5)
-                    .opacity(machineAlpha)
+                    .opacity(exitMachineAlpha)
 
                 // 光碟按交棒径固定尺寸栅格化一次，逐帧只做
                 // GPU scale/offset 变换：旧版每帧改 frame，
