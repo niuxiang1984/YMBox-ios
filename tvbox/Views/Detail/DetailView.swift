@@ -2178,7 +2178,12 @@ struct DetailView: View {
         // 放大终帧=详情页本体快照铺满，与底下真详情同位；
         // 无动画瞬间关 cover 接管，不滑出、不双层。
         #if os(iOS)
-        UIView.performWithoutAnimation {
+        // performWithoutAnimation 压不住 SwiftUI fullScreenCover
+        // 的 UIKit dismiss 转场（满屏后仍整页下移飞出）：必须
+        // 用 disablesAnimations 事务改绑定，瞬时接管无转场。
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
             discExiting = false
             discRevealing = false
             showFullScreen = false
