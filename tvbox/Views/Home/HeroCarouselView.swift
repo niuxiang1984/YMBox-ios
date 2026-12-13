@@ -253,8 +253,10 @@ struct HeroCarouselView: View {
                 // 选中纯白（随上滑变色同 captionColor）、未选
                 // 35% 透明，不拉长变形；固定不动，选中态随滑动同步。
                 // Equatable 隔离：跟手逐帧选中态不变时不重建。
-                HeroDotsView(count: indicatorCount,
-                             selectedIndex: selectedIndicatorIndex,
+                HeroDotsView(totalCount: videos.count,
+                             windowCount: indicatorCount,
+                             windowStart: indicatorWindowStart,
+                             selectedIndex: displayIndex,
                              color: captionColor,
                              reduceMotion: reduceMotion)
                 .equatable()
@@ -1097,22 +1099,60 @@ private struct HeroPageView: View, Equatable {
 /// Hero 圆点（Equatable 隔离）：跟手逐帧选中态不变时
 /// 不重建，选中切换动画在内部挂。
 private struct HeroDotsView: View, Equatable {
-    let count: Int
+    let totalCount: Int
+    let windowCount: Int
+    let windowStart: Int
     let selectedIndex: Int
     let color: Color
     let reduceMotion: Bool
 
+    private let slot: CGFloat = 14
+
     var body: some View {
-        HStack(spacing: 9) {
-            ForEach(0..<count, id: \.self) { index in
+        // Rex 同款：小圆点、当前白亮略大、靠窗口边缘渐小渐淡，
+        // 窗口滚动时整条圆点平滑平移（绝对索引身份，不跳变）。
+        HStack(spacing: 0) {
+            ForEach(0..<totalCount, id: \.self) { index in
                 Circle()
-                    .fill(color.opacity(index == selectedIndex ? 1 : 0.35))
-                    .frame(width: 5, height: 5)
+                    .fill(color.opacity(opacity(for: index)))
+                    .frame(width: diameter(for: index),
+                           height: diameter(for: index))
+                    .frame(width: slot, height: 8)
             }
         }
+        .offset(x: -CGFloat(windowStart) * slot)
+        .frame(width: CGFloat(windowCount) * slot, height: 8,
+               alignment: .leading)
+        .clipped()
+        .animation(reduceMotion ? nil
+                   : .spring(response: 0.38, dampingFraction: 0.86),
+                   value: windowStart)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.25),
                    value: selectedIndex)
         .allowsHitTesting(false)
+    }
+
+    private func diameter(for index: Int) -> CGFloat {
+        if index == selectedIndex { return 6.5 }
+        let pos = index - windowStart
+        if (pos == 0 && windowStart > 0)
+            || (pos == windowCount - 1
+                && windowStart + windowCount < totalCount) {
+            return 3
+        }
+        if pos == 1 || pos == windowCount - 2 { return 4 }
+        return abs(index - selectedIndex) == 1 ? 5 : 4.5
+    }
+
+    private func opacity(for index: Int) -> Double {
+        if index == selectedIndex { return 1 }
+        let pos = index - windowStart
+        if (pos == 0 && windowStart > 0)
+            || (pos == windowCount - 1
+                && windowStart + windowCount < totalCount) {
+            return 0.22
+        }
+        return abs(index - selectedIndex) == 1 ? 0.55 : 0.35
     }
 }
 
