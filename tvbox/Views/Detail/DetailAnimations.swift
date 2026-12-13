@@ -474,14 +474,14 @@ enum DiscTransitionMode {
 
 struct DetailDiscTransitionOverlay: View {
     /// 入场总时长（详情页所有者计时与覆盖层共用，防漂移）。
-    static let enterDuration: Double = 0.96
+    static let enterDuration: Double = 0.98
     /// 出场在全屏 cover 内的时长：到点关 cover，reveal
     /// 覆盖层凭同一时钟继续后段（见 exitTotalDuration）。
-    static let exitDuration: Double = 0.55
+    static let exitDuration: Double = 0.64
     /// 出场全程（推出→屏中交棒→放大成详情海报头）。
-    static let exitTotalDuration: Double = 0.95
+    static let exitTotalDuration: Double = 1.0
     /// 交棒时刻：光碟下降到变形点开始放大成海报头。
-    static let handOverTime: Double = 0.38
+    static let handOverTime: Double = 0.64
 
     let posterURL: URL?
     let mode: DiscTransitionMode
@@ -582,48 +582,69 @@ struct DetailDiscTransitionOverlay: View {
         let gloss: CGFloat
         let trayOut: CGFloat
         let machineAlpha: CGFloat
+        // 全套回退 YMBox Android DetailDiscTransition 参数
+        // （用户 2026-12-13：全部换回 YMBox 那套，慢慢修）：
+        // 进场 980ms（前段 480ms 海报收碟、后段托盘时间轴
+        // q 0→1），出场出碟段 430ms + 交棒段 210ms 两段
+        // 线性倒放，交棒后详情放大 360ms（ReturnMs）。
+        func clamp01(_ x: CGFloat) -> CGFloat { min(max(x, 0), 1) }
+        let discInCard = unit * 0.56
+        let discInTray = unit * 0.36
         if isExit {
-            // 真机反馈 0.47s 实测出场根本看不出（关 cover+
-            // 旋转吃掉前段）：整体放慢约一倍，托盘下降与
-            // 放大都留足可见时长，关键帧比例同录屏。
-            discW = spline(t, [(0, unit * 0.29), (0.25, unit * 0.29),
-                               (Self.handOverTime, unit * 0.30),
-                               (0.52, unit * 0.50),
-                               (Self.exitTotalDuration, min(w, h) == w ? w : h)])
-            discH = spline(t, [(0, unit * 0.29), (0.25, unit * 0.29),
-                               (Self.handOverTime, unit * 0.33),
-                               (0.52, unit * 0.72),
-                               (Self.exitTotalDuration, posterH)])
-            discCenterY = spline(t, [(0, trayInsideY), (0.25, trayOutY),
-                                     (Self.handOverTime, h * 0.26),
-                                     (Self.exitTotalDuration, posterCenterY)])
-            bgAlpha = segment(t, 0, 0.10) * (1 - segment(t, 0.46, 0.88))
-            discAlpha = segment(t, 0.01, 0.12)
-                * (1 - segment(t, 0.80, Self.exitTotalDuration))
-            cornerFrac = 0.5 * (1 - segment(t, 0.38, 0.80))
-            gloss = 1 - segment(t, 0.38, 0.76)
-            trayOut = segment(t, 0.01, 0.25) * (1 - segment(t, 0.32, 0.54))
-            machineAlpha = segment(t, 0, 0.09) * (1 - segment(t, 0.36, 0.58))
+            // p: 1→0.55（430ms）→0（210ms），q=0.20+p*0.80
+            let p: CGFloat = t < 0.43
+                ? 1 - 0.45 * CGFloat(t / 0.43)
+                : max(0.55 - 0.55 * CGFloat((t - 0.43) / 0.21), 0)
+            let q = 0.20 + p * 0.80
+            let exitFadeIn = clamp01((1 - q) / 0.14)
+            machineAlpha = exitFadeIn * clamp01((q - 0.20) / 0.14)
+            trayOut = clamp01((1 - q) / 0.36) * clamp01((q - 0.20) / 0.14)
+            let fly = clamp01((q - 0.20) / 0.44)
+            let handOverY = trayOutY + unit * 0.45
+            let trayCY = lerp(trayInsideY, trayOutY, trayOut)
+            if t <= Self.handOverTime {
+                discW = lerp(discInCard, discInTray, fly)
+                discH = discW
+                discCenterY = lerp(handOverY, trayCY, fly)
+                bgAlpha = 1
+                discAlpha = exitFadeIn
+                cornerFrac = 0.5
+                gloss = 1
+            } else {
+                // 交棒后放大成海报头（ReturnMs 360ms smoothstep）
+                let r = segment(t, Self.handOverTime, Self.exitTotalDuration)
+                discW = lerp(discInCard, w, r)
+                discH = lerp(discInCard, posterH, r)
+                discCenterY = lerp(handOverY, posterCenterY, r)
+                bgAlpha = 1 - r
+                discAlpha = 1 - segment(t, 0.88, Self.exitTotalDuration)
+                cornerFrac = 0.5 * (1 - r)
+                gloss = 1 - r
+            }
         } else {
-            // 进场恢复我们原编舞（4924ac5 单时钟版）：海报头
-            // 收成圆碟到屏中、飞入托盘、托盘缩回；只优化
-            // 丝滑度（样条速度连续+整层合成），不照 Rex 改形。
-            discW = spline(t, [(0, w), (0.44, unit * 0.56),
-                               (0.76, unit * 0.36), (Self.enterDuration, unit * 0.36)])
-            discH = spline(t, [(0, posterH), (0.44, unit * 0.56),
-                               (0.76, unit * 0.36), (Self.enterDuration, unit * 0.36)])
-            discCenterY = spline(t, [(0, posterCenterY), (0.44, h * 0.5),
-                                     (0.76, trayOutY),
-                                     (Self.enterDuration, trayInsideY)])
-            bgAlpha = segment(t, 0.04, 0.44)
-            discAlpha = segment(t, 0, 0.16)
-                * (1 - segment(t, 0.88, Self.enterDuration))
-            cornerFrac = 0.5 * segment(t, 0.08, 0.44)
-            gloss = segment(t, 0.14, 0.44)
-            trayOut = segment(t, 0.38, 0.66)
-                * (1 - segment(t, 0.80, Self.enterDuration))
-            machineAlpha = segment(t, 0.38, 0.54)
-                * (1 - segment(t, 0.88, Self.enterDuration))
+            let p = CGFloat(min(t / Self.enterDuration, 1))
+            let introFrac: CGFloat = 480.0 / 980.0
+            let introT = clamp01(p / introFrac)
+            let flyP = clamp01((p - introFrac) / (1 - introFrac))
+            let introEase = introT * introT * (3 - 2 * introT)
+            let q = flyP
+            machineAlpha = clamp01(q / 0.08)
+                * (1 - clamp01((q - 0.88) / 0.12))
+            trayOut = clamp01(q / 0.25)
+                * (1 - clamp01((q - 0.50) / 0.35))
+            let fly = clamp01((q - 0.25) / 0.25)
+            let introStart = min(unit * 1.06, (h * 0.40 - slotCenterY) * 2)
+            let baseSize = lerp(introStart, discInCard, introEase)
+            let baseY = lerp(h * 0.40, h * 0.50, introEase)
+            let trayCY = lerp(trayInsideY, trayOutY, trayOut)
+            discW = lerp(baseSize, discInTray, fly)
+            discH = discW
+            discCenterY = lerp(baseY, trayCY, fly * fly)
+            bgAlpha = clamp01((introT - 0.34) / 0.50)
+            discAlpha = clamp01((introT - 0.28) / 0.30)
+                * (1 - clamp01((q - 0.88) / 0.12))
+            cornerFrac = 0.5 * clamp01((introT - 0.28) / 0.30)
+            gloss = clamp01((introT - 0.28) / 0.30)
         }
         let trayCenterY = lerp(trayInsideY, trayOutY, trayOut)
         let cornerRadius = min(discW, discH) * cornerFrac

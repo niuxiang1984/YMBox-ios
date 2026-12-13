@@ -203,7 +203,8 @@ struct HeroCarouselView: View {
                 // 整页 Equatable 隔离：跟手逐帧只有两页外层
                 // offset 变，当前/进场两页的海报/蒙版/羽化/
                 // caption 修饰链不重建、不重 diff。
-                ForEach(stackedPages(width: geometry.size.width)) { rendered in
+                ForEach(renderedPagesCache.isEmpty
+                        ? makeRenderedPages() : renderedPagesCache) { rendered in
                     HeroPageView(
                         video: rendered.video,
                         data: pageData(for: rendered.video),
@@ -225,8 +226,7 @@ struct HeroCarouselView: View {
                         onTap: onTap
                     )
                     .equatable()
-                    .offset(x: rendered.offset)
-                    .zIndex(rendered.relative == 0 ? 0 : 1)
+                    .offset(x: CGFloat(rendered.relative) * geometry.size.width + dragOffset)
                 }
             }
             .frame(width: geometry.size.width, height: height)
@@ -322,7 +322,7 @@ struct HeroCarouselView: View {
             guard videos.count > 1, !reduceMotion else { return }
             try? await Task.sleep(nanoseconds: 16_000_000_000)
             guard !Task.isCancelled, !isDragging else { return }
-            slide(by: 1, duration: 0.45)
+            slide(by: 1, duration: 0.65)
         }
     }
 
@@ -439,7 +439,7 @@ struct HeroCarouselView: View {
             step = 0
         }
         dragEndCount += 1
-        slide(by: step, duration: 0.32)
+        slide(by: step, duration: 0.55)
         // 点击抑制多留一拍，防松手同帧按钮误触进搜索；
         // 80ms 内重新抓回则不解除（代次校验）。
         let endCount = dragEndCount
@@ -472,7 +472,7 @@ struct HeroCarouselView: View {
         // 吸附/弹回/自动：底色动画到目标页取色，时长与滑动
         // 同步（跟手段已按进度插值到中途色，动画从中途色续走）。
         reportColor(for: next, animationDuration: duration)
-        withAnimation(.easeOut(duration: duration)) {
+        withAnimation(.spring(response: duration, dampingFraction: 0.9)) {
             dragOffset = -CGFloat(step) * pageWidth
         }
         Task { @MainActor in
