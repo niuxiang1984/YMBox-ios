@@ -211,6 +211,20 @@ export function normalizeCloudCookie(raw) {
   }
   const wrapped = cookie.match(/^[0-9a-f]{32}=((?:__pus|__puus|BDUSS)=[\s\S]+)$/i);
   if (wrapped) cookie = wrapped[1].trim();
+  // Engine scan may hand back a URL-encoded cookie or duplicate
+  // keys from merged stores; either shape is rejected as
+  // logged-out (401/31004) despite a complete-looking length.
+  if (/%3D|%3B/i.test(cookie) && !cookie.includes("=")) {
+    try { cookie = decodeURIComponent(cookie); } catch { /* Keep raw. */ }
+  }
+  const seen = new Map();
+  for (const part of cookie.split(";")) {
+    const pair = part.trim();
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    seen.set(pair.slice(0, eq).trim(), pair);
+  }
+  if (seen.size > 0) cookie = [...seen.values()].join("; ");
   return cookie;
 }
 
@@ -281,6 +295,12 @@ async function quarkJSON(pathValue, {
       forms.push({ base: QUARK_API_BASE, userAgent: QUARK_USER_AGENT, cookie: stripped, label: "去__puus" });
     }
     forms.push({ base: QUARK_WEB_API_BASE, userAgent: QUARK_WEB_USER_AGENT, cookie: stripped, label: "网页" });
+    // Device evidence: PC + stripped both 401/31004. AList-style
+    // web host with the full cookie and the PC UA on the web
+    // host are the remaining coherent shapes before concluding
+    // the login itself is dead.
+    forms.push({ base: QUARK_WEB_API_BASE, userAgent: QUARK_WEB_USER_AGENT, cookie, label: "网页全量" });
+    forms.push({ base: QUARK_WEB_API_BASE, userAgent: QUARK_USER_AGENT, cookie, label: "网页PC-UA" });
   }
   const tried = [];
   for (let formIndex = 0; formIndex < forms.length; formIndex += 1) {
