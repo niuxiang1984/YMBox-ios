@@ -632,10 +632,13 @@ struct HomeView: View {
                         textSwitchOffset: textSwitchOffset(
                             containerHeight: containerSize.height),
                         onColorChange: { color in
-                            // 取色底与 Hero 淡入淡出同步过渡（450ms 减速，TV 口径）。
-                            withAnimation(.easeOut(duration: 0.45)) {
-                                heroColor = color
-                            }
+                            // 不带 withAnimation：动画化 heroColor
+                            // 状态会让整首页 body 在 0.45s 内逐帧
+                            // 重算，与横滑吸附同帧抢主线程（卡帧
+                            // 主因）。底色过渡由 AnimatedMistBackground
+                            // 内部对 resolvedBaseColor 的动画承担，
+                            // 只重绘背景层。
+                            if heroColor != color { heroColor = color }
                         },
                         // 首页推荐站大海报按片名搜索；资源站
                         // 大海报直接进该资源详情（2026-12-13）。
