@@ -78,6 +78,9 @@ struct HeroCarouselView: View {
     /// 片单/TMDB/宽度/选图设置变化时重算，跟手逐帧只查表，
     /// 不再每帧拼 URL、跑年份正则。
     @State private var pageDataCache: [String: HeroPageData] = [:]
+    /// 并排三页缓存：只在下标/片单变化时重算，跟手逐帧
+    /// 直接用，不再每帧 map + Set 去重拼身份。
+    @State private var renderedPagesCache: [RenderedPage] = []
     /// 选图设置变化时刷新派生数据（设置页改完回首页即生效）。
     @AppStorage(TmdbSettings.homeCoverStyleKey) private var homeCoverStyle = 0
     @AppStorage(TmdbSettings.posterStyleKey) private var posterStyle = 0
@@ -192,7 +195,8 @@ struct HeroCarouselView: View {
                 // 变，三页的海报/蒙版/羽化/caption 修饰链不重建、
                 // 不重 diff（旧实现每帧重建三页整棵视图树，
                 // ProMotion 下与 pan 事件抢主线程，偶发掉帧）。
-                ForEach(renderedPages) { rendered in
+                ForEach(renderedPagesCache.isEmpty
+                        ? makeRenderedPages() : renderedPagesCache) { rendered in
                     HeroPageView(
                         video: rendered.video,
                         data: pageData(for: rendered.video),
@@ -272,6 +276,7 @@ struct HeroCarouselView: View {
         )
         #endif
         .onAppear {
+            refreshRenderedPages()
             refreshPageData()
             reportColor()
             loadTmdb()
@@ -291,11 +296,13 @@ struct HeroCarouselView: View {
             pendingTmdbCache = [:]
             colorReportedIndex = nil
             onSlideStateChange(false)
+            refreshRenderedPages()
             refreshPageData()
             reportColor()
             loadTmdb()
             scheduleNeighborColorPrecompute(delay: 0.8)
         }
+        .onChange(of: currentIndex) { _, _ in refreshRenderedPages() }
         .onChange(of: tmdbCache) { _, _ in refreshPageData() }
         .onChange(of: containerWidth) { _, _ in refreshPageData() }
         .onChange(of: [homeCoverStyle, posterStyle]) { _, _ in refreshPageData() }
@@ -327,7 +334,11 @@ struct HeroCarouselView: View {
         let id: String
     }
 
-    private var renderedPages: [RenderedPage] {
+    private func refreshRenderedPages() {
+        renderedPagesCache = makeRenderedPages()
+    }
+
+    private func makeRenderedPages() -> [RenderedPage] {
         guard !videos.isEmpty else { return [] }
         let offsets = videos.count > 1 ? [-1, 0, 1] : [0]
         let pages = offsets.map { relative in
@@ -363,7 +374,8 @@ struct HeroCarouselView: View {
             colorReportedIndex = nil
             onSlideStateChange(true)
         }
-        dragOffset = min(max(dx, -pageWidth), pageWidth)
+        let clamped = min(max(dx, -pageWidth), pageWidth)
+        if abs(clamped - dragOffset) > 0.01 { dragOffset = clamped }
         let target = displayIndex
         if target != currentIndex, colorReportedIndex != target {
             colorReportedIndex = target
@@ -962,6 +974,9 @@ private struct HeroPageView: View, Equatable {
                 .allowsHitTesting(false)
             }
             .frame(width: width, height: height)
+            // 整页合成一层：横滑逐帧只平移图层，海报蒙版/
+            // caption 阴影/Logo 不逐帧参与合成。
+            .compositingGroup()
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
