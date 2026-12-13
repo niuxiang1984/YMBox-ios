@@ -241,8 +241,13 @@ struct DetailView: View {
     /// （原约 150），24 段采样缓动、起止斜率归零消拐点。
     private func heroPoster(width: CGFloat, height: CGFloat) -> some View {
         let featherStart = min(max(1 - 210 / max(height, 1), 0.42), 0.66)
-        return CachedAsyncImage(
-            url: detailHeroPosterURL(width: width),
+        let posterURL = detailHeroPosterURL(width: width)
+        // 轮播淡入淡出：按 URL 给身份，旧图淡出新图淡入交叉
+        // （旧版同身份换图 loadedImage 直接替换是硬切，.transition
+        // 不触发）；轮播池已预取，新图首帧命中缓存不闪占位。
+        return ZStack {
+            CachedAsyncImage(
+            url: posterURL,
             maxPixelSize: 1600,
             keepPreviousOnURLChange: true
         ) { image in
@@ -260,7 +265,11 @@ struct DetailView: View {
                 Rectangle().fill(backdropTintColor)
             }
         }
-        .transition(.opacity)
+            .id(posterURL?.absoluteString ?? "")
+            .transition(.opacity)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.8),
+                   value: posterURL?.absoluteString ?? "")
         .brightness(0.03)
         .saturation(1.08)
         .frame(width: width, height: height)
@@ -565,11 +574,19 @@ struct DetailView: View {
         .task(id: "posterRoll|\(tmdbMatch?.id ?? 0)|\(TmdbSettings.posterStyle)") {
             detailPosterRollIndex = 0
             guard TmdbSettings.posterStyle == 2, !reduceMotion,
-                  let count = tmdbMatch?.preferredPosterPaths.count, count > 1 else { return }
+                  let match = tmdbMatch,
+                  match.preferredPosterPaths.count > 1 else { return }
+            let count = match.preferredPosterPaths.count
+            // 预取整个轮播池（w1280/1600 档同头图口径），切图
+            // 淡入首帧命中缓存，不闪站点图占位。
+            ImageLoader.shared.prefetch(
+                urls: match.preferredPosterPaths.compactMap {
+                    TmdbSettings.imageURL(path: $0, size: "w1280")
+                }, maxPixelSize: 1600)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
                 guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 0.6)) {
+                withAnimation(.easeInOut(duration: 0.8)) {
                     detailPosterRollIndex = (detailPosterRollIndex + 1) % count
                 }
             }
