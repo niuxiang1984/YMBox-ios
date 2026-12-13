@@ -19,6 +19,24 @@ private func crashSignalHandler(_ received: Int32) {
     raise(received)
 }
 
+/// 未捕获异常处理（顶层函数不捕获上下文，链式旧 handler）。
+private func crashExceptionHandler(_ exception: NSException) {
+    let reason = String((exception.reason ?? "").prefix(300))
+    let text = "\(ISO8601DateFormatter().string(from: Date())) "
+        + "异常 \(exception.name.rawValue): \(reason)\n"
+        + exception.callStackSymbols.prefix(30)
+            .joined(separator: "\n") + "\n"
+    let fd = CrashLogStore.crashFDForHandler
+    if fd >= 0 {
+        Array(text.utf8).withUnsafeBufferPointer { buffer in
+            _ = write(fd, buffer.baseAddress, buffer.count)
+        }
+        fsync(fd)
+    }
+    signal(SIGABRT, SIG_DFL)
+    CrashLogStore.previousExceptionHandler?(exception)
+}
+
 enum CrashLogStore {
     private static var directory: URL? {
         FileManager.default.urls(for: .applicationSupportDirectory,
@@ -40,6 +58,8 @@ enum CrashLogStore {
     nonisolated(unsafe) static func signalLine(for sig: Int32) -> [UInt8]? {
         signalLines[sig]
     }
+    nonisolated(unsafe) static var previousExceptionHandler:
+        NSUncaughtExceptionHandler?
     nonisolated(unsafe) private static var installed = false
     /// 每信号预生成记录行（handler 内不碰 Swift String）。
     nonisolated(unsafe) private static var signalLines: [Int32: [UInt8]] = [:]
@@ -75,24 +95,8 @@ enum CrashLogStore {
                 "\(stamp) v\(version) signal=\(name)(\(sig))\n".utf8)
             signal(sig, crashSignalHandler)
         }
-        let previous = NSGetUncaughtExceptionHandler()
-        NSSetUncaughtExceptionHandler { exception in
-            let reason = String((exception.reason ?? "").prefix(300))
-            let text = "\(ISO8601DateFormatter().string(from: Date())) "
-                + "异常 \(exception.name.rawValue): \(reason)\n"
-                + exception.callStackSymbols.prefix(30)
-                    .joined(separator: "\n") + "\n"
-            let fd = CrashLogStore.crashFD
-            if fd >= 0 {
-                Array(text.utf8).withUnsafeBufferPointer { buffer in
-                    _ = write(fd, buffer.baseAddress, buffer.count)
-                }
-                fsync(fd)
-            }
-            // 异常后系统 abort，避免 SIGABRT 处理再记一条。
-            signal(SIGABRT, SIG_DFL)
-            previous?(exception)
-        }
+        previousExceptionHandler = NSGetUncaughtExceptionHandler()
+        NSSetUncaughtExceptionHandler(crashExceptionHandler)
     }
 
     /// 进后台/正常终止清 marker 与面包屑（干净退出不误报）。
