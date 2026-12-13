@@ -8,7 +8,7 @@ import AppKit
 
 /// 弹幕渲染层：滚动弹幕按播放时间定位（暂停即冻结、拖动即跳位），
 /// 顶部/底部弹幕居中停留。轨道贪心分配，溢出丢弃防糊屏。
-/// 设置（透明度/字号/速度/行数/随机颜色/花式/图标）读 HawkConfig
+/// 设置（透明度/字号/速度/行数/行距/随机颜色/花式/图标）读 HawkConfig
 /// 弹幕键，与设置页、播放器弹幕设置弹窗同键同步。
 /// 速度口径对齐 Android：speed 为时长因子（超慢 2.4/慢 1.8/
 /// 适中 1.5/快 1.0），值越大越慢；默认 1.5 时与旧版同速。
@@ -41,6 +41,7 @@ struct DanmakuOverlay: View {
     @AppStorage(HawkConfig.DANMAKU_RANDOM_COLOR) private var randomColor = false
     @AppStorage(HawkConfig.DANMAKU_FANCY) private var fancy = true
     @AppStorage(HawkConfig.DANMAKU_ICON) private var icon = true
+    @AppStorage(HawkConfig.DANMAKU_LINE_SPACING) private var lineSpacing = 1.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -52,7 +53,8 @@ struct DanmakuOverlay: View {
                     width: geometry.size.width, height: geometry.size.height,
                     alpha: min(max(alpha, 0.1), 1), sizeScale: sizeScale,
                     speed: speed, maxLine: maxLine, randomColor: randomColor,
-                    fancy: fancy, icon: icon, reduceMotion: reduceMotion))
+                    fancy: fancy, icon: icon, lineSpacing: lineSpacing,
+                    reduceMotion: reduceMotion))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(false)
@@ -70,6 +72,7 @@ private struct DanmakuConfig {
     var randomColor: Bool
     var fancy: Bool
     var icon: Bool
+    var lineSpacing: Double
     var reduceMotion: Bool
 
     var fontSize: CGFloat {
@@ -81,6 +84,10 @@ private struct DanmakuConfig {
         max(width, 1) / 8 * CGFloat(1.5 / max(speed, 0.2))
     }
     var lineCount: Int { min(max(maxLine, 1), 15) }
+    /// 轨道高：字号×1.35×行距倍率（默认 1 与旧版一致）。
+    var lineHeight: CGFloat {
+        fontSize * 1.35 * CGFloat(min(max(lineSpacing, 0.8), 2.0))
+    }
 
     /// 除透明度外任一变化都要重排轨道/重渲染（透明度只改图层 opacity）。
     func sameRender(as other: DanmakuConfig) -> Bool {
@@ -88,6 +95,7 @@ private struct DanmakuConfig {
             sizeScale == other.sizeScale && speed == other.speed &&
             maxLine == other.maxLine && randomColor == other.randomColor &&
             fancy == other.fancy && icon == other.icon &&
+            lineSpacing == other.lineSpacing &&
             reduceMotion == other.reduceMotion
     }
 }
@@ -801,7 +809,7 @@ private final class DanmakuEngine {
 
     private func laneY(item: DanmakuItem, lane: Int, layout: DanmakuLayout,
                        config: DanmakuConfig) -> CGFloat {
-        let lineHeight = config.fontSize * 1.35
+        let lineHeight = config.lineHeight
         let y: CGFloat
         if item.mode == 4 {
             y = config.height - lineHeight * CGFloat(lane + 1) - 8
