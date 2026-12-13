@@ -170,7 +170,7 @@ final class BadgeStore: ObservableObject {
         await MainActor.run {
             AppDiagnosticStore.shared.badgeSection =
                 "规则 \(ruleCount) · 候选 \(list.count) · 命中 \(matched.count)"
-                + " · 图标 \(matched.map { URL(string: $0.iconURL)?.lastPathComponent ?? "?" }.joined(separator: ","))"
+                + " · 图标 \(matched.map { URL(string: $0.imageURL)?.lastPathComponent ?? "?" }.joined(separator: ","))"
         }
         return matched
     }

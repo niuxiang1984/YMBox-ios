@@ -664,8 +664,12 @@ struct HeroCarouselView: View {
             if hue < 0 { hue += 360 }
         }
         let saturation = maxC == 0 ? 0 : delta / maxC
-        let value = min(max(maxC * 1.15, 0.30), 0.52)
-        let sat = min(saturation * 1.15, 0.38)
+        // Rex 鲜活口径（用户对比截图）：旧 sat 上限 0.38、
+        // 明度 0.30-0.52 底色灰棕发闷。改饱和下限 0.55、
+        // 上限 0.88（×1.7），明度 0.40-0.62 压暗减少；
+        // 深色底白字可读性不变。
+        let value = min(max(maxC * 1.25, 0.40), 0.62)
+        let sat = min(max(saturation * 1.7, 0.55), 0.88)
         let c = value * sat
         let x = c * (1 - abs((hue / 60).truncatingRemainder(dividingBy: 2) - 1))
         let m = value - c
@@ -681,24 +685,49 @@ struct HeroCarouselView: View {
         return Color(.sRGB, red: rr + m, green: gg + m, blue: bb + m, opacity: 1)
     }
 
-    private static func averageColor(of image: PlatformImage) -> Color? {
+    /// 鲜艳主色提取：24×24 采样，按饱和度²×明度权重选
+    /// 主导鲜艳色簇（1×1 平均把金棕/深红洗成灰棕）。
+    static func vividColor(of image: PlatformImage) -> Color? {
         #if os(macOS)
         var rect = CGRect(x: 0, y: 0, width: image.size.width, height: image.size.height)
         guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return nil }
         #else
         guard let cgImage = image.cgImage else { return nil }
         #endif
-        var pixel: [UInt8] = [0, 0, 0, 0]
+        let side = 24
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
         guard let context = CGContext(
-            data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
-            space: CGColorSpaceCreateDeviceRGB(),
+            data: &pixels, width: side, height: side, bitsPerComponent: 8,
+            bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
         context.interpolationQuality = .medium
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-        return backdropTint(red: Double(pixel[0]) / 255,
-                            green: Double(pixel[1]) / 255,
-                            blue: Double(pixel[2]) / 255)
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var best: (score: Double, r: Double, g: Double, b: Double)?
+        var sumR = 0.0, sumG = 0.0, sumB = 0.0, sumW = 0.0
+        for index in stride(from: 0, to: pixels.count, by: 4) {
+            let r = Double(pixels[index]) / 255
+            let g = Double(pixels[index + 1]) / 255
+            let b = Double(pixels[index + 2]) / 255
+            let maxC = max(r, g, b), minC = min(r, g, b)
+            let saturation = maxC == 0 ? 0 : (maxC - minC) / maxC
+            let score = saturation * saturation * (0.35 + maxC)
+            sumR += r * score; sumG += g * score; sumB += b * score; sumW += score
+            if best == nil || score > best!.score {
+                best = (score, r, g, b)
+            }
+        }
+        guard let best, best.score > 0.01, sumW > 0 else { return nil }
+        // 鲜艳簇加权平均与最鲜像素混合，保主导色相不漂移。
+        let r = (sumR / sumW) * 0.55 + best.r * 0.45
+        let g = (sumG / sumW) * 0.55 + best.g * 0.45
+        let b = (sumB / sumW) * 0.55 + best.b * 0.45
+        return Color(.sRGB, red: r, green: g, blue: b, opacity: 1)
+    }
+
+    private static func averageColor(of image: PlatformImage) -> Color? {
+        guard let vivid = vividColor(of: image) else { return nil }
+        return backdropTint(of: vivid)
     }
 }
 

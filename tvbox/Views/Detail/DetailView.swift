@@ -2525,38 +2525,11 @@ struct DetailView: View {
         }
     }
 
-    /// 海报平均色作整页背景底；过亮时等比压暗。
+    /// 海报鲜艳主色（与首页同口径）：整页底经 backdropTint
+    /// 鲜活化，票根直接用此色。
     private static func averageColor(of image: PlatformImage) -> Color? {
-        #if os(macOS)
-        var rect = CGRect(x: 0, y: 0, width: image.size.width, height: image.size.height)
-        guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return nil }
-        #else
-        guard let cgImage = image.cgImage else { return nil }
-        #endif
-        var pixel: [UInt8] = [0, 0, 0, 0]
-        guard let context = CGContext(
-            data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        context.interpolationQuality = .medium
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-        var r = Double(pixel[0]) / 255
-        var g = Double(pixel[1]) / 255
-        var b = Double(pixel[2]) / 255
-        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
-        if luminance > 0.72 {
-            let scale = 0.72 / luminance
-            r *= scale
-            g *= scale
-            b *= scale
-        }
-        // 近灰/近黑平均色不适合做强调色，回退种子红。
-        let spread = max(r, g, b) - min(r, g, b)
-        guard spread > 0.04, luminance > 0.03 else { return nil }
-        return Color(.sRGB, red: r, green: g, blue: b, opacity: 1)
+        HeroCarouselView.vividColor(of: image)
     }
-
     #if os(macOS)
     @discardableResult
     private func requestMacWindowFullScreen(enter: Bool) -> Bool {
