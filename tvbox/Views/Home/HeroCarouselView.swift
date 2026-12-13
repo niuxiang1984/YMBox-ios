@@ -382,6 +382,8 @@ struct HeroCarouselView: View {
             .clipped()
             .offset(y: parallax - 40)
             .blur(radius: blurRadius)
+            .brightness(0.03)
+            .saturation(1.08)
             .opacity(imageAlpha)
             // 长羽化蒙版：海报细节自盒高约 40–46% 起缓入缓出淡进取色底，
             // 盒底完全透明，下方分区与羽化尾部同色，不露硬边（Android vc117）。
@@ -402,7 +404,7 @@ struct HeroCarouselView: View {
             // 在屏幕中上部形成灰带硬线横切海报（用户截图）。
             // 同变换后遮罩顶始终贴屏幕顶，无静止硬边。
             Self.longFeatherMask(start: 0, color: .black,
-                                 peakOpacity: 0.22, exponent: 1)
+                                 peakOpacity: 0.10, exponent: 1)
                 .frame(height: height / 2)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 160) / 640,
@@ -424,7 +426,7 @@ struct HeroCarouselView: View {
     /// 归零，尾部整段完全透明，底部露出与下方分区完全相同
     /// 的取色底，不留硬切分割线。
     private var featherMask: LinearGradient {
-        let start = min(max(1 - 320 / max(height, 1), 0.28), 0.55)
+        let start = min(max(1 - 220 / max(height, 1), 0.28), 0.62)
         return Self.longFeatherMask(start: start)
     }
 

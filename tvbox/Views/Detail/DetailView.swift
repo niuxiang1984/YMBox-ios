@@ -186,7 +186,7 @@ struct DetailView: View {
     /// 改与首页同口径共用长羽化曲线：羽化带拉长到约 300
     /// （原约 150），24 段采样缓动、起止斜率归零消拐点。
     private func heroPoster(width: CGFloat, height: CGFloat) -> some View {
-        let featherStart = min(max(1 - 300 / max(height, 1), 0.42), 0.58)
+        let featherStart = min(max(1 - 210 / max(height, 1), 0.42), 0.66)
         return CachedAsyncImage(
             url: detailHeroPosterURL(width: width),
             maxPixelSize: 1600,
@@ -207,6 +207,8 @@ struct DetailView: View {
             }
         }
         .transition(.opacity)
+        .brightness(0.03)
+        .saturation(1.08)
         .frame(width: width, height: height)
         .clipped()
         .mask(HeroCarouselView.longFeatherMask(start: featherStart))
@@ -644,7 +646,7 @@ struct DetailView: View {
         // 详情顶遮罩只有状态栏+24 高、羽化峰值 .32 贴屏顶，
         // 无硬边（用户真机确认详情页没有灰色遮罩），下拉不
         // 做淡出，保持原口径只随上滑淡出。
-        0.32 * (1 - min(max(scrollOffset, 0), 300) / 300)
+        0.14 * (1 - min(max(scrollOffset, 0), 300) / 300)
     }
 
     #if os(iOS)
