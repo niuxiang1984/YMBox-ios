@@ -703,10 +703,12 @@ struct SearchView: View {
         HStack(spacing: 6) {
             Image(systemName: "line.3.horizontal.decrease")
                 .font(.system(size: 14))
-                .foregroundStyle(.secondary)
-            TextField("过滤", text: $siteQuery)
+                .foregroundStyle(chromeSecondary)
+            TextField("过滤", text: $siteQuery,
+                      prompt: Text("过滤").foregroundStyle(chromeSecondary))
                 .textFieldStyle(.plain)
                 .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(chrome)
                 .submitLabel(.search)
                 #if os(iOS)
                 .autocapitalization(.none)
@@ -716,7 +718,7 @@ struct SearchView: View {
                 Button { siteQuery = "" } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(chromeSecondary)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清空过滤")
@@ -724,7 +726,9 @@ struct SearchView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 44)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
+        // 与顶栏搜索胶囊/返回钮同清透玻璃（首页卡片进搜索
+        // 与 dock 搜索共用本页，用户 2026-12-13 要求一致）。
+        .glassCapsule(interactive: true, clear: true)
     }
 
     private func railItem(name: String, icon: String?, isSelected: Bool,
