@@ -89,13 +89,28 @@ function mergeSetCookie(cookie, response) {
 
 const BAIDU_COMMON_QUERY = "channel=chunlei&web=1&app_id=250528&clienttype=0";
 
+// 探活诊断只留形态/状态/content-type/重定向 host 链/错误名，
+// 不带路径与 query（dlink 带签名 token），可安全进 App 诊断导出。
+function probeHost(url) {
+  try { return new URL(url).hostname || "?"; } catch { return "?"; }
+}
+
+function probeError(error) {
+  const name = String(error?.name || "fetch").replace(/[^\w.-]/g, "").slice(0, 40);
+  const code = String(error?.cause?.code || "").replace(/[^\w.-]/g, "").slice(0, 40);
+  return code ? `${name}/${code}` : name;
+}
+
 // d.pcs 直链对请求头形态挑剔且两种来源口径不同：sharedownload
 // 的 dlink 认 pan.baidu.com UA，转存 filemetas 的 dlink 真机
 // sourceRefused（pan UA+Referer+全量 Cookie）。猫源实现分歧在
 // netdisk 客户端 UA / 只带 BDUSS / 不带 Cookie。逐形态 Range
 // 探针 1KB，选首个 200/206 的头返回播放器，不再盲猜；
-// 全拒时退 netdisk+BDUSS（own-drive dlink 最常见口径）。
-async function baiduDlinkHeader(link, cookie, fetchValue) {
+// 全拒时退 netdisk+BDUSS（own-drive dlink 最常见口径）并置
+// localProxy，Swift 侧改本地 HTTP 代理转发（AE 只连 127.0.0.1，
+// 绕开其对重定向丢头/Range/证书的拒绝）。重定向手动跟随并记链，
+// 否则 fetch 自动跟随看不到中间跳、也分不清哪跳拒的。
+async function baiduDlinkProbe(link, cookie, fetchValue) {
   const bduss = cookie.match(/(?:^|;\s*)(BDUSS=[^;]+)/)?.[1].trim() || "";
   const candidates = [
     { label: "netdisk+BDUSS",
@@ -114,23 +129,52 @@ async function baiduDlinkHeader(link, cookie, fetchValue) {
       header: { "User-Agent": "netdisk;13.0.0;PC;PC-Windows;10.0.19045;WindowsBaiduYunGuanJia" } }
   ];
   const seen = new Set();
+  const notes = [];
+  const finish = (header, winner) => ({
+    header,
+    localProxy: winner === null,
+    diagnostic: `百度直链探活 胜出=${winner ?? "无（全拒，走本地代理）"}`
+      + `｜${notes.join("；")}`
+  });
   for (const candidate of candidates) {
     const key = JSON.stringify(candidate.header);
     if (seen.has(key)) continue;
     seen.add(key);
+    const chain = [];
     try {
-      const probe = await fetchValue(link, {
-        headers: { ...candidate.header, Range: "bytes=0-1023" },
-        signal: AbortSignal.timeout(10_000) });
-      const type = probe.headers.get("content-type") || "";
-      await probe.body?.cancel().catch(() => {});
-      if ([200, 206].includes(probe.status)
-          && !/json|html/i.test(type)) {
-        return candidate.header;
+      let target = link;
+      let probe = null;
+      for (let hop = 0; hop <= 5; hop += 1) {
+        probe = await fetchValue(target, {
+          headers: { ...candidate.header, Range: "bytes=0-1023" },
+          redirect: "manual",
+          signal: AbortSignal.timeout(10_000) });
+        chain.push(`${probe.status}@${probeHost(target)}`);
+        const location = probe.headers.get("location");
+        await probe.body?.cancel().catch(() => {});
+        if (![301, 302, 303, 307, 308].includes(probe.status)
+            || !location) break;
+        if (hop === 5) {
+          notes.push(`${candidate.label} 重定向超5跳 ${chain.join("→")}`);
+          probe = null;
+          break;
+        }
+        target = new URL(location, target).href;
       }
-    } catch { /* 探针失败试下一形态 */ }
+      if (!probe) continue;
+      const type = (probe.headers.get("content-type") || "")
+        .split(";")[0].trim().slice(0, 40) || "无type";
+      const accepted = [200, 206].includes(probe.status)
+        && !/json|html/i.test(type);
+      notes.push(`${candidate.label} ${chain.join("→")} ${type}`
+        + `${accepted ? " 胜出" : ""}`);
+      if (accepted) return finish(candidate.header, candidate.label);
+    } catch (error) {
+      notes.push(`${candidate.label} ${chain.length ? `${chain.join("→")} ` : ""}`
+        + `错误 ${probeError(error)}`);
+    }
   }
-  return candidates[0].header;
+  return finish(candidates[0].header, null);
 }
 
 // sharedownload 118/113/加密 list 兜底：转存到自己网盘根目录
@@ -189,8 +233,10 @@ async function baiduTransferFallback({ file, shareid, uk, cookie, headers, fetch
       + `${metaBody?.errno !== undefined ? ` errno ${metaBody.errno}` : ""}`);
     const link = metaBody?.list?.[0]?.dlink || metaBody?.info?.[0]?.dlink;
     if (link) {
-      return { parse: 0, jx: 0, url: link,
-               header: await baiduDlinkHeader(link, cookie, fetchValue) };
+      const probe = await baiduDlinkProbe(link, cookie, fetchValue);
+      return { parse: 0, jx: 0, url: link, header: probe.header,
+               diagnostic: `转存直链 ${probe.diagnostic}`,
+               localProxy: probe.localProxy };
     }
   }
   return { error: steps.join("，") };
@@ -349,8 +395,10 @@ async function playBaiduEpisode(file, credentials, fetchValue) {
       if (link) {
         // Baidu dlinks reject browser UAs (403); spider convention is
         // the pan.baidu.com client UA for playback.
-        return { parse: 0, jx: 0, url: link,
-                 header: await baiduDlinkHeader(link, cookie, fetchValue) };
+        const probe = await baiduDlinkProbe(link, cookie, fetchValue);
+        return { parse: 0, jx: 0, url: link, header: probe.header,
+                 diagnostic: `分享直链 ${probe.diagnostic}`,
+                 localProxy: probe.localProxy };
       }
       errno = result?.errno;
       // New share page: sharedownload may return errno 118/113

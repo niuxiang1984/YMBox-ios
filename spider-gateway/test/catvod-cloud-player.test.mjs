@@ -96,7 +96,49 @@ test("Baidu episodes require Baidu cookie and resolve via sharedownload", async 
     });
   assert.equal(result.url, "https://d.pcs.baidu.com/file/x");
   assert.equal(result.header.Cookie, "BDUSS=fixture-value-long");
+  assert.equal(result.localProxy, false);
+  assert.match(result.diagnostic,
+    /分享直链 百度直链探活 胜出=netdisk\+BDUSS｜netdisk\+BDUSS 206@d\.pcs\.baidu\.com video\/mp4 胜出/);
   assert.equal(calls.length, 3);
+});
+
+test("Baidu dlink probe all-rejected reports every shape and asks for local proxy", async () => {
+  const id = encode({ providerId: "baidu", shareId: "123456789", fileId: "42",
+    playToken: JSON.stringify({ fsId: "42", surl: "abcXYZ", uk: "7", pwd: "" }) });
+  const result = await resolveCatVodCloudPlayer({ id },
+    { baiduCookie: "BDUSS=fixture-value-long; STOKEN=fixture-stoken" },
+    async (url, options) => {
+      const text = String(url);
+      if (text.includes("tplconfig")) {
+        return Response.json({ data: { sign: "s", timestamp: 1, shareid: 9, uk: 8 } });
+      }
+      if (text.includes("sharedownload")) {
+        return Response.json({ list: [{ dlink: "https://d.pcs.baidu.com/file/y?sign=fixture-sign" }] });
+      }
+      // 探活：首形态先 302 到 CDN 再 403，其余形态网络错误。
+      assert.equal(options.redirect, "manual");
+      if (text.includes("d.pcs.baidu.com")
+          && options.headers.Cookie === "BDUSS=fixture-value-long") {
+        return new Response(null, { status: 302,
+          headers: { location: "https://cdn.example.test/y?token=fixture-secret" } });
+      }
+      if (text.includes("cdn.example.test")) {
+        return Response.json({ errno: -6 }, { status: 403 });
+      }
+      throw Object.assign(new TypeError("fetch failed"),
+        { cause: { code: "CERT_HAS_EXPIRED" } });
+    });
+  // 全拒仍回默认头（本地代理转发时用），并标记走本地代理。
+  assert.equal(result.localProxy, true);
+  assert.match(result.header["User-Agent"], /^netdisk;/);
+  assert.equal(result.header.Cookie, "BDUSS=fixture-value-long");
+  assert.match(result.diagnostic, /胜出=无（全拒，走本地代理）/);
+  assert.match(result.diagnostic,
+    /netdisk\+BDUSS 302@d\.pcs\.baidu\.com→403@cdn\.example\.test application\/json/);
+  assert.match(result.diagnostic, /pan\+全量Cookie 错误 TypeError\/CERT_HAS_EXPIRED/);
+  assert.match(result.diagnostic, /netdisk无Cookie 错误/);
+  // 诊断不夹带 dlink 签名/重定向 token/Cookie 值。
+  assert.doesNotMatch(result.diagnostic, /fixture-sign|fixture-secret|fixture-value|fixture-stoken/);
 });
 
 test("Baidu sharedownload errno 118 falls back to transfer + filemetas", async () => {
