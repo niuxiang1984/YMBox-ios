@@ -60,6 +60,9 @@ final class AetherPlayerSessionController: ObservableObject {
     private var didReportFailure = false
     private var didReportEnded = false
     private var loadGeneration = 0
+    private var loadStartedAt: Date?
+    private var firstFrameRecordedGeneration = 0
+    private var startupProfileNote = ""
     private var liveResetCount = 0
     private var onProgressChanged: ((Double, Double?) -> Void)?
     private var onPlaybackEnded: (() -> Void)?
@@ -167,17 +170,41 @@ final class AetherPlayerSessionController: ObservableObject {
                 httpHeaders: subtitle.headers.isEmpty ? nil : subtitle.headers)
         }
         options.preferredSubtitleLanguages = ["zh-Hans", "zh", "chi", "en"]
-        // 秒播口径：立即起播（autoplay 默认开）、向前缓冲收紧到
-        // 6 段（默认 10 段约 40s，起播期生产者抢带宽）、关后台
-        // 拖动预览预生成、跳过 MKV 附件（字体）读取，首帧优先。
+        // 秒播口径（对照 ReelFlow 桥接显式传参形态，数值按
+        // AE 7.82 文档默认值收紧，非 ReelFlow 数值）：
+        // AE 默认探针预算 VOD 50MiB/60s、直播 50MiB/15s，
+        // 稀疏远程大文件首帧要等探针读满才出画。探针
+        // fail-open：预算内只要有流解析就起播，太紧只会
+        // 丢晚解析的音轨/字幕轨，故分档保守收紧：
+        // - 网盘原画/直链大文件：8MiB/5s（FFmpeg 常规量级，
+        //   多音轨 MKV 头部+首包足够解析主轨）；
+        // - 采集远程 m3u8：2MiB/2s + nativeRemoteHLS 直交
+        //   AVPlayer（无 demux 探针，ingest 回退默认开，
+        //   401/403/承载不符自动回环路摄取）；
+        // - 本地净化/预缓冲代理 m3u8：2MiB/2s，不走
+        //   nativeRemoteHLS（非远程 master）；
+        // - 纯音频：2MiB/2s；直播保持默认（50MiB/15s +
+        //   fps 探针上限，TS 中途入流需余量）。
+        // progressiveSegmentDelivery 文档默认 true（边写边
+        // 供段，慢链路省一整段下载），显式写死防版本漂移；
+        // forwardBufferSegments 6（默认 10 段约 40s，起播期
+        // 生产者抢带宽）；关后台拖动预览预生成、跳过 MKV
+        // 附件读取，首帧优先。
+        let profile = Self.startupProfile(url: url, isLive: currentIsLive)
+        if let probesize = profile.probesize {
+            options.probesize = probesize
+        }
+        if let maxAnalyze = profile.maxAnalyzeDurationMicroseconds {
+            options.maxAnalyzeDuration = maxAnalyze
+        }
+        options.progressiveSegmentDelivery = true
+        options.nativeRemoteHLS = profile.nativeRemoteHLS
         options.forwardBufferSegments = 6
         options.generatesBackgroundScrubPreviews = false
         options.skipsContainerAttachments = true
-        let audioExtensions = ["mp3", "m4a", "aac", "flac", "wav",
-                               "ogg", "oga", "opus", "wma"]
-        if audioExtensions.contains(url.pathExtension.lowercased()) {
-            options.audioOnly = true
-        }
+        if profile.audioOnly { options.audioOnly = true }
+        startupProfileNote = profile.note
+        loadStartedAt = Date()
         let rate = playbackRate
         Task { @MainActor [weak self] in
             do {
@@ -197,6 +224,54 @@ final class AetherPlayerSessionController: ObservableObject {
                 self.reportFailure(message: error.localizedDescription)
             }
         }
+    }
+
+    /// 起播探针分档（见 startLoad 注释）。probesize 单位
+    /// 字节、maxAnalyzeDuration 单位微秒，nil = AE 默认。
+    struct StartupProfile: Equatable {
+        var probesize: Int64?
+        var maxAnalyzeDurationMicroseconds: Int64?
+        var nativeRemoteHLS = false
+        var audioOnly = false
+        var note: String
+    }
+
+    static func startupProfile(url: URL, isLive: Bool) -> StartupProfile {
+        let ext = url.pathExtension.lowercased()
+        let audioExtensions = ["mp3", "m4a", "aac", "flac", "wav",
+                               "ogg", "oga", "opus", "wma"]
+        if audioExtensions.contains(ext) {
+            return StartupProfile(
+                probesize: 2 * 1024 * 1024,
+                maxAnalyzeDurationMicroseconds: 2_000_000,
+                audioOnly: true,
+                note: "纯音频 probesize=2MiB analyze=2s")
+        }
+        if isLive {
+            return StartupProfile(
+                note: "直播 probesize/analyze=AE默认(50MiB/15s)")
+        }
+        let lower = url.absoluteString.lowercased()
+        let isHLS = ext == "m3u8" || ext == "m3u"
+            || lower.contains("/m3u8/") || lower.contains("getm3u8")
+            || lower.contains("type=m3u8") || lower.contains("format=m3u8")
+        if isHLS {
+            let host = url.host?.lowercased() ?? ""
+            let isRemote = (url.scheme == "http" || url.scheme == "https")
+                && !host.isEmpty && host != "localhost"
+                && host != "127.0.0.1" && host != "::1"
+            return StartupProfile(
+                probesize: 2 * 1024 * 1024,
+                maxAnalyzeDurationMicroseconds: 2_000_000,
+                nativeRemoteHLS: isRemote,
+                note: isRemote
+                    ? "采集m3u8 probesize=2MiB analyze=2s nativeRemoteHLS=开"
+                    : "本地/代理m3u8 probesize=2MiB analyze=2s nativeRemoteHLS=关")
+        }
+        return StartupProfile(
+            probesize: 8 * 1024 * 1024,
+            maxAnalyzeDurationMicroseconds: 5_000_000,
+            note: "直链/网盘原画 probesize=8MiB analyze=5s")
     }
 
     private static func effectiveHeaders(
@@ -471,6 +546,7 @@ final class AetherPlayerSessionController: ObservableObject {
             .sink { [weak self] ready in
                 guard let self, self.isOwner, ready else { return }
                 if self.playbackError == nil { self.isPreparing = false }
+                self.recordFirstFrame()
             }
             .store(in: &cancellables)
         engine.liveSourceReset
@@ -559,6 +635,21 @@ final class AetherPlayerSessionController: ObservableObject {
         }
     }
 
+    /// load 到首帧计时进诊断，方便真机对照起播参数。
+    private func recordFirstFrame() {
+        guard let loadStartedAt,
+              firstFrameRecordedGeneration != loadGeneration else { return }
+        firstFrameRecordedGeneration = loadGeneration
+        let elapsedMs = Int(Date().timeIntervalSince(loadStartedAt) * 1000)
+        let urlString = currentURLString ?? ""
+        AppDiagnosticStore.shared.playbackSection = """
+        地址 \(AppDiagnosticStore.maskedURL(urlString))
+        起播 \(startupProfileNote) · progressiveSegmentDelivery=开 · forwardBufferSegments=6
+        首帧 \(elapsedMs)ms（load→hasFirstFrameReadyForDisplay）
+        AetherEngine 7.82.0 · videoRoute=\(engine.map { "\($0.videoRoute.rawValue)" } ?? "无") · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无") · 尺寸 \(Int(videoSize.width))x\(Int(videoSize.height))
+        """
+    }
+
     private func reportFailure(message: String) {
         guard !didReportFailure else { return }
         didReportFailure = true
@@ -584,6 +675,7 @@ final class AetherPlayerSessionController: ObservableObject {
         阶段 \(stage) · 头 \(headerNote) · 键 \(currentHeaders.keys.sorted().joined(separator: ","))
         AetherEngine 7.82.0 · state=\(engine.map { "\($0.state)" } ?? "无") · errorInfo.kind=\(kind) · videoRoute=\(route) · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无")
         尺寸 \(Int(videoSize.width))x\(Int(videoSize.height)) · 音轨 \(audioTracks.count) · 字幕轨 \(subtitleTracks.count) · 倍速 \(playbackRate)x · prebuffer=\(AppSettings.prebufferToFile)
+        起播 \(startupProfileNote) · progressiveSegmentDelivery=开 · forwardBufferSegments=6 · 首帧未到（load 后 \(loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1)ms 失败）
         单发直连（无重试梯队/看门狗，防重复消费一次性地址）
         """
         onPlaybackFailed?()
