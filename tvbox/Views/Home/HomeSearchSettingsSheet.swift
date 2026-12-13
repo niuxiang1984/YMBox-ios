@@ -36,7 +36,9 @@ struct HomeSearchSettingsSheet: View {
             .frame(height: 52)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                // Lazy：站点列表长，detent 上滑逐帧改高时非懒
+                // VStack 全量重排卡帧；只排可见行，视觉不变。
+                LazyVStack(alignment: .leading, spacing: 22) {
                     layoutSection
                     preciseSection
                     sitesSection
@@ -96,13 +98,17 @@ struct HomeSearchSettingsSheet: View {
     }
 
     private var sitesSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        // 内层同样 Lazy，否则外层懒加载救不了全量站点行。
+        // 派生只算一次：旧写法每行重解析已选集合、列表过滤两遍。
+        let keys = selectedKeys
+        let list = searchableSites
+        return LazyVStack(alignment: .leading, spacing: 10) {
             HStack {
                 sectionTitle("搜索站点")
                 Spacer()
-                Text(selectedKeys.isEmpty ? "全部站点" : "已选 \(selectedKeys.count) 个")
+                Text(keys.isEmpty ? "全部站点" : "已选 \(keys.count) 个")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
-                if !selectedKeys.isEmpty {
+                if !keys.isEmpty {
                     Button("清空") { selectedKeysRaw = "" }
                         .font(.system(size: 13)).foregroundStyle(AppTheme.primary)
                         .buttonStyle(.plain)
@@ -120,13 +126,13 @@ struct HomeSearchSettingsSheet: View {
             .frame(height: 40)
             .background(Color.primary.opacity(0.06), in: Capsule())
 
-            if searchableSites.isEmpty {
+            if list.isEmpty {
                 Text("暂无可搜索站点")
                     .font(.system(size: 13)).foregroundStyle(.secondary)
                     .padding(.vertical, 8)
             }
-            ForEach(searchableSites) { site in
-                let isSelected = selectedKeys.contains(site.key)
+            ForEach(list) { site in
+                let isSelected = keys.contains(site.key)
                 Button { toggle(site.key) } label: {
                     HStack(spacing: 10) {
                         Image(systemName: isSelected ? "checkmark.square.fill" : "square")
