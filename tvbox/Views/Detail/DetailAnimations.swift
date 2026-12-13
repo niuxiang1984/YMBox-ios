@@ -582,6 +582,11 @@ struct DetailDiscTransitionOverlay: View {
         let refW = phoneLandscape ? h : w
         let refH = phoneLandscape ? w : h
         let unit = min(refW, refH)
+        // 出场全程按竖屏参考几何绘制并居中于实际屏：横屏
+        // cover 与竖屏详情两层同几何，不旋转成方块歪斜、
+        // 不双层错位拼接（用户录屏 2026-12-13）。
+        let w = refW
+        let h = refH
 
         // 机身/托盘几何（Android 同式）：机身顶部细长条，
         // 托盘顶端停在入口缝竖向中线。
@@ -744,8 +749,9 @@ struct DetailDiscTransitionOverlay: View {
                             #endif
                         }
                             .frame(width: w, height: h)
-                            .scaleEffect(discW / w,
+                            .scaleEffect(max(discW / w, discH / h),
                                          anchor: .topLeading)
+                            .offset(x: (discW - w * max(discW / w, discH / h)) * 0.5)
                     }
                     .frame(width: discW, height: discH,
                            alignment: .topLeading)
@@ -769,6 +775,8 @@ struct DetailDiscTransitionOverlay: View {
             .offset(y: revealing ? 0 : slotCenterY)
         }
         .frame(width: w, height: h, alignment: .topLeading)
+        .offset(x: (size.width - w) * 0.5,
+                y: (size.height - h) * 0.5)
     }
 
     /// CubicBezierEasing 求值：给定 x 解贝塞尔参数再取 y
