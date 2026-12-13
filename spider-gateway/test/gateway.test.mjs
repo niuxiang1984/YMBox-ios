@@ -832,7 +832,7 @@ test("Quark player saves into an account-specific cache and selects the highest 
   ]);
   assert.equal(result.parse, 0);
   assert.equal(result.header.cookie, undefined);
-  assert.equal(result.header.referer, "https://pan.quark.cn/");
+  assert.equal(result.header.referer, "https://pan.quark.cn");
   assert.equal(requests.length, 6);
 });
 

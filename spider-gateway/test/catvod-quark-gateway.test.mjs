@@ -15,10 +15,12 @@ async function setup(t, options = {}) {
     quarkCookie: options.missingCookie ? "" : "__pus=fixture-cookie-value"
   } }), {
     nodeBundleCache: { resolve: async () => ({ path: "fixture", digest: "fixture" }) },
-    catVod: { invoke: async () => { observed.sourceCalls += 1; return { url: "", message: "source has no cookie" }; }, close() {} },
+    catVod: { invoke: async () => { observed.sourceCalls += 1;
+      if (options.sourceError) throw new Error(options.sourceError);
+      return options.sourceResult || { url: "", message: "source has no cookie" }; }, close() {} },
     fetchValue: async (rawURL, request) => {
       const url = new URL(rawURL);
-      assert.ok(["drive-pc.quark.cn", "drive.quark.cn"].includes(url.hostname), "Only Quark receives account credentials");
+      assert.equal(url.hostname, "drive.quark.cn", "Only Quark receives account credentials");
       assert.equal(request.headers.cookie, observed.expectedCookie
         || "__pus=fixture-cookie-value");
       observed.requests.push(url.pathname);
@@ -75,24 +77,24 @@ async function setup(t, options = {}) {
   });
   await new Promise(resolve => gateway.server.listen(0, "127.0.0.1", resolve));
   t.after(() => gateway.close());
-  return { observed, play: async (mode = "original", verifyResource = false) => {
+  return { observed, play: async (mode = "original", verifyResource = false, id = episode(mode)) => {
     const response = await fetch(`http://127.0.0.1:${gateway.server.address().port}/v1/spider/invoke`, {
       method: "POST", headers: { "content-type": "application/json", authorization: "Bearer fixture-gateway" },
       body: JSON.stringify({ version: 1, action: "player", site: {
         key: "fixture", api: "/spider/wogg/3", jar: "https://example.test/index.js.md5", ext: ""
-      }, arguments: { flag: "fixture", id: episode(mode), vipFlags: [], verifyResource } })
+      }, arguments: { flag: "fixture", id, vipFlags: [], verifyResource } })
     });
     return { status: response.status, body: await response.json() };
   } };
 }
 
-test("CatVod Quark playback uses saved credentials in the parent instead of the remote source", async t => {
+test("CatVod Quark playback falls back to saved credentials only when the source returns no URL", async t => {
   const { play, observed } = await setup(t);
   const result = await play();
   assert.equal(result.status, 200);
   assert.equal(result.body.url, "https://media.quark.cn/original.mp4");
   assert.equal(result.body.header.cookie, "__pus=fixture-cookie-value");
-  assert.equal(observed.sourceCalls, 0);
+  assert.equal(observed.sourceCalls, 1);
   assert.equal(observed.saves, 1);
 });
 
@@ -114,7 +116,7 @@ test("CatVod speed mode uses transcode quality options without leaking Cookie to
   assert.equal(result.body.header.cookie, undefined);
   assert.equal(result.body.qualityOptions[0].name, "高清");
   assert.equal(observed.requests.some(p => p.endsWith("/file/download")), false);
-  assert.equal(observed.sourceCalls, 0);
+  assert.equal(observed.sourceCalls, 1);
 });
 
 for (const status of [400, 200]) {
@@ -125,17 +127,17 @@ for (const status of [400, 200]) {
     assert.equal(result.body.url, "https://video.example.test/transcode.m3u8");
     assert.equal(result.body.playbackNotice, "quark-original-size-limit");
     assert.equal(observed.saves, 1);
-    assert.equal(observed.sourceCalls, 0);
+    assert.equal(observed.sourceCalls, 1);
   });
 }
 
-test("A missing or expired Quark login is reported before remote execution", async t => {
+test("A missing credential or rejected Quark request is reported after source and fallback both fail", async t => {
   for (const options of [{ missingCookie: true }, { expired: true }]) {
     const { play, observed } = await setup(t, options);
     const result = await play();
     assert.equal(result.status, 401);
     assert.equal(result.body.code, "CLOUD_AUTH_REQUIRED");
-    assert.equal(observed.sourceCalls, 0);
+    assert.equal(observed.sourceCalls, 1);
     assert.equal(observed.saves, 0);
   }
 });
@@ -146,7 +148,7 @@ test("A file no longer in the share never starts an account write or leaks diagn
   assert.equal(result.status, 502);
   assert.equal(result.body.code, "CLOUD_PLAYBACK_FAILED");
   assert.equal(observed.saves, 0);
-  assert.equal(observed.sourceCalls, 0);
+  assert.equal(observed.sourceCalls, 1);
   assert.doesNotMatch(JSON.stringify(result.body), /fixture-cookie|fixture-token/);
 });
 
@@ -198,4 +200,46 @@ test("Quark __puus rotation via Set-Cookie persists instead of throwing on read-
   // Second invoke reuses the rotated cookie without a fresh rotation.
   const second = await play();
   assert.equal(second.status, 200);
+});
+
+test("Cat source cloud playback is returned untouched without gateway requests", async t => {
+  const sourceResult = { parse: 0, jx: 0,
+    url: "http://127.0.0.1:9988/proxy/fixture?pst=fixture",
+    header: { "User-Agent": "source-ua", Cookie: "source-cookie" } };
+  const { play, observed } = await setup(t, { sourceResult });
+  const result = await play();
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body, sourceResult);
+  assert.equal(observed.sourceCalls, 1);
+  assert.deepEqual(observed.requests, []);
+  assert.equal(observed.saves, 0);
+});
+
+test("Cat source failure falls back and both diagnostics are reported on rejection", async t => {
+  const { play, observed } = await setup(t, {
+    sourceError: "夸克转存失败 https://private.example.test/?token=fixture-secret",
+    expired: true
+  });
+  const result = await play();
+  assert.equal(result.status, 401);
+  assert.equal(result.body.code, "CLOUD_AUTH_REQUIRED");
+  assert.match(result.body.message, /夸克请求被拒/);
+  assert.match(result.body.message, /猫源原样解析：夸克转存失败 \[链接\]/);
+  assert.doesNotMatch(result.body.message, /fixture-secret|重新登录|登录已失效/);
+  assert.equal(observed.sourceCalls, 1);
+});
+
+test("Cat source Baidu playback is returned untouched without gateway requests", async t => {
+  const sourceResult = { parse: 0, jx: 0,
+    url: "http://127.0.0.1:9988/proxy/baidu-fixture",
+    header: { "User-Agent": "pan.baidu.com" } };
+  const { play, observed } = await setup(t, { sourceResult });
+  const baiduID = Buffer.from(JSON.stringify({ providerId: "baidu",
+    shareId: "fixture-share", fileId: "42",
+    playToken: JSON.stringify({ fsId: "42", surl: "abcXYZ", uk: "7" }) })).toString("base64");
+  const result = await play("original", false, baiduID);
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body, sourceResult);
+  assert.equal(observed.sourceCalls, 1);
+  assert.deepEqual(observed.requests, []);
 });

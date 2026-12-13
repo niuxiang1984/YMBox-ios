@@ -19,6 +19,14 @@ function decodeCatVodEpisode(id) {
   return episode && typeof episode === "object" && !Array.isArray(episode) ? episode : null;
 }
 
+// Provider check only (no field validation): server.mjs uses it to
+// decide whether a failed cat-source parse may fall back to the
+// gateway resolver. The cat source always parses first, as-is.
+export function isCatVodCloudEpisode(id) {
+  const episode = decodeCatVodEpisode(id);
+  return episode?.providerId === "quark" || episode?.providerId === "baidu";
+}
+
 // Decode the modern CatVod cloud contract without executing provider code.
 // Account credentials never become part of this public episode descriptor.
 export function parseCatVodQuarkEpisode(id) {
@@ -357,7 +365,7 @@ async function playBaiduEpisode(file, credentials, fetchValue) {
       const errno = tplBody?.errno;
       const auth = errno === -6 || tplStatus === 401;
       throw new GatewayError(auth ? "CLOUD_AUTH_REQUIRED" : "CLOUD_PLAYBACK_FAILED",
-        `${auth ? "百度登录已失效，请更新百度网盘 Cookie" : "百度播放地址解析失败（分享签名未取到）"}`
+        `${auth ? "百度请求被拒（分享签名未取到）" : "百度播放地址解析失败（分享签名未取到）"}`
           + `（tplconfig HTTP ${tplStatus}`
           + `${errno !== undefined ? `，errno ${errno}` : ""}，${diag()}`
           + `${tried.length > 1 ? `，已试${tried.join("/")}` : ""}`
@@ -424,7 +432,7 @@ async function playBaiduEpisode(file, credentials, fetchValue) {
     if (errno === 112 && attempt === 0) continue;
     const auth = errno === -6;
     throw new GatewayError(auth ? "CLOUD_AUTH_REQUIRED" : "CLOUD_PLAYBACK_FAILED",
-      `${auth ? "百度登录已失效，请更新百度网盘 Cookie" : "百度播放地址解析失败"}`
+      `${auth ? "百度请求被拒" : "百度播放地址解析失败"}`
         + `（tplconfig HTTP ${tplStatus}，sharedownload HTTP ${response.status}`
         + `${errno !== undefined ? `，errno ${errno}` : ""}，${diag()}）`,
       auth ? 401 : 502);
@@ -461,11 +469,11 @@ export async function resolveCatVodCloudPlayer(argumentsValue, credentials, fetc
     const detail = /HTTP \d+|code \d+|网络错误|没有找到|播放缓存|原画地址无效|目录过多|超时|无法保存|没有返回可播放地址|缓存内容|暂时繁忙|限制该文件/
       .test(rawDetail) && !/https?:|cookie|token/i.test(rawDetail)
       ? rawDetail : "未知步骤失败";
-    const diag = `${detail.replace(/^夸克登录已失效，请重新登录更新凭据（(.*)）$/, "$1")}`
+    const diag = `${detail.replace(/^夸克请求被拒（(.*)）$/, "$1")}`
       + `，${credentialDiagnostic(credentials.quarkCookie)}`;
     throw new GatewayError(authentication ? "CLOUD_AUTH_REQUIRED" : "CLOUD_PLAYBACK_FAILED",
       authentication
-        ? `夸克登录已失效，请在 TVBox 网盘设置中更新 Cookie（${diag}）`
+        ? `夸克请求被拒（${diag}）`
         : `夸克播放地址解析失败（${diag}），请重新打开资源详情或稍后重试`,
       authentication ? 401 : 502);
   }

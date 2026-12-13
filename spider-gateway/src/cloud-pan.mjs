@@ -7,16 +7,15 @@ const DEFAULT_SEARCH_ENDPOINT = "https://so.252035.xyz/api/search";
 const VIDEO_EXTENSIONS = new Set(["mp4", "mkv", "mov", "m4v", "avi", "ts", "m2ts", "webm", "flv"]);
 const PAN123_DOMAINS = new Set(["123pan.com", "www.123pan.com", "123684.com", "www.123684.com", "123865.com", "www.123865.com"]);
 const QUARK_DOMAINS = new Set(["pan.quark.cn"]);
-const QUARK_API_BASE = "https://drive-pc.quark.cn/1/clouddrive/";
-const QUARK_WEB_API_BASE = "https://drive.quark.cn/1/clouddrive/";
-// Reference CatVod QuarkApi (the spider Android YMBox runs) pairs the
-// drive-pc host + pr=ucpro&fr=pc&uc_param_str with the PC Electron
-// client UA. Mixing that host/params with a Mac browser UA is an
-// incoherent client shape the server can reject as logged-out
-// (file/sort HTTP 401 code 31004 with a complete cookie).
-const QUARK_QUERY = "pr=ucpro&fr=pc&uc_param_str=";
+// Cat-source shape (catvodopen quark.js, the spider Arcane/ReelFlow
+// let parse as-is): drive.quark.cn host, pr=ucpro&fr=pc only (no
+// uc_param_str), PC Electron UA, Referer without trailing slash.
+// Our earlier drive-pc + uc_param_str shape was rejected on
+// file/sort with HTTP 401 code 31004 despite a complete, freshly
+// updated cookie — a request-shape rejection, not login expiry.
+const QUARK_API_BASE = "https://drive.quark.cn/1/clouddrive/";
+const QUARK_QUERY = "pr=ucpro&fr=pc";
 const QUARK_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
-const QUARK_WEB_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 export const cloudPanSite = Object.freeze({
   key: "builtin_cloudpan",
@@ -145,7 +144,7 @@ export async function searchCloudResources(keyword, fetchValue = fetch, endpoint
 
 function cloudDetail(payload, playMap) {
   const entries = Object.entries(playMap || {}).filter(([, value]) => typeof value === "string" && value.length > 0);
-  if (entries.length === 0) throw new Error("网盘分享中没有找到可播放视频，或凭据已失效");
+  if (entries.length === 0) throw new Error("网盘分享中没有找到可播放视频");
   return {
     list: [{
       vod_id: encodePayload(payload),
@@ -169,13 +168,16 @@ function parseQuarkShare(payload) {
   };
 }
 
-function quarkHeaders(cookie = "", userAgent = QUARK_USER_AGENT) {
+function quarkHeaders(cookie = "", hasBody = false) {
+  // Axios (cat source) sends content-type only with a JSON body;
+  // a bodyless GET carrying application/json is a shape the cat
+  // source never produces.
   const headers = {
     accept: "application/json, text/plain, */*",
-    "content-type": "application/json",
-    referer: "https://pan.quark.cn/",
-    "user-agent": userAgent
+    referer: "https://pan.quark.cn",
+    "user-agent": QUARK_USER_AGENT
   };
+  if (hasBody) headers["content-type"] = "application/json";
   if (cookie) headers.cookie = cookie;
   return headers;
 }
@@ -189,7 +191,7 @@ function stripQuarkPuus(cookie) {
 
 function quarkPlaybackHeaders(playbackURL, cookie) {
   const headers = {
-    referer: "https://pan.quark.cn/",
+    referer: "https://pan.quark.cn",
     "user-agent": QUARK_USER_AGENT
   };
   const hostname = new URL(playbackURL).hostname.toLowerCase();
@@ -271,30 +273,24 @@ async function quarkJSON(pathValue, {
   method = body === undefined ? "GET" : "POST"
 }) {
   const step = quarkStepName(pathValue);
-  // Callers may pass an absolute drive-pc URL; normalize to a relative
-  // path so the web-shape retry can actually switch hosts.
+  // Callers may pass an absolute drive URL; normalize to a relative path.
   const parsedPath = new URL(pathValue, QUARK_API_BASE);
   const relativePath = parsedPath.pathname.replace(/^\/1\/clouddrive\//, "")
     + parsedPath.search;
   const originalDownload = parsedPath.pathname.endsWith("/file/download");
   const cookie = credentials?.quarkCookie || "";
-  // __puus is a short-lived signature the server rotates via Set-Cookie;
-  // the rotated value is only kept in-process (server.mjs override), so
-  // after an app restart the stored __puus may already be invalidated
-  // while __pus (the login itself) is still good. Reference clients
-  // recover by omitting the stale __puus and letting the server issue a
-  // fresh one. Retry chain on auth rejection, so a request-shape or
-  // stale-signature problem is not misreported as login expiry:
-  //   1. PC shape (drive-pc + Electron UA), full cookie
-  //   2. PC shape, __puus stripped
-  //   3. Web shape (drive.quark.cn + browser UA), __puus stripped
+  // Cat-source shape first, full cookie as stored. __puus is a
+  // short-lived signature rotated via Set-Cookie and only kept
+  // in-process (server.mjs override), so after an app restart the
+  // stored __puus may be stale while __pus is still good; one
+  // stripped-__puus retry lets the server issue a fresh one.
+  // No further shape rotation: repeated variants only churn
+  // __puus. Both forms rejected = request rejected, reported
+  // with diagnostics, not as login expiry.
   const stripped = stripQuarkPuus(cookie);
-  // 只试 PC 全量 + 去 __puus 两形态：真机四形态全 401/31004，
-  // 反复换形态只会轮换 __puus 使其失效；两形态都拒即登录
-  // 本身失效，明确提示重新登录，不再轮换。
-  const forms = [{ base: QUARK_API_BASE, userAgent: QUARK_USER_AGENT, cookie, label: "PC" }];
+  const forms = [{ cookie, label: "猫源形态" }];
   if (stripped !== cookie) {
-    forms.push({ base: QUARK_API_BASE, userAgent: QUARK_USER_AGENT, cookie: stripped, label: "去__puus" });
+    forms.push({ cookie: stripped, label: "去__puus" });
   }
   const tried = [];
   for (let formIndex = 0; formIndex < forms.length; formIndex += 1) {
@@ -304,11 +300,11 @@ async function quarkJSON(pathValue, {
     // such as detail→save→task→play) instead of failing outright.
     for (let attempt = 0; ; attempt += 1) {
       try {
-        response = await fetchValue(new URL(relativePath, form.base), {
+        response = await fetchValue(new URL(relativePath, QUARK_API_BASE), {
           method,
           redirect: "error",
           signal: AbortSignal.timeout(15_000),
-          headers: quarkHeaders(form.cookie, form.userAgent),
+          headers: quarkHeaders(form.cookie, body !== undefined),
           ...(body === undefined ? {} : { body: JSON.stringify(body) })
         });
       } catch (error) {
@@ -338,7 +334,7 @@ async function quarkJSON(pathValue, {
     if (!response.ok) {
       if (authRejected) {
         throw new GatewayError("CLOUD_AUTH_REQUIRED",
-          `夸克登录已失效，请重新登录更新凭据（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}）`, 401);
+          `夸克请求被拒（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}）`, 401);
       }
       if ([429, 503].includes(response.status)) throw new GatewayError("CLOUD_BUSY", `夸克暂时繁忙（${step} HTTP ${response.status}）`, 503);
       throw new Error(`夸克${step}返回 HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}`);
@@ -346,7 +342,7 @@ async function quarkJSON(pathValue, {
     if (failureCode !== undefined && ![0, 200].includes(Number(failureCode))) {
       if (authRejected) {
         throw new GatewayError("CLOUD_AUTH_REQUIRED",
-          `夸克登录已失效，请重新登录更新凭据（${step} HTTP ${response.status}，code ${failureCode}${triedNote}）`, 401);
+          `夸克请求被拒（${step} HTTP ${response.status}，code ${failureCode}${triedNote}）`, 401);
       }
       throw new Error(`夸克${step}失败（code ${failureCode}）`);
     }
@@ -383,7 +379,6 @@ async function listQuarkFolder(share, stoken, folderId, credentials, fetchValue)
     for (const [name, value] of Object.entries({
       pr: "ucpro",
       fr: "pc",
-      uc_param_str: "",
       pwd_id: share.shareId,
       stoken,
       pdir_fid: String(folderId),
@@ -688,7 +683,7 @@ async function quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue) {
   ));
   const selected = qualityVideos[0];
   const playbackURL = selected?.video_info?.url;
-  if (!playbackURL) throw new Error("夸克网盘没有返回可播放地址，请检查 Cookie 是否已失效");
+  if (!playbackURL) throw new Error("夸克网盘没有返回可播放地址（请求被拒或文件不可用）");
   return {
     parse: 0,
     jx: 0,

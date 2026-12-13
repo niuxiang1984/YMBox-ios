@@ -53,11 +53,11 @@ test("Missing Quark Cookie produces an actionable authentication error without e
 test("Expired Quark Cookie is distinguished from missing credentials", async () => {
   await assert.rejects(resolveCatVodCloudPlayer({ id: encode(descriptor()) },
     { quarkCookie: "__pus=fixture-expired-value" }, async (url, options) => {
-      assert.ok(["drive-pc.quark.cn", "drive.quark.cn"].includes(new URL(url).hostname));
+      assert.equal(new URL(url).hostname, "drive.quark.cn");
       assert.equal(options.headers.cookie, "__pus=fixture-expired-value");
       return Response.json({ code: 31004 }, { status: 401 });
     }), { code: "CLOUD_AUTH_REQUIRED",
-      message: /夸克登录已失效，请在 TVBox 网盘设置中更新 Cookie（share\/sharepage\/detail HTTP 401，code 31004，凭据长/ });
+      message: /夸克请求被拒（share\/sharepage\/detail HTTP 401，code 31004，凭据长/ });
 });
 
 test("Quark playback failures do not return upstream private diagnostics", async () => {
@@ -209,7 +209,7 @@ test("Quark cookie wrapped by engine scan (<md5>=__pus=...) is unwrapped before 
       ].includes(options.headers.cookie));
       return new Response(null, { status: 401 });
     }), { code: "CLOUD_AUTH_REQUIRED",
-      message: /share\/sharepage\/detail HTTP 401，已试PC HTTP 401，凭据长 \d+，键 2（__pus,__puus）/ });
+      message: /share\/sharepage\/detail HTTP 401，已试猫源形态 HTTP 401，凭据长 \d+，键 2（__pus,__puus）/ });
 });
 
 test("Baidu verify runs despite stale BDCLND, errno 112 refetches sign, dlink uses client UA", async () => {
@@ -254,7 +254,13 @@ test("Quark stale __puus recovers via stripped-cookie retry and drops it", async
     credentials, async (url, options) => {
       const text = String(url);
       assert.match(options.headers["user-agent"], /quark-cloud-drive\/2\.5\.20/);
-      assert.match(text, /uc_param_str=/);
+      // Cat-source shape: drive host, pr/fr only, referer without
+      // trailing slash, content-type only on requests with a body.
+      assert.equal(new URL(text).hostname, "drive.quark.cn");
+      assert.doesNotMatch(text, /uc_param_str=/);
+      assert.equal(options.headers.referer, "https://pan.quark.cn");
+      assert.equal(options.headers["content-type"],
+        options.body === undefined ? undefined : "application/json");
       if (text.includes("/share/sharepage/detail")) {
         return Response.json({ data: { list: [{ fid: "fixture-file",
           share_fid_token: "fixture-fresh-token", file_name: "movie.mp4",

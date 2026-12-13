@@ -8,7 +8,7 @@ import { validateCatalogRequest, validateInvokeRequest } from "./request.mjs";
 import { WorkerManager } from "./worker-manager.mjs";
 import { cloudPanSite, handleCloudPanAction, isCloudPanSite } from "./cloud-pan.mjs";
 import { handlePanSearchAction, isPanSearchSite } from "./pan-search.mjs";
-import { resolveCatVodCloudPlayer } from "./catvod-cloud-player.mjs";
+import { isCatVodCloudEpisode, resolveCatVodCloudPlayer } from "./catvod-cloud-player.mjs";
 import { requiresPlaybackConfirmation } from "./readonly-player.mjs";
 
 function sendJSON(response, status, value) {
@@ -149,14 +149,55 @@ export function createGateway(config, dependencies = {}) {
           sendJSON(response, 200, result);
           return;
         }
-        if (invoke.action === "player") {
-          const cloudPlayer = await resolveCatVodCloudPlayer(invoke.arguments, cloudCredentials, trustedFetch);
-          if (cloudPlayer) {
-            sendJSON(response, 200, cloudPlayer);
+        const artifact = await nodeBundleCache.resolve(invoke.site.jar);
+        if (invoke.action === "player" && isCatVodCloudEpisode(invoke.arguments.id)) {
+          // The cat source parses cloud episodes itself, exactly as
+          // in Arcane/ReelFlow: same interface, its own stored
+          // credentials (engine config db), its own request shape.
+          // Intercepting player here and substituting our resolver
+          // was the breakage (Quark file/sort 401/31004, Baidu dlink
+          // 403 with freshly updated cookies). Only when the source
+          // throws or returns no usable URL do we fall back to the
+          // gateway resolver with the host-supplied credentials
+          // (native-settings-only cookies the engine db may lack).
+          let sourceResult = null;
+          let sourceError = null;
+          try {
+            sourceResult = await catVod.invoke(artifact, invoke.site, invoke.action, invoke.arguments);
+          } catch (error) {
+            sourceError = error;
+          }
+          const sourceURLs = Array.isArray(sourceResult?.url)
+            ? sourceResult.url : [sourceResult?.url];
+          if (sourceURLs.some((value) => typeof value === "string" && value.trim())) {
+            sendJSON(response, 200, sourceResult);
             return;
           }
+          const sourceNote = sourceError
+            ? String(sourceError.message || "解析失败")
+              .replace(/https?:\/\/\S+/gi, "[链接]")
+              .replace(/(cookie|token|stoken|authorization|password|pwd)\s*[:=]\s*[^\s,;"'}]+/gi, "$1=***")
+              .slice(0, 160)
+            : "未返回播放地址";
+          try {
+            const cloudPlayer = await resolveCatVodCloudPlayer(invoke.arguments, cloudCredentials, trustedFetch);
+            if (cloudPlayer) {
+              sendJSON(response, 200, {
+                ...cloudPlayer,
+                diagnostic: [cloudPlayer.diagnostic,
+                  `猫源原样解析${sourceNote}，网关兜底解析`].filter(Boolean).join("｜")
+              });
+              return;
+            }
+          } catch (fallbackError) {
+            const failure = asGatewayError(fallbackError);
+            throw new GatewayError(failure.code,
+              `${failure.message}（猫源原样解析：${sourceNote}）`, failure.status);
+          }
+          if (sourceError) throw sourceError;
+          sendJSON(response, 200, sourceResult);
+          return;
         }
-        const artifact = await nodeBundleCache.resolve(invoke.site.jar);
         sendJSON(response, 200, await catVod.invoke(artifact, invoke.site, invoke.action, invoke.arguments));
       } else {
         const artifact = await jarCache.resolve(invoke.site.jar);
