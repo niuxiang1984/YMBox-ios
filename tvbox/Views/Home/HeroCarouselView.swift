@@ -177,9 +177,13 @@ struct HeroCarouselView: View {
     }
     /// 圆点最多显示 10 个：20 张轮播时每 2 张映射到同一个圆点。
     private var indicatorCount: Int { min(10, videos.count) }
+    /// 每图一圆点、显示 10 个窗口：滑到第 7 张时第 1 个
+    /// 消失第 11 个进场，窗口随选中滚动（循环回绕）。
+    private var indicatorWindowStart: Int {
+        min(max(displayIndex - 5, 0), max(videos.count - 10, 0))
+    }
     private var selectedIndicatorIndex: Int {
-        guard indicatorCount > 0, !videos.isEmpty else { return 0 }
-        return min(indicatorCount - 1, displayIndex * indicatorCount / videos.count)
+        displayIndex - indicatorWindowStart
     }
     private var blurRadius: CGFloat { min(18, max(0, scrollOffset) / 14) }
     private var parallax: CGFloat { min(max(scrollOffset, -80), 240) * 0.35 }
