@@ -5,7 +5,7 @@ import Foundation
 /// 通用广告标记 + 少数派 URL/域名 + discontinuity 分组启发式
 /// 剔除广告分片，净化结果写本地文件喂内核（分片/key 地址
 /// 已补全为绝对地址）。开关默认开（用户口径，与安卓默认关
-/// 不同）；拉取超时短（3 秒）、任何失败/无广告/净化结果
+/// 不同）；拉取超时短（每跳 1.5 秒）、任何失败/无广告/净化结果
 /// 不可播一律回退原地址，绝不阻塞起播。直播不净化。
 enum M3u8Purifier {
     /// 配置 rules 中 hosts+regex 的广告规则（host -> 正则表），
@@ -111,14 +111,16 @@ enum M3u8Purifier {
 
     private static func fetch(url: URL, headers: [String: String]) async -> String? {
         var request = URLRequest(url: url)
-        // 短超时：默认开也不能拖慢起播，超时直接回退原地址。
-        request.timeoutInterval = 3
+        // 短超时：净化在起播关键路径上串行等（master+变体
+        // 两跳），每跳 1.5s 封顶，超时直接回退原地址直连，
+        // 不为去广告拖慢首帧。
+        request.timeoutInterval = 1.5
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 3
-        config.timeoutIntervalForResource = 5
+        config.timeoutIntervalForRequest = 1.5
+        config.timeoutIntervalForResource = 2.5
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         guard let (data, response) = try? await session.data(for: request),

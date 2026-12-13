@@ -323,6 +323,20 @@ final class PrebufferCacheService {
 
 // MARK: - 本地 HTTP 缓存代理
 
+/// 续体一次性回值盒：超时与迟到回调竞速时只许首个 claim
+/// 者 resume，防 withCheckedContinuation 重复 resume 崩溃。
+private final class OnceResumeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}
+
 /// 极简本地代理：/playlist 拉上游 playlist 并把分片/key/map
 /// 地址改写到 /seg；/seg 先查落盘缓存，命中直出，未命中
 /// 拉上游落盘再出。只监听回环，请求头按会话 token 保存
@@ -396,13 +410,22 @@ final class PrebufferProxyServer: @unchecked Sendable {
 
     private func ensureStarted() async -> UInt16? {
         if port != 0 { return port }
+        // 2s 超时：监听起不来/状态回调丢失时 publishPlayUrl
+        // 不能无限等在代理启动上（playUrl 恒 nil 全屏转圈），
+        // 超时回 nil 调用方回退原地址直连。续体只回一次，
+        // 迟到的 ready/failed 不重复 resume。
         return await withCheckedContinuation { continuation in
+            let once = OnceResumeBox()
+            let resume: (UInt16?) -> Void = { value in
+                if once.claim() { continuation.resume(returning: value) }
+            }
+            queue.asyncAfter(deadline: .now() + 2) { resume(nil) }
             queue.async {
                 if self.port != 0 {
-                    continuation.resume(returning: self.port)
+                    resume(self.port)
                     return
                 }
-                self.startWaiters.append { continuation.resume(returning: $0) }
+                self.startWaiters.append { resume($0) }
                 guard self.listener == nil else { return }
                 do {
                     // 只监听回环：旧版 .any 绑全部接口，局域网

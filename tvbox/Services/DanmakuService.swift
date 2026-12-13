@@ -208,8 +208,9 @@ final class DanmakuLoader: ObservableObject {
             " · 查询档 " + queries.map {
                 "\($0.label)[\($0.name)/\($0.episode)]"
             }.joined(separator: " > ")
-        // 完全异步不阻塞播放：首拉延迟 1.5s 让起播先占带宽/
-        // 主线程（缓存命中不延迟，见 fetch），抓取+匹配+解析
+        // 完全异步不阻塞播放：AE 播放页已门控到起播后才调
+        // load，这里只留 0.5s 缓冲让首帧先占带宽（缓存命中
+        // 不延迟，见 fetch），抓取+匹配+解析
         // 在 detached utility 任务里跑。接口失败自动重试 2 次
         // （4s/8s 间隔）：旧版失败后 loadedKey 占位，同集再无
         // 重试入口，一次抖动整集没弹幕（时好时不好主因之一）。
@@ -219,7 +220,7 @@ final class DanmakuLoader: ObservableObject {
             for attempt in 0...2 {
                 let current = await DanmakuService.fetch(
                     primary: primary, queries: queries,
-                    initialDelay: attempt == 0 ? 1.5 : 0)
+                    initialDelay: attempt == 0 ? 0.5 : 0)
                 traces += current.trace
                 report = current
                 guard case .failed = current.outcome, attempt < 2,

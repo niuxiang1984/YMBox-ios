@@ -90,6 +90,10 @@ class DetailViewModel: ObservableObject {
     private var failOpenRetryInFlight = false
     /// fail-open 直连重试跳过净化/代理改写（一次性消费）。
     private var bypassRewriteOnce = false
+    /// 起播分段计时：beginPlayback 起点与解析段耗时，
+    /// publishPlayUrl 补净化/代理段写入诊断（探活耗时在
+    /// 解析诊断内，load/首帧段由播放器补）。
+    private var resolveElapsedMs: Int?
 
     /// 地址诊断文案：阶段 + 打码域名（不泄露 token/路径）。
     static func diagnostic(stage: String, urlString: String) -> String {
@@ -286,7 +290,7 @@ class DetailViewModel: ObservableObject {
     /// 退出全屏播放：停在详情页不再小窗续播（用户 2026-12-12
     /// 发布播放地址：m3u8 且去广告开时先净化（短超时，
     /// 失败回退原地址），其余直连零开销。净化期间 playUrl
-    /// 保持 nil 全屏占位，最长约 3 秒不阻塞更久。
+    /// 保持 nil 全屏占位，净化每跳 1.5 秒封顶不阻塞更久。
     private func publishPlayUrl(_ url: String,
                                 localProxy: Bool = false,
                                 diagnostic: String? = nil) {
@@ -314,12 +318,17 @@ class DetailViewModel: ObservableObject {
         guard needsPurify || needsProxy || needsDirectProxy else {
             playbackDiagnostic = Self.diagnostic(
                 stage: bypass ? "直连重试" : "直连", urlString: url)
+            AppDiagnosticStore.shared.startupTimingNote =
+                "解析\(resolveElapsedMs.map { "\($0)ms" } ?? "—")"
+                + " · 净化/代理0ms（直连）"
             playUrl = url
             return
         }
         playUrl = nil
         let headers = playbackHeaders
         let flag = selectedFlag
+        let rewriteStartedAt = Date()
+        let resolveMs = resolveElapsedMs
         purifyTask = Task { [weak self] in
             var finalURL = url
             if needsPurify {
@@ -372,6 +381,9 @@ class DetailViewModel: ObservableObject {
                    : (finalURL.hasPrefix("file://") ? "净化" : "直连")))
             self.playbackDiagnostic = Self.diagnostic(
                 stage: stage, urlString: finalURL)
+            AppDiagnosticStore.shared.startupTimingNote =
+                "解析\(resolveMs.map { "\($0)ms" } ?? "—")"
+                + " · 净化/代理\(Int(Date().timeIntervalSince(rewriteStartedAt) * 1000))ms（\(stage)）"
             self.playUrl = finalURL
             PrebufferCacheService.shared.evictIfNeeded()
         }
@@ -705,6 +717,8 @@ class DetailViewModel: ObservableObject {
         errorMessage = nil
         playbackNotice = nil
         AppDiagnosticStore.shared.resolveNote = ""
+        AppDiagnosticStore.shared.startupTimingNote = ""
+        resolveElapsedMs = nil
 
         // 预载命中：地址已解析/净化/代理改写、片头已落盘，
         // 直接起播不重复解析（详情预加载/预载下一集）。
@@ -730,18 +744,27 @@ class DetailViewModel: ObservableObject {
                 prepared.diagnostic ?? ""
             playbackDiagnostic = Self.diagnostic(
                 stage: "预载", urlString: prepared.playURL)
+            AppDiagnosticStore.shared.startupTimingNote =
+                "预载命中 解析0ms · 净化/代理0ms（预载期完成）"
             playUrl = prepared.playURL
             return
         }
+        // 预载未命中：取消在途预载（详情预加载/预载下一集），
+        // 否则它与正式解析在网关队列/带宽上重复竞争，正式
+        // 起播排在预载的解析+净化+片头预拉后面。已预备好的
+        // 其他集保留（clearPrepared=false）。
+        cancelPreloads()
 
         guard let sourceKey = vodInfo?.sourceKey,
               let source = ApiConfig.shared.getSource(key: sourceKey) else {
             playbackHeaders = [:]
+            resolveElapsedMs = 0
             publishPlayUrl(selectedPlayableURL(fallback: episodeID))
             return
         }
 
         if source.type != 3 {
+            resolveElapsedMs = 0
             // 采集站（CMS）此前请求头恒空：配置站点 header
             // 不透传，防盗链 CDN 无 UA/Referer 直接拒（网盘
             // 走引擎带头可播、采集直连双引擎失败即此差异）。
@@ -751,6 +774,7 @@ class DetailViewModel: ObservableObject {
         }
 
         playUrl = nil
+        let resolveStartedAt = Date()
         playbackResolveTask = Task { [source, episodeID, flag] in
             do {
                 // 解析超时兜底：引擎队列塞满/源无响应时 35 秒报错可见，
@@ -758,6 +782,8 @@ class DetailViewModel: ObservableObject {
                 let result = try await self.resolveSpiderPlayback(
                     source: source, flag: flag, episodeID: episodeID)
                 guard !Task.isCancelled, playbackResolveToken == token else { return }
+                resolveElapsedMs = Int(
+                    Date().timeIntervalSince(resolveStartedAt) * 1000)
                 playbackHeaders = result.headers
                 sourceSubtitles = result.subtitles
                 playbackNotice = result.notice
@@ -846,6 +872,11 @@ class DetailViewModel: ObservableObject {
         let token = UUID()
         qualityResolveToken = token
         qualityResolveTask = Task { [trimmedEpisodeURL, resetSelection, previousSelected] in
+            // 清晰度菜单不急：延迟 3s 再抓 master playlist，
+            // 不与起播首帧抢同一地址的带宽/连接（旧版起播
+            // 同时重复下载 playlist）。切集取消旧任务。
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
             let resolved = await resolveQualityOptions(for: trimmedEpisodeURL)
             guard !Task.isCancelled else { return }
             guard qualityResolveToken == token, qualityBaseEpisodeURL == trimmedEpisodeURL else { return }
