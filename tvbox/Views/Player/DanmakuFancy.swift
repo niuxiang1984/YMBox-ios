@@ -10,7 +10,8 @@ import AppKit
 /// 花式/图标/动画弹幕，对齐 YMBox Android FancyDanmaku.kt 规格：
 /// hash = text.hashCode()*31 + fold32(timeMs)（Java hashCode 语义复刻）；
 /// fancyValue = floorMod(hash*0x61C8864F, 100)，11 样式权重
-/// 气泡7/波浪5/其余九种各2（总 30%，其余 70% 无装饰）；
+/// 气泡7/波浪5/其余九种各2（默认总 30%，弹窗「花式比例」
+/// 0...100% 等比缩放权重，30% 与旧版逐条一致）；
 /// 命中且图标开时 icon = floorMod(hash, 图标数)，普通弹幕无图标。
 /// 图标边长 1.35×字号、间距 2、左置垂直居中、不乘透明度。
 /// 动画四样式（果冻彩虹/金点/金星/花瓣）相位按播放时间算：
@@ -124,14 +125,19 @@ enum DanmakuFancy {
     }
 
     /// 返回 nil 表示无装饰。fancy 关时恒 nil（含图标）；icon 关时 iconIndex=-1。
-    static func assign(text: String, time: Double, fancy: Bool, icon: Bool) -> DanmakuTag? {
-        guard fancy, !text.isEmpty else { return nil }
+    static func assign(text: String, time: Double, fancy: Bool, icon: Bool,
+                       fancyRatio: Double = 30) -> DanmakuTag? {
+        let ratio = min(max(fancyRatio.isFinite ? fancyRatio : 30, 0), 100)
+        guard fancy, ratio > 0, !text.isEmpty else { return nil }
         let seed = hash(text: text, timeMs: Int64((min(max(time.isFinite ? time : 0, 0), 86_400) * 1000).rounded()))
-        let fancyValue = floorMod(seed &* Int32(bitPattern: 0x61C8864F), 100)
-        var cumulative: Int32 = 0
+        let fancyValue = Double(floorMod(seed &* Int32(bitPattern: 0x61C8864F), 100))
+        guard fancyValue < ratio else { return nil }
+        // 权重等比缩放：累计阈值 = 原累计/30×比例，30% 时与旧版
+        // 逐条命中一致，100% 时全部命中且样式分布不变。
+        var cumulative = 0.0
         var style: DanmakuFancyStyle?
         for (index, weight) in styleWeights.enumerated() {
-            cumulative += Int32(weight)
+            cumulative += Double(weight) / 30 * ratio
             if fancyValue < cumulative {
                 style = DanmakuFancyStyle(rawValue: index)
                 break
@@ -274,10 +280,11 @@ struct DanmakuLayout {
     /// cachedTextWidth：同条弹幕在旧字号下实测的文字宽（已按字号比缩放），
     /// 传入时跳过文本测量——字号/速度等设置变更重排轨道不再全量测字。
     static func measure(item: DanmakuItem, fontSize: CGFloat,
-                        fancy: Bool, icon: Bool,
+                        fancy: Bool, icon: Bool, fancyRatio: Double = 30,
                         cachedTextWidth: CGFloat? = nil) -> DanmakuLayout {
         let tag = DanmakuFancy.assign(text: item.text, time: item.time,
-                                      fancy: fancy, icon: icon)
+                                      fancy: fancy, icon: icon,
+                                      fancyRatio: fancyRatio)
         let font = platformFont(size: fontSize)
         let width = cachedTextWidth ?? ceil(
             (item.text as NSString).size(withAttributes: [.font: font]).width)

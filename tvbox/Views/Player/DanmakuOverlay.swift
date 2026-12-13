@@ -40,6 +40,7 @@ struct DanmakuOverlay: View {
     @AppStorage(HawkConfig.DANMAKU_MAX_LINE) private var maxLine = 3
     @AppStorage(HawkConfig.DANMAKU_RANDOM_COLOR) private var randomColor = false
     @AppStorage(HawkConfig.DANMAKU_FANCY) private var fancy = true
+    @AppStorage(HawkConfig.DANMAKU_FANCY_RATIO) private var fancyRatio = 30.0
     @AppStorage(HawkConfig.DANMAKU_ICON) private var icon = true
     @AppStorage(HawkConfig.DANMAKU_LINE_SPACING) private var lineSpacing = 1.0
     @AppStorage(HawkConfig.DANMAKU_SPACING) private var spacing = 24.0
@@ -54,7 +55,8 @@ struct DanmakuOverlay: View {
                     width: geometry.size.width, height: geometry.size.height,
                     alpha: min(max(alpha, 0.1), 1), sizeScale: sizeScale,
                     speed: speed, maxLine: maxLine, randomColor: randomColor,
-                    fancy: fancy, icon: icon, lineSpacing: lineSpacing, spacing: spacing,
+                    fancy: fancy, fancyRatio: fancyRatio, icon: icon,
+                    lineSpacing: lineSpacing, spacing: spacing,
                     reduceMotion: reduceMotion))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -72,6 +74,7 @@ private struct DanmakuConfig {
     var maxLine: Int
     var randomColor: Bool
     var fancy: Bool
+    var fancyRatio: Double
     var icon: Bool
     var lineSpacing: Double
     /// 同轨前后间隔（pt）：前条尾部再走 spacing 才放下一条。
@@ -101,7 +104,8 @@ private struct DanmakuConfig {
         width == other.width && height == other.height &&
             sizeScale == other.sizeScale && speed == other.speed &&
             maxLine == other.maxLine && randomColor == other.randomColor &&
-            fancy == other.fancy && icon == other.icon &&
+            fancy == other.fancy && fancyRatio == other.fancyRatio &&
+            icon == other.icon &&
             lineSpacing == other.lineSpacing && spacing == other.spacing &&
             reduceMotion == other.reduceMotion
     }
@@ -788,7 +792,8 @@ private final class DanmakuEngine {
             }
             let layout = DanmakuLayout.measure(
                 item: item, fontSize: config.fontSize, fancy: config.fancy,
-                icon: config.icon, cachedTextWidth: cachedWidth)
+                icon: config.icon, fancyRatio: config.fancyRatio,
+                cachedTextWidth: cachedWidth)
             if cachedWidth == nil {
                 widthCache[item.id] = (layout.textWidth, config.fontSize)
             }

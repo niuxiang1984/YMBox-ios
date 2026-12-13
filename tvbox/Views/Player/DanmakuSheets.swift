@@ -159,6 +159,7 @@ struct DanmakuSettingsPanel: View {
 
     @AppStorage(HawkConfig.DANMAKU_RANDOM_COLOR) private var randomColor = false
     @AppStorage(HawkConfig.DANMAKU_FANCY) private var fancy = true
+    @AppStorage(HawkConfig.DANMAKU_FANCY_RATIO) private var fancyRatio = 30.0
     @AppStorage(HawkConfig.DANMAKU_ICON) private var icon = true
     @AppStorage(HawkConfig.DANMAKU_SPEED) private var speed = 1.5
     @AppStorage(HawkConfig.DANMAKU_SIZE) private var sizeScale = 0.8
@@ -303,6 +304,20 @@ struct DanmakuSettingsPanel: View {
                     chip("关", selected: !fancy) { fancy = false }
                 }
             }
+            labelRow("花式比例") {
+                stepperContent(
+                    valueText: "\(Int(fancyRatio.rounded()))%",
+                    canDecrement: fancyRatio > 0.001,
+                    canIncrement: fancyRatio < 100 - 0.001,
+                    decrement: {
+                        fancyRatio = max(0, fancyRatio - 5)
+                    },
+                    increment: {
+                        fancyRatio = min(100, fancyRatio + 5)
+                    })
+            }
+            .opacity(fancy ? 1 : 0.4)
+            .allowsHitTesting(fancy)
             // 花式关时图标行置灰不可选（存值保留，对齐 Android）。
             labelRow("弹幕图标") {
                 HStack(spacing: 8) {
@@ -401,6 +416,7 @@ struct DanmakuSettingsPanel: View {
         lineSpacing = 1.0
         spacing = 24.0
         fancy = true
+        fancyRatio = 30.0
         icon = true
     }
 

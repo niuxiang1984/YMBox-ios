@@ -100,6 +100,8 @@ struct HawkConfig {
     static let DANMAKU_RANDOM_COLOR = "player_danmaku_random_color"
     /// 花式弹幕（默认开，对齐 Android DANMAKU_FANCY）。
     static let DANMAKU_FANCY = "player_danmaku_fancy"
+    /// 花式弹幕比例（%，0...100，默认 30；样式权重等比缩放）。
+    static let DANMAKU_FANCY_RATIO = "player_danmaku_fancy_ratio"
     /// 弹幕图标（默认开，对齐 Android DANMAKU_ICON；花式关时不生效）。
     static let DANMAKU_ICON = "player_danmaku_icon"
     /// 弹幕行距倍率（0.8...2，默认 1；轨道高=字号×1.35×倍率）。
