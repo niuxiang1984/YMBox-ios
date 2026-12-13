@@ -129,7 +129,8 @@ struct DanmakuSettingsSheet: View {
                 DanmakuSearchSheet(loader: loader, title: title, episode: episode)
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.height(540)])
+        .presentationContentInteraction(.scrolls)
         .presentationDragIndicator(.visible)
     }
 
@@ -281,7 +282,8 @@ struct DanmakuSearchSheet: View {
             }
             .onDisappear { searchTask?.cancel() }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.height(540)])
+        .presentationContentInteraction(.scrolls)
         .presentationDragIndicator(.visible)
     }
 

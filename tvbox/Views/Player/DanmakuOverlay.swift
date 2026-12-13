@@ -23,7 +23,13 @@ struct DanmakuOverlay: View {
 
     /// 轨道分配缓存：items/尺寸/设置变化时重算，避免逐帧贪心。
     @State private var lanes: [Int: Int] = [:]
+    @State private var layouts: [Int: DanmakuLayout] = [:]
     @State private var laneKey = ""
+    /// 时间插值锚点：currentTime 上层低频更新（约 0.5s），
+    /// 直接定位表现为弹幕一顿一顿；TimelineView 内按
+    /// 墙钟插值到 60fps 平滑滚动，锚点随 currentTime 校准。
+    @State private var anchorTime: Double = 0
+    @State private var anchorDate = Date()
 
     var body: some View {
         GeometryReader { geometry in
@@ -32,17 +38,22 @@ struct DanmakuOverlay: View {
             let fontSize = Self.fontSize(height: height, scale: sizeScale)
             // 默认 1.5 与旧版 width/12*1.5 同速；因子越大越慢（Android 口径）。
             let speedPx = max(width, 1) / 8 * CGFloat(1.5 / max(speed, 0.2))
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying)) { _ in
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isPlaying)) { context in
+                let effectiveTime = isPlaying
+                    ? anchorTime + context.date.timeIntervalSince(anchorDate)
+                    : currentTime
                 ZStack(alignment: .topLeading) {
                     ForEach(activeItems(width: width, fontSize: fontSize,
-                                        speedPx: speedPx), id: \.item.id) { entry in
+                                        speedPx: speedPx, at: effectiveTime),
+                            id: \.item.id) { entry in
                         DanmakuItemView(
                             item: entry.item,
                             layout: entry.layout,
                             textColor: color(of: entry.item),
                             alpha: min(max(alpha, 0.1), 1),
-                            elapsed: currentTime - entry.item.time,
+                            elapsed: effectiveTime - entry.item.time,
                             reduceMotion: reduceMotion)
+                        .drawingGroup()
                         .offset(x: entry.x,
                                 y: entry.y(fontSize: fontSize, height: height)
                                     - entry.layout.extraTop)
@@ -50,7 +61,19 @@ struct DanmakuOverlay: View {
                 }
                 .frame(width: width, height: height, alignment: .topLeading)
             }
-            .onAppear { recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx) }
+            .onAppear {
+                anchorTime = currentTime
+                anchorDate = Date()
+                recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
+            }
+            .onChange(of: currentTime) { _, newValue in
+                // 偏差超 0.35s（拖动/校准）才重锚，避免每帧跳。
+                let predicted = anchorTime + Date().timeIntervalSince(anchorDate)
+                if abs(newValue - predicted) > 0.35 || !isPlaying {
+                    anchorTime = newValue
+                    anchorDate = Date()
+                }
+            }
             .onChange(of: items) { _, _ in
                 recomputeLanes(width: width, fontSize: fontSize, speedPx: speedPx)
             }
@@ -111,10 +134,10 @@ struct DanmakuOverlay: View {
     }
 
     private func activeItems(width: CGFloat, fontSize: CGFloat,
-                             speedPx: CGFloat) -> [ActiveEntry] {
+                             speedPx: CGFloat, at now: Double) -> [ActiveEntry] {
         guard !items.isEmpty, width > 0 else { return [] }
         let traverse = Double(width + 1200) / Double(speedPx)
-        let windowStart = currentTime - max(traverse, 4)
+        let windowStart = now - max(traverse, 4)
         // items 已按时间排序，二分找窗口起点。
         var low = 0
         var high = items.count
@@ -124,26 +147,25 @@ struct DanmakuOverlay: View {
         }
         var result: [ActiveEntry] = []
         var index = low
-        while index < items.count, items[index].time <= currentTime {
+        while index < items.count, items[index].time <= now {
             let item = items[index]
             index += 1
             guard let lane = lanes[item.id], lane >= 0 else { continue }
-            let layout = DanmakuLayout.measure(
-                item: item, fontSize: fontSize, fancy: fancy, icon: icon)
+            guard let layout = layouts[item.id] else { continue }
             if item.mode == 4 || item.mode == 5 {
-                guard currentTime - item.time <= 4 else { continue }
+                guard now - item.time <= 4 else { continue }
                 result.append(ActiveEntry(
                     item: item, layout: layout,
                     x: max((width - layout.spanWidth) / 2, 0),
                     lane: lane, isFixed: true))
             } else {
-                let x = width - CGFloat(currentTime - item.time) * speedPx
+                let x = width - CGFloat(now - item.time) * speedPx
                 guard x > -layout.spanWidth - 40 else { continue }
                 result.append(ActiveEntry(
                     item: item, layout: layout, x: x,
                     lane: lane, isFixed: false))
             }
-            if result.count >= 120 { break }
+            if result.count >= 60 { break }
         }
         return result
     }
@@ -163,7 +185,11 @@ struct DanmakuOverlay: View {
         var fixedFreeAt = [Double](repeating: -Double.infinity, count: 4)
         var assigned: [Int: Int] = [:]
         assigned.reserveCapacity(items.count)
+        var measured: [Int: DanmakuLayout] = [:]
+        measured.reserveCapacity(items.count)
         for item in items {
+            measured[item.id] = DanmakuLayout.measure(
+                item: item, fontSize: fontSize, fancy: fancy, icon: icon)
             if item.mode == 4 || item.mode == 5 {
                 if let lane = fixedFreeAt.firstIndex(where: { $0 <= item.time }) {
                     fixedFreeAt[lane] = item.time + 4
@@ -173,8 +199,7 @@ struct DanmakuOverlay: View {
                 }
                 continue
             }
-            let layout = DanmakuLayout.measure(
-                item: item, fontSize: fontSize, fancy: fancy, icon: icon)
+            let layout = measured[item.id]!
             let enterDuration = Double(layout.spanWidth + 24) / Double(max(speedPx, 1))
             if let lane = laneFreeAt.firstIndex(where: { $0 <= item.time }) {
                 laneFreeAt[lane] = item.time + enterDuration
@@ -184,5 +209,6 @@ struct DanmakuOverlay: View {
             }
         }
         lanes = assigned
+        layouts = measured
     }
 }
