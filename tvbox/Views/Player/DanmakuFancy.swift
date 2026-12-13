@@ -336,22 +336,26 @@ enum DanmakuRenderer {
     /// 动画装饰图层（果冻描边/金点/金星/花瓣），beginTime 以播放时间
     /// 为轴（= item.time 起），与容器图层本地时间=播放时间的映射对齐：
     /// 暂停冻结、seek 跳相位都由容器 speed/timeOffset 自动完成。
+    /// 周期时长 ×播放倍速换算，墙钟周期恒定不随倍速变。
     /// 返回图层 opacity 已设为 alpha，改透明度时上层直接改 opacity。
     static func makeAnimatedLayers(item: DanmakuItem, layout: DanmakuLayout,
                                    alpha: Float,
-                                   reduceMotion: Bool) -> [CALayer] {
+                                   reduceMotion: Bool,
+                                   playbackRate: Double = 1) -> [CALayer] {
         guard let tag = layout.tag, tag.style.isAnimated else { return [] }
         switch tag.style {
         case .jellyRainbow:
             return [jellyLayer(item: item, layout: layout,
-                               alpha: alpha, reduceMotion: reduceMotion)]
+                               alpha: alpha, reduceMotion: reduceMotion,
+                               playbackRate: playbackRate)]
         case .goldDots, .goldStars, .petals:
             let container = CALayer()
             container.frame = CGRect(x: 0, y: 0, width: layout.spanWidth,
                                      height: layout.spanHeight)
             container.opacity = alpha
             for layer in particleLayers(item: item, layout: layout, tag: tag,
-                                        reduceMotion: reduceMotion) {
+                                        reduceMotion: reduceMotion,
+                                        playbackRate: playbackRate) {
                 container.addSublayer(layer)
             }
             return [container]
@@ -363,7 +367,8 @@ enum DanmakuRenderer {
     // MARK: 果冻彩虹描边（conic 渐变层 + 描边蒙版，endPoint 绕圈动画）
 
     private static func jellyLayer(item: DanmakuItem, layout: DanmakuLayout,
-                                   alpha: Float, reduceMotion: Bool) -> CALayer {
+                                   alpha: Float, reduceMotion: Bool,
+                                   playbackRate: Double) -> CALayer {
         let top = layout.extraTop
         let rect = CGRect(x: 0, y: top - 3, width: layout.spanWidth,
                           height: layout.textHeight + 6)
@@ -398,7 +403,8 @@ enum DanmakuRenderer {
                     x: 0.5 + 0.5 * cos(angle), y: 0.5 + 0.5 * sin(angle)))
             }
             gradient.add(keyframes("endPoint", values,
-                                   duration: 4, begin: item.time),
+                                   duration: 4 * playbackRate,
+                                   begin: item.time),
                          forKey: "jelly")
         }
         return gradient
@@ -415,7 +421,8 @@ enum DanmakuRenderer {
 
     private static func particleLayers(item: DanmakuItem, layout: DanmakuLayout,
                                        tag: DanmakuTag,
-                                       reduceMotion: Bool) -> [CALayer] {
+                                       reduceMotion: Bool,
+                                       playbackRate: Double) -> [CALayer] {
         let top = layout.extraTop
         switch tag.style {
         case .goldDots:
@@ -434,7 +441,8 @@ enum DanmakuRenderer {
                     argb: i % 3 == 0 ? 0xFFFFE9A8 : 0xFFFFC93E)
                 layer.contentsGravity = .resize
                 animate(layer, item: item, cycle: cycle, offset: params[o + 1],
-                        reduceMotion: reduceMotion) { phase, _ in
+                        reduceMotion: reduceMotion,
+                        playbackRate: playbackRate) { phase, _ in
                     ParticleSample(
                         point: CGPoint(
                             x: layout.spanWidth * CGFloat(1 - phase),
@@ -458,7 +466,8 @@ enum DanmakuRenderer {
                 layer.contents = sharedStarImage()
                 layer.contentsGravity = .resize
                 animate(layer, item: item, cycle: cycle, offset: params[o + 1],
-                        reduceMotion: reduceMotion) { phase, elapsedMs in
+                        reduceMotion: reduceMotion,
+                        playbackRate: playbackRate) { phase, elapsedMs in
                     let twinkle = 0.45 + 0.55 * abs(
                         sin(elapsedMs / 280 + Double(i) * 1.7))
                     return ParticleSample(
@@ -483,7 +492,8 @@ enum DanmakuRenderer {
                 layer.contents = sharedPetalImage()
                 layer.contentsGravity = .resize
                 animate(layer, item: item, cycle: cycle, offset: params[o + 1],
-                        reduceMotion: reduceMotion) { phase, _ in
+                        reduceMotion: reduceMotion,
+                        playbackRate: playbackRate) { phase, _ in
                     let rotation = phase * 360 *
                         (params[o + 3] > 0.5 ? 1 : -1) + params[o + 4] * 360
                     return ParticleSample(
@@ -509,7 +519,7 @@ enum DanmakuRenderer {
     /// Reduce Motion 时只摆静态帧（elapsed=0 的相位，对齐旧口径）。
     private static func animate(
         _ layer: CALayer, item: DanmakuItem, cycle: Double, offset: Double,
-        reduceMotion: Bool,
+        reduceMotion: Bool, playbackRate: Double,
         sample: (Double, Double) -> ParticleSample) {
         if reduceMotion {
             let still = sample(offset, 0)
@@ -531,15 +541,18 @@ enum DanmakuRenderer {
             opacities.append(NSNumber(value: value.opacity))
             rotations.append(NSNumber(value: Double(value.rotation)))
         }
-        let begin = item.time - offset * cycle
+        // 本地周期=墙钟周期×倍速，相位偏移同步换算。
+        let begin = item.time - offset * cycle * playbackRate
         layer.position = sample(0, -offset * cycle * 1000).point
         layer.opacity = 0
-        layer.add(keyframes("position", points, duration: cycle, begin: begin),
+        layer.add(keyframes("position", points,
+                            duration: cycle * playbackRate, begin: begin),
                   forKey: "pos")
-        layer.add(keyframes("opacity", opacities, duration: cycle, begin: begin),
+        layer.add(keyframes("opacity", opacities,
+                            duration: cycle * playbackRate, begin: begin),
                   forKey: "fade")
         layer.add(keyframes("transform.rotation.z", rotations,
-                            duration: cycle, begin: begin),
+                            duration: cycle * playbackRate, begin: begin),
                   forKey: "rot")
     }
 

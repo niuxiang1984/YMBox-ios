@@ -21,14 +21,17 @@ import AppKit
 /// 前预渲染一次为图片图层，位移/粒子/果冻描边全部由 Core
 /// Animation 在 GPU 上驱动；容器图层本地时间恒等于播放时间
 /// （speed=播放/暂停、timeOffset/beginTime 对齐），暂停冻结、seek
-/// 跳位、动画相位都自动跟随。CPU 只在 0.2s 调度 tick 里做可见
+/// 跳位、动画相位都自动跟随。弹幕移动速度不随播放倍速：动画
+/// 时长按倍速放大（本地时长=墙钟时长×倍速），墙钟 px/s 恒为
+/// 弹窗速度设置的 speedPx，进场时刻仍按播放进度对齐；倍速
+/// 变化时在播弹幕保位置重锚剩余行程。CPU 只在 0.2s 调度 tick 里做可见
 /// 窗口的增删层，总条数不进逐帧路径。
 struct DanmakuOverlay: View {
     let items: [DanmakuItem]
     /// 当前播放时间（秒）。
     let currentTime: Double
     let isPlaying: Bool
-    /// 播放倍速：容器图层 speed 跟随，2x 时弹幕不靠漂移重锚跳动。
+    /// 播放倍速：只用于进场对齐与时长换算，移动速度不随之变。
     var playbackRate: Double = 1
 
     @AppStorage(HawkConfig.DANMAKU_ALPHA) private var alpha = 1.0
@@ -217,7 +220,9 @@ private final class DanmakuEngine {
         let base: CALayer
         let animated: [CALayer]
         let start: Double
-        let end: Double
+        var end: Double
+        let mode: Int
+        let spanWidth: CGFloat
     }
     private var active: [Int: Active] = [:]
     private var lastTickNow: Double?
@@ -260,7 +265,9 @@ private final class DanmakuEngine {
 
     func update(items: [DanmakuItem], currentTime: Double, isPlaying: Bool,
                 playbackRate: Double, config: DanmakuConfig, scale: CGFloat) {
+        let oldRate = self.playbackRate
         self.playbackRate = max(playbackRate, 0.1)
+        let rateChanged = abs(self.playbackRate - oldRate) > 0.01
         var reset = false
         var itemsChanged = false
         let fp = Self.fingerprint(of: items)
@@ -298,6 +305,11 @@ private final class DanmakuEngine {
         }
         let reanchored = syncTime(currentTime: currentTime,
                                   isPlaying: isPlaying)
+        if rateChanged, !reset {
+            // 倍速变化（含暂停中改）：保位置重锚在播弹幕剩余
+            // 行程，移动速度恒定不跳位；未进场的按新倍速换算。
+            reanchorForRateChange(oldRate: oldRate)
+        }
         if reset {
             // 旧配置的在途预渲染立即作废，不等合并重置落地。
             generation += 1
@@ -455,7 +467,10 @@ private final class DanmakuEngine {
         let now = localTime()
         if !force, !playing, lastTickNow == now { return }
         lastTickNow = now
+        // 穿越墙钟时长 × 倍速 = 在屏占用的播放秒数（移动速度恒定）。
         let traverse = Double(config.width + 1200) / Double(config.speedPx)
+            * playbackRate
+        let lookahead = Self.lookahead * playbackRate
         // 轮次失效（seek 出已处理范围/切集/改设置）：从当前窗口前
         // 重起贪心。只看窗口前 traverse+12s 内条目即可保持同轨
         // 不重叠不变量，不必从 0 处理全量。
@@ -469,10 +484,10 @@ private final class DanmakuEngine {
         // 轨道测量限量 48/tick（旧 160 条文本测量挤在一个
         // tick，弹幕刚加载出来即卡一帧）；积压时下一帧续测，
         // lookahead 2.5s 足够摊开。
-        extendLanes(until: now + Self.lookahead, config: config,
+        extendLanes(until: now + lookahead, config: config,
                     limit: playing ? 48 : Int.max)
         if playing, cursor < items.count,
-           items[cursor].time <= now + Self.lookahead {
+           items[cursor].time <= now + lookahead {
             DispatchQueue.main.async { [weak self] in
                 self?.tick(force: false)
             }
@@ -480,7 +495,7 @@ private final class DanmakuEngine {
         pruneProcessed(windowStart: now - traverse - 1)
 
         let windowStart = now - traverse - 1
-        let windowEnd = now + Self.lookahead
+        let windowEnd = now + lookahead
         let expired = active.filter {
             $0.value.end < now - 0.25 || $0.value.start > windowEnd + 0.5
         }
@@ -539,6 +554,7 @@ private final class DanmakuEngine {
         let alpha = self.alpha
         let textColor = color(of: item, config: config)
         let cached = imageCache[item.id]
+        let rate = playbackRate
         renderQueue.async { [weak self] in
             guard let self else { return }
             self.renderGate.wait()
@@ -551,13 +567,13 @@ private final class DanmakuEngine {
             }
             let animated = DanmakuRenderer.makeAnimatedLayers(
                 item: item, layout: layout, alpha: alpha,
-                reduceMotion: config.reduceMotion)
+                reduceMotion: config.reduceMotion, playbackRate: rate)
             self.renderGate.signal()
             DispatchQueue.main.async { [weak self] in
                 self?.attachPrepared(
                     item: item, layout: layout, lane: lane, end: end,
                     config: config, generation: gen, image: image,
-                    icon: icon, animated: animated)
+                    icon: icon, animated: animated, animatedRate: rate)
             }
         }
     }
@@ -566,10 +582,13 @@ private final class DanmakuEngine {
                                 lane: Int, end: Double,
                                 config: DanmakuConfig, generation gen: Int,
                                 image: CGImage?, icon: CGImage?,
-                                animated: [CALayer]) {
+                                animated: [CALayer],
+                                animatedRate: Double) {
         pending.remove(item.id)
         guard gen == generation, self.config != nil,
               active[item.id] == nil else { return }
+        // 预渲染期间倍速可能已变：结束时刻按当前倍速重算。
+        let end = endTime(of: item, layout: layout, config: config)
         guard end >= localTime() - 0.25 else { return }
         guard active.count < Self.maxActive else {
             dropped.insert(item.id)
@@ -601,6 +620,11 @@ private final class DanmakuEngine {
         for layer in animated {
             layer.opacity = alpha
             root.addSublayer(layer)
+            // 装饰动画时长按投递时倍速换算；期间倍速变了用
+            // 图层 speed 补偿，墙钟周期恒定。
+            if abs(animatedRate - playbackRate) > 0.01 {
+                scaleTiming(of: layer, factor: animatedRate / playbackRate)
+            }
         }
 
         let y = laneY(item: item, lane: lane, layout: layout, config: config)
@@ -610,11 +634,12 @@ private final class DanmakuEngine {
                 x: max((config.width - layout.spanWidth) / 2, 0)
                     + layout.spanWidth / 2,
                 y: centerY)
-            // 停留 4s 硬进硬出（对齐旧口径），提前进场时 opacity=0。
+            // 停留墙钟 4s 硬进硬出（对齐旧口径），本地时长
+            // ×倍速换算，提前进场时 opacity=0。
             let fade = CAKeyframeAnimation(keyPath: "opacity")
             fade.values = [0, 1, 1, 0]
             fade.keyTimes = [0, 0.01, 0.99, 1]
-            fade.duration = 4
+            fade.duration = 4 * playbackRate
             fade.beginTime = item.time
             fade.fillMode = .both
             fade.isRemovedOnCompletion = false
@@ -625,8 +650,10 @@ private final class DanmakuEngine {
             let move = CABasicAnimation(keyPath: "position.x")
             move.fromValue = startX
             move.toValue = -layout.spanWidth / 2
+            // 本地时长=墙钟穿越×倍速：墙钟速度恒为 speedPx，
+            // 只由弹窗速度设置决定，不随播放倍速。
             move.duration = Double(config.width + layout.spanWidth)
-                / Double(config.speedPx)
+                / Double(config.speedPx) * playbackRate
             move.beginTime = item.time
             move.fillMode = .both
             move.isRemovedOnCompletion = false
@@ -634,7 +661,9 @@ private final class DanmakuEngine {
         }
         container.addSublayer(root)
         active[item.id] = Active(root: root, base: base, animated: animated,
-                                 start: item.time, end: end)
+                                 start: item.time, end: end,
+                                 mode: item.mode,
+                                 spanWidth: layout.spanWidth)
     }
 
     /// 图片缓存淘汰：只删非活跃条目且保留其顺序记录。旧版
@@ -747,15 +776,16 @@ private final class DanmakuEngine {
             layouts[item.id] = layout
             if item.mode == 4 || item.mode == 5 {
                 if let lane = fixedFreeAt.firstIndex(where: { $0 <= item.time }) {
-                    fixedFreeAt[lane] = item.time + 4
+                    fixedFreeAt[lane] = item.time + 4 * playbackRate
                     lanes[item.id] = lane
                 } else {
                     lanes[item.id] = -1
                 }
                 continue
             }
+            // 入屏墙钟时长换算为播放秒数占轨。
             let enterDuration = Double(layout.spanWidth + 24)
-                / Double(max(config.speedPx, 1))
+                / Double(max(config.speedPx, 1)) * playbackRate
             if let lane = laneFreeAt.firstIndex(where: { $0 <= item.time }) {
                 laneFreeAt[lane] = item.time + enterDuration
                 lanes[item.id] = lane
@@ -781,9 +811,94 @@ private final class DanmakuEngine {
 
     private func endTime(of item: DanmakuItem, layout: DanmakuLayout,
                          config: DanmakuConfig) -> Double {
-        if item.mode == 4 || item.mode == 5 { return item.time + 4 }
+        if item.mode == 4 || item.mode == 5 {
+            return item.time + 4 * playbackRate
+        }
         return item.time + Double(config.width + layout.spanWidth)
-            / Double(config.speedPx)
+            / Double(config.speedPx) * playbackRate
+    }
+
+    // MARK: 倍速变化重锚（移动速度恒定）
+
+    /// 图层 speed 乘 factor 并保本地时间不跳相位。
+    private func scaleTiming(of layer: CALayer, factor: Double) {
+        let parentNow = layer.superlayer?
+            .convertTime(CACurrentMediaTime(), from: nil)
+            ?? CACurrentMediaTime()
+        let local = layer.convertTime(CACurrentMediaTime(), from: nil)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.speed *= Float(factor)
+        layer.beginTime = parentNow
+        layer.timeOffset = local
+        CATransaction.commit()
+    }
+
+    /// 倍速变化时在播弹幕保当前位置、按恒定 speedPx 重锚剩余
+    /// 行程（本地时长=剩余墙钟×新倍速）；未进场的整段时长按
+    /// 新倍速换算；装饰图层 speed 补偿保墙钟周期。轨道占用
+    /// 沿用旧换算（保守不重叠），新条目按新倍速占轨。
+    private func reanchorForRateChange(oldRate: Double) {
+        guard let config, !active.isEmpty else { return }
+        let now = localTime()
+        for (id, entry) in active {
+            var entry = entry
+            for layer in entry.animated {
+                scaleTiming(of: layer, factor: oldRate / playbackRate)
+            }
+            if entry.mode == 4 || entry.mode == 5 {
+                let fade = CAKeyframeAnimation(keyPath: "opacity")
+                fade.fillMode = .both
+                fade.isRemovedOnCompletion = false
+                if entry.start > now {
+                    fade.values = [0, 1, 1, 0]
+                    fade.keyTimes = [0, 0.01, 0.99, 1]
+                    fade.duration = 4 * playbackRate
+                    fade.beginTime = entry.start
+                    entry.end = entry.start + fade.duration
+                } else {
+                    let current = entry.root.presentation()?.opacity ?? 1
+                    let remainingWall = max(entry.end - now, 0) / oldRate
+                    fade.values = [current, current, 0]
+                    fade.keyTimes = [0, 0.99, 1]
+                    fade.duration = max(remainingWall * playbackRate, 0.01)
+                    fade.beginTime = now
+                    entry.end = now + fade.duration
+                }
+                entry.root.add(fade, forKey: "fixed")
+            } else {
+                let startX = config.width + entry.spanWidth / 2
+                let endX = -entry.spanWidth / 2
+                let move = CABasicAnimation(keyPath: "position.x")
+                move.fillMode = .both
+                move.isRemovedOnCompletion = false
+                if entry.start > now {
+                    move.fromValue = startX
+                    move.toValue = endX
+                    move.duration = Double(config.width + entry.spanWidth)
+                        / Double(config.speedPx) * playbackRate
+                    move.beginTime = entry.start
+                    entry.end = entry.start + move.duration
+                } else {
+                    let currentX = entry.root.presentation()?.position.x
+                        ?? startX
+                    let remainingWall = Double(max(currentX - endX, 0))
+                        / Double(max(config.speedPx, 1))
+                    move.fromValue = currentX
+                    move.toValue = endX
+                    move.duration = max(remainingWall * playbackRate, 0.01)
+                    move.beginTime = now
+                    entry.end = now + move.duration
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    entry.root.position = CGPoint(
+                        x: endX, y: entry.root.position.y)
+                    CATransaction.commit()
+                }
+                entry.root.add(move, forKey: "move")
+            }
+            active[id] = entry
+        }
     }
 
     /// items 已按时间排序，二分找窗口起点。
