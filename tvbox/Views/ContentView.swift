@@ -168,12 +168,19 @@ struct ContentView: View {
     /// 已去掉 glassEffectID 融合/拉伸/bounce 模仿件）。
     @ViewBuilder
     private var iosMainView: some View {
-        // 原生 TabView 五槽+role .search 共六项，iOS 26 溢出
-        // 成英文 Search/More 且追剧/我的被收进 More（用户
-        // 2026-12-13 录屏）。改全版本自绘 dock（YimiMusic
-        // GlassTabBar 五槽中文 + 右侧搜索圆钮），上滑收缩
-        // 自绘实现（见 legacyTabView overlay）。
+        // dock 四槽（首页/记录/直播/我的，追剧移入记录页）
+        // + role .search 独立圆钮共五项，不再溢出英文
+        // Search/More（用户 2026-12-13 口径）；iOS 26 原生
+        // 上滑收缩左侧圆钮、搜索圆钮右侧，低版本自绘同形态。
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            nativeTabView
+        } else {
+            legacyTabView
+        }
+        #else
         legacyTabView
+        #endif
     }
 
     #if compiler(>=6.2)
@@ -206,9 +213,6 @@ struct ContentView: View {
                     }
                 }
             }
-            Tab("追剧", systemImage: "calendar.badge.clock", value: 3) {
-                FollowView(isActive: selectedTab == 3)
-            }
             Tab("我的", systemImage: "person", value: 4) {
                 SettingsView()
                     .safeAreaInset(edge: .bottom) {
@@ -218,7 +222,7 @@ struct ContentView: View {
             // 搜索独立成 dock 右侧单独圆钮（role .search 系统
             // 分离呈现，dock 本体随之缩短，Rex/YimiMusic 形态）；
             // 右上只留三点按钮。
-            Tab(value: 5, role: .search) {
+            Tab("搜索", systemImage: "magnifyingglass", value: 5, role: .search) {
                 configurationContent { SearchView() }
             }
         }
@@ -252,9 +256,6 @@ struct ContentView: View {
                 .tag(2)
                 .toolbar(.hidden, for: .tabBar)
             }
-            FollowView(isActive: selectedTab == 3)
-                .tag(3)
-                .toolbar(.hidden, for: .tabBar)
             // 我的直达设置；底部留白避开悬浮底栏。
             SettingsView()
                 .safeAreaInset(edge: .bottom) {
@@ -353,7 +354,6 @@ struct ContentView: View {
         if !hideLiveTab {
             items.append(.init(tab: 2, title: "直播", icon: "tv"))
         }
-        items.append(.init(tab: 3, title: "追剧", icon: "calendar.badge.clock"))
         items.append(.init(tab: 4, title: "我的", icon: "person"))
         return items
     }
