@@ -438,13 +438,15 @@ struct HomeView: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .frame(height: 44)
+                // 图标锚定左侧：宽度动画只向右拉长，图标不飞入
+                .frame(width: siteCapsuleExpanded ? 210 : 52,
+                       height: 44, alignment: .leading)
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .glassCapsule(interactive: true, clear: true)
             .animation(reduceMotion ? .easeOut(duration: 0.2)
-                       : .spring(response: 0.38, dampingFraction: 0.82),
+                       : .spring(response: 0.65, dampingFraction: 0.85),
                        value: siteCapsuleExpanded)
             .accessibilityLabel("当前站点：\(apiConfig.homeSourceBean?.name ?? "未选择")，点按切换")
 
@@ -523,9 +525,11 @@ struct HomeView: View {
                             .transition(.opacity)
                     }
                 }
+                .frame(width: siteCapsuleExpanded ? 190 : 30,
+                       alignment: .leading)
             }
             .animation(reduceMotion ? .easeOut(duration: 0.2)
-                       : .spring(response: 0.38, dampingFraction: 0.82),
+                       : .spring(response: 0.65, dampingFraction: 0.85),
                        value: siteCapsuleExpanded)
             .accessibilityLabel("当前站点：\(apiConfig.homeSourceBean?.name ?? "未选择")，点按切换")
         }
