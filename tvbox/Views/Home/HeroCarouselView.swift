@@ -985,6 +985,13 @@ private struct HeroPageView: View, Equatable {
             }
             .brightness(0.03)
             .saturation(1.08)
+            // 先定框裁剪再挂蒙版（同详情 heroPoster 口径）：
+            // 海报图比盒高 80 且上移 40，旧写法蒙版按图高
+            // 铺，盒底处海报仍约 15% 不透明被盒底裁切，
+            // 就是首页羽化硬边；详情图高等于盒高故无此边。
+            // 定框后羽化带 380 在盒内走完，盒底完全透明。
+            .frame(width: width, height: height)
+            .clipped()
             // 长羽化蒙版：海报细节自盒高约 40–46% 起缓入缓出淡进取色底，
             // 盒底完全透明，下方分区与羽化尾部同色，不露硬边（Android vc117）。
             .mask(HeroCarouselView.featherMask(height: height))
