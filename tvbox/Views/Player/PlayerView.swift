@@ -459,6 +459,7 @@ struct AVPlayerContentView: View {
     @State private var ownedSubtitles = SystemSubtitleController()
     private var subtitles: SystemSubtitleController { sharedController?.subtitles ?? ownedSubtitles }
     @State private var sleepPreventionOwner = UUID()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var videoZoomScale: CGFloat = 1.0
     /// 画面适配方式（播放设置 PLAY_SCALE）：适应屏幕/填满屏幕/拉伸填满（Rex 三档）；
     /// 播放器内切换与设置页共用同一键，跨集保留。
@@ -624,7 +625,7 @@ struct AVPlayerContentView: View {
             loadDanmaku()
             chrome.wake()
             chrome.setPlaying(isPlaying)
-            beginNowPlaying()
+            // 前台不写 Now Playing，切后台才写（灵动岛）。
             #if os(macOS)
             PlaybackSleepPreventer.shared.setPlaybackActive(isPlaying, owner: sleepPreventionOwner)
             #endif
@@ -636,7 +637,13 @@ struct AVPlayerContentView: View {
             seekPreview.configure(urlString: urlString, headers: headers)
             loadDanmaku()
             chrome.wake()
-            beginNowPlaying()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
+            } else {
+                beginNowPlaying()
+            }
         }
         .onChange(of: headers) { _, _ in
             syncRateFromSettings()
@@ -832,6 +839,7 @@ struct AVPlayerContentView: View {
     }
 
     private func updateNowPlaying() {
+        guard scenePhase != .active else { return }
         PlayerNowPlaying.shared.update(
             owner: sleepPreventionOwner,
             isPlaying: isPlaying,
