@@ -706,8 +706,12 @@ struct DetailDiscTransitionOverlay: View {
         let blackAlpha = isExit ? 1
             : 1 - (1 - baseAlpha) * (1 - dimAlpha)
         return ZStack(alignment: .topLeading) {
+            // 黑底铺满实际屏幕（横屏 cover 内竖屏参考几何
+            // 居中时两侧也不露播放器），全程纯黑只有动画。
             Color.black.opacity(blackAlpha)
-                .frame(width: w, height: h)
+                .frame(width: size.width, height: size.height)
+                .offset(x: -(size.width - w) * 0.5,
+                        y: -(size.height - h) * 0.5)
 
             // 机身画在最底层：托盘压在它上面，像从机身中间
             // 的胶囊口进出（Android 图层序）。

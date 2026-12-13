@@ -334,13 +334,13 @@ struct DetailView: View {
                                        scrollMists: true,
                                        mistPaused: discRevealing || discEntering)
                     .ignoresSafeArea()
-                    .opacity(discRevealing ? 0 : 1)
+                    .opacity(discRevealing || discExiting ? 0 : 1)
 
                 // 入场不再整页放大（旧 1.25 倍与光碟收碟曲线
                 // 不一致、整页重绘掉帧）：内容静止，光碟覆盖层
                 // 从海报头几何收碟、黑底同步压下。
                 content(size: containerSize, topInset: geometry.safeAreaInsets.top)
-                    .opacity(discRevealing ? 0 : 1)
+                    .opacity(discRevealing || discExiting ? 0 : 1)
 
                 // 顶部返回/收藏：首页同款真玻璃，固定不随上滑滑出（Rex 口径）。
                 // 位置与首页站点行对齐：GeometryReader 已在安全区内，
@@ -381,20 +381,6 @@ struct DetailView: View {
                         self.removedToastText = nil
                     }
                     .zIndex(4)
-                }
-                if discRevealing {
-                    // 与 cover 内出场覆盖层同钟预置：关 cover
-                    // 时已在交棒几何继续放大，无重启空帧。
-                    DetailDiscTransitionOverlay(
-                        posterURL: URL.posterURL(from: displayPic),
-                        mode: .exit,
-                        detailSnapshot: discDetailSnapshot,
-                        posterHeight: discPosterHeight,
-                        startDate: discExitStartDate,
-                        suspended: showFullScreen,
-                        finishAfter: DetailDiscTransitionOverlay.exitTotalDuration
-                    ) { discRevealing = false }
-                    .zIndex(6)
                 }
                 if discEntering {
                     DetailDiscTransitionOverlay(
@@ -699,9 +685,11 @@ struct DetailView: View {
                     urlString: url,
                     headers: viewModel.playbackHeaders,
                     sourceSubtitles: viewModel.sourceSubtitles,
-                    startPosition: viewModel.currentPlaybackSeconds(),
-                    onProgressChanged: handlePlaybackProgress,
-                    onPlaybackEnded: handlePlaybackEnded,
+                    startPosition: viewModel.resumeSeconds,
+                    onProgressChanged: { seconds, duration in
+                        handlePlaybackProgress(url: url, seconds, duration)
+                    },
+                    onPlaybackEnded: { handlePlaybackEnded(url: url) },
                     canPlayNext: canPlayNextEpisode,
                     onPlayNext: playNextEpisodeIfNeeded,
                     systemController: sharedSystemController,
@@ -762,9 +750,11 @@ struct DetailView: View {
                     urlString: url,
                     headers: viewModel.playbackHeaders,
                     sourceSubtitles: viewModel.sourceSubtitles,
-                    startPosition: viewModel.currentPlaybackSeconds(),
-                    onProgressChanged: handlePlaybackProgress,
-                    onPlaybackEnded: handlePlaybackEnded,
+                    startPosition: viewModel.resumeSeconds,
+                    onProgressChanged: { seconds, duration in
+                        handlePlaybackProgress(url: url, seconds, duration)
+                    },
+                    onPlaybackEnded: { handlePlaybackEnded(url: url) },
                     canPlayNext: canPlayNextEpisode,
                     onPlayNext: playNextEpisodeIfNeeded,
                     systemController: sharedSystemController,
@@ -842,7 +832,8 @@ struct DetailView: View {
                     mode: .exit,
                     detailSnapshot: discDetailSnapshot,
                     posterHeight: discPosterHeight,
-                    startDate: discExitStartDate
+                    startDate: discExitStartDate,
+                    finishAfter: DetailDiscTransitionOverlay.exitTotalDuration
                 ) {
                     finishDiscExit()
                 }
@@ -2148,22 +2139,21 @@ struct DetailView: View {
             return
         }
         discExitStartDate = Date()
-        // 单层：reveal 覆盖层不在 cover 下预置（与 cover 内
-        // 出场覆盖层双层同显=两层详情），关 cover 后才插入。
+        // 单层重做：整段出场（含放大成详情页）只在 cover
+        // 内一层播完，详情页下不预置 reveal 层。旧版交棒时
+        // 关 cover+插入 reveal 层，cover 关闭动画把上层整页
+        // 下移飞出、与下层 reveal 同显=两层详情。
         discRevealing = false
         discExiting = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + DetailDiscTransitionOverlay.exitDuration + 0.02) {
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + DetailDiscTransitionOverlay.handOverTime
+        ) {
             PlayerOrientation.restore()
         }
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + DetailDiscTransitionOverlay.exitDuration
+            deadline: .now() + DetailDiscTransitionOverlay.exitTotalDuration
         ) {
             finishDiscExit()
-        }
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + DetailDiscTransitionOverlay.exitTotalDuration + 0.05
-        ) {
-            discRevealing = false
         }
         #else
         isFullScreenDismissing = true
@@ -2178,13 +2168,19 @@ struct DetailView: View {
     private func finishDiscExit() {
         guard discExiting, showFullScreen else { return }
         isFullScreenDismissing = true
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
+        // 放大终帧=详情页本体快照铺满，与底下真详情同位；
+        // 无动画瞬间关 cover 接管，不滑出、不双层。
+        #if os(iOS)
+        UIView.performWithoutAnimation {
+            discExiting = false
+            discRevealing = false
             showFullScreen = false
-            // cover 已关才插入 reveal 层，任一时刻只有一层。
-            discRevealing = true
         }
+        #else
+        discExiting = false
+        discRevealing = false
+        showFullScreen = false
+        #endif
     }
 
     /// 无光碟动画的关 cover（减动效退出、解析占位关闭）：
@@ -2415,6 +2411,12 @@ struct DetailView: View {
             moved = viewModel.playPrevious()
         }
         if moved {
+            // 立即停旧集：解析新集期间旧集继续播会持续回写
+            // 旧进度污染新集起播点（跳片尾）。
+            sharedSystemController.stop()
+            sharedMPVController.stop()
+            sharedAetherController.stop()
+            lastPersistedProgress = 0
             saveHistoryForCurrentEpisode()
         }
     }
@@ -2567,7 +2569,11 @@ struct DetailView: View {
         }
     }
 
-    private func handlePlaybackProgress(_ seconds: Double, _ duration: Double?) {
+    /// 进度回调带地址身份：切集解析期间旧集单例引擎仍在
+    /// tick，旧进度写进新集会让下一集起播跳到片尾（设片尾
+    /// 后自动切集失效/下一集跳片尾根源）。地址不符直接丢。
+    private func handlePlaybackProgress(url: String, _ seconds: Double, _ duration: Double?) {
+        guard viewModel.playUrl == url else { return }
         viewModel.observePlaybackEvidence(seconds: seconds, playing: sharedSystemController.isActuallyPlaying || sharedMPVController.isActuallyPlaying || sharedAetherController.isActuallyPlaying)
         viewModel.updatePlaybackProgress(seconds: seconds, duration: duration)
         persistHistoryIfNeeded(force: false, currentProgress: seconds)
@@ -2650,7 +2656,10 @@ struct DetailView: View {
 
     /// 播完/跳过片尾的自动切集入口：自动连播关闭时停住（手动下一集走
     /// playNextEpisodeIfNeeded，不受此开关影响）。
-    private func handlePlaybackEnded() {
+    private func handlePlaybackEnded(url: String) {
+        // 旧集迟到的 ended/片尾触发（手动切集解析中）不许
+        // 再切一集；身份不符丢弃。
+        guard viewModel.playUrl == url else { return }
         guard AppSettings.autoPlayNext else { return }
         playNextEpisodeIfNeeded()
     }
@@ -2662,6 +2671,12 @@ struct DetailView: View {
         }
 
         if moved {
+            // 立即停旧集：解析新集期间旧集继续播会持续回写
+            // 旧进度污染新集起播点（跳片尾）。
+            sharedSystemController.stop()
+            sharedMPVController.stop()
+            sharedAetherController.stop()
+            lastPersistedProgress = 0
             saveHistoryForCurrentEpisode()
         }
     }

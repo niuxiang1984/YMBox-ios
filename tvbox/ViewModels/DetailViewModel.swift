@@ -233,6 +233,7 @@ class DetailViewModel: ObservableObject {
         vodInfo?.playIndex = index
         resumeSeconds = 0
         realtimeProgressSeconds = 0
+        lastKnownDurationSeconds = 0
         
         if let episode = vodInfo?.currentEpisode {
             // 仅当剧集 URL 变化时重置清晰度选择。
@@ -477,7 +478,9 @@ class DetailViewModel: ObservableObject {
     }
 
     func updatePlaybackProgress(seconds: Double, duration: Double? = nil) {
-        guard seconds.isFinite else { return }
+        // 解析新集期间 playUrl 为空，旧集迟到进度一律不收，
+        // 防新集起播点被旧集片尾进度污染。
+        guard seconds.isFinite, playUrl != nil else { return }
         realtimeProgressSeconds = max(seconds, 0)
         if let duration, duration.isFinite, duration > 0 {
             lastKnownDurationSeconds = duration
