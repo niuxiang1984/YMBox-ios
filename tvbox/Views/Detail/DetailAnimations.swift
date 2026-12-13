@@ -482,14 +482,14 @@ enum DiscTransitionMode {
 
 struct DetailDiscTransitionOverlay: View {
     /// 入场总时长 EnterMs（详情页所有者计时与覆盖层共用）。
-    static let enterDuration: Double = 0.98
+    static let enterDuration: Double = 1.25
     /// 出场在全屏 cover 内的时长 DiscExitOutMs+DiscExitTailMs：
     /// 到点关 cover，reveal 覆盖层凭同一时钟继续后段。
-    static let exitDuration: Double = 0.64
+    static let exitDuration: Double = 0.82
     /// 出场全程：出碟 640ms + reveal 200ms。
-    static let exitTotalDuration: Double = 0.84
+    static let exitTotalDuration: Double = 1.14
     /// 交棒时刻：光碟落到交棒点、reveal 开始。
-    static let handOverTime: Double = 0.64
+    static let handOverTime: Double = 0.82
 
     let posterURL: URL?
     let mode: DiscTransitionMode
@@ -610,9 +610,11 @@ struct DetailDiscTransitionOverlay: View {
         // q=0.20+p×0.80，introT 恒 1。
         let p: CGFloat
         if isExit {
-            p = t < 0.43
-                ? 1 - 0.45 * CGFloat(t / 0.43)
-                : max(0.55 - 0.55 * CGFloat((t - 0.43) / 0.21), 0)
+            let seg1 = Self.exitDuration * 0.43 / 0.64
+            let seg2 = Self.exitDuration - seg1
+            p = t < seg1
+                ? 1 - 0.45 * CGFloat(t / seg1)
+                : max(0.55 - 0.55 * CGFloat((t - seg1) / seg2), 0)
         } else {
             p = CGFloat(min(t / Self.enterDuration, 1))
         }
@@ -678,7 +680,7 @@ struct DetailDiscTransitionOverlay: View {
             // 交棒后 reveal（Android DetailScreen 同式）：
             // 200ms CubicBezier(0.18,0.92,0.22,1) 起手带速度、
             // 尾巴极短；窗口长到整屏，圆角 50→20→0 两段。
-            let raw = min(max((t - Self.handOverTime) / 0.20, 0), 1)
+            let raw = min(max((t - Self.handOverTime) / (Self.exitTotalDuration - Self.handOverTime), 0), 1)
             let r = cubicBezierY(raw, 0.18, 0.92, 0.22, 1)
             discW = discInCard + (w - discInCard) * r
             discH = discInCard + (h - discInCard) * r

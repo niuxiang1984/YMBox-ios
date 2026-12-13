@@ -2152,7 +2152,7 @@ struct DetailView: View {
         // 出场覆盖层双层同显=两层详情），关 cover 后才插入。
         discRevealing = false
         discExiting = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.66) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + DetailDiscTransitionOverlay.exitDuration + 0.02) {
             PlayerOrientation.restore()
         }
         DispatchQueue.main.asyncAfter(

@@ -77,6 +77,8 @@ final class BadgeStore: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var compileFailed = 0
     private var matchGeneration = 0
+    private var lastMatchKey = ""
+    private var lastMatchResult: BadgeMatchResult?
 
     var sourceURL: String {
         UserDefaults.standard.string(forKey: Self.urlKey) ?? ""
@@ -173,6 +175,15 @@ final class BadgeStore: ObservableObject {
     /// 诊断每步写明断点：候选空/规则 0/命中 0/待渲染，渲染
     /// 结果由 appendRenderDiagnostic 按代次续写。
     func match(candidates: [String]) async -> BadgeMatchResult {
+        // 去重：PlayerChrome 触发与 BadgeRowView 渲染各调一次
+        // match，旧版代次互增、渲染方 guard 代次失败直接返回，
+        // 命中 4 枚永远待渲染。同候选同包直接回上次结果同代次。
+        let dedupeKey = candidates.joined(separator: "\u{1}")
+            + "|\(revision)|\(pack.rawValue)"
+        if dedupeKey == lastMatchKey, let lastMatchResult {
+            return lastMatchResult
+        }
+        lastMatchKey = dedupeKey
         matchGeneration += 1
         let generation = matchGeneration
         let list = candidates
@@ -242,9 +253,11 @@ final class BadgeStore: ObservableObject {
                 + " · 图标 \(matched.map { URL(string: $0.imageURL)?.lastPathComponent ?? "?" }.joined(separator: ","))"
                 + "\n" + breakpoint + candidateNote
         }
-        return BadgeMatchResult(badges: matched, generation: generation,
+        let result = BadgeMatchResult(badges: matched, generation: generation,
                                 ruleCount: ruleCount,
                                 candidateCount: list.count)
+        if generation == matchGeneration { lastMatchResult = result }
+        return result
     }
 
     /// 渲染结果续写诊断（仅最新代次，防旧任务覆盖）；逐枚

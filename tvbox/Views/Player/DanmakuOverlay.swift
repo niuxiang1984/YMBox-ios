@@ -221,6 +221,7 @@ private final class DanmakuEngine {
     private var playbackRate: Double = 1
     private var alpha: Float = 1
     private var diagnosedFingerprint = ""
+    private var lastDiagnosticAt: Date?
 
     // 轨道分配（增量游标 + 当前轮次起点）
     private var lanes: [Int: Int] = [:]
@@ -602,7 +603,11 @@ private final class DanmakuEngine {
             schedulePrepare(item: item, layout: layout, lane: lane,
                             end: end, config: config)
         }
-        if diagnosedFingerprint != fingerprint, !items.isEmpty {
+        // 诊断实时更新（2 秒节流）：旧版只在首次 tick 写一次，
+        // 起播前本地时 0/活跃 0 的快照被当成一直不渲染。
+        if !items.isEmpty,
+           lastDiagnosticAt.map({ Date().timeIntervalSince($0) >= 2 }) ?? true {
+            lastDiagnosticAt = Date()
             diagnosedFingerprint = fingerprint
             let layerCount = active.values.reduce(0) {
                 $0 + 2 + $1.animated.reduce(0) {
@@ -613,7 +618,13 @@ private final class DanmakuEngine {
                 + " 图层\(layerCount) 容器\(Int(config.width))x\(Int(config.height))"
                 + " 本地时\(String(format: "%.1f", now)) 条数\(items.count)"
             Task { @MainActor in
-                AppDiagnosticStore.shared.danmakuSection += note
+                // 替换旧渲染段，不无限追加。
+                var section = AppDiagnosticStore.shared.danmakuSection
+                if let range = section.range(of: " · 渲染 活跃") {
+                    section = String(section[..<range.lowerBound])
+                }
+                AppDiagnosticStore.shared.danmakuSection = section + note
+                    + " 播放中\(self.playing) 容器层\(self.container.sublayers?.count ?? 0)"
             }
         }
         if dropped.count > 4000 { dropped.removeAll() }
