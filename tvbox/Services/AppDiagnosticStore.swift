@@ -13,7 +13,7 @@ final class AppDiagnosticStore: ObservableObject {
     @Published var playbackSection = "（暂无播放失败记录）"
     @Published var configSection = "（未查询）"
     @Published var danmakuSection = "（未请求）"
-    @Published var badgeSection = "（未匹配）"
+    @Published var badgeSection = "（未匹配：徽章匹配未被调用，播放页未挂载或未进全屏）"
 
     private init() {}
 
