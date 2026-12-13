@@ -1480,39 +1480,73 @@ private struct HeroSwipeProbe: UIViewRepresentable {
 /// 及其 cell 默认 clipsToBounds，下拉时海报上移溢出盒顶
 /// 被裁露出底色。只关裁剪，不动分页滚动本身。
 private struct HeroPagingClipProbe: UIViewRepresentable {
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
         view.isUserInteractionEnabled = false
         view.backgroundColor = .clear
-        DispatchQueue.main.async { Self.unclip(from: view) }
         return view
     }
-    func updateUIView(_ view: UIView, context: Context) {
-        DispatchQueue.main.async { Self.unclip(from: view) }
+    func updateUIView(_ view: ProbeView, context: Context) {
+        view.unclip()
+        DispatchQueue.main.async { [weak view] in view?.unclip() }
     }
-    private static func unclip(from view: UIView) {
-        // 从探针向上找分页 scrollView 的祖先链容器，
-        // 再向下放开其全部子视图裁剪。
-        var root: UIView? = view
-        while let parent = root?.superview {
-            root = parent
-            if parent is UIScrollView { break }
+
+    /// 布局时反复放开裁剪：分页 cell 复用/新建后 clipsToBounds
+    /// 会被系统重置，只在 make/update 时处理一次不够（真机
+    /// 下拉海报整块下移、顶部露底色即此因）。
+    final class ProbeView: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            unclip()
+            DispatchQueue.main.async { [weak self] in self?.unclip() }
         }
-        guard let root else { return }
-        func walk(_ v: UIView) {
-            v.clipsToBounds = false
-            v.layer.masksToBounds = false
-            v.subviews.forEach(walk)
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            unclip()
         }
-        // 只处理分页 scrollView 子树，不碰首页外层滚动视图。
-        func findPaging(_ v: UIView) -> UIScrollView? {
-            if let sv = v as? UIScrollView, sv.isPagingEnabled { return sv }
-            for sub in v.subviews {
-                if let found = findPaging(sub) { return found }
+        func unclip() {
+            // 探针与 TabView 同挂 Hero 盒内：向上找到外层纵滚
+            // 为根，再向下找原生分页 scrollView。
+            var root: UIView? = self
+            var outerScroll: UIScrollView?
+            while let parent = root?.superview {
+                root = parent
+                if let scroll = parent as? UIScrollView {
+                    outerScroll = scroll
+                    break
+                }
             }
-            return nil
+            guard let root else { return }
+            func findPaging(_ v: UIView) -> UIScrollView? {
+                if let sv = v as? UIScrollView, sv.isPagingEnabled { return sv }
+                for sub in v.subviews {
+                    if let found = findPaging(sub) { return found }
+                }
+                return nil
+            }
+            guard let paging = findPaging(root) else { return }
+            func walk(_ v: UIView) {
+                if v.clipsToBounds { v.clipsToBounds = false }
+                if v.layer.masksToBounds { v.layer.masksToBounds = false }
+                v.subviews.forEach(walk)
+            }
+            // 分页子树全放开（cell/hosting 层裁海报上移溢出）。
+            walk(paging)
+            // 关键差异（对照详情页）：详情海报直挂纵滚，offset
+            // 上移只受纵滚 bounds（屏顶）约束；首页海报与纵滚
+            // 之间还隔着 TabView 容器等中间层，任一层裁剪都会
+            // 把上移盖屏顶的海报切回盒顶、整块看似下移露底。
+            // 故分页到外层纵滚（不含）之间的全部祖先一并放开；
+            // 纵滚本身 bounds 即屏幕，保留裁剪不露屏外内容。
+            var node = paging.superview
+            while let current = node, current !== outerScroll {
+                if current.clipsToBounds { current.clipsToBounds = false }
+                if current.layer.masksToBounds {
+                    current.layer.masksToBounds = false
+                }
+                node = current.superview
+            }
         }
-        if let paging = findPaging(root) { walk(paging) }
     }
 }
 #endif
