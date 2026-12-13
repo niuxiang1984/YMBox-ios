@@ -17,6 +17,7 @@ struct ContinueWatchingRow: View {
 
     var body: some View {
         let items = Array(records.prefix(12))
+        Group {
         if !items.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 HomeSectionHeader(title: "继续观看")
@@ -37,6 +38,7 @@ struct ContinueWatchingRow: View {
                     .padding(.horizontal, 16)
                 }
             }
+        }
         }
         .task(id: records.prefix(12).map(\.vodId).joined(separator: ",")) {
             await loadStills()
