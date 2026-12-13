@@ -206,9 +206,9 @@ struct AudioModeView: View {
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
                 titleBlock
-                lyricPreview(lineCount: size.height > 520 ? 6 : 3)
-                    .frame(width: controlsWidth,
-                           height: size.height > 520 ? 162 : 80)
+                lyricPreview(lineCount: 6)
+                    .frame(width: controlsWidth, height: 150)
+                    .padding(.top, 18)
                 Spacer(minLength: 0)
                 progressRow(width: controlsWidth, scale: scale)
                 Color.clear.frame(height: 12 * scale)
