@@ -36,7 +36,7 @@ struct DanmakuOverlay: View {
 
     @AppStorage(HawkConfig.DANMAKU_ALPHA) private var alpha = 1.0
     @AppStorage(HawkConfig.DANMAKU_SIZE) private var sizeScale = 0.8
-    @AppStorage(HawkConfig.DANMAKU_SPEED) private var speed = 1.5
+    @AppStorage("player_danmaku_speed_value") private var speed = 1.0
     @AppStorage(HawkConfig.DANMAKU_MAX_LINE) private var maxLine = 3
     @AppStorage(HawkConfig.DANMAKU_RANDOM_COLOR) private var randomColor = false
     @AppStorage(HawkConfig.DANMAKU_FANCY) private var fancy = true
@@ -87,7 +87,11 @@ private struct DanmakuConfig {
     }
     /// 默认 1.5 与旧版 width/12*1.5 同速；因子越大越慢（Android 口径）。
     var speedPx: CGFloat {
-        max(width, 1) / 8 * CGFloat(1.5 / max(speed, 0.2))
+        // 数字速度 0.5–3.0：1.0=适中，0.5 比超慢再慢一点，
+        // 3.0=原最快 3 倍。
+        let v = min(max(speed, 0.5), 3.0)
+        let factor = v <= 1 ? 1.5 + (1 - v) * 2.2 : 1.5 / pow(v, 1.37)
+        return max(width, 1) / 8 * CGFloat(1.5 / factor)
     }
     var lineCount: Int { min(max(maxLine, 1), 15) }
     /// 轨道高：字号×1.35×行距倍率（默认 1 与旧版一致）。

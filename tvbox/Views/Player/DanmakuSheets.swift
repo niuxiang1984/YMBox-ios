@@ -161,7 +161,7 @@ struct DanmakuSettingsPanel: View {
     @AppStorage(HawkConfig.DANMAKU_FANCY) private var fancy = true
     @AppStorage(HawkConfig.DANMAKU_FANCY_RATIO) private var fancyRatio = 30.0
     @AppStorage(HawkConfig.DANMAKU_ICON) private var icon = true
-    @AppStorage(HawkConfig.DANMAKU_SPEED) private var speed = 1.5
+    @AppStorage("player_danmaku_speed_value") private var speed = 1.0
     @AppStorage(HawkConfig.DANMAKU_SIZE) private var sizeScale = 0.8
     @AppStorage(HawkConfig.DANMAKU_MAX_LINE) private var maxLine = 3
     @AppStorage(HawkConfig.DANMAKU_ALPHA) private var alpha = 1.0
@@ -329,14 +329,16 @@ struct DanmakuSettingsPanel: View {
             .allowsHitTesting(fancy)
 
             labelRow("弹幕速度") {
-                HStack(spacing: 8) {
-                    ForEach(Self.speedOptions, id: \.value) { option in
-                        chip(option.title,
-                             selected: abs(speed - option.value) < 0.001) {
-                            speed = option.value
-                        }
-                    }
-                }
+                stepperContent(
+                    valueText: String(format: "%.1f", speed),
+                    canDecrement: speed > 0.5 + 0.001,
+                    canIncrement: speed < 3.0 - 0.001,
+                    decrement: {
+                        speed = max(0.5, (speed * 10 - 1).rounded() / 10)
+                    },
+                    increment: {
+                        speed = min(3.0, (speed * 10 + 1).rounded() / 10)
+                    })
             }
             labelRow("弹幕大小") {
                 stepperContent(
@@ -398,10 +400,6 @@ struct DanmakuSettingsPanel: View {
         .padding(.top, 8)
     }
 
-    private static let speedOptions: [(title: String, value: Double)] = [
-        ("超慢", 2.4), ("慢", 1.8), ("适中", 1.5), ("快", 1.0),
-    ]
-
     private var statusText: String {
         loader.status.text ?? "未加载"
     }
@@ -409,7 +407,7 @@ struct DanmakuSettingsPanel: View {
     /// 重置回默认（不清开关与 API，对齐 Android reset）。
     private func reset() {
         randomColor = false
-        speed = 1.5
+        speed = 1.0
         sizeScale = 0.8
         maxLine = 3
         alpha = 1.0
