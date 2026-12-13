@@ -2148,7 +2148,9 @@ struct DetailView: View {
             return
         }
         discExitStartDate = Date()
-        discRevealing = true
+        // 单层：reveal 覆盖层不在 cover 下预置（与 cover 内
+        // 出场覆盖层双层同显=两层详情），关 cover 后才插入。
+        discRevealing = false
         discExiting = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.66) {
             PlayerOrientation.restore()
@@ -2178,7 +2180,11 @@ struct DetailView: View {
         isFullScreenDismissing = true
         var transaction = Transaction()
         transaction.disablesAnimations = true
-        withTransaction(transaction) { showFullScreen = false }
+        withTransaction(transaction) {
+            showFullScreen = false
+            // cover 已关才插入 reveal 层，任一时刻只有一层。
+            discRevealing = true
+        }
     }
 
     /// 无光碟动画的关 cover（减动效退出、解析占位关闭）：

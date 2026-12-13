@@ -681,8 +681,11 @@ struct DetailDiscTransitionOverlay: View {
             let raw = min(max((t - Self.handOverTime) / 0.20, 0), 1)
             let r = cubicBezierY(raw, 0.18, 0.92, 0.22, 1)
             discW = discInCard + (w - discInCard) * r
-            discH = discInCard + (h - discInCard) * pow(r, 0.62)
-            discCenterY = handOverY * (1 - r) + h * 0.5 * r
+            discH = discInCard + (h - discInCard) * r
+            // 窗口顶边单调上移至 0、铺满停住：旧版中心与高
+            // 不同步插值，快照内容随窗口下移飞出屏幕。
+            let windowTop = (handOverY - discInCard * 0.5) * (1 - r)
+            discCenterY = windowTop + discH * 0.5
             let k1 = clamp01(r / 0.35)
             let k2 = clamp01((r - 0.35) / 0.65)
             let corner = (50 - 30 * k1) * (1 - k2)
@@ -760,9 +763,8 @@ struct DetailDiscTransitionOverlay: View {
                             #endif
                         }
                             .frame(width: w, height: h)
-                            .scaleEffect(max(discW / w, discH / h),
-                                         anchor: .topLeading)
-                            .offset(x: (discW - w * max(discW / w, discH / h)) * 0.5)
+                            .scaleEffect(discW / w, anchor: .topLeading)
+                            .offset(x: (discW - w * (discW / w)) * 0.5)
                     }
                     .frame(width: discW, height: discH,
                            alignment: .topLeading)
