@@ -99,8 +99,8 @@ struct FollowTicketOverlay: View {
 
     @ViewBuilder
     private func ticketScene(size: CGSize, progress p: CGFloat) -> some View {
-        let w = size.width
-        let h = size.height
+        let sizeW = size.width
+        let sizeH = size.height
         let unit = min(w, h)
         // 票根尺寸：宽按屏宽 68.75%，高按屏高 13% 封顶，宽高比 2.56。
         let rawTicketW = w * 0.6875
@@ -574,13 +574,13 @@ struct DetailDiscTransitionOverlay: View {
         // iPhone 横屏时按竖屏参考尺寸算几何（短边/长边互换），
         // 关 cover 前后逐帧同位，不跳位；iPad/竖屏用实际尺寸。
         #if os(iOS)
-        let phoneLandscape = isExit && w > h
+        let phoneLandscape = isExit && sizeW > sizeH
             && UIDevice.current.userInterfaceIdiom == .phone
         #else
         let phoneLandscape = false
         #endif
-        let refW = phoneLandscape ? h : w
-        let refH = phoneLandscape ? w : h
+        let refW = phoneLandscape ? sizeH : sizeW
+        let refH = phoneLandscape ? sizeW : sizeH
         let unit = min(refW, refH)
         // 出场全程按竖屏参考几何绘制并居中于实际屏：横屏
         // cover 与竖屏详情两层同几何，不旋转成方块歪斜、
