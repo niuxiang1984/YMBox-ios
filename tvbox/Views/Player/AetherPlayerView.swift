@@ -338,7 +338,7 @@ final class AetherPlayerSessionController: ObservableObject {
         pictureInPictureController = nil
         pictureInPictureDelegate = nil
         pictureInPictureAvailable = false
-        engine?.pictureInPictureActive = false
+        MainActor.assumeIsolated { engine?.pictureInPictureActive = false }
         #endif
         wantsPlay = false
         isTransientRateActive = false
@@ -877,7 +877,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 .filter { !$0.isEmpty }.joined(separator: " ")
             facts.channels = audio.channels
             facts.sampleRate = audio.sampleRate
-            facts.audioBitrate = audio.bitrate.isFinite ? Int(min(max(audio.bitrate, 0), 100_000_000)) : 0
+            facts.audioBitrate = Int(min(max(audio.bitrate, 0), 100_000_000))
         }
         let sources = BadgeRuntimeSources.candidates(
             facts: facts, urlString: currentURLString ?? "")
@@ -1039,16 +1039,16 @@ private final class AetherPiPDelegate: NSObject,
     init(engine: AetherEngine) { self.engine = engine }
     func pictureInPictureControllerWillStartPictureInPicture(
         _ controller: AVPictureInPictureController) {
-        engine?.pictureInPictureActive = true
+        MainActor.assumeIsolated { engine?.pictureInPictureActive = true }
     }
     func pictureInPictureControllerDidStopPictureInPicture(
         _ controller: AVPictureInPictureController) {
-        engine?.pictureInPictureActive = false
+        MainActor.assumeIsolated { engine?.pictureInPictureActive = false }
     }
     func pictureInPictureController(
         _ controller: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error) {
-        engine?.pictureInPictureActive = false
+        MainActor.assumeIsolated { engine?.pictureInPictureActive = false }
     }
 }
 #endif

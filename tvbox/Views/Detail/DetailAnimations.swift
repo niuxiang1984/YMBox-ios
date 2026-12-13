@@ -736,13 +736,13 @@ struct DetailDiscTransitionOverlay: View {
                 // 放大到整屏即详情页，终帧真页同位接管。
                 if revealing, let detailSnapshot {
                     ZStack(alignment: .topLeading) {
-                        #if os(macOS)
-                        Image(nsImage: detailSnapshot)
-                            .resizable()
-                        #else
-                        Image(uiImage: detailSnapshot)
-                            .resizable()
-                        #endif
+                        Group {
+                            #if os(macOS)
+                            Image(nsImage: detailSnapshot).resizable()
+                            #else
+                            Image(uiImage: detailSnapshot).resizable()
+                            #endif
+                        }
                             .frame(width: w, height: h)
                             .scaleEffect(discW / w,
                                          anchor: .topLeading)

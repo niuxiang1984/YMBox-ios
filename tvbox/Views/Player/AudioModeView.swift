@@ -66,6 +66,25 @@ struct AudioModeView: View {
         playback.duration > 0 ? displayTime / playback.duration : 0
     }
 
+    private static func resolvedInsets(_ base: EdgeInsets) -> EdgeInsets {
+        var insets = base
+        #if os(iOS)
+        if insets.top == 0 {
+            let window = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first { $0.isKeyWindow }
+            if let window {
+                insets.top = window.safeAreaInsets.top
+                insets.bottom = window.safeAreaInsets.bottom
+                insets.leading = window.safeAreaInsets.left
+                insets.trailing = window.safeAreaInsets.right
+            }
+        }
+        #endif
+        return insets
+    }
+
     var body: some View {
         GeometryReader { proxy in
             // 不在外层 ignoresSafeArea：否则 proxy.safeAreaInsets
@@ -74,21 +93,7 @@ struct AudioModeView: View {
             // 宿主全屏 cover ignoresSafeArea 时 proxy 安全区为 0，
             // 取 key window 安全区兜底（同 PlayerChrome），否则
             // 返回钮叠状态栏时间、与首页站点钮不对齐。
-            var insets = proxy.safeAreaInsets
-            #if os(iOS)
-            if insets.top == 0 {
-                let window = UIApplication.shared.connectedScenes
-                    .compactMap { $0 as? UIWindowScene }
-                    .flatMap { $0.windows }
-                    .first { $0.isKeyWindow }
-                if let window {
-                    insets.top = window.safeAreaInsets.top
-                    insets.bottom = window.safeAreaInsets.bottom
-                    insets.leading = window.safeAreaInsets.left
-                    insets.trailing = window.safeAreaInsets.right
-                }
-            }
-            #endif
+            let insets = Self.resolvedInsets(proxy.safeAreaInsets)
             let size = CGSize(
                 width: proxy.size.width + insets.leading + insets.trailing,
                 height: proxy.size.height + insets.top + insets.bottom)
