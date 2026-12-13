@@ -462,12 +462,14 @@ struct FollowRemovedToast: View {
 //   几何上继续放大，无重启、无空帧、详情不整页缩放；
 // - 入场光碟从详情海报头几何（宽=屏宽、高=海报头高）收
 //   成圆碟，不再整页放大 1.25 倍。
-// 时序（秒）：入场 0.96（海报收碟 0~0.44 与托盘弹出
-// 0.38~0.66 重叠，飞入托盘至 0.76，托盘缩回 0.80~0.96）；
-// 出场总 1.16（托盘带碟推出 0.02~0.36，光碟到屏中交棒
-// 0.72，0.82 关 cover，黑底 0.84~1.14 退去，光碟放大
-// 成海报头至 1.16）。Rex 参考录屏中详情转场约 0.5~0.6s
-// 弹簧收尾、光碟仪式本身保留约 1s 量级，只去停顿与跳变。
+// 时序（秒，2026-12-13 按 Rex 录屏逐帧实测重定）：媒体库
+// 无 Rex 光碟录屏；Rex 详情转场帧差实测 4.53~5.03s 共
+// 约 0.50s，峰值速度在前 0.1s、长尾弹簧收尾。据此压缩：
+// 入场 0.62（海报收碟 0~0.28 与托盘弹出 0.24~0.42 重叠，
+// 飞入托盘至 0.50，托盘缩回 0.52~0.62）；出场总 0.78
+// （托盘推出 0.01~0.24，光碟到屏中交棒 0.46 并微过冲
+// 0.58×短边，0.54 关 cover，黑底 0.56~0.76 退去，放大
+// 成海报头至 0.78）。旧版 0.96/1.16s 明显拖沓。
 
 enum DiscTransitionMode {
     case enter
@@ -476,14 +478,14 @@ enum DiscTransitionMode {
 
 struct DetailDiscTransitionOverlay: View {
     /// 入场总时长（详情页所有者计时与覆盖层共用，防漂移）。
-    static let enterDuration: Double = 0.96
+    static let enterDuration: Double = 0.62
     /// 出场在全屏 cover 内的时长：到点关 cover，reveal
     /// 覆盖层凭同一时钟继续后段（见 exitTotalDuration）。
-    static let exitDuration: Double = 0.82
+    static let exitDuration: Double = 0.54
     /// 出场全程（推出→屏中交棒→放大成详情海报头）。
-    static let exitTotalDuration: Double = 1.16
+    static let exitTotalDuration: Double = 0.78
     /// 交棒时刻：光碟到达屏幕正中。
-    static let handOverTime: Double = 0.72
+    static let handOverTime: Double = 0.46
 
     let posterURL: URL?
     let mode: DiscTransitionMode
@@ -585,39 +587,39 @@ struct DetailDiscTransitionOverlay: View {
         let trayOut: CGFloat
         let machineAlpha: CGFloat
         if isExit {
-            discW = spline(t, [(0, unit * 0.36), (0.36, unit * 0.38),
-                               (Self.handOverTime, unit * 0.56),
+            discW = spline(t, [(0, unit * 0.36), (0.24, unit * 0.38),
+                               (Self.handOverTime, unit * 0.58),
                                (Self.exitTotalDuration, min(w, h) == w ? w : h)])
-            discH = spline(t, [(0, unit * 0.36), (0.36, unit * 0.38),
-                               (Self.handOverTime, unit * 0.56),
+            discH = spline(t, [(0, unit * 0.36), (0.24, unit * 0.38),
+                               (Self.handOverTime, unit * 0.58),
                                (Self.exitTotalDuration, posterH)])
-            discCenterY = spline(t, [(0, trayInsideY), (0.36, trayOutY),
+            discCenterY = spline(t, [(0, trayInsideY), (0.24, trayOutY),
                                      (Self.handOverTime, h * 0.5),
                                      (Self.exitTotalDuration, posterCenterY)])
-            bgAlpha = segment(t, 0, 0.16) * (1 - segment(t, 0.84, 1.14))
-            discAlpha = segment(t, 0.02, 0.14)
-                * (1 - segment(t, 1.06, Self.exitTotalDuration))
-            cornerFrac = 0.5 * (1 - segment(t, 0.78, 1.14))
-            gloss = 1 - segment(t, 0.78, 1.12)
-            trayOut = segment(t, 0.02, 0.36) * (1 - segment(t, 0.52, 0.74))
-            machineAlpha = segment(t, 0, 0.12) * (1 - segment(t, 0.60, 0.78))
+            bgAlpha = segment(t, 0, 0.10) * (1 - segment(t, 0.56, 0.76))
+            discAlpha = segment(t, 0.01, 0.09)
+                * (1 - segment(t, 0.70, Self.exitTotalDuration))
+            cornerFrac = 0.5 * (1 - segment(t, 0.50, 0.76))
+            gloss = 1 - segment(t, 0.50, 0.74)
+            trayOut = segment(t, 0.01, 0.24) * (1 - segment(t, 0.34, 0.50))
+            machineAlpha = segment(t, 0, 0.08) * (1 - segment(t, 0.40, 0.52))
         } else {
-            discW = spline(t, [(0, w), (0.44, unit * 0.56),
-                               (0.76, unit * 0.36), (Self.enterDuration, unit * 0.36)])
-            discH = spline(t, [(0, posterH), (0.44, unit * 0.56),
-                               (0.76, unit * 0.36), (Self.enterDuration, unit * 0.36)])
-            discCenterY = spline(t, [(0, posterCenterY), (0.44, h * 0.5),
-                                     (0.76, trayOutY),
+            discW = spline(t, [(0, w), (0.28, unit * 0.58),
+                               (0.50, unit * 0.36), (Self.enterDuration, unit * 0.36)])
+            discH = spline(t, [(0, posterH), (0.28, unit * 0.58),
+                               (0.50, unit * 0.36), (Self.enterDuration, unit * 0.36)])
+            discCenterY = spline(t, [(0, posterCenterY), (0.28, h * 0.5),
+                                     (0.50, trayOutY),
                                      (Self.enterDuration, trayInsideY)])
-            bgAlpha = segment(t, 0.04, 0.44)
-            discAlpha = segment(t, 0, 0.16)
-                * (1 - segment(t, 0.88, Self.enterDuration))
-            cornerFrac = 0.5 * segment(t, 0.08, 0.44)
-            gloss = segment(t, 0.14, 0.44)
-            trayOut = segment(t, 0.38, 0.66)
-                * (1 - segment(t, 0.80, Self.enterDuration))
-            machineAlpha = segment(t, 0.38, 0.54)
-                * (1 - segment(t, 0.88, Self.enterDuration))
+            bgAlpha = segment(t, 0.02, 0.28)
+            discAlpha = segment(t, 0, 0.10)
+                * (1 - segment(t, 0.56, Self.enterDuration))
+            cornerFrac = 0.5 * segment(t, 0.05, 0.28)
+            gloss = segment(t, 0.09, 0.28)
+            trayOut = segment(t, 0.24, 0.42)
+                * (1 - segment(t, 0.52, Self.enterDuration))
+            machineAlpha = segment(t, 0.24, 0.34)
+                * (1 - segment(t, 0.56, Self.enterDuration))
         }
         let trayCenterY = lerp(trayInsideY, trayOutY, trayOut)
         let cornerRadius = min(discW, discH) * cornerFrac
