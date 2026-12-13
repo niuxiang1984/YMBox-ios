@@ -43,6 +43,12 @@ struct PlayerGestureLayer: View {
     /// 在按钮上方也会抢（点图标同时触发单击显隐/拖动取消按钮），
     /// 表现为图标要点好几次。控制栏隐藏时全屏可点唤出。
     var controlsVisible: Bool = false
+    /// 倍速/画面弹窗打开期间整层停用：弹窗选项伸进手势区，
+    /// 单击手势识别会抢点（回调守卫 chrome 区没用，选项在
+    /// 区外，单击直接切掉控制栏、弹窗随之关闭），表现为
+    /// 选项要点多次。scrim 盖在上层也挡不住 SwiftUI 手势
+    /// 图里下层手势的竞争，必须显式停用。
+    var popupPresented: Bool = false
     var isFullScreen: Bool = false
 
     // MARK: - Properties
@@ -129,18 +135,21 @@ struct PlayerGestureLayer: View {
         GeometryReader { geometry in
             Color.clear
                 .contentShape(Rectangle())
-                .gesture(tapGestures(in: geometry))
+                .gesture(tapGestures(in: geometry),
+                         including: popupPresented ? .none : .all)
                 // 控制栏可见时拖动/长按/捏合手势整体停用：
                 // simultaneous 识别会取消按钮按压（回调里守卫
                 // 按钮区没用，识别本身已吞点），表现为控制
                 // 按钮要点很多遍。隐藏时全屏手势恢复。
+                // 弹窗打开时连单击一并停用（见 popupPresented）。
                 .simultaneousGesture(dragGesture(in: geometry),
-                                     including: controlsVisible ? .none : .all)
+                                     including: controlsVisible || popupPresented ? .none : .all)
                 .simultaneousGesture(longPressGesture(in: geometry),
-                                     including: controlsVisible ? .none : .all)
+                                     including: controlsVisible || popupPresented ? .none : .all)
                 .simultaneousGesture(pinchGesture,
-                                     including: controlsVisible ? .none : .all)
+                                     including: controlsVisible || popupPresented ? .none : .all)
                 .overlay { gestureIndicatorOverlay }
+                .allowsHitTesting(!popupPresented)
         }
         .onDisappear {
             // 按住倍速时切集/退页：手势层消失也要恢复倍速，

@@ -188,6 +188,12 @@ final class PlayerChromeState: ObservableObject {
 
     @Published var showControls = true
     @Published var locked = false
+    /// 倍速/画面自绘弹窗是否打开。打开期间宿主停用手势层
+    /// （弹窗选项伸进手势区，单击手势会抢点把控制栏切掉、
+    /// 弹窗跟着关，表现为选项要点多次），且暂停自动隐藏
+    /// （旧系统 Menu 打开不重置计时，10 秒到点控制栏隐藏
+    /// 会把弹窗锚点一起拆掉）。
+    @Published var popupPresented = false
     @Published var lockButtonVisible = false
     @Published var osdIcon: String?
     @Published var osdText: String?
@@ -239,11 +245,24 @@ final class PlayerChromeState: ObservableObject {
 
     func hide() {
         hideTimer?.invalidate()
+        popupPresented = false
         withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
+    }
+
+    /// 弹窗开/关：打开暂停自动隐藏，关闭恢复计时。
+    func setPopupPresented(_ presented: Bool) {
+        guard popupPresented != presented else { return }
+        popupPresented = presented
+        if presented {
+            hideTimer?.invalidate()
+        } else {
+            restartHideTimer()
+        }
     }
 
     func lock() {
         locked = true
+        popupPresented = false
         hideTimer?.invalidate()
         withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
         showLockButtonTemporarily()
@@ -287,7 +306,7 @@ final class PlayerChromeState: ObservableObject {
 
     private func restartHideTimer() {
         hideTimer?.invalidate()
-        guard autoHideEnabled, showControls, !locked else { return }
+        guard autoHideEnabled, showControls, !locked, !popupPresented else { return }
         hideTimer = Timer.scheduledTimer(withTimeInterval: Self.autoHideInterval, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in self?.hide() }
         }
@@ -367,6 +386,15 @@ struct PlayerChromeActions {
 
 // MARK: - 覆盖层
 
+/// 倍速/画面自绘弹窗（不用系统 Menu：弹窗选项伸进手势区，
+/// 手势层单击会抢点切掉控制栏、弹窗随锚点关闭，选项要
+/// 点多次；自绘面板在覆盖层最上层，打开期间手势层停用、
+/// 自动隐藏暂停，选项一遍选中）。
+private enum PlayerChromePopup: Equatable {
+    case rate
+    case video
+}
+
 struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     @ObservedObject var state: PlayerChromeState
     var context: PlayerChromeContext?
@@ -374,6 +402,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     var actions: PlayerChromeActions
     @ViewBuilder var subtitleMenu: () -> SubtitleMenuView
     @State private var danmakuLongPressed = false
+    @State private var activePopup: PlayerChromePopup?
 
     private var isFullScreen: Bool { context?.isFullScreen == true }
     private var controlsHitTesting: Bool { state.showControls && !state.locked }
@@ -443,9 +472,25 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     }
                     .allowsHitTesting(false)
                 }
+                // 倍速/画面弹窗：覆盖层最上层，scrim 点按关闭
+                // （不切控制栏），选项整行按钮一遍选中。
+                if let activePopup {
+                    popupLayer(activePopup, width: width,
+                               height: proxy.size.height, insets: insets)
+                }
             }
             .animation(.easeInOut(duration: 0.25), value: state.showControls)
             .animation(.easeInOut(duration: 0.25), value: state.locked)
+            .animation(.easeInOut(duration: 0.2), value: activePopup)
+            .onChange(of: activePopup) { _, popup in
+                state.setPopupPresented(popup != nil)
+            }
+            .onChange(of: state.showControls) { _, shown in
+                if !shown { activePopup = nil }
+            }
+            .onChange(of: state.locked) { _, locked in
+                if locked { activePopup = nil }
+            }
         }
     }
 
@@ -603,75 +648,9 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         if actions.onSelectVideoTrack != nil || actions.onSelectPlayScale != nil
             || actions.onSelectPlayAspectRatio != nil
             || (context?.qualityOptions.count ?? 0) > 1 {
-            Menu {
-                if let playScale = model.playScale, let onSelectPlayScale = actions.onSelectPlayScale {
-                    Section("画面适配方式") {
-                        ForEach(PlayScaleMode.allCases, id: \.rawValue) { mode in
-                            Button {
-                                actions.onInteract()
-                                onSelectPlayScale(mode)
-                            } label: {
-                                if mode == playScale {
-                                    Label(mode.title, systemImage: "checkmark")
-                                } else {
-                                    Text(mode.title)
-                                }
-                            }
-                        }
-                    }
-                }
-                if let playAspectRatio = model.playAspectRatio,
-                   let onSelectPlayAspectRatio = actions.onSelectPlayAspectRatio {
-                    Section("画面比例") {
-                        ForEach(PlayAspectRatioMode.allCases, id: \.rawValue) { mode in
-                            Button {
-                                actions.onInteract()
-                                onSelectPlayAspectRatio(mode)
-                            } label: {
-                                if mode == playAspectRatio {
-                                    Label(mode.title, systemImage: "checkmark")
-                                } else {
-                                    Text(mode.title)
-                                }
-                            }
-                        }
-                    }
-                }
-                if let onSelect = actions.onSelectVideoTrack {
-                    Divider()
-                    if model.videoTracks.isEmpty {
-                        Text("暂无可选视频轨")
-                    } else {
-                        ForEach(model.videoTracks) { track in
-                            Button {
-                                actions.onInteract()
-                                onSelect(track.id)
-                            } label: {
-                                if track.id == model.selectedVideoTrackID {
-                                    Label(track.name, systemImage: "checkmark")
-                                } else {
-                                    Text(track.name)
-                                }
-                            }
-                        }
-                    }
-                }
-                if let context, context.qualityOptions.count > 1,
-                   let onSelectQuality = context.onSelectQuality {
-                    Divider()
-                    ForEach(context.qualityOptions) { option in
-                        Button {
-                            actions.onInteract()
-                            onSelectQuality(option.id)
-                        } label: {
-                            if option.id == context.selectedQualityID {
-                                Label("清晰度 \(option.name)", systemImage: "checkmark")
-                            } else {
-                                Text("清晰度 \(option.name)")
-                            }
-                        }
-                    }
-                }
+            Button {
+                actions.onInteract()
+                activePopup = .video
             } label: {
                 Image(systemName: "film")
                     .font(.system(size: 22, weight: .medium))
@@ -684,7 +663,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         }
     }
 
-    /// 左下片名 Logo：TMDB Logo 高 36、宽上限约半屏；取不到退回
+    /// 左下片名 Logo：TMDB Logo 高 45、宽上限约 5/8 屏；取不到退回
     /// 白 92% 半粗片名文字单行省略（对齐 YMBox PlayerResourceLogo）。
     @ViewBuilder
     private func logoView(context: PlayerChromeContext, width: CGFloat) -> some View {
@@ -694,7 +673,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             } placeholder: {
                 logoFallbackText(context: context, width: width)
             }
-            .frame(maxWidth: width * 0.5, maxHeight: 36, alignment: .leading)
+            .frame(maxWidth: width * 0.625, maxHeight: 45, alignment: .leading)
         } else if !context.showName.isEmpty {
             logoFallbackText(context: context, width: width)
         }
@@ -947,19 +926,9 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     }
 
     private var rateMenu: some View {
-        Menu {
-            ForEach(model.rates, id: \.self) { rate in
-                Button {
-                    actions.onInteract()
-                    actions.onSelectRate(rate)
-                } label: {
-                    if rate == model.rate {
-                        Label(Self.rateLabel(rate), systemImage: "checkmark")
-                    } else {
-                        Text(Self.rateLabel(rate))
-                    }
-                }
-            }
+        Button {
+            actions.onInteract()
+            activePopup = .rate
         } label: {
             functionLabel(Self.rateLabel(model.rate))
         }
@@ -991,6 +960,192 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             .padding(.horizontal, 12)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
+    }
+
+    // MARK: 倍速/画面弹窗（自绘面板，选项整行命中）
+
+    private func popupLayer(_ popup: PlayerChromePopup, width: CGFloat,
+                            height: CGFloat, insets: EdgeInsets) -> some View {
+        ZStack {
+            Color.black.opacity(0.35)
+                .contentShape(Rectangle())
+                .onTapGesture { activePopup = nil }
+                .accessibilityLabel("关闭弹窗")
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text(popup == .rate ? "倍速" : "画面")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Spacer(minLength: 0)
+                    Button {
+                        activePopup = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭")
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 4)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        switch popup {
+                        case .rate: ratePopupRows
+                        case .video: videoPopupRows
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+                }
+            }
+            .frame(width: min(320, max(width - 48, 240)),
+                   height: min(popupContentHeight(popup),
+                               max(min(height - insets.top - insets.bottom - 32, 480), 120)))
+            .background {
+                ZStack {
+                    Rectangle().fill(.ultraThinMaterial)
+                    Color.black.opacity(0.45)
+                }
+                .environment(\.colorScheme, .dark)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.25), lineWidth: 1)
+            }
+            .shadow(color: .black.opacity(0.4), radius: 24, x: 0, y: 8)
+        }
+        .transition(.opacity)
+    }
+
+    /// 面板内容估高（标题 44 + 底距 8 + 行 46/节头 32），
+    /// 超出可用高时 ScrollView 滚动，少行时不撑空面板。
+    private func popupContentHeight(_ popup: PlayerChromePopup) -> CGFloat {
+        let row: CGFloat = 46
+        let header: CGFloat = 32
+        var content: CGFloat = 44 + 8
+        switch popup {
+        case .rate:
+            content += CGFloat(model.rates.count) * row
+        case .video:
+            if model.playScale != nil, actions.onSelectPlayScale != nil {
+                content += header + CGFloat(PlayScaleMode.allCases.count) * row
+            }
+            if model.playAspectRatio != nil, actions.onSelectPlayAspectRatio != nil {
+                content += header + CGFloat(PlayAspectRatioMode.allCases.count) * row
+            }
+            if actions.onSelectVideoTrack != nil {
+                content += header + CGFloat(max(model.videoTracks.count, 1)) * row
+            }
+            if let context, context.qualityOptions.count > 1,
+               context.onSelectQuality != nil {
+                content += header + CGFloat(context.qualityOptions.count) * row
+            }
+        }
+        return content
+    }
+
+    @ViewBuilder
+    private var ratePopupRows: some View {
+        ForEach(model.rates, id: \.self) { rate in
+            popupRow(title: Self.rateLabel(rate), selected: rate == model.rate) {
+                actions.onSelectRate(rate)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var videoPopupRows: some View {
+        if let playScale = model.playScale,
+           let onSelectPlayScale = actions.onSelectPlayScale {
+            popupSectionHeader("画面适配方式")
+            ForEach(PlayScaleMode.allCases, id: \.rawValue) { mode in
+                popupRow(title: mode.title, selected: mode == playScale) {
+                    onSelectPlayScale(mode)
+                }
+            }
+        }
+        if let playAspectRatio = model.playAspectRatio,
+           let onSelectPlayAspectRatio = actions.onSelectPlayAspectRatio {
+            popupSectionHeader("画面比例")
+            ForEach(PlayAspectRatioMode.allCases, id: \.rawValue) { mode in
+                popupRow(title: mode.title, selected: mode == playAspectRatio) {
+                    onSelectPlayAspectRatio(mode)
+                }
+            }
+        }
+        if let onSelect = actions.onSelectVideoTrack {
+            popupSectionHeader("视频轨")
+            if model.videoTracks.isEmpty {
+                Text("暂无可选视频轨")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+            } else {
+                ForEach(model.videoTracks) { track in
+                    popupRow(title: track.name,
+                             selected: track.id == model.selectedVideoTrackID) {
+                        onSelect(track.id)
+                    }
+                }
+            }
+        }
+        if let context, context.qualityOptions.count > 1,
+           let onSelectQuality = context.onSelectQuality {
+            popupSectionHeader("清晰度")
+            ForEach(context.qualityOptions) { option in
+                popupRow(title: option.name,
+                         selected: option.id == context.selectedQualityID) {
+                    onSelectQuality(option.id)
+                }
+            }
+        }
+    }
+
+    private func popupSectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.white.opacity(0.6))
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 2)
+    }
+
+    /// 选项整行按钮：全宽 44 高命中区，点按先关弹窗再执行
+    /// 选择并重置自动隐藏计时，一遍选中。
+    private func popupRow(title: String, selected: Bool,
+                          action: @escaping () -> Void) -> some View {
+        Button {
+            activePopup = nil
+            actions.onInteract()
+            action()
+        } label: {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 15, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(AppTheme.primary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(
+                selected ? Color.white.opacity(0.10) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
     // MARK: 侧边按钮（左旋转 / 右锁，对齐 Android PlayerSideButtons）

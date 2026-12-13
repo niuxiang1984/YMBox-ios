@@ -943,6 +943,7 @@ struct KSPlayerContentView: View {
                     isLocked: chrome.locked,
                     seekPreviewImage: seekPreview.image,
                     controlsVisible: chrome.showControls,
+                    popupPresented: chrome.popupPresented,
                     isFullScreen: isFullScreen,
                     currentTime: controller.currentTimeSeconds,
                     duration: controller.durationSeconds

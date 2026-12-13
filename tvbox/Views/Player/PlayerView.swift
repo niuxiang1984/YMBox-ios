@@ -536,6 +536,7 @@ struct AVPlayerContentView: View {
                 isLocked: chrome.locked,
                 seekPreviewImage: seekPreview.image,
                 controlsVisible: chrome.showControls,
+                popupPresented: chrome.popupPresented,
                 isFullScreen: isFullScreen,
                 currentTime: currentTime,
                 duration: duration
