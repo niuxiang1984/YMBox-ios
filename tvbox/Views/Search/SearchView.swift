@@ -34,6 +34,7 @@ struct SearchView: View {
     /// 首页 cover 呈现时清 activeSheet。nil 时走 dismiss。
     private let onClose: (() -> Void)?
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -281,18 +282,27 @@ struct SearchView: View {
 
     // MARK: - 顶栏（玻璃返回钮 + 胶囊搜索框 + 布局菜单）
 
+    /// 玻璃顶栏文字图标色：trueGlass 强制深色环境，按真实主题
+    /// 显式解析（浅色纯黑、深色纯白，同首页顶栏 chrome 口径）。
+    private var chrome: Color { colorScheme == .dark ? .white : .black }
+    private var chromeSecondary: Color {
+        colorScheme == .dark ? Color.white.opacity(0.6) : Color.black.opacity(0.55)
+    }
+
     private var topBar: some View {
         HStack(spacing: 8) {
             #if os(iOS)
             Button { if let onClose { onClose() } else { dismiss() } } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(chrome)
                     .frame(width: 40, height: 40)
-                    .glassCapsule()
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            // 真液态玻璃（clear 折射为主，不再 regular 灰面）；
+            // 玻璃挂在按钮外层，interactive 按压形变才完整。
+            .glassCircle(interactive: true, clear: true)
             .accessibilityLabel("返回")
             #endif
             searchField
@@ -300,16 +310,20 @@ struct SearchView: View {
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 6)
+        // 返回钮与搜索框进同一玻璃容器，共享折射采样。
+        .glassContainer(spacing: 8)
     }
 
     private var searchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(.secondary)
-            TextField("搜索片名、演员", text: $viewModel.keyword)
+                .foregroundStyle(chromeSecondary)
+            TextField("搜索片名、演员", text: $viewModel.keyword,
+                      prompt: Text("搜索片名、演员").foregroundStyle(chromeSecondary))
                 .textFieldStyle(.plain)
                 .font(.system(size: 15))
+                .foregroundStyle(chrome)
                 .submitLabel(.search)
                 .onSubmit { submitSearch() }
                 #if os(iOS)
@@ -326,7 +340,7 @@ struct SearchView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(chromeSecondary)
                         .frame(width: 26, height: 26)
                         .contentShape(Circle())
                 }
@@ -336,7 +350,9 @@ struct SearchView: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 40)
-        .glassCapsule()
+        // 真液态玻璃 clear：折射为主、面色透，不再 regular 灰面
+        // （用户 2026-12-13：自绘太灰，改玻璃搜索框）。
+        .glassCapsule(interactive: true, clear: true)
     }
 
     // MARK: - 空闲态（历史卡 + 热搜/建议卡）
