@@ -31,7 +31,10 @@ struct SitePickerSheet: View {
             searchField
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
+                    // Lazy：站点可达数百，detent 上滑逐帧改高时
+                    // 非懒 VStack 全量重排是卡一下主因；懒加载只排
+                    // 可见行，视觉不变。
+                    LazyVStack(alignment: .leading, spacing: 18) {
                         subscriptionSection
                         if let pending = settingsVM.pendingMultiRepoSelection {
                             multiRepoSection(pending)
@@ -189,18 +192,22 @@ struct SitePickerSheet: View {
     // MARK: - 站点列表
 
     private var siteSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        // 内层同样 Lazy，否则外层懒加载救不了全量站点行。
+        // 派生只算一次：旧写法 sites 过滤两遍、每行查当前站。
+        let list = sites
+        let currentKey = apiConfig.homeSourceBean?.key
+        return LazyVStack(alignment: .leading, spacing: 4) {
             Text("站点")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .padding(.bottom, 4)
-            if sites.isEmpty {
+            if list.isEmpty {
                 Text(searchText.isEmpty ? "暂无可用站点" : "未找到匹配站点")
                     .font(.system(size: 13)).foregroundStyle(.secondary)
                     .padding(.vertical, 12)
             }
-            ForEach(sites) { site in
-                let isCurrent = site.key == apiConfig.homeSourceBean?.key
+            ForEach(list) { site in
+                let isCurrent = site.key == currentKey
                 Button {
                     onSelectSite(site)
                     dismiss()
