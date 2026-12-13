@@ -21,6 +21,10 @@ struct ContentView: View {
     @State private var selectedTab = ContentView.initialTab()
     /// 子页面（详情等全屏页）经 preference 请求隐藏悬浮 dock。
     @State private var dockHiddenByPage = false
+    /// 上滑收缩（用户 2026-12-13）：首页上滑过阈值 dock 缩到
+    /// 左边圆钮，点按展开；回顶自动展开。
+    @State private var dockMinimized = false
+    @State private var dockExpandOverride = false
     @ObservedObject private var dockVisibility = DockVisibilityStore.shared
     /// 真实主题（App 外观设置解析后）：dock 玻璃强制深色环境会把
     /// 内部 Color.primary 恒解析为白，未选中图标/文字须在根视图
@@ -164,15 +168,12 @@ struct ContentView: View {
     /// 已去掉 glassEffectID 融合/拉伸/bounce 模仿件）。
     @ViewBuilder
     private var iosMainView: some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            nativeTabView
-        } else {
-            legacyTabView
-        }
-        #else
+        // 原生 TabView 五槽+role .search 共六项，iOS 26 溢出
+        // 成英文 Search/More 且追剧/我的被收进 More（用户
+        // 2026-12-13 录屏）。改全版本自绘 dock（YimiMusic
+        // GlassTabBar 五槽中文 + 右侧搜索圆钮），上滑收缩
+        // 自绘实现（见 legacyTabView overlay）。
         legacyTabView
-        #endif
     }
 
     #if compiler(>=6.2)
@@ -268,10 +269,43 @@ struct ContentView: View {
         .onPreferenceChange(DockHiddenPreferenceKey.self) { hidden in
             dockHiddenByPage = hidden
         }
+        .onReceive(dockVisibility.$homeScrolledPast) { past in
+            if !past {
+                dockExpandOverride = false
+                if dockMinimized {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        dockMinimized = false
+                    }
+                }
+            } else if !dockExpandOverride && !dockMinimized {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                    dockMinimized = true
+                }
+            }
+        }
         .overlay(alignment: .bottom) {
             if selectedTab != 2 && !dockHiddenByPage && !dockVisibility.isHidden {
                 HStack(spacing: 8) {
-                    floatingTabBar
+                    if dockMinimized && selectedTab == 0 {
+                        Button {
+                            dockExpandOverride = true
+                            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                                dockMinimized = false
+                            }
+                        } label: {
+                            Image(systemName: dockItems.first(where: { $0.tab == selectedTab })?.icon ?? "house")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(AppTheme.primary)
+                                .frame(width: 64, height: 64)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .glassCapsule(interactive: true, clear: true)
+                        .accessibilityLabel("展开底栏")
+                        Spacer()
+                    } else {
+                        floatingTabBar
+                    }
                     Button { selectedTab = 5 } label: {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 20, weight: .semibold))
@@ -772,6 +806,11 @@ struct DockHiddenPreferenceKey: PreferenceKey {
 final class DockVisibilityStore: ObservableObject {
     static let shared = DockVisibilityStore()
     @Published private(set) var hiddenTokens: Set<UUID> = []
+    /// 首页是否上滑过收缩阈值（只在跨阈值时翻转，不逐帧发）。
+    @Published private(set) var homeScrolledPast = false
+    func setHomeScrolledPast(_ past: Bool) {
+        if homeScrolledPast != past { homeScrolledPast = past }
+    }
     var isHidden: Bool { !hiddenTokens.isEmpty }
     func hide(_ token: UUID) { hiddenTokens.insert(token) }
     func show(_ token: UUID) { hiddenTokens.remove(token) }
