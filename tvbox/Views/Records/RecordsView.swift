@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 记录页：历史 / 收藏 / 下载三段，内嵌现有三个页面。
+/// 记录页：历史 / 收藏 / 追剧 / 下载四段（追剧 2026-12-13 自 dock 移入，顺序收藏→追剧→下载），内嵌现有三个页面。
 /// 三个子页均不自带 NavigationStack（只有 navigationTitle/toolbar），
 /// 由本页统一提供导航栈，避免嵌套；标题随分段显示子页自身标题。
 /// 分段控件对齐 Android CapsuleSegmentedButton（Track 形态）：
@@ -9,6 +9,7 @@ struct RecordsView: View {
     private enum Segment: Int, CaseIterable, Identifiable {
         case history
         case favorites
+        case follow
         case downloads
 
         var id: Int { rawValue }
@@ -16,6 +17,7 @@ struct RecordsView: View {
             switch self {
             case .history: return "历史"
             case .favorites: return "收藏"
+            case .follow: return "追剧"
             case .downloads: return "下载"
             }
         }
@@ -23,6 +25,7 @@ struct RecordsView: View {
             switch self {
             case .history: return "clock.arrow.circlepath"
             case .favorites: return "heart"
+            case .follow: return "calendar.badge.clock"
             case .downloads: return "arrow.down.circle"
             }
         }
@@ -46,6 +49,8 @@ struct RecordsView: View {
                     HistoryView()
                 case .favorites:
                     FavoritesView(embeddedInRecords: true)
+                case .follow:
+                    FollowView(isActive: true, embeddedInRecords: true)
                 case .downloads:
                     DownloadsView(manager: .shared)
                 }
