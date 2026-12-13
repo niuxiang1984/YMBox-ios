@@ -260,6 +260,29 @@ final class BadgeStore: ObservableObject {
         return result
     }
 
+    /// 简化匹配（照 YMBox produceState 后台 match）：无代次
+    /// 守卫、无渲染管线，命中直接回 Row 直显本地 PNG。
+    func matchBadges(candidates: [String]) async -> [MediaBadge] {
+        let list = candidates
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !list.isEmpty else { return [] }
+        warmUp()
+        await loadTask?.value
+        let box = entriesBox
+        let matched = await Task.detached(priority: .utility) {
+            box.match(candidates: list, limit: BadgeStore.maxMatch)
+        }.value
+        AppDiagnosticStore.shared.badgeSection =
+            "规则 \(count) · 候选 \(list.count) · 命中 \(matched.count)"
+            + " · 命中项 \(matched.map(\.name).joined(separator: ","))"
+            + " · 图标 \(matched.map { URL(string: $0.imageURL)?.lastPathComponent ?? "?" }.joined(separator: ","))"
+            + "\n断点: Row直显本地PNG · 本地图标可读 "
+            + "\(BadgeSVGRenderer.bundledIconCount)/\(BadgeSVGRenderer.bundledIconNames.count)"
+            + "\n候选: " + list.map { String($0.prefix(120)) }.joined(separator: " | ")
+        return matched
+    }
+
     /// 渲染结果续写诊断（仅最新代次，防旧任务覆盖）；逐枚
     /// 开始/完成/失败即时调用，不等全部跑完才汇总——旧版
     /// 远程死链 8s×2 期间导出诊断只见「待渲染」，分不清

@@ -56,6 +56,8 @@ final class AetherPlayerSessionController: ObservableObject {
     #if os(iOS)
     private var pictureInPictureController: AVPictureInPictureController?
     private var pictureInPictureDelegate: AetherPiPDelegate?
+    private var pipPossibleObservation: NSKeyValueObservation?
+    private var pipPendingStart = false
     #endif
 
     var isActuallyPlaying: Bool { isPlaying }
@@ -92,6 +94,7 @@ final class AetherPlayerSessionController: ObservableObject {
     /// （非一次性网盘直链，网盘原画不走 native 不受影响）。
     private var currentNativeRemoteHLS = false
     private var didNativeFallback = false
+    private var didCertProxyFallback = false
     private var nativeFallbackNote = ""
     private var currentStartPosition: Double = 0
     private var liveResetCount = 0
@@ -171,6 +174,7 @@ final class AetherPlayerSessionController: ObservableObject {
         currentIsLive = isLive
         liveResetCount = 0
         didNativeFallback = false
+        didCertProxyFallback = false
         nativeFallbackNote = ""
         startLoad(url: url, startPosition: startPosition)
     }
@@ -544,13 +548,13 @@ final class AetherPlayerSessionController: ObservableObject {
             pip.stopPictureInPicture()
             return
         }
+        PlayerAudioSession.activate()
         rebuildPictureInPictureController()
         guard let pip = pictureInPictureController else { return }
         if pip.isPictureInPictureActive {
             pip.stopPictureInPicture()
-        } else if pip.isPictureInPicturePossible {
-            PlayerAudioSession.activate()
-            pip.startPictureInPicture()
+        } else {
+            requestPictureInPictureStart(pip)
         }
         #endif
     }
@@ -567,11 +571,10 @@ final class AetherPlayerSessionController: ObservableObject {
         if pictureInPictureController?.isPictureInPictureActive == true {
             return
         }
-        rebuildPictureInPictureController()
-        guard let pip = pictureInPictureController,
-              pip.isPictureInPicturePossible else { return }
         PlayerAudioSession.activate()
-        pip.startPictureInPicture()
+        rebuildPictureInPictureController()
+        guard let pip = pictureInPictureController else { return }
+        requestPictureInPictureStart(pip)
         #endif
     }
 
@@ -591,6 +594,43 @@ final class AetherPlayerSessionController: ObservableObject {
     /// softwarePiPSource.makePictureInPictureController()，
     /// source 每次变化必须重建；delegate 回报
     /// pictureInPictureActive 保后台管线存活。
+    /// 真 PiP 启动：刚建控制器时 isPictureInPicturePossible
+    /// 常为 false（layer 未就绪），旧版点按直接无反应。
+    /// 不可能时 KVO 等它变 true 再 start（5 秒内）。
+    private func requestPictureInPictureStart(
+        _ pip: AVPictureInPictureController
+    ) {
+        #if os(iOS)
+        if pip.isPictureInPicturePossible {
+            pip.startPictureInPicture()
+            return
+        }
+        pipPendingStart = true
+        pipPossibleObservation?.invalidate()
+        pipPossibleObservation = pip.observe(
+            \.isPictureInPicturePossible, options: [.new]
+        ) { [weak self] controller, _ in
+            guard controller.isPictureInPicturePossible else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.pipPendingStart else { return }
+                self.pipPendingStart = false
+                self.pipPossibleObservation?.invalidate()
+                self.pipPossibleObservation = nil
+                controller.startPictureInPicture()
+            }
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, self.pipPendingStart else { return }
+            self.pipPendingStart = false
+            self.pipPossibleObservation?.invalidate()
+            self.pipPossibleObservation = nil
+            AppDiagnosticStore.shared.playbackSection +=
+                "\n画中画: 5秒内 isPictureInPicturePossible 未变 true"
+        }
+        #endif
+    }
+
     private func rebuildPictureInPictureController() {
         #if os(iOS)
         // 激活中的控制器被释放是 AVKit 经典崩法，激活期不重建。
@@ -978,6 +1018,36 @@ final class AetherPlayerSessionController: ObservableObject {
                       startPosition: max(currentTimeSeconds,
                                          currentStartPosition),
                       forceIngest: true)
+            return
+        }
+        // 证书拒绝（音乐源 sourceCertificateRejected 等）：
+        // AE 直连校验证书失败，改本地代理转发重试一次，
+        // 代理侧接受上游证书（用户自配源），引擎只连 127.0.0.1。
+        let certKind = engine?.errorInfo.map { "\($0.kind)" } ?? ""
+        if !didCertProxyFallback, !currentIsLive,
+           certKind.lowercased().contains("certificate"),
+           let urlString = currentURLString,
+           urlString.lowercased().hasPrefix("https://"),
+           !urlString.contains("127.0.0.1") {
+            didCertProxyFallback = true
+            isPreparing = true
+            playbackError = nil
+            let headers = currentHeaders
+            let position = max(currentTimeSeconds, currentStartPosition)
+            Task { @MainActor [weak self] in
+                let proxied = await PrebufferCacheService.shared
+                    .proxiedDirectURL(for: urlString, headers: headers)
+                guard let self, self.isOwner else { return }
+                if let proxied, let url = URL(string: proxied) {
+                    self.currentURLString = proxied
+                    AppDiagnosticStore.shared.playbackSection =
+                        "证书拒绝已转本地代理转发重试 · kind=\(certKind)"
+                    self.startLoad(url: url, startPosition: position)
+                } else {
+                    self.didReportFailure = false
+                    self.reportFailure(message: message + "（本地代理转发不可用）")
+                }
+            }
             return
         }
         didReportFailure = true

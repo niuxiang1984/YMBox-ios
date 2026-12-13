@@ -37,6 +37,26 @@ final class BadgeSVGRenderer {
     /// 本地/内存缓存/磁盘缓存/远程 + 成败原因。
     private var lastOutcomes: [String: String] = [:]
 
+    /// 本地预渲染 PNG 同步取图（Store 命中即上屏用）。
+    func localImage(for urlString: String) -> PlatformImage? {
+        let key = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let fileName = Self.localIconFileName(from: key),
+              let png = Self.bundledPNGData(fileName: fileName),
+              let image = PlatformImage(data: png),
+              Self.hasVisiblePixels(image) else { return nil }
+        lastOutcomes[key] = "本地预渲染PNG·\(Int(image.size.width))x\(Int(image.size.height))"
+        return image
+    }
+
+    /// 本地预渲染 PNG 文件 URL（Row AsyncImage 直显用）。
+    nonisolated static func localPNGURL(for urlString: String) -> URL? {
+        guard let fileName = localIconFileName(from: urlString) else { return nil }
+        let base = (fileName as NSString).deletingPathExtension
+        return Bundle.main.url(forResource: base, withExtension: "png",
+                               subdirectory: "BadgeIcons")
+            ?? Bundle.main.url(forResource: base, withExtension: "png")
+    }
+
     func outcome(for urlString: String) -> String {
         lastOutcomes[urlString.trimmingCharacters(
             in: .whitespacesAndNewlines)] ?? "未取图"

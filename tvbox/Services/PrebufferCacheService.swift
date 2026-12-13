@@ -266,7 +266,9 @@ final class PrebufferCacheService {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
-        let session = URLSession(configuration: config)
+        let session = URLSession(configuration: config,
+                                 delegate: ProxyTrustDelegate.shared,
+                                 delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
@@ -701,7 +703,9 @@ final class PrebufferProxyServer: @unchecked Sendable {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60
-        let session = URLSession(configuration: config)
+        let session = URLSession(configuration: config,
+                                 delegate: ProxyTrustDelegate.shared,
+                                 delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
@@ -846,6 +850,21 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
         }
     }
 
+    // 本地代理转发上游证书：音乐源等自配源证书被 AE 拒绝
+    // （sourceCertificateRejected）时经代理播放，代理接受
+    // 上游 server trust（仅用户自配源经本机代理这一路）。
+    func urlSession(_ session: URLSession,
+                    didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod
+            == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
@@ -947,5 +966,22 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
         }
         head += "Connection: close\r\n\r\n"
         return Data(head.utf8)
+    }
+}
+
+
+/// 本机代理上游证书接受（见 DirectProxyStream 同口径）。
+final class ProxyTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+    static let shared = ProxyTrustDelegate()
+    func urlSession(_ session: URLSession,
+                    didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod
+            == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
     }
 }
