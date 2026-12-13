@@ -58,9 +58,20 @@ final class BadgeSVGRenderer {
             return nil
         }
 
-        // 本地优先：文件名命中内置 78 枚直接读本地，不联网、
-        // 不读旧磁盘缓存（旧缓存可能是空白图）。缓存键带
-        // local: 前缀，与联网图分开，避免旧空白 PNG 顶替。
+        // 本地优先：78 枚通用图标另有预渲染 PNG 随包
+        // （BadgeIcons/*.png，高 66），直接解码上屏，
+        // 不经 WKWebView 快照链——真机徽章命中却整行不显，
+        // 断点在快照渲染/视图生命周期，预渲染图绕开整条链。
+        if let fileName = Self.localIconFileName(from: key),
+           let png = Self.bundledPNGData(fileName: fileName),
+           let image = PlatformImage(data: png),
+           Self.hasVisiblePixels(image) {
+            lastOutcomes[key] = "本地预渲染PNG·\(Int(image.size.width))x\(Int(image.size.height))"
+            return image
+        }
+        // 本地 SVG 次之：文件名命中内置 78 枚直接读本地，
+        // 不联网、不读旧磁盘缓存（旧缓存可能是空白图）。
+        // 缓存键带 local: 前缀，与联网图分开。
         if let fileName = Self.localIconFileName(from: key),
            let data = Self.bundledIconData(fileName: fileName) {
             let localKey = "local:\(fileName)"
@@ -238,6 +249,17 @@ final class BadgeSVGRenderer {
         bundledLock.lock()
         bundledCache[fileName] = data
         bundledLock.unlock()
+        return data
+    }
+
+    /// 读预渲染 PNG（与 SVG 同名，BadgeIcons 目录）。
+    nonisolated static func bundledPNGData(fileName: String) -> Data? {
+        let base = (fileName as NSString).deletingPathExtension
+        let url = Bundle.main.url(forResource: base, withExtension: "png",
+                                  subdirectory: "BadgeIcons")
+            ?? Bundle.main.url(forResource: base, withExtension: "png")
+        guard let url, let data = try? Data(contentsOf: url),
+              !data.isEmpty else { return nil }
         return data
     }
 

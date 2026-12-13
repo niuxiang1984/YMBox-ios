@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 // MARK: - 音频模式（照搬 Yimi Music 唱片模式）
 //
@@ -68,7 +71,24 @@ struct AudioModeView: View {
             // 不在外层 ignoresSafeArea：否则 proxy.safeAreaInsets
             // 恒 0，返回钮叠到状态栏时间上。尺寸按全屏算，
             // 背景自带 ignoresSafeArea 铺满。
-            let insets = proxy.safeAreaInsets
+            // 宿主全屏 cover ignoresSafeArea 时 proxy 安全区为 0，
+            // 取 key window 安全区兜底（同 PlayerChrome），否则
+            // 返回钮叠状态栏时间、与首页站点钮不对齐。
+            var insets = proxy.safeAreaInsets
+            #if os(iOS)
+            if insets.top == 0 {
+                let window = UIApplication.shared.connectedScenes
+                    .compactMap { $0 as? UIWindowScene }
+                    .flatMap { $0.windows }
+                    .first { $0.isKeyWindow }
+                if let window {
+                    insets.top = window.safeAreaInsets.top
+                    insets.bottom = window.safeAreaInsets.bottom
+                    insets.leading = window.safeAreaInsets.left
+                    insets.trailing = window.safeAreaInsets.right
+                }
+            }
+            #endif
             let size = CGSize(
                 width: proxy.size.width + insets.leading + insets.trailing,
                 height: proxy.size.height + insets.top + insets.bottom)
@@ -174,7 +194,7 @@ struct AudioModeView: View {
         let scale = min(1.15, max(0.95, controlsWidth / 356))
         let controlsHeight = (52 + 12 + 82 + 16) * scale
         let discBox = max(min(width, size.height - insets.top - insets.bottom
-                              - controlsHeight - 56 - 162 - 40), 160)
+                              - controlsHeight - 56 - 162 - 40 - 27), 160)
         return VStack(spacing: 0) {
             Spacer(minLength: insets.top + 52)
             VinylArtworkView(image: artwork, isPlaying: playback.isPlaying,
@@ -184,6 +204,8 @@ struct AudioModeView: View {
             titleBlock
             lyricPreview(lineCount: 6)
                 .frame(width: controlsWidth, height: 162)
+            // 标题歌词整体上移一行，离进度条远一点。
+            Color.clear.frame(height: 27)
             progressRow(width: controlsWidth, scale: scale)
             Color.clear.frame(height: 12 * scale)
             transportRow(width: controlsWidth, scale: scale)
