@@ -215,10 +215,21 @@ final class BadgeStore: ObservableObject {
         }.value
         let ruleCount = count
         if generation == matchGeneration {
+            let joined = list.joined(separator: " ").lowercased()
+            func hasAny(_ needles: [String]) -> Bool {
+                needles.contains { joined.contains($0) }
+            }
+            let factNote = "事实覆盖 分辨率\(hasAny(["1080p", "2160p", "720p", "4k", "1440p"]) ? "有" : "无")"
+                + "/编码\(hasAny(["hevc", "avc", "h265", "h264", "av1"]) ? "有" : "无")"
+                + "/动态范围\(hasAny(["hdr", "dolby vision", "hlg", "sdr"]) ? "有" : "无")"
+                + "/音频\(hasAny(["atmos", "aac", "ac-3", "dts", "5.1", "7.1"]) ? "有" : "无")"
+                + "/容器\(hasAny(["mkv", "mp4", "m3u8"]) ? "有" : "无")"
             let breakpoint = matched.isEmpty
-                ? "断点: 命中 0（候选缺分辨率/编码/动态范围/音频关键词，"
-                    + "或运行时事实未取到）"
-                : "断点: 待渲染 · 本地图标可读 "
+                ? "断点: 命中 0 · \(factNote)"
+                    + "（无运行时事实时仅标题/地址候选，"
+                    + "分辨率/编码类徽章必然未命中；标题类也未命中"
+                    + "说明候选串无对应关键词）"
+                : "断点: 待渲染 · \(factNote) · 本地图标可读 "
                     + "\(BadgeSVGRenderer.bundledIconCount)/27"
             AppDiagnosticStore.shared.badgeSection =
                 "代次 \(generation) · 规则 \(ruleCount)"
