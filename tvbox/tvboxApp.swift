@@ -53,6 +53,16 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
                 }
             }
         }
+        // 回前台引擎心跳：后台挂起期间 worker/监听/socket 可能
+        // 已失效，旧版无前台恢复，搜索/详情一直 Could not
+        // connect/未找到直到杀 App。心跳不健康或队列堵死即
+        // 共用自愈重启会话（健康时零副作用）。
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil, queue: .main
+        ) { _ in
+            Task { await SpiderGatewayService.shared.heartbeatOrHeal() }
+        }
         return true
     }
 

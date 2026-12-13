@@ -84,8 +84,26 @@ final class SpiderGatewayService {
     /// 详情/播放/首页等高优先调用与搜索的准入门控（见 SpiderInvokePriorityGate）。
     private let priorityGate = SpiderInvokePriorityGate()
     private let healGate = EngineHealGate()
+    /// 最近一次成功 prepare 的 bundle：心跳/前台自愈没有调用方
+    /// bundle 时靠它走 restart 端点（旧版传 nil 只 ensureStarted，
+    /// 线程活着时是空转，自愈假成功、队列永远不清）。
+    private let bundleLock = NSLock()
+    private var lastBundleURL: String?
 
     private init() {}
+
+    private func rememberBundle(_ bundleURL: String?) {
+        guard let bundleURL, !bundleURL.isEmpty else { return }
+        bundleLock.lock()
+        lastBundleURL = bundleURL
+        bundleLock.unlock()
+    }
+
+    private var rememberedBundle: String? {
+        bundleLock.lock()
+        defer { bundleLock.unlock() }
+        return lastBundleURL
+    }
 
     static func isCatVodBundleURL(_ value: String) -> Bool {
         guard let url = URL(string: value), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
@@ -439,14 +457,23 @@ final class SpiderGatewayService {
         } catch NetworkError.serverError(_, let message) {
             throw SpiderGatewayError.remote(message)
         } catch let error as URLError where [
-            .cannotConnectToHost, .networkConnectionLost,
+            .cannotConnectToHost, .networkConnectionLost, .timedOut,
         ].contains(error.code) {
-            // 引擎断连自愈：只对连不上（worker 崩溃/会话被杀）
-            // 自愈，超时是单站慢不重启。并发断连共用一次自愈
-            // （旧版每站各重试两次，93 站搜索中途断连即重试
-            // 风暴把刚拉起的引擎再压死，剩余站全 Could not
-            // connect）。播放不重试防重复消费一次性地址。
+            // 引擎断连自愈：连不上（worker 崩溃/会话被杀）直接
+            // 自愈；超时先看心跳——队列堵死（陈旧 invoke 积压）
+            // 时详情/首页也只报 timedOut，旧版只认连不上，看门狗
+            // 永远救不回，只能杀 App。心跳健康且队列低才是单站
+            // 慢，不重启。并发断连共用一次自愈（旧版每站各重试
+            // 两次，93 站搜索中途断连即重试风暴把刚拉起的引擎
+            // 再压死，剩余站全 Could not connect）。播放不重试
+            // 防重复消费一次性地址；搜索超时不自愈（单站慢常态，
+            // 批间心跳兜底）。
             guard action != "player" else { throw error }
+            if error.code == .timedOut {
+                guard isHighPriority else { throw error }
+                let health = await engineHealth()
+                guard !health.ok || health.queuedInvokes > 12 else { throw error }
+            }
             let healed = await healGate.heal { [self] in
                 await self.restartEngineSession(bundleURL: jar)
             }
@@ -471,46 +498,68 @@ final class SpiderGatewayService {
         return object
     }
 
-    /// 引擎心跳：GET /health 2 秒内应答即健康；不应答走
-    /// 共用自愈（重启 CatVod 会话）。搜索分批批间调用。
+    /// 引擎心跳：GET /health 2 秒内应答且队列不堵即健康；
+    /// 不应答或排队 invoke 积压（陈旧请求堵死单 worker）走
+    /// 共用自愈。搜索分批批间、回前台时调用。
     func heartbeatOrHeal() async {
-        let connection = SpiderGatewaySettings.connection
-        guard !connection.baseURL.isEmpty,
-              let url = URL(string: connection.baseURL + "/health") else { return }
-        var request = URLRequest(url: url, timeoutInterval: 2)
-        if let data = try? await URLSession.shared.data(for: request).0,
-           String(data: data, encoding: .utf8)?.contains("\"ok\"") == true {
-            return
-        }
+        let health = await engineHealth()
+        guard health.configured else { return }
+        if health.ok, health.queuedInvokes <= 12 { return }
         _ = await healGate.heal { [self] in
             await self.restartEngineSession(bundleURL: nil)
         }
     }
 
+    private func engineHealth() async -> (configured: Bool, ok: Bool, queuedInvokes: Int) {
+        let connection = SpiderGatewaySettings.connection
+        guard !connection.baseURL.isEmpty,
+              let url = URL(string: connection.baseURL + "/health") else {
+            return (false, false, 0)
+        }
+        var request = URLRequest(url: url, timeoutInterval: 2)
+        // 回环请求不用连接池复用：后台挂起后池中半开 socket
+        // 会让首个请求假死到超时。
+        request.setValue("close", forHTTPHeaderField: "Connection")
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 2
+        config.waitsForConnectivity = false
+        guard let data = try? await URLSession(configuration: config).data(for: request).0,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["status"] as? String == "ok" else {
+            return (true, false, 0)
+        }
+        let catVod = object["catVod"] as? [String: Any]
+        let queued = (catVod?["queuedInvokes"] as? NSNumber)?.intValue ?? 0
+        return (true, true, queued)
+    }
+
     /// 重启引擎 CatVod 会话：优先网关 restart 端点（只换
-    /// worker 会话，配置中心凭据在持久目录不丢）；网关本身
-    /// 连不上时退回 ensureStarted 拉起。
+    /// worker 会话、清陈旧队列，配置中心凭据在持久目录不丢）；
+    /// 网关本身连不上时退回 ensureStarted 拉起。成功与否以
+    /// 重启后 /health 实测为准——旧版 ensureStarted 线程活着
+    /// 时直接返回陈旧 URL 且报成功，自愈假成功后重试照样死。
     private func restartEngineSession(bundleURL: String?) async -> Bool {
-        if let bundleURL {
+        let bundle = bundleURL ?? rememberedBundle
+        if let bundle {
             do {
-                try await prepareGatewayIfNeeded(bundleURL: bundleURL)
+                try await prepareGatewayIfNeeded(bundleURL: bundle)
                 let connection = SpiderGatewaySettings.connection
                 _ = try await network.postJSON(
                     to: connection.baseURL + "/v1/catvod/restart",
-                    body: CatVodCatalogRequest(bundle: bundleURL),
+                    body: CatVodCatalogRequest(bundle: bundle),
                     headers: connection.token.isEmpty
                         ? nil : ["Authorization": "Bearer \(connection.token)"],
                     maxRetries: 0,
                     longTimeout: true
                 )
-                return true
+                return await engineHealth().ok
             } catch {
                 // fall through to ensureStarted
             }
         }
         do {
-            try await prepareGatewayIfNeeded(bundleURL: bundleURL)
-            return SpiderGatewaySettings.isConfigured
+            try await prepareGatewayIfNeeded(bundleURL: bundle)
+            return await engineHealth().ok
         } catch {
             return false
         }
@@ -520,6 +569,7 @@ final class SpiderGatewayService {
         bundleURL: String? = nil,
         replacingBundleAllowlist: Bool = false
     ) async throws {
+        rememberBundle(bundleURL)
 #if os(macOS)
         _ = try await EmbeddedSpiderGateway.shared.ensureStarted(
             allowedBundleURL: bundleURL,

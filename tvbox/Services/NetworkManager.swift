@@ -132,6 +132,13 @@ class NetworkManager {
         request.httpBody = try JSONEncoder().encode(body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        // 本机网关不走 keep-alive 连接池：服务端 keepAlive 5 秒
+        // 关连接、后台挂起留半开 socket，池复用会让请求假死/
+        // networkConnectionLost（开一段时间后搜索/详情全挂的
+        // 一环）。回环新建连接成本可忽略。
+        if ["127.0.0.1", "localhost"].contains(prepared.url.host ?? "") {
+            request.setValue("close", forHTTPHeaderField: "Connection")
+        }
         if let authorization = prepared.authorization {
             request.setValue(authorization, forHTTPHeaderField: "Authorization")
         }

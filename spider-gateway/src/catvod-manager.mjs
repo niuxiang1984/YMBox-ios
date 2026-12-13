@@ -235,33 +235,72 @@ export class CatVodManager {
   }
 
   async restart(artifact) {
+    // Flush queued invokes: they belong to the dead/stale session
+    // generation (often already abandoned by the client) and would
+    // otherwise occupy the fresh worker ahead of new detail/search.
+    const waiters = this.invokeWaiters;
+    this.invokeWaiters = [];
+    for (const waiter of waiters) waiter.reject(
+      new GatewayError("CATVOD_STOPPED", "CatVod stopped", 502));
     const existing = this.sessions.get(artifact.digest);
     if (existing) { existing.close(); this.sessions.delete(artifact.digest); }
     const session = await this.#session(artifact);
     return { restarted: true, degraded: session.degraded === true };
   }
 
-  async #acquireInvoke(action) {
+  async #acquireInvoke(action, signal) {
+    if (signal?.aborted) {
+      throw new GatewayError("CLIENT_ABORTED", "Client disconnected", 499);
+    }
     if (this.activeInvokes < this.maxConcurrentInvokes) {
       this.activeInvokes += 1;
       return;
     }
+    // Bounded queue: unbounded waiters were the slow-death mode —
+    // Swift-side search/detail timeouts abandon the HTTP request,
+    // but the queued invoke stayed and later ran stale work on the
+    // single worker, so after a while every new search/detail
+    // queued behind dozens of dead invokes and timed out (heal
+    // never fired: the error was timedOut, not cannotConnect).
+    if (this.invokeWaiters.length >= 32) {
+      throw new GatewayError("CATVOD_BUSY", "CatVod queue is full", 503);
+    }
     const priority = action === "search" ? 0 : 1;
     // Slot is handed over by #releaseInvoke (active count unchanged).
-    await new Promise((resolve) => {
-      this.invokeWaiters.push({ priority, resolve });
+    await new Promise((resolve, reject) => {
+      const waiter = { priority, resolve, reject, timer: null, onAbort: null };
+      const remove = () => {
+        const index = this.invokeWaiters.indexOf(waiter);
+        if (index >= 0) this.invokeWaiters.splice(index, 1);
+        clearTimeout(waiter.timer);
+        if (waiter.onAbort) signal?.removeEventListener("abort", waiter.onAbort);
+      };
+      waiter.settle = () => { remove(); resolve(); };
+      waiter.reject = (error) => { remove(); reject(error); };
+      // Queue wait cap: a waiter older than one worker timeout is
+      // stale by construction; fail it instead of running it late.
+      waiter.timer = setTimeout(() => waiter.reject(
+        new GatewayError("CATVOD_QUEUE_TIMEOUT", "CatVod queue wait timed out", 504)
+      ), this.timeoutMs);
+      waiter.timer.unref?.();
+      if (signal) {
+        waiter.onAbort = () => waiter.reject(
+          new GatewayError("CLIENT_ABORTED", "Client disconnected", 499));
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      this.invokeWaiters.push(waiter);
       this.invokeWaiters.sort((a, b) => b.priority - a.priority);
     });
   }
 
   #releaseInvoke() {
     const next = this.invokeWaiters.shift();
-    if (next) { next.resolve(); return; }
+    if (next) { next.settle(); return; }
     this.activeInvokes = Math.max(0, this.activeInvokes - 1);
   }
 
-  async invoke(artifact, site, action, argumentsValue) {
-    await this.#acquireInvoke(action);
+  async invoke(artifact, site, action, argumentsValue, options = {}) {
+    await this.#acquireInvoke(action, options.signal);
     try {
       return await this.#invokeInner(artifact, site, action, argumentsValue);
     } finally {

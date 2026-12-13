@@ -12,6 +12,7 @@ import { isCatVodCloudEpisode, resolveCatVodCloudPlayer } from "./catvod-cloud-p
 import { requiresPlaybackConfirmation } from "./readonly-player.mjs";
 
 function sendJSON(response, status, value) {
+  if (response.destroyed || response.writableEnded) return;
   const body = JSON.stringify(value);
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
@@ -83,6 +84,13 @@ export function createGateway(config, dependencies = {}) {
     });
   }
   const server = http.createServer(async (request, response) => {
+    // Client disconnect (Swift watchdog/search cancel/background
+    // socket teardown) must drop queued invokes, not leave them
+    // to run stale on the single worker.
+    const abort = new AbortController();
+    response.once("close", () => {
+      if (!response.writableEnded) abort.abort();
+    });
     try {
       await dependencies.beforeRequest?.();
       const url = new URL(request.url || "/", "http://gateway.local");
@@ -170,7 +178,7 @@ export function createGateway(config, dependencies = {}) {
           let sourceResult = null;
           let sourceError = null;
           try {
-            sourceResult = await catVod.invoke(artifact, invoke.site, invoke.action, invoke.arguments);
+            sourceResult = await catVod.invoke(artifact, invoke.site, invoke.action, invoke.arguments, { signal: abort.signal });
           } catch (error) {
             sourceError = error;
           }
@@ -205,7 +213,7 @@ export function createGateway(config, dependencies = {}) {
           sendJSON(response, 200, sourceResult);
           return;
         }
-        sendJSON(response, 200, await catVod.invoke(artifact, invoke.site, invoke.action, invoke.arguments));
+        sendJSON(response, 200, await catVod.invoke(artifact, invoke.site, invoke.action, invoke.arguments, { signal: abort.signal }));
       } else {
         const artifact = await jarCache.resolve(invoke.site.jar);
         sendJSON(response, 200, await workers.invoke(artifact, invoke.site, invoke.action, invoke.arguments));
