@@ -104,6 +104,9 @@ struct HawkConfig {
     static let DANMAKU_ICON = "player_danmaku_icon"
     /// 弹幕行距倍率（0.8...2，默认 1；轨道高=字号×1.35×倍率）。
     static let DANMAKU_LINE_SPACING = "player_danmaku_line_spacing"
+    /// 弹幕间距（pt，0...120，默认 24；同轨前条尾部+间距
+    /// 完全离开右边缘后才放下一条）。
+    static let DANMAKU_SPACING = "player_danmaku_spacing"
     /// 字幕样式（借鉴 Arcane 字幕设置形态）：字号档/底距/背景浓度。
     static let SUBTITLE_SIZE = "player_subtitle_size"
     static let SUBTITLE_BOTTOM = "player_subtitle_bottom"

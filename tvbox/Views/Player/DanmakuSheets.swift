@@ -165,6 +165,7 @@ struct DanmakuSettingsPanel: View {
     @AppStorage(HawkConfig.DANMAKU_MAX_LINE) private var maxLine = 3
     @AppStorage(HawkConfig.DANMAKU_ALPHA) private var alpha = 1.0
     @AppStorage(HawkConfig.DANMAKU_LINE_SPACING) private var lineSpacing = 1.0
+    @AppStorage(HawkConfig.DANMAKU_SPACING) private var spacing = 24.0
 
     @State private var showSearch = false
 
@@ -354,6 +355,18 @@ struct DanmakuSettingsPanel: View {
                         lineSpacing = min(2.0, (lineSpacing * 10 + 1).rounded() / 10)
                     })
             }
+            labelRow("弹幕间距") {
+                stepperContent(
+                    valueText: "\(Int(spacing.rounded()))pt",
+                    canDecrement: spacing > 0.001,
+                    canIncrement: spacing < 120 - 0.001,
+                    decrement: {
+                        spacing = max(0, spacing - 8)
+                    },
+                    increment: {
+                        spacing = min(120, spacing + 8)
+                    })
+            }
             labelRow("弹幕透明") {
                 stepperContent(
                     valueText: "\(Int((alpha * 100).rounded()))%",
@@ -386,6 +399,7 @@ struct DanmakuSettingsPanel: View {
         maxLine = 3
         alpha = 1.0
         lineSpacing = 1.0
+        spacing = 24.0
         fancy = true
         icon = true
     }
