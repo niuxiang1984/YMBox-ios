@@ -521,6 +521,15 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 guard !Task.isCancelled else { return }
                 danmakuStatusToastText = nil
             }
+            // 播放失败时徽章行可能未挂载/任务被取消，诊断停在
+            // 初始「（未匹配）」；失败即用标题候选强制匹配一次，
+            // 诊断写候选/规则/未命中原因（无运行时事实口径）。
+            .task(id: model.errorMessage) {
+                guard model.errorMessage != nil, isFullScreen,
+                      let context else { return }
+                _ = await BadgeStore.shared.match(
+                    candidates: badgeSources(context: context))
+            }
             .onChange(of: activePopup) { _, popup in
                 state.setPopupPresented(popup != nil)
             }
