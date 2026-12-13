@@ -36,6 +36,12 @@ struct HomeView: View {
     /// 首页全部弹层合并为单个枚举 sheet(item:)：多个 sheet 并列挂同一锚点
     /// 会互相盖呈现锚点，出现点搜索/站点无反应。
     @State private var activeSheet: HomeSheet?
+    /// 站点胶囊展开态：常态只显壹米图标，站点弹窗打开时
+    /// 胶囊拉长显图标+站点名，关弹窗恢复图标（用户口径）。
+    private var siteCapsuleExpanded: Bool {
+        if case .sitePicker = activeSheet { return true }
+        return false
+    }
     @State private var pendingSettingsAfterSitePicker = false
     /// 下拉刷新（Rex 时序，用户 2026-12-12 真机描述）：下拉只
     /// 放大海报盖屏顶、Logo 以下只下移；按住拉到阈值只轻震
@@ -415,17 +421,21 @@ struct HomeView: View {
                         .resizable()
                         .scaledToFit()
                         .frame(width: 24, height: 24)
-                    // 站点名决定胶囊长短：短名收紧、长名撑开，过长尾部省略。
-                    Text(apiConfig.homeSourceBean?.name ?? "选择站点")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(chrome)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .layoutPriority(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(chrome)
-                        .frame(width: 18, height: 18)
+                    if siteCapsuleExpanded {
+                        // 弹窗打开胶囊拉长：站点名决定长短，过长省略。
+                        Text(apiConfig.homeSourceBean?.name ?? "选择站点")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(chrome)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
+                            .transition(.opacity)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(chrome)
+                            .frame(width: 18, height: 18)
+                            .transition(.opacity)
+                    }
                 }
                 .padding(.horizontal, 14)
                 .frame(height: 44)
@@ -433,6 +443,9 @@ struct HomeView: View {
             }
             .buttonStyle(.plain)
             .glassCapsule(interactive: true, clear: true)
+            .animation(reduceMotion ? .easeOut(duration: 0.2)
+                       : .spring(response: 0.38, dampingFraction: 0.82),
+                       value: siteCapsuleExpanded)
             .accessibilityLabel("当前站点：\(apiConfig.homeSourceBean?.name ?? "未选择")，点按切换")
 
             Spacer(minLength: 0)
@@ -499,17 +512,24 @@ struct HomeView: View {
                         .resizable()
                         .scaledToFit()
                         .frame(width: 22, height: 22)
-                    Text(apiConfig.homeSourceBean?.name ?? "选择站点")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(chrome)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 180, alignment: .leading)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(chrome)
+                    if siteCapsuleExpanded {
+                        Text(apiConfig.homeSourceBean?.name ?? "选择站点")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(chrome)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 180, alignment: .leading)
+                            .transition(.opacity)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(chrome)
+                            .transition(.opacity)
+                    }
                 }
             }
+            .animation(reduceMotion ? .easeOut(duration: 0.2)
+                       : .spring(response: 0.38, dampingFraction: 0.82),
+                       value: siteCapsuleExpanded)
             .accessibilityLabel("当前站点：\(apiConfig.homeSourceBean?.name ?? "未选择")，点按切换")
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
