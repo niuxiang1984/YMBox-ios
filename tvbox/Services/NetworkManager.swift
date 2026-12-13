@@ -53,13 +53,15 @@ class NetworkManager {
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
         config.httpMaximumConnectionsPerHost = 5
-        config.waitsForConnectivity = true
+        // 不等连通性：true 时无网/引擎假死请求无限挂起像没网，
+        // 杀后台才恢复（用户 2026-12-13）；false 立即报错走重试/自愈。
+        config.waitsForConnectivity = false
         self.session = URLSession(configuration: config)
         let longConfig = configuration.copy() as! URLSessionConfiguration
         longConfig.timeoutIntervalForRequest = 35
         longConfig.timeoutIntervalForResource = 60
         longConfig.httpMaximumConnectionsPerHost = 5
-        longConfig.waitsForConnectivity = true
+        longConfig.waitsForConnectivity = false
         self.longTimeoutSession = URLSession(configuration: longConfig)
     }
     
@@ -137,7 +139,8 @@ class NetworkManager {
 
         let (data, response) = try await performRequest(
             request, maxRetries: maxRetries,
-            session: longTimeout ? longTimeoutSession : session
+            session: longTimeout ? longTimeoutSession : session,
+            watchdogSeconds: longTimeout ? 40 : 20
         )
         guard let value = Self.decodeString(data: data, response: response) else {
             throw NetworkError.decodingError("文本解码失败")
@@ -151,7 +154,8 @@ class NetworkManager {
     private func performRequest(
         _ request: URLRequest,
         maxRetries: Int,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        watchdogSeconds: Double = 20
     ) async throws -> (Data, HTTPURLResponse) {
         let session = session ?? self.session
         var lastError: Error = NetworkError.invalidResponse
@@ -168,10 +172,28 @@ class NetworkManager {
                 let data: Data
                 let response: URLResponse
                 do {
-                    (data, response) = try await session.data(
-                        for: request,
-                        delegate: requestDelegate
-                    )
+                    // 看门狗：会话超时之外再硬掐挂起请求（引擎
+                    // 单会话假死时 URLSession 可能迟迟不报错，
+                    // 搜索/详情一直加载像没网）；超时取消在途
+                    // 任务释放连接，抛 timedOut 走重试/引擎自愈。
+                    (data, response) = try await withThrowingTaskGroup(
+                        of: (Data, URLResponse).self
+                    ) { group in
+                        group.addTask {
+                            try await session.data(
+                                for: request, delegate: requestDelegate)
+                        }
+                        group.addTask {
+                            try await Task.sleep(
+                                nanoseconds: UInt64(watchdogSeconds * 1_000_000_000))
+                            throw URLError(.timedOut)
+                        }
+                        guard let result = try await group.next() else {
+                            throw URLError(.timedOut)
+                        }
+                        group.cancelAll()
+                        return result
+                    }
                 } catch {
                     if requestDelegate.didRejectOversizedResponse {
                         throw NetworkError.responseTooLarge(Self.maximumResponseBytes)
@@ -399,7 +421,7 @@ private struct NetworkOrigin: Equatable {
     }
 }
 
-final class ProtectedRequestDelegate: NSObject, URLSessionDataDelegate {
+final class ProtectedRequestDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let originalURL: URL?
     private let maximumResponseBytes: Int64
     private let stateLock = NSLock()

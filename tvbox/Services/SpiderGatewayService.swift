@@ -373,7 +373,23 @@ final class SpiderGatewayService {
         // 搜索为低优先：有详情/播放/首页调用在途时，新搜索先在 Swift 侧排队，
         // 不再往单会话引擎里塞请求饿死详情；已发出的搜索无法抢占，只能等其超时/完成。
         let isHighPriority = action != "search"
-        try await priorityGate.acquire(isHighPriority: isHighPriority)
+        // 排队看门狗：高优先假死时搜索不再无限排队，20 秒
+        // 超时报错可重试（取消挂起等待）。
+        if isHighPriority {
+            try await priorityGate.acquire(isHighPriority: true)
+        } else {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { [priorityGate] in
+                try await priorityGate.acquire(isHighPriority: false)
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 20_000_000_000)
+                throw URLError(.timedOut)
+            }
+            _ = try await group.next()
+            group.cancelAll()
+            }
+        }
         defer { priorityGate.release(isHighPriority: isHighPriority) }
         guard source.api.hasPrefix("csp_") || source.api.hasPrefix("/spider/") else {
             throw SpiderGatewayError.unsupportedAPI(source.api)
@@ -421,6 +437,25 @@ final class SpiderGatewayService {
             )
         } catch NetworkError.serverError(_, let message) {
             throw SpiderGatewayError.remote(message)
+        } catch let error as URLError where [
+            .timedOut, .cannotConnectToHost, .networkConnectionLost,
+            .notConnectedToInternet,
+        ].contains(error.code) {
+            // 引擎会话自愈：超时/连不上疑似引擎假死（旧版只能
+            // 杀后台恢复），重新 ensureStarted 拉起引擎后重试
+            // 一次；仍失败才抛错。播放动作不重试防重复消费
+            // 一次性地址。
+            guard action != "player" else { throw error }
+            try await prepareGatewayIfNeeded(bundleURL: jar)
+            let healed = SpiderGatewaySettings.connection
+            response = try await network.postJSON(
+                to: healed.baseURL + "/v1/spider/invoke",
+                body: request,
+                headers: healed.token.isEmpty
+                    ? nil : ["Authorization": "Bearer \(healed.token)"],
+                maxRetries: 0,
+                longTimeout: true
+            )
         }
         guard let data = response.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
