@@ -258,6 +258,12 @@ struct AnimatedMistBackground: View, Equatable {
 /// Reduce Motion 时静止。设置/记录/追剧/收藏/历史/下载/搜索等
 /// 非首页详情页统一用它；首页/详情海报取色上滑机制不动。
 struct FlowingLightBackground: View {
+    /// 暂停雾气漂移（弹窗半屏/交叉淡化期间）：不可见或正
+    /// 淡入时 30fps 大模糊重栅格与 detent 改高抢帧。
+    var paused: Bool = false
+    /// 雾层离屏栅格缓存（弹窗背景）：detent 改高逐帧只
+    /// 缩放缓存图，不逐帧重算 blur 90。
+    var rasterized: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     /// Yimi Music 原色底（共享常量，用户 2026-12-12 拍板）：
@@ -270,7 +276,7 @@ struct FlowingLightBackground: View {
     var body: some View {
         ZStack {
             baseColor
-            FlowingLightMists()
+            FlowingLightMists(paused: paused, rasterized: rasterized)
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
@@ -284,16 +290,31 @@ struct FlowingLightBackground: View {
     }
 }
 
+private struct RasterizedIfNeeded: ViewModifier {
+    let enabled: Bool
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.drawingGroup(opaque: false)
+        } else {
+            content
+        }
+    }
+}
+
 /// YMMusic 红绿两团雾本体（无底色）：直径 1.4×屏宽、blur 90，
 /// 全屏不规则游走互不重叠，30fps 驱动，Reduce Motion 静止。
 /// 其它页经 FlowingLightBackground 带底色用；首页/详情上滑后
 /// 终点背景上单独叠它并随进度淡入。
 struct FlowingLightMists: View {
+    var paused: Bool = false
+    var rasterized: Bool = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0,
+                                paused: reduceMotion || paused)) { context in
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
             GeometryReader { geo in
                 ForEach(Array(glows.enumerated()), id: \.offset) { _, glow in
@@ -305,6 +326,9 @@ struct FlowingLightMists: View {
                         .position(positions(t: t, size: geo.size)[glow.index])
                 }
             }
+            // 弹窗背景常开栅格缓存：改高逐帧缩放缓存图，
+            // 不逐帧重算两团 blur 90；普通页不走离屏。
+            .modifier(RasterizedIfNeeded(enabled: rasterized))
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -387,6 +411,10 @@ extension View {
 struct DetailSheetStyleModifier: ViewModifier {
     let detents: [PresentationDetent]
     @State private var selectedDetent: PresentationDetent
+    /// 落全屏档且交叉淡化结束才启动雾气漂移、卸载玻璃层：
+    /// 淡化+改高期间雾静止栅格缓存、玻璃只参与淡出，
+    /// 避免三者同帧抢 GPU 卡一下（雾速慢，延迟启动无感）。
+    @State private var settledLarge = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(detents: [PresentationDetent]) {
@@ -404,13 +432,26 @@ struct DetailSheetStyleModifier: ViewModifier {
             .presentationDragIndicator(.visible)
             .presentationBackground {
                 ZStack {
-                    glassLayer
-                        .opacity(isLarge ? 0 : 1)
-                    FlowingLightBackground()
-                        .opacity(isLarge ? 1 : 0)
+                    if !settledLarge {
+                        glassLayer
+                            .opacity(isLarge ? 0 : 1)
+                    }
+                    // 半屏保留 0.001 不透明度预热栅格缓存，
+                    // 淡入首帧不现算 blur；肉眼不可见。
+                    FlowingLightBackground(paused: !settledLarge,
+                                           rasterized: true)
+                        .opacity(isLarge ? 1 : 0.001)
                 }
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.35),
                            value: isLarge)
+            }
+            .task(id: isLarge) {
+                if isLarge {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    if !Task.isCancelled { settledLarge = true }
+                } else {
+                    settledLarge = false
+                }
             }
         #else
         content
