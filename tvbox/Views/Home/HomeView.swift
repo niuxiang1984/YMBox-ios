@@ -131,7 +131,7 @@ struct HomeView: View {
                         // cover 根：挂根上时手势是整栈祖先，详情页
                         // 右滑会同时触发 pop 与 dismiss 整层搜索，
                         // 直接落回首页（2026-12-13 报告）。
-                        SearchView(initialKeyword: request.keyword, searchOnAppear: request.searchOnAppear)
+                        SearchView(initialKeyword: request.keyword, searchOnAppear: request.searchOnAppear, onClose: { activeSheet = nil })
                     }
                     #endif
                 }

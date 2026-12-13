@@ -135,7 +135,7 @@ struct ContentView: View {
             switch selectedTab {
             case 0: configurationContent { HomeView() }
             case 1: configurationContent { LiveView() }
-            case 2: configurationContent { SearchView() }
+            case 2: configurationContent { SearchView(onClose: { selectedTab = 0 }) }
             case 3:
                 NavigationStack {
                     FavoritesView()
@@ -226,7 +226,7 @@ struct ContentView: View {
             // 分离呈现，dock 本体随之缩短，Rex/YimiMusic 形态）；
             // 右上只留三点按钮。
             Tab("搜索", systemImage: "magnifyingglass", value: 5, role: .search) {
-                configurationContent { SearchView() }
+                configurationContent { SearchView(onClose: { selectedTab = 0 }) }
             }
         }
         // 上滑收缩：滚动时 dock 缩到左边成一个圆钮（系统
@@ -266,7 +266,7 @@ struct ContentView: View {
                 }
                 .tag(4)
                 .toolbar(.hidden, for: .tabBar)
-            configurationContent { SearchView() }
+            configurationContent { SearchView(onClose: { selectedTab = 0 }) }
                 .tag(5)
                 .toolbar(.hidden, for: .tabBar)
         }

@@ -30,6 +30,9 @@ struct SearchView: View {
     @State private var didSubmitInitialSearch = false
     private let searchOnAppear: Bool
     private let embeddedInNavigationStack: Bool
+    /// 返回动作：搜索是 dock tab 时 dismiss 无效，必须切回首页 tab；
+    /// 首页 cover 呈现时清 activeSheet。nil 时走 dismiss。
+    private let onClose: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
@@ -38,10 +41,12 @@ struct SearchView: View {
     private var favorites: [VodCollect]
 
     init(initialKeyword: String = "", searchOnAppear: Bool = false,
-         embeddedInNavigationStack: Bool = false) {
+         embeddedInNavigationStack: Bool = false,
+         onClose: (() -> Void)? = nil) {
         _viewModel = StateObject(wrappedValue: SearchViewModel(keyword: initialKeyword))
         self.searchOnAppear = searchOnAppear
         self.embeddedInNavigationStack = embeddedInNavigationStack
+        self.onClose = onClose
     }
 
     private var favoriteKeys: Set<String> {
@@ -197,7 +202,7 @@ struct SearchView: View {
         // 本页不在命中链上，详情右滑只走 interactivePop 回本页
         // （搜索词/结果/滚动原样保留），不再连带 dismiss 整层
         // cover 落回首页。嵌进外层栈时不启用，返回走外层栈。
-        .edgeSwipeToDismiss(enabled: !embeddedInNavigationStack)
+        .edgeSwipeToDismiss(enabled: !embeddedInNavigationStack, action: onClose)
     }
 
     /// 搜索结果行点击直达详情，不再经资源检查列表中间页；
@@ -279,7 +284,7 @@ struct SearchView: View {
     private var topBar: some View {
         HStack(spacing: 8) {
             #if os(iOS)
-            Button { dismiss() } label: {
+            Button { if let onClose { onClose() } else { dismiss() } } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.primary)

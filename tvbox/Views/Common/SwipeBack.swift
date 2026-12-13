@@ -101,6 +101,7 @@ extension View {
 private struct EdgeSwipeToDismissModifier: ViewModifier {
     @Environment(\.dismiss) private var dismiss
     let enabled: Bool
+    var action: (() -> Void)? = nil
 
     func body(content: Content) -> some View {
         content.simultaneousGesture(
@@ -110,7 +111,7 @@ private struct EdgeSwipeToDismissModifier: ViewModifier {
                     let dy = abs(value.translation.height)
                     // 只认左边缘起手的横向右滑，不抢纵向滚动/横滑货架。
                     if value.startLocation.x < 28, dx > 70, dy < dx * 0.6 {
-                        dismiss()
+                        if let action { action() } else { dismiss() }
                     }
                 },
             including: enabled ? .all : .none
@@ -119,13 +120,13 @@ private struct EdgeSwipeToDismissModifier: ViewModifier {
 }
 
 extension View {
-    func edgeSwipeToDismiss(enabled: Bool = true) -> some View {
-        modifier(EdgeSwipeToDismissModifier(enabled: enabled))
+    func edgeSwipeToDismiss(enabled: Bool = true, action: (() -> Void)? = nil) -> some View {
+        modifier(EdgeSwipeToDismissModifier(enabled: enabled, action: action))
     }
 }
 #else
 extension View {
     func enableSwipeBack() -> some View { self }
-    func edgeSwipeToDismiss(enabled: Bool = true) -> some View { self }
+    func edgeSwipeToDismiss(enabled: Bool = true, action: (() -> Void)? = nil) -> some View { self }
 }
 #endif
