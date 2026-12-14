@@ -519,24 +519,27 @@ struct HeroCarouselView: View {
         if cache != pageDataCache { pageDataCache = cache }
     }
 
-    /// 羽化曲线：羽化带长 320（用户 2026-12-12 要求恢复
-    /// 上一版本数值；曾拉长到 400），且不用 8 档折线档位——折线
+    /// 羽化曲线：带长同详情页口径 210（2026-12-14 用户
+    /// 要求首页羽化下移跟详情页一样、从 Logo 顶部开始；
+    /// 旧 460 带起点在 Logo 框顶上方 284pt、海报在 Logo
+    /// 区已淡六成，详情仅上方 66pt）。不用 8 档折线——折线
     /// 每档拐点斜率突变，亮海报上就是一条横线。改共用长羽化
     /// 曲线（见 longFeatherMask）：24 段采样缓动、起止斜率
     /// 归零，尾部整段完全透明，底部露出与下方分区完全相同
     /// 的取色底，不留硬切分割线。
     /// 羽化渐变单-entry 缓存（按 Hero 高）：26 档 stop 含
     /// pow 运算，旧实现三页每帧各算一遍；高度不变直接复用。
-    /// 仅主线程视图 body 访问。羽化带 380 口径不变。
+    /// 仅主线程视图 body 访问。
     private static var cachedFeatherMask: (height: CGFloat,
                                            gradient: LinearGradient)?
     static func featherMask(height: CGFloat) -> LinearGradient {
         if let cached = cachedFeatherMask, cached.height == height {
             return cached.gradient
         }
-        // 羽化带 220→380（用户真机见硬边）：终点仍在海报
-        // 底，起点上移拉长过渡，亮海报无硬边。
-        let start = min(max(1 - 210 / max(height, 1), 0.42), 0.66) // 同详情页：羽化带下移从 Logo 顶部开始（210）
+        // 同详情页公式（DetailView featherStart）：带长 210、
+        // 钳位 0.42–0.66。16PM 首页总高约 678，钳位后带长
+        // 约 231、起点在 Logo 框顶上方约 55pt（详情约 66）。
+        let start = min(max(1 - 210 / max(height, 1), 0.42), 0.66)
         let gradient = longFeatherMask(start: start)
         cachedFeatherMask = (height, gradient)
         return gradient

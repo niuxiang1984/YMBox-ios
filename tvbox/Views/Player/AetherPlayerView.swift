@@ -58,6 +58,11 @@ final class AetherPlayerSessionController: ObservableObject {
     private var pictureInPictureDelegate: AetherPiPDelegate?
     private var pipPossibleObservation: NSKeyValueObservation?
     private var pipPendingStart = false
+    /// 现存控制器绑的原生 layer 身份：同 layer 不重建。
+    /// 旧版每次点按/进后台都 rebuild 丢弃已 possible 的
+    /// 长命控制器、换刚建的（possible 初值常 false），
+    /// KVO 等满 5 秒静默放弃=点按无反应（假设，待日志证）。
+    private var pipLayerID: ObjectIdentifier?
     #endif
 
     var isActuallyPlaying: Bool { isPlaying }
@@ -363,6 +368,7 @@ final class AetherPlayerSessionController: ObservableObject {
         }
         pictureInPictureController = nil
         pictureInPictureDelegate = nil
+        pipLayerID = nil
         pictureInPictureAvailable = false
         MainActor.assumeIsolated { engine?.pictureInPictureActive = false }
         #endif
@@ -390,7 +396,7 @@ final class AetherPlayerSessionController: ObservableObject {
         isPreparing = false
     }
 
-    func refreshSurface() {
+    func refreshSurface(resyncAfterBackground: Bool = false) {
         #if os(iOS)
         // PiP 激活/还原期拆 surface 会让 nativePlayerLayer
         // 脱离层级，AVKit 崩溃高发；期间不重建。
@@ -400,6 +406,18 @@ final class AetherPlayerSessionController: ObservableObject {
         if wantsPlay, isOwner {
             engine?.play()
             applyPlaybackRate()
+            // 后台音频 clock 一直走、视频管线可能已被释放，
+            // 回前台只 play 会音画不同步（画面追到声音位置
+            // 才出声，用户真机）。seek 到 clock 当前位置强制
+            // 视频管线对齐；直播/无时长不 seek。
+            if resyncAfterBackground, !currentIsLive,
+               durationSeconds > 0, currentTimeSeconds > 0 {
+                #if os(iOS)
+                AppDiagnosticStore.shared.appendPiPNote(
+                    "回前台音画重同步 seek \(currentTimeSeconds)s")
+                #endif
+                seek(to: currentTimeSeconds)
+            }
         }
     }
 
@@ -543,19 +561,29 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 会让 isPictureInPicturePossible 恒 false。
     func togglePictureInPicture() {
         #if os(iOS)
+        AppDiagnosticStore.shared.appendPiPNote(
+            "点按PiP owner=\(isOwner) playing=\(isPlaying) "
+            + "possible=\(pictureInPictureController?.isPictureInPicturePossible.description ?? "无控制器") "
+            + "active=\(pictureInPictureController?.isPictureInPictureActive.description ?? "-")")
         guard isOwner else { return }
         if let pip = pictureInPictureController, pip.isPictureInPictureActive {
             pip.stopPictureInPicture()
             return
         }
         PlayerAudioSession.activate()
-        rebuildPictureInPictureController()
-        guard let pip = pictureInPictureController else { return }
-        if pip.isPictureInPictureActive {
-            pip.stopPictureInPicture()
-        } else {
-            requestPictureInPictureStart(pip)
+        // 复用长命控制器（首帧/路线变化时已建）：只在
+        // 没有时才建，不再每次点按重建重置 possible。
+        if pictureInPictureController == nil {
+            rebuildPictureInPictureController()
         }
+        guard let pip = pictureInPictureController else {
+            AppDiagnosticStore.shared.appendPiPNote(
+                "点按PiP 无控制器（layer/source 均 nil）")
+            return
+        }
+        pip.canStartPictureInPictureAutomaticallyFromInline =
+            AppSettings.autoPiPOnBackground
+        requestPictureInPictureStart(pip)
         #endif
     }
 
@@ -566,15 +594,28 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 不进 PiP（调用方过滤音频模式）。
     func startPictureInPictureForBackground() {
         #if os(iOS)
+        // 只做准备、不显式 start：自动 PiP 要求控制器在退
+        // 后台前已存在且 layer 可见；旧版在 inactive/
+        // background 各 rebuild+显式 start 一次，转场中换
+        // 控制器+后台 start 是经典失败姿势（假设）。现靠
+        // canStartAutomaticallyFromInline 系统自动开窗。
         guard isOwner, AppSettings.autoPiPOnBackground,
               isPlaying || wantsPlay else { return }
         if pictureInPictureController?.isPictureInPictureActive == true {
             return
         }
         PlayerAudioSession.activate()
-        rebuildPictureInPictureController()
-        guard let pip = pictureInPictureController else { return }
-        requestPictureInPictureStart(pip)
+        if pictureInPictureController == nil {
+            rebuildPictureInPictureController()
+        }
+        guard let pip = pictureInPictureController else {
+            AppDiagnosticStore.shared.appendPiPNote(
+                "进后台准备PiP 无控制器")
+            return
+        }
+        pip.canStartPictureInPictureAutomaticallyFromInline = true
+        AppDiagnosticStore.shared.appendPiPNote(
+            "进后台准备PiP possible=\(pip.isPictureInPicturePossible)")
         #endif
     }
 
@@ -602,9 +643,11 @@ final class AetherPlayerSessionController: ObservableObject {
     ) {
         #if os(iOS)
         if pip.isPictureInPicturePossible {
+            AppDiagnosticStore.shared.appendPiPNote("possible=true 直接start")
             pip.startPictureInPicture()
             return
         }
+        AppDiagnosticStore.shared.appendPiPNote("possible=false KVO等待")
         pipPendingStart = true
         pipPossibleObservation?.invalidate()
         pipPossibleObservation = pip.observe(
@@ -616,6 +659,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 self.pipPendingStart = false
                 self.pipPossibleObservation?.invalidate()
                 self.pipPossibleObservation = nil
+                AppDiagnosticStore.shared.appendPiPNote("possible变true 延迟start")
                 controller.startPictureInPicture()
             }
         }
@@ -625,8 +669,8 @@ final class AetherPlayerSessionController: ObservableObject {
             self.pipPendingStart = false
             self.pipPossibleObservation?.invalidate()
             self.pipPossibleObservation = nil
-            AppDiagnosticStore.shared.playbackSection +=
-                "\n画中画: 5秒内 isPictureInPicturePossible 未变 true"
+            AppDiagnosticStore.shared.appendPiPNote(
+                "5秒内 isPictureInPicturePossible 未变 true（possible永假）")
         }
         #endif
     }
@@ -642,10 +686,23 @@ final class AetherPlayerSessionController: ObservableObject {
         }
         let pip: AVPictureInPictureController?
         if let layer = engine.nativePlayerLayer {
+            // 同一 layer 已有控制器：保留长命控制器，只同步
+            // 自动 PiP 开关，不重置 possible。
+            if pictureInPictureController != nil,
+               pipLayerID == ObjectIdentifier(layer) {
+                pictureInPictureController?
+                    .canStartPictureInPictureAutomaticallyFromInline =
+                    AppSettings.autoPiPOnBackground
+                pictureInPictureAvailable = true
+                return
+            }
+            pipLayerID = ObjectIdentifier(layer)
             pip = AVPictureInPictureController(playerLayer: layer)
         } else if let source = engine.softwarePiPSource {
+            pipLayerID = nil
             pip = source.makePictureInPictureController()
         } else {
+            pipLayerID = nil
             pip = nil
         }
         guard let pip else {
@@ -653,6 +710,8 @@ final class AetherPlayerSessionController: ObservableObject {
             pictureInPictureAvailable = false
             return
         }
+        AppDiagnosticStore.shared.appendPiPNote(
+            "建PiP控制器 possible=\(pip.isPictureInPicturePossible)")
         let delegate = AetherPiPDelegate(engine: engine)
         pictureInPictureDelegate = delegate
         pip.delegate = delegate
@@ -955,8 +1014,19 @@ final class AetherPlayerSessionController: ObservableObject {
             facts.sampleRate = audio.sampleRate
             facts.audioBitrate = Int(min(max(audio.bitrate, 0), 100_000_000))
         }
-        let sources = BadgeRuntimeSources.candidates(
+        var sources = BadgeRuntimeSources.candidates(
             facts: facts, urlString: currentURLString ?? "")
+        // 对照 YMBox 完整多枚：字幕轨语言（简中/繁中/英字）与
+        // 全部音轨名（国语/粤语/Atmos）也是候选，只靠标题命中
+        // 不了语言类徽章。
+        for track in engine.subtitleTracks {
+            let name = track.name.trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty, !sources.contains(name) { sources.append(name) }
+        }
+        for track in engine.audioTracks {
+            let name = track.name.trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty, !sources.contains(name) { sources.append(name) }
+        }
         if sources != badgeRuntimeSources {
             badgeRuntimeSources = sources
         }
@@ -1145,16 +1215,50 @@ private final class AetherPiPDelegate: NSObject,
     init(engine: AetherEngine) { self.engine = engine }
     func pictureInPictureControllerWillStartPictureInPicture(
         _ controller: AVPictureInPictureController) {
-        MainActor.assumeIsolated { engine?.pictureInPictureActive = true }
+        MainActor.assumeIsolated {
+            engine?.pictureInPictureActive = true
+            AppDiagnosticStore.shared.appendPiPNote("willStart")
+        }
+    }
+    func pictureInPictureControllerDidStartPictureInPicture(
+        _ controller: AVPictureInPictureController) {
+        MainActor.assumeIsolated {
+            AppDiagnosticStore.shared.appendPiPNote("didStart 窗已开")
+        }
+    }
+    func pictureInPictureControllerWillStopPictureInPicture(
+        _ controller: AVPictureInPictureController) {
+        MainActor.assumeIsolated {
+            AppDiagnosticStore.shared.appendPiPNote("willStop")
+        }
     }
     func pictureInPictureControllerDidStopPictureInPicture(
         _ controller: AVPictureInPictureController) {
-        MainActor.assumeIsolated { engine?.pictureInPictureActive = false }
+        MainActor.assumeIsolated {
+            engine?.pictureInPictureActive = false
+            AppDiagnosticStore.shared.appendPiPNote("didStop")
+        }
     }
     func pictureInPictureController(
         _ controller: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error) {
-        MainActor.assumeIsolated { engine?.pictureInPictureActive = false }
+        MainActor.assumeIsolated {
+            engine?.pictureInPictureActive = false
+            let ns = error as NSError
+            AppDiagnosticStore.shared.appendPiPNote(
+                "failedToStart \(ns.domain) \(ns.code) \(ns.localizedDescription)")
+        }
+    }
+    func pictureInPictureController(
+        _ controller: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
+        completionHandler: @escaping (Bool) -> Void) {
+        // 播放页是详情页 overlay 常驻、从未被 dismiss，
+        // 回 app 即在前，直接报还原成功。
+        MainActor.assumeIsolated {
+            AppDiagnosticStore.shared.appendPiPNote("restoreUserInterface")
+        }
+        completionHandler(true)
     }
 }
 #endif
@@ -1505,9 +1609,14 @@ struct AetherPlayerContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
-                controller.refreshSurface()
-                // 回前台清除灵动岛（视频/音频前台均不显示）。
-                PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
+                controller.refreshSurface(
+                    resyncAfterBackground: wentToBackground)
+                // 回前台清除灵动岛（视频/音频前台均不显示）；
+                // 不停用音频会话——前台播放中停用后无人重激活，
+                // 上滑瞬间才 activate 可能晚于系统自动 PiP 判定。
+                PlayerNowPlaying.shared.end(
+                    owner: sleepPreventionOwner,
+                    deactivateSession: false)
                 // 暂停进后台回播放界面自动播放（设置开关）。
                 if interactive, wentToBackground {
                     wentToBackground = false

@@ -666,7 +666,10 @@ struct AVPlayerContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
-                PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
+                // 回前台不清音频会话（同 Aether 路径）。
+                PlayerNowPlaying.shared.end(
+                    owner: sleepPreventionOwner,
+                    deactivateSession: false)
             } else {
                 beginNowPlaying()
             }

@@ -22,6 +22,15 @@ final class AppDiagnosticStore: ObservableObject {
     @Published var configSection = "（未查询）"
     @Published var danmakuSection = "（未请求）"
     @Published var audioInsetNote = ""
+    /// 画中画独立段：PiP 每步（点按/possible/start 结果/
+    /// delegate 回调）追加记录，首帧/失败覆写 playbackSection
+    /// 时不被冲掉——PiP 三轮无日志全靠猜，此段定性。
+    @Published var pipNote = ""
+    func appendPiPNote(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        pipNote += "\n[\(stamp)] \(line)"
+        if pipNote.count > 4000 { pipNote = String(pipNote.suffix(4000)) }
+    }
     @Published var badgeSection = "（未匹配：徽章匹配未被调用，播放页未挂载或未进全屏）"
 
     private init() {}
@@ -122,6 +131,8 @@ final class AppDiagnosticStore: ObservableObject {
 
         [弹幕]
         \(danmakuSection)
+
+        [画中画]\(pipNote.isEmpty ? "\n（无记录）" : pipNote)
 
         [徽章]
         \(badgeSection)\n\(audioInsetNote)

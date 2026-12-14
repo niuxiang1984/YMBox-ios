@@ -361,7 +361,11 @@ final class PlayerNowPlaying {
         #endif
     }
 
-    func end(owner: UUID) {
+    /// deactivateSession=false 供回前台清灵动岛用：前台
+    /// 播放中停用会话后无人重激活，上滑进后台瞬间才
+    /// activate 可能晚于系统自动 PiP 判定。真正退出播放
+    /// （onDisappear）仍走默认停用。
+    func end(owner: UUID, deactivateSession: Bool = true) {
         guard self.owner == owner else { return }
         self.owner = nil
         actions = PlayerRemoteActions()
@@ -371,7 +375,7 @@ final class PlayerNowPlaying {
         // 灵动岛退出播放后一直挂着显在播放。
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        PlayerAudioSession.deactivate()
+        if deactivateSession { PlayerAudioSession.deactivate() }
         #endif
     }
 
