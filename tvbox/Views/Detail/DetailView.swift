@@ -99,6 +99,12 @@ struct DetailView: View {
     /// 光碟进出场转场：进场覆盖层 / 出场覆盖层 / 出场后详情页放大长开。
     @State private var discEntering = false
     @State private var discExiting = false
+    /// 出场等竖屏落定：点返回瞬间先黑底+恢复竖屏，旋转
+    /// 在黑底下完成（黑屏旋转不可见），落定后才启动出场
+    /// 时钟，碟机直接以竖屏几何从顶部出现（对齐 Rex：
+    /// 无横转竖动作）。旧版覆盖层先在横屏几何播、交棒时
+    /// 才恢复竖屏，用户看得到整层横转竖旋转。
+    @State private var discExitWaitingPortrait = false
     @State private var discRevealing = false
     /// 出场共享时钟起点：cover 内覆盖层与详情页 reveal
     /// 覆盖层同传此值，关 cover 交棒逐帧同几何（见
@@ -745,6 +751,7 @@ struct DetailView: View {
             if !presented {
                 isFullScreenDismissing = false
                 discExiting = false
+                discExitWaitingPortrait = false
             }
         }
         #endif
@@ -930,7 +937,15 @@ struct DetailView: View {
                     AppDiagnosticStore.shared.appendPreloadNote(
                         "解析占位显示 宽限1.2s已过 \(viewModel.playUrl == nil ? "首次点播占位" : "尾帧保留叠加")")
                 }
-            if discExiting {
+            if discExiting, discExitWaitingPortrait {
+                // 等竖屏落定：纯黑底盖住旋转，播放器层已
+                // opacity 0、详情层已 opacity 0，旋转全程
+                // 只有黑屏，用户看不到横转竖。
+                Color.black
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .zIndex(10)
+            } else if discExiting {
                 DetailDiscTransitionOverlay(
                     posterURL: URL.posterURL(from: displayPic),
                     mode: .exit,
@@ -2229,12 +2244,14 @@ struct DetailView: View {
     /// 详情海报头（1.16s）。reveal 覆盖层在出场开始时就以
     /// 同一 startDate 预置在详情页 cover 之下，0.82s 无动画
     /// 关 cover 时它已在同一几何继续放大，无重启空帧。
-    /// 方向时序：不在出场开始就恢复竖屏（旧版旋转中途改
-    /// 覆盖层几何、光碟跳位），改在交棒前 0.66s（光碟已近
-    /// 屏中、碟径按短边算，横竖屏同位同径）于不透明黑底
-    /// 下恢复，关 cover 时已转竖屏或仍被黑底盖住，详情页
-    /// 不闪横屏。完成计时归所有者（DispatchQueue），覆盖层
-    /// .task 被取消不提前关 cover。
+    /// 方向时序（对齐 Rex，用户 2026-12-14 指出）：点返回
+    /// 瞬间播放器层隐藏（discExiting 置位即 opacity 0）、
+    /// 纯黑底盖屏、立即恢复竖屏，旋转在黑底下完成不可见；
+    /// 竖屏落定后才启动出场时钟，碟机直接以竖屏几何从
+    /// 顶部出现，全程无横转竖动作。旧版覆盖层先在横屏
+    /// 几何播到交棒才恢复竖屏，用户看得到整层旋转。
+    /// 已竖屏/iPad 不等待，立即出场。完成计时归所有者
+    /// （DispatchQueue），覆盖层 .task 被取消不提前关 cover。
     private func startDiscExit() {
         #if os(iOS)
         guard !discExiting else { return }
@@ -2242,28 +2259,56 @@ struct DetailView: View {
             closeFullScreenCoverAfterPortraitRestore()
             return
         }
-        discExitStartDate = Date()
         // 单层重做：整段出场（含放大成详情页）只在 cover
         // 内一层播完，详情页下不预置 reveal 层。旧版交棒时
         // 关 cover+插入 reveal 层，cover 关闭动画把上层整页
         // 下移飞出、与下层 reveal 同显=两层详情。
         discRevealing = false
         discExiting = true
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + DetailDiscTransitionOverlay.handOverTime
-        ) {
-            PlayerOrientation.restore(force: true)
-        }
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + DetailDiscTransitionOverlay.exitTotalDuration
-        ) {
-            finishDiscExit()
+        let wasLandscape = PlayerOrientation.isPhoneLandscape
+        PlayerOrientation.restore(force: true)
+        if wasLandscape {
+            discExitWaitingPortrait = true
+            waitPortraitThenBeginDiscExit(startedAt: Date())
+        } else {
+            beginDiscExitClock()
         }
         #else
         isFullScreenDismissing = true
         showFullScreen = false
         #endif
     }
+
+    #if os(iOS)
+    /// 黑底下等竖屏落定：interfaceOrientation 在旋转动画
+    /// 开始即翻转，故除轮询到竖屏外还要求总等待满 0.45s
+    /// （系统旋转动画约 0.4s），防碟机在旋转尾巴出现仍
+    /// 带一点转角；封顶 0.9s，方向请求被拒也不卡死黑屏。
+    private func waitPortraitThenBeginDiscExit(startedAt: Date) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard discExiting, discExitWaitingPortrait else { return }
+            let elapsed = Date().timeIntervalSince(startedAt)
+            if elapsed >= 0.9
+                || (!PlayerOrientation.isPhoneLandscape && elapsed >= 0.45) {
+                discExitWaitingPortrait = false
+                beginDiscExitClock()
+            } else {
+                waitPortraitThenBeginDiscExit(startedAt: startedAt)
+            }
+        }
+    }
+
+    /// 竖屏落定后启动出场时钟：覆盖层此时才插入，几何
+    /// 全程竖屏；完成计时与覆盖层同钟。
+    private func beginDiscExitClock() {
+        discExitStartDate = Date()
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + DetailDiscTransitionOverlay.exitTotalDuration
+        ) {
+            finishDiscExit()
+        }
+    }
+    #endif
 
     /// 出场 cover 段播完（覆盖层兜底与所有者计时谁先到谁
     /// 执行，状态位防双发）：无动画关 cover。此时黑底仍
@@ -2282,11 +2327,13 @@ struct DetailView: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             discExiting = false
+            discExitWaitingPortrait = false
             discRevealing = false
             showFullScreen = false
         }
         #else
         discExiting = false
+        discExitWaitingPortrait = false
         discRevealing = false
         showFullScreen = false
         #endif
