@@ -326,7 +326,7 @@ final class PowerDiagnosticMonitor {
         } ?? 1
         return "解码\(ctx.format) \(ctx.size) 路线\(ctx.route) 倍速\(ctx.rate)x"
             + " 播放中\(ctx.isPlaying) 弹幕活跃\(ctx.danmakuActive)"
-            + " 预缓存本会话\(Int(cacheMB))MB"
+            + " 连续预缓存本会话\(Int(cacheMB))MB"
             + " 均速\(String(format: "%.2f", cacheMB / elapsed))MB/s"
             + " 雾效暂停\(ctx.mistPaused ? "是" : "否")"
             + " 备机待命累计\(Int(standbySeconds))s"

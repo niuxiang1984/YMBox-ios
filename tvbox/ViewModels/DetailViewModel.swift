@@ -814,13 +814,14 @@ class DetailViewModel: ObservableObject {
         }
     }
 
-    /// 预载下一集：剩余时长进入阈值（180 秒）且本集已在播
+    /// 预载下一集：剩余时长进入阈值（240 秒，2 倍速下
+    /// 只有 120 秒墙钟，备机解析+load 需提前量）且本集已在播
     /// 时后台预备下一集（地址解析+净化+片头落盘），切集/
     /// 自动连播直接消费。蜂窝限量减半。
     private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
         guard AppSettings.preloadNextEpisode, isPlaying,
               duration > 0, seconds > 0,
-              duration - seconds <= 180,
+              duration - seconds <= 240,
               let info = vodInfo else { return }
         let episodes = info.playUrlMap[selectedFlag] ?? []
         let nextIndex = selectedEpisodeIndex + 1
@@ -888,8 +889,10 @@ class DetailViewModel: ObservableObject {
         // 预载优先：解析+片头拉取期间暂停缓存预拉，
         // 防抢上游连接致片头 0KB。备机 load 由其自身
         // 继续持有闸门（见 preloadStandby）。
-        SparseMediaCache.shared.beginPreloadPriority()
-        defer { SparseMediaCache.shared.endPreloadPriority() }
+        let gate = SparseMediaCache.shared.beginPreloadPriority()
+        defer {
+            SparseMediaCache.shared.endPreloadPriority(generation: gate)
+        }
         var resolvedURL = episodeID
         var headers: [String: String] = [:]
         if let key = vodInfo?.sourceKey,

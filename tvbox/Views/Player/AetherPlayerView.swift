@@ -79,6 +79,13 @@ final class AetherPlayerSessionController: ObservableObject {
     private var currentURLString: String?
     private var currentHeaders: [String: String] = [:]
     private var currentSubtitles: [SourceSubtitle] = []
+    /// 字幕按剧记忆键（视图层起播前写入，与画面比例同口径）。
+    var subtitleShowKey = ""
+    /// 本剧字幕是否要开：未选过（nil）默认关，不自动开
+    /// 内嵌/在线字幕；手动开过才在切集时自动选轨。
+    private var subtitleWanted: Bool {
+        AppSettings.subtitleEnabled(show: subtitleShowKey) == true
+    }
     private var currentIsLive = false
     private var wantsPlay = false
     /// 拖动预览 5 秒桶缓存（AE 缓存帧命中后复用，拖回秒出）。
@@ -204,26 +211,69 @@ final class AetherPlayerSessionController: ObservableObject {
     private static var standbyStartPosition: Double = 0
     /// 备机 load 在途（切集时可短等接管，见 play）。
     private static var standbyInFlight = false
+    private static var standbyGeneration = 0
+    private static var standbyWatchdog: Task<Void, Never>?
+
+    /// 取消备机（等备机超时转正式 load / 备机 load 超时）：
+    /// 停引擎断流量，不与正式 load 双拉耗电耗流量。
+    static func cancelStandby(reason: String) {
+        guard standbyInFlight || standbyEngine != nil else { return }
+        standbyGeneration += 1
+        standbyWatchdog?.cancel()
+        standbyWatchdog = nil
+        standbyTask?.cancel()
+        standbyTask = nil
+        standbyEngine?.stop()
+        standbyEngine = nil
+        standbyURLString = nil
+        standbyReady = false
+        standbyInFlight = false
+        standbyStartPosition = 0
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "备机取消 \(reason)")
+    }
+
+    /// 释放备机引擎：退出播放后备机（含已 load 的缓冲段与
+    /// 保活管线）不释放会与主引擎双份常驻，后台内存压力
+    /// 下易被系统杀进程。退出播放即释放，下次预载重建。
+    static func releaseStandby() {
+        cancelStandby(reason: "退出播放释放备机")
+    }
 
     static func preloadStandby(url: URL, headers: [String: String],
                                subtitles: [SourceSubtitle],
                                source: String,
                                startPosition: Double = 0,
                                showKeys: [String] = []) {
-        guard standbyURLString != url.absoluteString || !standbyReady
-        else { return }
-        standbyTask?.cancel()
-        standbyEngine?.stop()
-        standbyEngine = nil
+        // 同地址已就绪/在途不重启：重复触发曾取消重 load，
+        // 备机永远差几秒就绪、切集只能等超时转正式 load。
+        if standbyURLString == url.absoluteString,
+           standbyReady || standbyInFlight { return }
+        cancelStandby(reason: "换备机目标")
+        standbyGeneration += 1
+        let generation = standbyGeneration
         standbyReady = false
         standbyInFlight = true
         standbyStartPosition = max(startPosition, 0)
         standbyURLString = url.absoluteString
-        // 备机 load 期间缓存预拉让路（闸门计数，load 结束
+        // 备机 load 期间缓存预拉让路（闸门租约，load 结束
         // 释放并恢复被挂起的预拉），防抢连接拖慢备机。
-        SparseMediaCache.shared.beginPreloadPriority()
+        let gate = SparseMediaCache.shared.beginPreloadPriority()
+        // 备机 load 封顶 20 秒：真机预载下一集曾 41 秒才
+        // 超时失败，期间闸门停连续预缓存、双路抢流量。
+        // 超时停引擎回退片头缓存路径，正式切集再 load。
+        standbyWatchdog = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled,
+                  standbyGeneration == generation,
+                  standbyInFlight, !standbyReady else { return }
+            cancelStandby(reason: "\(source)预load超20秒")
+        }
         standbyTask = Task { @MainActor in
-            defer { SparseMediaCache.shared.endPreloadPriority() }
+            defer {
+                SparseMediaCache.shared.endPreloadPriority(
+                    generation: gate)
+            }
             do {
                 let engine = try AetherEngine()
                 configureBackgroundRetention(engine)
@@ -266,57 +316,48 @@ final class AetherPlayerSessionController: ObservableObject {
                         ? standbyStartPosition : nil,
                     options: options)
                 guard !Task.isCancelled,
+                      standbyGeneration == generation,
                       standbyURLString == url.absoluteString else {
                     engine.stop()
                     return
                 }
                 engine.pause()
-                // load 返回只代表可播，缓冲段可能只有起播
-                // 最小量，接管 play 后立刻 rebuffering 闪
-                // 花瓣。暂停待命期间等缓冲涨到起播点+8 秒
-                // （封顶 4 秒，涨不动就按现有量就绪，诊断
-                // 记实际缓冲秒数供真机判断暂停是否停产）。
-                let bufferDeadline = Date().addingTimeInterval(4)
+                // load 返回只代表可播。旧版等缓冲涨到起播
+                // 点+8 秒封顶 4 秒才标就绪，用户点播等备机
+                // 2.5 秒超时转正式 load 后备机才完成，双
+                // load 浪费。改等 +4 秒封顶 1.5 秒即就绪
+                // 接管，暂停待命期间生产者继续涨缓冲。
+                let bufferDeadline = Date().addingTimeInterval(1.5)
                 while Date() < bufferDeadline,
                       !Task.isCancelled,
+                      standbyGeneration == generation,
                       standbyURLString == url.absoluteString,
                       engine.clock.bufferedPosition
-                          < standbyStartPosition + 8 {
+                          < standbyStartPosition + 4 {
                     try? await Task.sleep(nanoseconds: 200_000_000)
                 }
                 guard !Task.isCancelled,
+                      standbyGeneration == generation,
                       standbyURLString == url.absoluteString else {
                     engine.stop()
                     return
                 }
                 standbyReady = true
                 standbyInFlight = false
+                standbyWatchdog?.cancel()
+                standbyWatchdog = nil
                 AppDiagnosticStore.shared.appendPreloadNote(
                     "备机预load完成 \(source) 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms 起播点\(Int(standbyStartPosition))s 缓冲到\(Int(engine.clock.bufferedPosition))s 切集只切换")
             } catch {
+                guard standbyGeneration == generation else { return }
                 standbyReady = false
                 standbyInFlight = false
+                standbyWatchdog?.cancel()
+                standbyWatchdog = nil
                 AppDiagnosticStore.shared.appendPreloadNote(
                     "备机预load失败 \(source) \(error.localizedDescription) 回退预拉缓存路径")
             }
         }
-    }
-
-    /// 释放备机引擎：退出播放后备机（含已 load 的缓冲段与
-    /// 保活管线）旧版从不释放，与主引擎双份常驻，后台
-    /// 内存压力下易被系统杀进程，切回像闪退/冷启动
-    /// （2026-12-15 后台切回闪退，上次会话止于进后台、
-    /// 无崩溃信号行，与后台被杀吻合）。退出播放即释放，
-    /// 下次详情预载/预载下一集重新建。
-    static func releaseStandby() {
-        standbyTask?.cancel()
-        standbyTask = nil
-        standbyEngine?.stop()
-        standbyEngine = nil
-        standbyURLString = nil
-        standbyReady = false
-        standbyInFlight = false
-        standbyStartPosition = 0
     }
 
     /// 接管备机：URL 命中且已 load 完成时换引擎。
@@ -330,6 +371,10 @@ final class AetherPlayerSessionController: ObservableObject {
               let standby = Self.standbyEngine else { return false }
         let standbyStart = Self.standbyStartPosition
         engine?.stop()
+        Self.standbyGeneration += 1
+        Self.standbyWatchdog?.cancel()
+        Self.standbyWatchdog = nil
+        Self.standbyTask = nil
         Self.standbyEngine = nil
         Self.standbyURLString = nil
         Self.standbyReady = false
@@ -454,6 +499,11 @@ final class AetherPlayerSessionController: ObservableObject {
                     url: url, startPosition: startPosition) {
                     self.finishAdoptedStandby()
                     return
+                }
+                // 超时立即取消备机：旧版正式 load 后备机
+                // 还在拉，双 load 抢流量耗电。
+                if Self.standbyInFlight {
+                    Self.cancelStandby(reason: "等备机超时转正式load")
                 }
                 AppDiagnosticStore.shared.appendPreloadNote(
                     "等备机超时/失败 转正式load")
@@ -585,7 +635,10 @@ final class AetherPlayerSessionController: ObservableObject {
                 language: subtitle.language,
                 httpHeaders: subtitle.headers.isEmpty ? nil : subtitle.headers)
         }
-        options.preferredSubtitleLanguages = ["zh-Hans", "zh", "chi", "en"]
+        if subtitleWanted {
+            options.preferredSubtitleLanguages =
+                ["zh-Hans", "zh", "chi", "en"]
+        }
         // 秒播口径（对照 ReelFlow 桥接显式传参形态，数值按
         // AE 7.82 文档默认值收紧，非 ReelFlow 数值）：
         // AE 默认探针预算 VOD 50MiB/60s、直播 50MiB/15s，
@@ -927,12 +980,18 @@ final class AetherPlayerSessionController: ObservableObject {
             || now.timeIntervalSince(lastCacheFractionPollAt) >= 5
         else { return }
         lastCacheFractionPollAt = now
-        // 时长已知且本集未启动连续预缓存：从播放点启动
-        // （起播/接管/正式 load 都经缓冲轮询到这里）。
+        // 连续预缓存自愈：5 秒轮询每次都以当前播放点
+        // 申报。已在跑只更新限速档/anchor；被预载闸门
+        // 挂起则更新恢复点为当前播放点；被停/失败/闸门
+        // 泄漏恢复后自动重启。旧版只在地址变化时启动
+        // 一次，被预载优先停掉后永不恢复、缓存条不动。
         if isOwner, !currentIsLive, durationSeconds > 0,
-           continuousCacheURL != currentURLString {
-            startCachePrefetch()
-            return
+           currentURLString != nil, playbackError == nil {
+            continuousCacheURL = currentURLString
+            SparseMediaCache.shared.startPrefetch(
+                proxyURL: currentURLString,
+                positionFraction: currentTimeSeconds / durationSeconds,
+                playing: wantsPlay)
         }
         let fractions = SparseMediaCache.shared.cachedFractions(
             proxyURL: currentURLString)
@@ -1149,6 +1208,8 @@ final class AetherPlayerSessionController: ObservableObject {
             engine.clearSubtitle()
         }
         selectedSubtitleTrackID = id
+        AppSettings.setSubtitleEnabled(
+            show: subtitleShowKey, enabled: id != nil)
     }
 
     /// 导入/在线下载的外挂字幕：追加外挂轨并同地址同进度
@@ -1160,6 +1221,9 @@ final class AetherPlayerSessionController: ObservableObject {
         currentSubtitles.removeAll { $0.url == url }
         currentSubtitles.append(SourceSubtitle(
             title: title, url: url, language: "zh", headers: [:]))
+        // 用户主动导入/下载字幕即手动开，本剧记住。
+        AppSettings.setSubtitleEnabled(
+            show: subtitleShowKey, enabled: true)
         startLoad(url: mediaURL,
                   startPosition: max(currentTimeSeconds, 0))
     }
@@ -1643,6 +1707,14 @@ final class AetherPlayerSessionController: ObservableObject {
         engine.$activeSubtitleTrackIndex
             .sink { [weak self] index in
                 guard let self, self.isOwner else { return }
+                // 未手动开过却被引擎/容器默认自动选轨：
+                // 立即清掉，默认关闭口径守住。
+                if index != nil, !self.subtitleWanted {
+                    self.engine?.clearSubtitle()
+                    self.selectedSubtitleTrackID = nil
+                    self.subtitleCues = []
+                    return
+                }
                 self.selectedSubtitleTrackID = index
             }
             .store(in: &cancellables)
@@ -1748,7 +1820,8 @@ final class AetherPlayerSessionController: ObservableObject {
         subtitleTracks = engine.subtitleTracks.map {
             PlayerTrackChoice(id: $0.id, name: Self.trackName($0))
         }
-        selectedSubtitleTrackID = engine.activeSubtitleTrackIndex
+        selectedSubtitleTrackID = subtitleWanted
+            ? engine.activeSubtitleTrackIndex : nil
         if engine.sourceVideoWidth == 0, !engine.audioTracks.isEmpty,
            isPlaying || !isPreparing {
             isAudioOnly = true
@@ -2067,6 +2140,7 @@ final class AetherPlayerSessionController: ObservableObject {
     func setRateTransient(_ rate: Float) {}
     func restorePlaybackRate() {}
     func selectAudioTrack(id: Int) {}
+    var subtitleShowKey = ""
     func selectSubtitleTrack(id: Int?) {}
     func scrubPreviewImage(seconds: Double) async -> PlatformImage? { nil }
     static func preloadStandby(url: URL, headers: [String: String],
@@ -2815,6 +2889,7 @@ struct AetherPlayerContentView: View {
             ? (AetherPlayerSessionController.supportedPlaybackRates
                 .min(by: { abs($0 - savedRate) < abs($1 - savedRate) }) ?? 1.0)
             : 1.0
+        controller.subtitleShowKey = aspectShowKey
         controller.play(
             url: url,
             startPosition: max(startPosition, 0),
