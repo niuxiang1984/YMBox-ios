@@ -33,8 +33,8 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published var currentTimeSeconds: Double = 0
     @Published var durationSeconds: Double = 0
     @Published var bufferedSeconds: Double?
-    /// 实际落盘缓存区间（0...1 分数段，进度条如实绘制：
-    /// 2G 缓存 5GB 文件约 40% 长）。
+    /// 连续已缓存区间（0...1，从播放点起整条连起画：
+    /// 2G 缓存 5GB 文件约 40% 长，散段不画）。
     @Published var cachedFractions: [ClosedRange<Double>] = []
     @Published var playbackRate: Float = 1.0
     /// 长按临时倍速（弹幕恒速换算要用实际倍速，只传设定档
@@ -339,8 +339,9 @@ final class AetherPlayerSessionController: ObservableObject {
         self.onPlaybackEnded = onPlaybackEnded
         self.onPlaybackFailed = onPlaybackFailed
         wantsPlay = true
-        // 播放让路：暂停预拉停，引擎拉取经代理同样落盘。
-        SparseMediaCache.shared.cancelPrefetch(reason: "开始播放")
+        // 连续预缓存：起播后从播放点顺序向前拉，播放时
+        // 限速让路（时长已知后由 refreshCachedFractions
+        // 启动，锚点取真实播放位置而非 0）。
         guard let engine else {
             playbackError = "AetherEngine 初始化失败：\(engineCreateError ?? "未知错误")"
             isPreparing = false
@@ -363,6 +364,9 @@ final class AetherPlayerSessionController: ObservableObject {
             engine.play()
             applyPlaybackRate()
             return
+        }
+        if currentURLString != url.absoluteString {
+            continuousCacheURL = nil
         }
         currentURLString = url.absoluteString
         currentHeaders = headers
@@ -706,6 +710,7 @@ final class AetherPlayerSessionController: ObservableObject {
 
     func stop() {
         SparseMediaCache.shared.cancelPrefetch(reason: "退出播放器")
+        continuousCacheURL = nil
         cachedFractions = []
         loadTask?.cancel(); loadTask = nil
         firstFrameWatchdogTask?.cancel(); firstFrameWatchdogTask = nil
@@ -845,23 +850,26 @@ final class AetherPlayerSessionController: ObservableObject {
     func noteBackgrounded() {
         if isOwner, currentURLString != nil {
             backgroundedAt = Date()
-            // 暂停切后台不算退出：不删缓存，继续预拉
+            // 切后台不算退出：不删缓存，连续预缓存继续
             // （有限后台时间，系统回收停、回前台续拉）。
-            if !wantsPlay {
-                startCachePrefetch()
-            }
+            startCachePrefetch()
         }
     }
 
-    /// 暂停预拉：从当前进度向前落盘到上限/集尾。
-    private func startCachePrefetch() {
-        let fraction = durationSeconds > 0
-            ? currentTimeSeconds / durationSeconds : 0
+    /// 连续预缓存：从当前播放点顺序向前落盘到上限/集尾，
+    /// 播放限速、暂停全速；seek 后 forceRestart 换锚点。
+    private func startCachePrefetch(forceRestart: Bool = false) {
+        guard !currentIsLive, durationSeconds > 0 else { return }
+        continuousCacheURL = currentURLString
         SparseMediaCache.shared.startPrefetch(
-            proxyURL: currentURLString, positionFraction: fraction)
-        refreshCachedFractions()
+            proxyURL: currentURLString,
+            positionFraction: currentTimeSeconds / durationSeconds,
+            playing: wantsPlay, forceRestart: forceRestart)
+        refreshCachedFractions(force: true)
     }
 
+    /// 本集连续预缓存是否已按当前地址启动（时长已知后启动一次）。
+    private var continuousCacheURL: String?
     private var lastCacheFractionPollAt = Date.distantPast
     func refreshCachedFractions(force: Bool = false) {
         let now = Date()
@@ -869,6 +877,13 @@ final class AetherPlayerSessionController: ObservableObject {
             || now.timeIntervalSince(lastCacheFractionPollAt) >= 2
         else { return }
         lastCacheFractionPollAt = now
+        // 时长已知且本集未启动连续预缓存：从播放点启动
+        // （起播/接管/正式 load 都经缓冲轮询到这里）。
+        if isOwner, !currentIsLive, durationSeconds > 0,
+           continuousCacheURL != currentURLString {
+            startCachePrefetch()
+            return
+        }
         cachedFractions = SparseMediaCache.shared.cachedFractions(
             proxyURL: currentURLString)
     }
@@ -890,7 +905,7 @@ final class AetherPlayerSessionController: ObservableObject {
         pendingForegroundRecoveryPosition = nil
         pendingForegroundEngineDead = false
         wantsPlay = true
-        SparseMediaCache.shared.cancelPrefetch(reason: "回前台续播")
+        startCachePrefetch()
         PlayerAudioSession.activate()
         foregroundRecoveryStartedAt = Date()
         if dead {
@@ -981,13 +996,14 @@ final class AetherPlayerSessionController: ObservableObject {
             foregroundRecoveryTask = nil
             foregroundRecoveryStartedAt = nil
             engine.pause()
-            // 暂停继续预拉落盘（开关开时），切回来秒播。
+            // 暂停：连续流切换全速档，切回来秒播。
             startCachePrefetch()
         } else if pendingForegroundRecoveryPosition != nil {
             beginForegroundRecovery()
         } else {
             wantsPlay = true
-            SparseMediaCache.shared.cancelPrefetch(reason: "恢复播放")
+            // 恢复播放：连续流切换播放限速档，不停。
+            startCachePrefetch()
             if case .ended = engine.state {
                 reloadAt(0)
             } else {
@@ -1004,6 +1020,8 @@ final class AetherPlayerSessionController: ObservableObject {
         guard seconds.isFinite else { return }
         let target = durationSeconds > 0 ? min(max(seconds, 0), durationSeconds) : max(seconds, 0)
         currentTimeSeconds = target
+        // seek 后从新位置重新连续缓存（已缓存段跳过）。
+        startCachePrefetch(forceRestart: true)
         if case .ended = engine.state {
             reloadAt(target)
             return

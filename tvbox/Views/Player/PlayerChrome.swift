@@ -1604,8 +1604,8 @@ struct PlayerSeekBar: View {
     var currentTime: Double
     var duration: Double
     var bufferedSeconds: Double?
-    /// 实际落盘缓存区间（0...1 分数段，多区间如实绘制：
-    /// 已落盘字节占文件总大小比例，2G/5GB 约 40% 长）。
+    /// 连续已缓存区间（0...1，从播放点起整条连起画，
+    /// 散段不画；2G/5GB 约 40% 长）。
     var cachedFractions: [ClosedRange<Double>] = []
     /// 拖动预览画面；nil 只显时间气泡。
     var previewImage: PlatformImage? = nil
@@ -1638,8 +1638,8 @@ struct PlayerSeekBar: View {
                         .fill(Color.white.opacity(0.40))
                         .frame(width: width * bufferedProgress, height: 5)
                 }
-                // 落盘缓存区间（与 AE 缓冲同色并集）：多段
-                // 如实绘制，拖到已缓存段秒播。
+                // 连续缓存区间（与 AE 缓冲同色并集）：整条
+                // 连起画，拖到已缓存段秒播。
                 ForEach(Array(cachedFractions.enumerated()),
                         id: \.offset) { _, range in
                     Capsule()
