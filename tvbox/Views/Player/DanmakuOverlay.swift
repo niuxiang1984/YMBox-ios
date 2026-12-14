@@ -267,6 +267,10 @@ private final class DanmakuEngine {
     /// 暂停冻结的花式/阴影装饰层原 speed（恢复时还原）。
     private var frozenSpeeds: [ObjectIdentifier: Float] = [:]
     private var lastReported: (time: Double, wall: Date)?
+    /// syncTime 检出的 seek 跳变（拖动落点）：update 据此强制
+    /// 重建 epoch/活跃池，不靠 epoch 失效条件猜（小幅前跳
+    /// 不触发失效、后跳撞已修剪轨道时旧版弹幕整段消失）。
+    private var seekDetected = false
     private var heldTime: Double?
     private var sameTimeSince: Date?
     private var pruneIndex = 0
@@ -331,6 +335,19 @@ private final class DanmakuEngine {
         }
         let reanchored = syncTime(currentTime: currentTime,
                                   isPlaying: isPlaying)
+        if seekDetected {
+            seekDetected = false
+            // seek 落点立即重建：旧活跃层/冻结记录/丢弃集全清，
+            // epoch 从新窗口重起，tick 按新播放时间重排活跃
+            // 弹幕；旧代次在途渲染在 attach 时丢弃并重调度。
+            epochValid = false
+            generation += 1
+            pending.removeAll()
+            dropped.removeAll()
+            frozenSpeeds.removeAll()
+            clearActive()
+            noteSeekDiagnostic(target: currentTime)
+        }
         if rateChanged, !reset {
             // 倍速变化（含暂停中改）：保位置重锚在播弹幕剩余
             // 行程，移动速度恒定不跳位；未进场的按新倍速换算。
@@ -392,13 +409,23 @@ private final class DanmakuEngine {
 
     private func freeze(_ layer: CALayer) {
         let id = ObjectIdentifier(layer)
-        if frozenSpeeds[id] == nil {
+        // 已释放图层的冻结记录若残留，新图层复用同一
+        // ObjectIdentifier 时旧版跳过冻结、resume 又按残留
+        // 记录改 beginTime，新弹幕相位被推到屏外消失。
+        // 图层 speed≠0 说明没真冻结，记录一律覆写。
+        if frozenSpeeds[id] == nil || layer.speed != 0 {
             frozenSpeeds[id] = layer.speed
             layer.timeOffset = layer.convertTime(
                 CACurrentMediaTime(), from: nil)
             layer.speed = 0
         }
         layer.sublayers?.forEach(freeze)
+    }
+
+    /// 图层移除时连带清冻结记录，防 ObjectIdentifier 复用串扰。
+    private func purgeFrozen(_ layer: CALayer) {
+        frozenSpeeds[ObjectIdentifier(layer)] = nil
+        layer.sublayers?.forEach(purgeFrozen)
     }
 
     private func resumeAnimatedLayers() {
@@ -410,10 +437,17 @@ private final class DanmakuEngine {
     private func resume(_ layer: CALayer) {
         if let saved = frozenSpeeds[ObjectIdentifier(layer)], saved > 0 {
             let paused = layer.timeOffset
+            // beginTime 须按父层本地时间反解：本地时间=
+            // (父本地-beginTime)×speed。旧版改完 speed/timeOffset
+            // 再 convertTime，seek 后父本地已跳到落点、paused
+            // 还是旧相位，beginTime 被推偏整个 seek 距离，
+            // 在播弹幕相位落回旧时间、视觉上整段消失。
+            let parentLocal = layer.superlayer?
+                .convertTime(CACurrentMediaTime(), from: nil)
+                ?? CACurrentMediaTime()
             layer.speed = saved
             layer.timeOffset = 0
-            layer.beginTime = layer.convertTime(
-                CACurrentMediaTime(), from: nil) - paused / Double(saved)
+            layer.beginTime = parentLocal - paused / Double(saved)
         }
         layer.sublayers?.forEach(resume)
     }
@@ -435,6 +469,12 @@ private final class DanmakuEngine {
         let wall = Date()
         defer { lastReported = (currentTime, wall) }
         if isPlaying != playing {
+            // 暂停拖动松手播放/播放中拖动暂停：状态切换同时
+            // 时间大跳即 seek，活跃池按落点重建。
+            if let last = lastReported,
+               abs(currentTime - last.time) > 2 {
+                seekDetected = true
+            }
             playing = isPlaying
             heldTime = nil
             sameTimeSince = nil
@@ -443,6 +483,9 @@ private final class DanmakuEngine {
         }
         if !isPlaying {
             if abs(localTime() - currentTime) > 0.01 {
+                if abs(localTime() - currentTime) > 0.5 {
+                    seekDetected = true
+                }
                 setLocalTime(currentTime, playing: false)
                 return true
             }
@@ -450,6 +493,9 @@ private final class DanmakuEngine {
         }
         if let held = heldTime {
             if abs(currentTime - held) > 0.02 {
+                if abs(currentTime - held) > 2 {
+                    seekDetected = true
+                }
                 heldTime = nil
                 sameTimeSince = nil
                 setLocalTime(currentTime, playing: true)
@@ -476,11 +522,17 @@ private final class DanmakuEngine {
             let expected = last.time
                 + wall.timeIntervalSince(last.wall) * playbackRate
             if abs(currentTime - expected) > 0.6 {
+                if abs(currentTime - expected) > 2 {
+                    seekDetected = true
+                }
                 setLocalTime(currentTime, playing: true)
                 return true
             }
         }
         if abs(localTime() - currentTime) > 1.5 {
+            if abs(localTime() - currentTime) > 2 {
+                seekDetected = true
+            }
             setLocalTime(currentTime, playing: true)
             return true
         }
@@ -508,6 +560,25 @@ private final class DanmakuEngine {
         CATransaction.commit()
     }
 
+    /// seek 诊断：落点 + 0.6s 后活跃/待渲染数，验证拖动后
+    /// 弹幕是否按新时间重建（活跃应 >0 或待渲染在途）。
+    private func noteSeekDiagnostic(target: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self else { return }
+            let note = " · seek重建 落点\(Int(target))s"
+                + " 活跃\(self.active.count) 待渲染\(self.pending.count)"
+                + " 本地时\(String(format: "%.1f", self.localTime()))"
+                + " 播放中\(self.playing)"
+            Task { @MainActor in
+                var section = AppDiagnosticStore.shared.danmakuSection
+                if let range = section.range(of: " · seek重建") {
+                    section = String(section[..<range.lowerBound])
+                }
+                AppDiagnosticStore.shared.danmakuSection = section + note
+            }
+        }
+    }
+
     private func performReset() {
         pendingReset?.cancel()
         pendingReset = nil
@@ -530,7 +601,11 @@ private final class DanmakuEngine {
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
         } else if !playing {
-            stop()
+            // 只停 timer：旧版调 stop() 每次暂停 update 都
+            // generation+1 并清 pending，在途预渲染被反复
+            // 作废重投，拖动后新窗口弹幕迟迟挂不上。
+            timer?.invalidate()
+            timer = nil
         }
     }
 
@@ -579,6 +654,7 @@ private final class DanmakuEngine {
             $0.value.end < now - 0.25 || $0.value.start > windowEnd + 0.5
         }
         for (id, entry) in expired {
+            purgeFrozen(entry.root)
             entry.root.removeFromSuperlayer()
             active[id] = nil
         }
@@ -674,13 +750,20 @@ private final class DanmakuEngine {
                                 animated: [CALayer],
                                 animatedRate: Double) {
         pending.remove(item.id)
-        // 代次变化多为配置微调/epoch 重置，条目仍在当前集且
-        // 未过期就挂载，不整批丢弃（真机待渲染后永不挂载）。
         guard self.config != nil, active[item.id] == nil else { return }
-        _ = gen
+        // 代次已变（seek/重置/切集）：旧窗口渲染结果丢弃，
+        // 立即 tick 按当前窗口重调度。旧版无视代次直接挂载，
+        // seek 前后时钟回摆时旧条目占满活跃池、新窗口条目
+        // 被 maxActive 丢弃，拖动后整段没弹幕；更早版本整批
+        // 丢弃不重调度同样永不挂载，故丢弃必须带重调度。
+        if gen != generation {
+            tick(force: true)
+            return
+        }
         // 预渲染期间倍速可能已变：结束时刻按当前倍速重算。
         let end = endTime(of: item, layout: layout, config: config)
-        guard end >= localTime() - 0.25 else { return }
+        guard end >= localTime() - 0.25,
+              item.time <= localTime() + Self.lookahead + 1 else { return }
         guard active.count < Self.maxActive else {
             dropped.insert(item.id)
             return
@@ -819,7 +902,10 @@ private final class DanmakuEngine {
     }
 
     private func clearActive() {
-        for entry in active.values { entry.root.removeFromSuperlayer() }
+        for entry in active.values {
+            purgeFrozen(entry.root)
+            entry.root.removeFromSuperlayer()
+        }
         active.removeAll()
     }
 

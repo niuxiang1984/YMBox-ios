@@ -104,6 +104,9 @@ final class AetherPlayerSessionController: ObservableObject {
     private var switchStartedAt: Date?
     private var switchPath = ""
     private var firstFrameWatchdogTask: Task<Void, Never>?
+    /// 切集后自动播放看门狗：接管/正式 load 后 wantsPlay
+    /// 为真却仍暂停时重申 play，防卡 00:00 等用户点。
+    private var switchPlayWatchdogTask: Task<Void, Never>?
     private var seekTask: Task<Void, Never>?
     /// 长后台暂停恢复：进后台时刻、待恢复进度、引擎是否
     /// 已明显死亡（idle/error/无时长）、探活看门狗。
@@ -428,13 +431,68 @@ final class AetherPlayerSessionController: ObservableObject {
         didReportEnded = false
         playbackError = nil
         isPreparing = false
-        durationSeconds = 0
         bufferedSeconds = nil
         scrubPreviewCache.removeAll()
+        // 首帧计时/徽章代次对齐本集：旧版 loadStartedAt
+        // 还是上一集的，load→首帧记出 244698ms；备机
+        // hasFirstFrame 在 subscribe 时已为真、sink 在
+        // 代次递增前触发被守卫吞掉，徽章事实永不补算
+        // （只命中标题类 3 枚）。
+        loadStartedAt = switchStartedAt ?? Date()
+        loadReturnedAt = Date()
+        lastBadgeFactsRefreshAt = nil
+        badgeRuntimeSources = []
         surfaceRevision += 1
         engine?.play()
         applyPlaybackRate()
+        if engine?.hasFirstFrameReadyForDisplay == true {
+            recordFirstFrame()
+        }
         refreshTracksAndFacts()
+        ensurePlayingAfterSwitch(generation: loadGeneration)
+    }
+
+    /// 切集后自动播放保证（无论设没设片头片尾）：ended
+    /// 切集先 pauseForEpisodeSwitch 保帧，备机又是暂停
+    /// 待命，surface 重建前那次 play 可能被引擎吞掉，
+    /// 卡在 00:00 暂停界面等用户点（真机）。surface
+    /// 落地后 0.8s/2s 两次核对：wantsPlay 为真且未
+    /// 播放就重申 play；仍不动且无首帧则同地址重载。
+    private func ensurePlayingAfterSwitch(generation: Int) {
+        switchPlayWatchdogTask?.cancel()
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "切集后播放意图 wantsPlay=\(wantsPlay) 路径\(switchPath) 状态\(String(describing: engine?.state)) isPlaying=\(isPlaying) 首帧=\(engine?.hasFirstFrameReadyForDisplay ?? false)")
+        switchPlayWatchdogTask = Task { @MainActor [weak self] in
+            for delay in [800_000_000, 1_200_000_000] as [UInt64] {
+                try? await Task.sleep(nanoseconds: delay)
+                guard let self, !Task.isCancelled,
+                      self.loadGeneration == generation,
+                      self.isOwner, self.wantsPlay else { return }
+                if self.isPlaying { return }
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "切集后未自动播放 重申play 状态\(String(describing: self.engine?.state)) 进度\(Int(self.currentTimeSeconds))s 首帧=\(self.engine?.hasFirstFrameReadyForDisplay ?? false)")
+                self.engine?.play()
+                self.applyPlaybackRate()
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, !Task.isCancelled,
+                  self.loadGeneration == generation,
+                  self.isOwner, self.wantsPlay,
+                  !self.isPlaying,
+                  // 只兜暂停态卡死；缓冲中不重载抢连接。
+                  self.engine.map({ if case .paused = $0.state {
+                      return true
+                  }; return false }) == true,
+                  self.engine?.hasFirstFrameReadyForDisplay != true,
+                  let urlString = self.currentURLString,
+                  let url = URL(string: urlString) else { return }
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "切集后重申play仍无首帧 同地址正式load兜底")
+            self.switchPath = "接管失败正式load"
+            self.startLoad(url: url,
+                           startPosition: max(self.currentTimeSeconds,
+                                              self.currentStartPosition))
+        }
     }
 
     private func startLoad(url: URL, startPosition: Double,
@@ -540,6 +598,12 @@ final class AetherPlayerSessionController: ObservableObject {
                     return
                 }
                 self.loadReturnedAt = Date()
+                // ended 切集同机换源：引擎保留暂停态，load
+                // 返回不自动播（没设片尾时卡 00:00 暂停）。
+                // wantsPlay 为真就显式 play 并挂看门狗核对。
+                if self.wantsPlay {
+                    engine.play()
+                }
                 // 用当前设定档（加载期间用户改档不被旧捕获值
                 // 覆盖）；load 返回可能早于引擎内部真正起播，
                 // 内部 play() 会把速率重置回 1x，故 .playing
@@ -547,6 +611,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 这里 setRate 真机表现为显示 2x 实际 1x。
                 self.applyPlaybackRate()
                 self.refreshTracksAndFacts()
+                self.ensurePlayingAfterSwitch(generation: generation)
             } catch is CancellationError {
                 return
             } catch {
@@ -631,6 +696,8 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 正式 load 同机换源；迟到 ended 封死防重复切集。
     func pauseForEpisodeSwitch() {
         guard isOwner else { return }
+        switchPlayWatchdogTask?.cancel()
+        switchPlayWatchdogTask = nil
         wantsPlay = false
         didReportEnded = true
         engine?.pause()
@@ -642,6 +709,7 @@ final class AetherPlayerSessionController: ObservableObject {
         cachedFractions = []
         loadTask?.cancel(); loadTask = nil
         firstFrameWatchdogTask?.cancel(); firstFrameWatchdogTask = nil
+        switchPlayWatchdogTask?.cancel(); switchPlayWatchdogTask = nil
         seekTask?.cancel(); seekTask = nil
         foregroundRecoveryTask?.cancel(); foregroundRecoveryTask = nil
         backgroundedAt = nil
