@@ -187,18 +187,29 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
     }
 }
 
-/// 预览图视图：160×90 圆角、描边+阴影，时间胶囊叠图内底部。
+/// 预览窗口：160×90 圆角、描边+阴影，拖动时恒显；
+/// 有预览图显图，无图显暗色占位，时间胶囊恒叠图内底部。
 struct SeekPreviewThumbnailView: View {
-    let image: PlatformImage
+    let image: PlatformImage?
     let seconds: Double
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            Image(platformImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-                .frame(width: 160, height: 90)
-                .clipped()
+            if let image {
+                Image(platformImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 160, height: 90)
+                    .clipped()
+            } else {
+                Color.black.opacity(0.72)
+                    .frame(width: 160, height: 90)
+                    .overlay {
+                        Image(systemName: "photo")
+                            .font(.system(size: 22, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
+            }
             Text(seconds.durationString)
                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.white)

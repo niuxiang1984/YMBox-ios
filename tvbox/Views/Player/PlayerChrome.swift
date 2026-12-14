@@ -1622,23 +1622,14 @@ struct PlayerSeekBar: View {
                     .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 2))
                     .offset(x: width * progress - thumbRadius)
                 if dragging {
-                    if let previewImage {
-                        SeekPreviewThumbnailView(
-                            image: previewImage, seconds: dragSeconds)
-                            .offset(x: bubbleOffset(width: width, bubbleWidth: 160),
-                                    y: -112)
-                            .fixedSize()
-                    } else {
-                        Text(dragSeconds.durationString)
-                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color.black.opacity(0.75), in: Capsule())
-                            .offset(x: bubbleOffset(width: width, bubbleWidth: 68),
-                                    y: -34)
-                            .fixedSize()
-                    }
+                    // 预览窗口恒显（时间恒在，有图显图无图占位），
+                    // 不因取帧未命中连窗口一起消失。
+                    SeekPreviewThumbnailView(
+                        image: previewImage, seconds: dragSeconds)
+                        .offset(x: bubbleOffset(width: width, bubbleWidth: 160),
+                                y: -112)
+                        .fixedSize()
+                        .zIndex(10)
                 }
             }
             .frame(height: 44)

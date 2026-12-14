@@ -336,8 +336,7 @@ struct PlayerGestureLayer: View {
     private var gestureIndicatorOverlay: some View {
         if gestureMode != .none {
             VStack(spacing: 8) {
-                if case .seeking(let offset) = gestureMode,
-                   let seekPreviewImage {
+                if case .seeking(let offset) = gestureMode {
                     SeekPreviewThumbnailView(
                         image: seekPreviewImage,
                         seconds: Self.computeSeekTarget(
