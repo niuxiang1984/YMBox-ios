@@ -75,10 +75,14 @@ struct DetailEpisodeSheet: View {
 
     /// 显示顺序的绝对集索引（倒序时反转，缓存见 prepare）。
     private var orderedIndices: [Int] {
-        orderedIndicesCache.isEmpty
-            ? (descending ? Array(episodes.indices.reversed())
-                          : Array(episodes.indices))
-            : orderedIndicesCache
+        // 切线路后 episodes 先换、onChange prepare 后到，
+        // 旧缓存集数与新线路不一致时现算，防 graphicRow
+        // episodes[index] 越界 SIGTRAP（2026-12-14 换线闪退）。
+        guard orderedIndicesCache.count == episodes.count else {
+            return descending ? Array(episodes.indices.reversed())
+                              : Array(episodes.indices)
+        }
+        return orderedIndicesCache
     }
 
     /// 列表模式列数（Android 口径）：最长集名 ≤4 字时右侧抽屉
@@ -162,7 +166,12 @@ struct DetailEpisodeSheet: View {
         let names = episodes.map(\.name)
         Task.detached(priority: .userInitiated) {
             let numbers = names.map { Self.extractEpisodeNumber(from: $0) }
-            await MainActor.run { episodeNumbers = numbers }
+            await MainActor.run {
+                // 切线路后旧集号不覆盖新线路（集数不同即弃）。
+                if numbers.count == episodes.count {
+                    episodeNumbers = numbers
+                }
+            }
         }
     }
 
@@ -550,7 +559,14 @@ struct DetailEpisodeSheet: View {
         return nil
     }
 
+    @ViewBuilder
     private func graphicRow(index: Int) -> some View {
+        if episodes.indices.contains(index) {
+            graphicRowContent(index: index)
+        }
+    }
+
+    private func graphicRowContent(index: Int) -> some View {
         let episode = episodes[index]
         let isCurrent = index == selectedIndex
         let meta = metaAt(index)
@@ -654,7 +670,14 @@ struct DetailEpisodeSheet: View {
     }
 
     /// 列表格：高 40 胶囊 chip 字 13，选中中空描边（SheetTextChip）。
+    @ViewBuilder
     private func listCell(index: Int) -> some View {
+        if episodes.indices.contains(index) {
+            listCellContent(index: index)
+        }
+    }
+
+    private func listCellContent(index: Int) -> some View {
         let episode = episodes[index]
         let isCurrent = index == selectedIndex
         return Button {

@@ -578,8 +578,7 @@ struct DetailView: View {
         }
         .task(id: displayName + "|" + displayYear) {
             guard TmdbSettings.isActive else { tmdbMatch = nil; return }
-            tmdbMatch = await TmdbService.shared.match(name: displayName, year: displayYear,
-                                                      priority: .hero)
+            tmdbMatch = await TmdbService.shared.match(name: displayName, year: displayYear)
             // 备机按片头点预 load 需试 TMDB 名口径的片头标记。
             viewModel.tmdbTitleForSkipMarks = tmdbMatch?.title ?? "" 
         }
@@ -2442,6 +2441,7 @@ struct DetailView: View {
     /// 换源：停掉当前播放，切到新源影片重载详情（task 以 resourceID 为键自动重跑）。
     private func switchSource(to newVideo: Movie.Video) {
         guard newVideo.resourceID != effectiveVideo.resourceID else { return }
+        CrashLogStore.breadcrumb("换源 播放中\(viewModel.isPlaying)")
         viewModel.commitPlaybackProgressSnapshot()
         persistHistoryIfNeeded(force: true)
         sharedSystemController.stop()

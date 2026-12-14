@@ -65,6 +65,9 @@ enum CrashLogStore {
     nonisolated(unsafe) private static var signalLines: [Int32: [UInt8]] = [:]
     /// 上次前台是否异常退出（install 时快照）。
     nonisolated(unsafe) private(set) static var lastSessionAbnormal = false
+    /// 上次会话面包屑快照（install 时读入后轮转新文件）。
+    nonisolated(unsafe) private static var previousBreadcrumbs = ""
+    private static let breadcrumbLock = NSLock()
 
     static func install() {
         guard !installed else { return }
@@ -75,6 +78,14 @@ enum CrashLogStore {
         // 上次 marker 还在 = 前台异常退出（崩溃/强退/被系统杀
         // 无法区分）；进后台清 marker 降误报。
         lastSessionAbnormal = FileManager.default.fileExists(atPath: markerURL.path)
+        // 面包屑环形保留：快照上次会话后截断重开，进后台
+        // 不清（旧版进后台清面包屑+marker，崩溃后诊断只剩
+        // 信号行且误报正常，2026-12-14 换线闪退无定位）。
+        if let breadcrumbURL,
+           let text = try? String(contentsOf: breadcrumbURL, encoding: .utf8) {
+            previousBreadcrumbs = text
+            try? Data().write(to: breadcrumbURL, options: .atomic)
+        }
         let stamp = ISO8601DateFormatter().string(from: Date())
         try? Data(stamp.utf8).write(to: markerURL, options: .atomic)
         // 崩溃文件超 64KB 截尾轮转，防无限增长。
@@ -91,24 +102,36 @@ enum CrashLogStore {
             SIGILL: "SIGILL", SIGFPE: "SIGFPE", SIGTRAP: "SIGTRAP",
         ]
         for (sig, name) in names {
+            // 时间戳是会话启动时刻（handler 内不取时），
+            // 崩溃时刻看面包屑末条时间，勿误读。
             signalLines[sig] = Array(
-                "\(stamp) v\(version) signal=\(name)(\(sig))\n".utf8)
+                "sessionStart=\(stamp) v\(version) signal=\(name)(\(sig))\n".utf8)
             signal(sig, crashSignalHandler)
         }
         previousExceptionHandler = NSGetUncaughtExceptionHandler()
         NSSetUncaughtExceptionHandler(crashExceptionHandler)
+        breadcrumb("启动")
     }
 
-    /// 进后台/正常终止清 marker 与面包屑（干净退出不误报）。
+    /// 进后台清 marker（干净退出不误报）；面包屑保留，
+    /// 下次启动快照轮转，崩溃后仍可定位最后阶段。
     static func markCleanExit() {
         if let markerURL { try? FileManager.default.removeItem(at: markerURL) }
-        if let breadcrumbURL { try? FileManager.default.removeItem(at: breadcrumbURL) }
+        breadcrumb("进后台")
     }
 
-    /// 面包屑：关键阶段落盘，只写阶段名不含地址凭据。
+    /// 面包屑：关键阶段环形落盘（最近 12 条），只写阶段名
+    /// 不含地址凭据。
     static func breadcrumb(_ stage: String) {
         guard let breadcrumbURL else { return }
-        let text = "\(ISO8601DateFormatter().string(from: Date())) \(stage)"
+        breadcrumbLock.lock()
+        defer { breadcrumbLock.unlock() }
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(stage)"
+        var lines = ((try? String(contentsOf: breadcrumbURL,
+                                   encoding: .utf8)) ?? "")
+            .split(separator: "\n").map(String.init)
+        lines.append(line)
+        let text = lines.suffix(12).joined(separator: "\n") + "\n"
         try? Data(text.utf8).write(to: breadcrumbURL, options: .atomic)
     }
 
@@ -117,10 +140,13 @@ enum CrashLogStore {
         parts.append(lastSessionAbnormal
             ? "上次前台异常退出（崩溃/强退/被系统杀无法区分）"
             : "上次会话正常或首次启动")
+        if !previousBreadcrumbs.isEmpty {
+            parts.append("上次会话阶段:\n\(previousBreadcrumbs)")
+        }
         if let breadcrumbURL,
            let text = try? String(contentsOf: breadcrumbURL, encoding: .utf8),
            !text.isEmpty {
-            parts.append("最后阶段 \(text)")
+            parts.append("本会话阶段:\n\(text)")
         }
         if let crashFileURL,
            let handle = try? FileHandle(forReadingFrom: crashFileURL) {

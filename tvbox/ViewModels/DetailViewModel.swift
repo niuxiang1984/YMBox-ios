@@ -292,6 +292,8 @@ class DetailViewModel: ObservableObject {
     func selectFlag(_ flag: String, resumeSeconds newResume: Double = 0,
                     isAutoSwitch: Bool = false) {
         guard selectedFlag != flag else { return }
+        CrashLogStore.breadcrumb(
+            "换线 \(selectedFlag)->\(flag) 集数\(vodInfo?.playUrlMap[flag]?.count ?? 0) 播放中\(isPlaying)")
         let currentIndex = selectedEpisodeIndex
         if !isAutoSwitch {
             autoSwitchTriedFlags = []
