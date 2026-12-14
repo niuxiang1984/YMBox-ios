@@ -24,6 +24,7 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
     private var pendingTask: Task<Void, Never>?
     private var currentGenerator: AVAssetImageGenerator?
     private var lastRequestedBucket: Int?
+    private var lastLogState: String?
 
     private static let bucketSeconds = 5.0
     private static let cacheLimit = 60
@@ -139,8 +140,10 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
                 forTimes: [NSValue(time: time)]
             ) { _, cgImage, _, result, error in
                 if result != .succeeded, let error {
-                    AppDiagnosticStore.shared.appendSeekPreviewNote(
-                        "AVAsset抽帧错误 \(error.localizedDescription)")
+                    Task { @MainActor [weak self] in
+                        self?.logOnce("错误",
+                            "AVAsset抽帧错误 \(error.localizedDescription)")
+                    }
                 }
                 continuation.resume(
                     returning: result == .succeeded ? cgImage : nil)
@@ -149,17 +152,21 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
         guard generation == requestGeneration else { return }
         currentGenerator = nil
         guard let cgImage else {
-            AppDiagnosticStore.shared.appendSeekPreviewNote(
-                "AVAsset抽帧失败 \(Int(target))s")
+            logOnce("失败", "AVAsset抽帧失败 \(Int(target))s")
             // 取帧失败（MKV 等容器/网络）：保留上一张或只显时间，
             // 不闪烁；同桶不再重复请求（lastRequestedBucket 已记）。
             return
         }
-        AppDiagnosticStore.shared.appendSeekPreviewNote(
-            "AVAsset抽帧命中 \(Int(target))s")
+        logOnce("命中", "AVAsset抽帧命中 \(Int(target))s")
         let preview = Self.platformImage(cgImage)
         store(preview, bucket: bucket)
         image = preview
+    }
+
+    private func logOnce(_ state: String, _ line: String) {
+        guard lastLogState != state else { return }
+        lastLogState = state
+        AppDiagnosticStore.shared.appendSeekPreviewNote(line)
     }
 
     private func store(_ preview: PlatformImage, bucket: Int) {

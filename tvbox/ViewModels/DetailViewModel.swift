@@ -129,6 +129,13 @@ class DetailViewModel: ObservableObject {
     private var nextPreloadTask: Task<Void, Never>?
     private var nextPreloadArmedKey: String?
     private var nextPreloadLastFailAt: Date?
+    /// 在途预备任务（key 与 preparedPlaybacks 同口径）：
+    /// 点播撞上在途预载时等待复用同一解析，不取消重解析。
+    private var prepareTasks: [String: Task<Bool, Never>] = [:]
+    /// 最近一次预载命中消费（key+时刻）：命中后 load 失败
+    /// 触发 fail-open 重解析时诊断明说二次触发来源。
+    private var lastPreloadHitKey: String?
+    private var lastPreloadHitAt: Date?
     /// 解析令牌，防止异步结果回写到过期状态。
     private var qualityResolveToken = UUID()
     
@@ -276,7 +283,8 @@ class DetailViewModel: ObservableObject {
         
         // 播放中切线路时，立即切换到新线路对应剧集
         if isPlaying {
-            beginPlayback(episodeID: episodeURL, flag: flag)
+            beginPlayback(episodeID: episodeURL, flag: flag,
+                          reason: isAutoSwitch ? "自动换线" : "手动切线")
         }
     }
     
@@ -295,7 +303,8 @@ class DetailViewModel: ObservableObject {
             let shouldResetQuality = qualityBaseEpisodeURL != episode.url
             updateQualityOptions(for: episode.url, resetSelection: shouldResetQuality)
             isPlaying = true
-            beginPlayback(episodeID: episode.url, flag: selectedFlag)
+            beginPlayback(episodeID: episode.url, flag: selectedFlag,
+                          reason: "选集/切集")
         }
     }
     
@@ -328,7 +337,8 @@ class DetailViewModel: ObservableObject {
         updateQualityOptions(for: episodeURL, resetSelection: true)
         if autoPlay {
             isPlaying = true
-            beginPlayback(episodeID: episodeURL, flag: targetFlag)
+            beginPlayback(episodeID: episodeURL, flag: targetFlag,
+                          reason: "续播自动起播")
         }
     }
 
@@ -340,7 +350,8 @@ class DetailViewModel: ObservableObject {
         guard !isPlaying else { return true }
         autoSwitchTriedFlags = []
         isPlaying = true
-        beginPlayback(episodeID: episode.url, flag: selectedFlag)
+        beginPlayback(episodeID: episode.url, flag: selectedFlag,
+                      reason: "点播当前集")
         return true
     }
     
@@ -451,7 +462,9 @@ class DetailViewModel: ObservableObject {
     /// 再点播放走 playCurrent 重新解析地址（旧地址可能已过期）。
     func stopPlayback() {
         commitPlaybackProgressSnapshot()
-        cancelPreloads(clearPrepared: true)
+        // 保留已预备结果：退回详情再点播/重进详情直接复用
+        // （10 分钟过期守卫在消费侧），不重复触发预载解析。
+        cancelPreloads(clearPrepared: false)
         purifyTask?.cancel()
         purifyToken = UUID()
         playbackResolveTask?.cancel()
@@ -486,7 +499,21 @@ class DetailViewModel: ObservableObject {
                 stage: "直连重试", urlString: rawPlayURL ?? episode.url)
             isPlaying = true
             playUrl = nil
-            beginPlayback(episodeID: episode.url, flag: selectedFlag)
+            // 二次触发定性：刚消费预载命中又失败走 fail-open，
+            // 与手动/自动切集双触发区分（真机命中后 2 秒
+            // 又正式解析即此路径，根源是命中地址 load 失败）。
+            let hitKey = preparedKey(flag: selectedFlag,
+                                     index: selectedEpisodeIndex,
+                                     episodeID: episode.url)
+            let sinceHit = lastPreloadHitKey == hitKey
+                ? lastPreloadHitAt.map {
+                    Int(Date().timeIntervalSince($0)) } : nil
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "fail-open重解析 第\(selectedEpisodeIndex + 1)集 "
+                + (sinceHit.map { "预载命中\($0)s后load失败触发" }
+                   ?? "非预载命中失败触发"))
+            beginPlayback(episodeID: episode.url, flag: selectedFlag,
+                          reason: "fail-open重解析")
             return true
         }
         autoSwitchTriedFlags.insert(selectedFlag)
@@ -643,10 +670,10 @@ class DetailViewModel: ObservableObject {
         AppDiagnosticStore.shared.appendPreloadNote(
             "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 片头上限8MB")
         detailPreloadTask = Task { [weak self] in
-            await self?.preparePlayback(flag: flag, index: index,
-                                        episodeID: episode.url,
-                                        byteLimit: 8 * 1024 * 1024,
-                                        source: "详情预载")
+            _ = await self?.trackedPrepare(
+                key: key, flag: flag, index: index,
+                episodeID: episode.url,
+                byteLimit: 8 * 1024 * 1024, source: "详情预载")
             if self?.detailPreloadArmedKey == key {
                 self?.detailPreloadArmedKey = nil
             }
@@ -678,17 +705,41 @@ class DetailViewModel: ObservableObject {
         let byteLimit = PrebufferCacheService.shared.isCellular
             ? 8 * 1024 * 1024 : 16 * 1024 * 1024
         nextPreloadTask = Task { [weak self] in
-            let ok = await self?.preparePlayback(
-                flag: flag, index: nextIndex,
+            let ok = await self?.trackedPrepare(
+                key: key, flag: flag, index: nextIndex,
                 episodeID: episode.url, byteLimit: byteLimit,
                 source: "预载下一集") ?? false
             // 失败清 armed 允许重试（30 秒节流）；旧版 armed
             // 永不清，一次失败整集不再预载且无日志。
-            if !ok, self?.nextPreloadArmedKey == key {
+            if self?.nextPreloadArmedKey == key {
+                // 成功也清 armed：旧版成功不清，命中消费后
+                // 二次 beginPlayback 误报「预载在途未备完」，
+                // 且同集再预载被 armed 永久挡住。
                 self?.nextPreloadArmedKey = nil
-                self?.nextPreloadLastFailAt = Date()
+                if !ok { self?.nextPreloadLastFailAt = Date() }
             }
         }
+    }
+
+    /// 在途预备登记：同 key 已有在途任务直接复用等待，
+    /// 详情预载/预载下一集/点播等待共用一份解析。
+    private func trackedPrepare(key: String, flag: String, index: Int,
+                                episodeID: String, byteLimit: Int,
+                                source: String) async -> Bool {
+        if let existing = prepareTasks[key] {
+            return await existing.value
+        }
+        let task = Task { [weak self] in
+            await self?.preparePlayback(
+                flag: flag, index: index, episodeID: episodeID,
+                byteLimit: byteLimit, source: source) ?? false
+        }
+        prepareTasks[key] = task
+        let ok = await task.value
+        if prepareTasks[key] == task {
+            prepareTasks.removeValue(forKey: key)
+        }
+        return ok
     }
 
     /// 预备一集：与正式起播同一解析/净化/代理口径，片头
@@ -828,6 +879,8 @@ class DetailViewModel: ObservableObject {
     }
 
     func cancelPreloads(clearPrepared: Bool = false) {
+        for task in prepareTasks.values { task.cancel() }
+        prepareTasks = [:]
         detailPreloadTask?.cancel()
         detailPreloadTask = nil
         detailPreloadArmedKey = nil
@@ -840,7 +893,8 @@ class DetailViewModel: ObservableObject {
     }
 
     /// 把 Spider 的剧集 id 解析为真实媒体地址；普通源保持原有直连行为。
-    private func beginPlayback(episodeID: String, flag: String) {
+    private func beginPlayback(episodeID: String, flag: String,
+                               reason: String = "未知") {
         playbackResolveTask?.cancel()
         let token = UUID()
         playbackResolveToken = token
@@ -851,55 +905,86 @@ class DetailViewModel: ObservableObject {
         AppDiagnosticStore.shared.startupTimingNote = ""
         resolveElapsedMs = nil
 
-        // 预载命中：地址已解析/净化/代理改写、片头已落盘，
-        // 直接起播不重复解析（详情预加载/预载下一集）。
         let key = preparedKey(flag: flag, index: selectedEpisodeIndex,
                               episodeID: episodeID)
-        // 预载地址过期（>10 分钟，一次性 token/时效签名已失效）
-        // 不消费，落到正式解析拿新鲜地址——自动切集黑屏 0x0
-        // 卡住即消费了过期预载地址且引擎不报错。
+        if consumePreparedIfFresh(key: key, reason: reason) { return }
+
+        // 在途预载复用：详情预载/预载下一集正在解析同一集
+        // 时等待其结果消费，不取消、不重复解析（旧版点播
+        // 取消在途预载再正式解析同一地址，白等一轮）。
+        // fail-open 重解析不等待：它要的正是新鲜地址。
+        if reason != "fail-open重解析",
+           let inflight = prepareTasks[key] {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "等待在途预载复用 第\(selectedEpisodeIndex + 1)集 来源\(reason)")
+            playUrl = nil
+            playbackResolveTask = Task { [weak self] in
+                _ = await inflight.value
+                guard let self, !Task.isCancelled,
+                      self.playbackResolveToken == token else { return }
+                if self.consumePreparedIfFresh(key: key, reason: reason) {
+                    return
+                }
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "在途预载未备成 第\(self.selectedEpisodeIndex + 1)集 来源\(reason) 转正式解析")
+                self.formalResolve(episodeID: episodeID, flag: flag,
+                                   token: token)
+            }
+            return
+        }
+
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "预载未命中 第\(selectedEpisodeIndex + 1)集 无预备结果 来源\(reason) 走正式解析")
+        // 预载未命中：取消其他在途预载，否则它与正式解析
+        // 在网关队列/带宽上重复竞争。已预备好的其他集保留。
+        cancelPreloads()
+        formalResolve(episodeID: episodeID, flag: flag, token: token)
+    }
+
+    /// 预载命中消费：地址已解析/净化/代理改写、片头已落盘，
+    /// 直接起播不重复解析。过期（>10 分钟）不消费返回 false。
+    private func consumePreparedIfFresh(key: String,
+                                        reason: String) -> Bool {
         if let prepared = preparedPlaybacks[key],
            Date().timeIntervalSince(prepared.preparedAt) >= 600 {
             AppDiagnosticStore.shared.appendPreloadNote(
-                "预载过期未消费 第\(selectedEpisodeIndex + 1)集 备好\(Int(Date().timeIntervalSince(prepared.preparedAt)))s前 重新解析")
+                "预载过期未消费 第\(selectedEpisodeIndex + 1)集 备好\(Int(Date().timeIntervalSince(prepared.preparedAt)))s前 来源\(reason) 重新解析")
             preparedPlaybacks.removeValue(forKey: key)
+            return false
         }
-        if let prepared = preparedPlaybacks[key],
-           Date().timeIntervalSince(prepared.preparedAt) < 600 {
-            AppDiagnosticStore.shared.appendPreloadNote(
-                "预载命中消费 第\(selectedEpisodeIndex + 1)集 备好\(Int(Date().timeIntervalSince(prepared.preparedAt)))s前 解析0ms")
-            preparedPlaybacks.removeValue(forKey: key)
-            playbackHeaders = prepared.headers
-            sourceSubtitles = prepared.subtitles
-            playbackNotice = prepared.notice
-            if prepared.spiderQualityOptions.count > 1 {
-                applySpiderQualityOptions(prepared.spiderQualityOptions,
-                                          automaticURL: prepared.qualityBaseURL)
-            } else {
-                updateQualityOptions(for: prepared.qualityBaseURL,
-                                     resetSelection: true)
-            }
-            purifyTask?.cancel()
-            purifyToken = UUID()
-            if rawPlayURL != prepared.qualityBaseURL { rawRetryTried = false }
-            rawPlayURL = prepared.qualityBaseURL
-            AppDiagnosticStore.shared.resolveNote =
-                prepared.diagnostic ?? ""
-            playbackDiagnostic = Self.diagnostic(
-                stage: "预载", urlString: prepared.playURL)
-            AppDiagnosticStore.shared.startupTimingNote =
-                "预载命中 解析0ms · 净化/代理0ms（预载期完成）"
-            playUrl = prepared.playURL
-            return
-        }
+        guard let prepared = preparedPlaybacks[key] else { return false }
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载未命中 第\(selectedEpisodeIndex + 1)集 \(nextPreloadArmedKey == key ? "预载在途未备完" : "无预备结果") 走正式解析")
-        // 预载未命中：取消在途预载（详情预加载/预载下一集），
-        // 否则它与正式解析在网关队列/带宽上重复竞争，正式
-        // 起播排在预载的解析+净化+片头预拉后面。已预备好的
-        // 其他集保留（clearPrepared=false）。
-        cancelPreloads()
+            "预载命中消费 第\(selectedEpisodeIndex + 1)集 备好\(Int(Date().timeIntervalSince(prepared.preparedAt)))s前 解析0ms 来源\(reason)")
+        preparedPlaybacks.removeValue(forKey: key)
+        lastPreloadHitKey = key
+        lastPreloadHitAt = Date()
+        playbackHeaders = prepared.headers
+        sourceSubtitles = prepared.subtitles
+        playbackNotice = prepared.notice
+        if prepared.spiderQualityOptions.count > 1 {
+            applySpiderQualityOptions(prepared.spiderQualityOptions,
+                                      automaticURL: prepared.qualityBaseURL)
+        } else {
+            updateQualityOptions(for: prepared.qualityBaseURL,
+                                 resetSelection: true)
+        }
+        purifyTask?.cancel()
+        purifyToken = UUID()
+        if rawPlayURL != prepared.qualityBaseURL { rawRetryTried = false }
+        rawPlayURL = prepared.qualityBaseURL
+        AppDiagnosticStore.shared.resolveNote =
+            prepared.diagnostic ?? ""
+        playbackDiagnostic = Self.diagnostic(
+            stage: "预载", urlString: prepared.playURL)
+        AppDiagnosticStore.shared.startupTimingNote =
+            "预载命中 解析0ms · 净化/代理0ms（预载期完成）"
+        playUrl = prepared.playURL
+        return true
+    }
 
+    /// 正式解析起播（预载未命中/在途未备成/fail-open 共用）。
+    private func formalResolve(episodeID: String, flag: String,
+                               token: UUID) {
         guard let sourceKey = vodInfo?.sourceKey,
               let source = ApiConfig.shared.getSource(key: sourceKey) else {
             playbackHeaders = [:]

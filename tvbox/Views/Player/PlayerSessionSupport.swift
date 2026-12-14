@@ -102,7 +102,14 @@ enum PlayerOrientation {
     @MainActor
     static func registerPlaybackOverlay(_ id: UUID) {
         overlayMounts.insert(id)
-        sessionActive = true
+        // 不在此置 sessionActive：sessionActive 表示本会话
+        // 方向已确立（首次入口已强制横屏/音频已进入）。
+        // 注册先于占位 keepCurrent/播放器 allowLandscape，
+        // 提前置位会让首次点播被误判为切集保持方向，
+        // apply(竖屏掩码) 直接竖屏进播放（真机回归）。
+        // 侧滑门禁看 isPlaybackSessionActive（含挂载集合），
+        // 不依赖此处。首次入口由 allowLandscape 置位，
+        // 之后切集重挂载才走保持方向分支。
         pendingRestore?.cancel()
         pendingRestore = nil
     }

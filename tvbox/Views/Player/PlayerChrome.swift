@@ -757,8 +757,10 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         }
     }
 
-    /// 左下片名 Logo：TMDB Logo 高 45、宽上限约 5/8 屏；取不到退回
-    /// 白 92% 半粗片名文字单行省略（对齐 YMBox PlayerResourceLogo）。
+    /// 左下片名 Logo：TMDB Logo 高 60（用户 2026-12-14 要求
+    /// 整体放大 1/3，宽上限同比例，左下锚点不变）；取不到
+    /// 退回白 92% 半粗片名文字单行省略（对齐 YMBox
+    /// PlayerResourceLogo，字号同步放大 1/3）。
     @ViewBuilder
     private func logoView(context: PlayerChromeContext, width: CGFloat) -> some View {
         if let logoURL = context.logoURL {
@@ -767,7 +769,8 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             } placeholder: {
                 logoFallbackText(context: context, width: width)
             }
-            .frame(maxWidth: width * 0.625, maxHeight: 45, alignment: .leading)
+            .frame(maxWidth: min(width * 0.833, max(width - 140, 0)),
+                   maxHeight: 60, alignment: .leading)
         } else if !context.showName.isEmpty {
             logoFallbackText(context: context, width: width)
         }
@@ -795,11 +798,11 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     private func logoFallbackText(context: PlayerChromeContext,
                                   width: CGFloat) -> some View {
         Text(context.showName)
-            .font(.system(size: 17, weight: .semibold))
+            .font(.system(size: 23, weight: .semibold))
             .foregroundStyle(.white.opacity(0.92))
             .lineLimit(1)
             .truncationMode(.tail)
-            .frame(maxWidth: width * 0.5, alignment: .leading)
+            .frame(maxWidth: width * 0.667, alignment: .leading)
     }
 
     // MARK: 底栏

@@ -80,6 +80,15 @@ final class AetherPlayerSessionController: ObservableObject {
     private var wantsPlay = false
     /// 拖动预览 5 秒桶缓存（AE 缓存帧命中后复用，拖回秒出）。
     private var scrubPreviewCache: [Int: PlatformImage] = [:]
+    /// AE FrameExtractor（任意时间点关键帧抽帧，第二 demuxer）：
+    /// 缓存帧未覆盖的未播段兜底。只对回环 spider/自家代理/
+    /// 本地文件启用——这类地址可复用多连接；远程直链可能
+    /// 一次性 token，不开第二连接消费。按地址保留一份。
+    private var frameExtractor: FrameExtractor?
+    private var frameExtractorURLString: String?
+    /// 预览诊断去重：同结果只记首次，状态变化才再记，
+    /// 防拖动逐桶刷屏把诊断段挤爆。
+    private var lastScrubLogState: String?
     /// 长按倍速临时档生效中：期间各处倍速重申不得覆盖
     /// 临时档，松开 restorePlaybackRate 清除并恢复设定档。
     private var isTransientRateActive = false
@@ -777,34 +786,41 @@ final class AetherPlayerSessionController: ObservableObject {
         guard isOwner, seconds.isFinite, seconds >= 0 else { return nil }
         let bucket = Int(seconds / 5)
         if let cached = scrubPreviewCache[bucket] {
-            AppDiagnosticStore.shared.appendSeekPreviewNote(
-                "AE缓存帧命中(本地桶) \(Int(seconds))s")
+            logScrubState("命中本地桶",
+                          "拖动预览命中(本地桶) \(Int(seconds))s")
             return cached
-        }
-        guard let engine, engine.supportsCacheBackedStills else {
-            AppDiagnosticStore.shared.appendSeekPreviewNote(
-                "AE缓存帧不支持 \(Int(seconds))s supportsCacheBackedStills=false")
-            return nil
         }
         // 桶中心未命中时邻近偏移重试：后台预览帧按段生产，
         // 精确秒数常落空，±5/±10 秒内有帧即可显。
         var cgImage: CGImage?
-        for offset in [0.0, -5, 5, -10, 10] {
-            let target = Double(bucket) * 5 + 2.5 + offset
-            guard target >= 0 else { continue }
-            if let frame = await engine.scrubThumbnail(
-                atSeconds: target) {
-                cgImage = frame
-                break
+        var hitSource = "AE缓存帧"
+        if let engine, engine.supportsCacheBackedStills {
+            for offset in [0.0, -5, 5, -10, 10] {
+                let target = Double(bucket) * 5 + 2.5 + offset
+                guard target >= 0 else { continue }
+                if let frame = await engine.scrubThumbnail(
+                    atSeconds: target) {
+                    cgImage = frame
+                    break
+                }
             }
         }
+        // 缓存帧未覆盖（未播远段/阶梯未爬到）：FrameExtractor
+        // 第二 demuxer 任意时间点抽关键帧。spider 回环地址
+        // 多连接可复用（预拉/备机/正式播放已证）；远程直链
+        // 不开第二连接，仍只显时间不假预览。
+        if cgImage == nil, let extractor = extractorIfEligible() {
+            cgImage = await extractor.thumbnail(
+                at: Double(bucket) * 5 + 2.5, maxWidth: 320)
+            if cgImage != nil { hitSource = "FrameExtractor抽帧" }
+        }
         guard let cgImage else {
-            AppDiagnosticStore.shared.appendSeekPreviewNote(
-                "AE缓存帧未命中 \(Int(seconds))s（段未生产/未缓存）")
+            logScrubState("未命中",
+                          "拖动预览未命中 \(Int(seconds))s（缓存帧未覆盖且抽帧不可/失败）")
             return nil
         }
-        AppDiagnosticStore.shared.appendSeekPreviewNote(
-            "AE缓存帧命中 \(Int(seconds))s")
+        logScrubState("命中\(hitSource)",
+                      "\(hitSource)命中 \(Int(seconds))s")
         #if os(iOS)
         let image = UIImage(cgImage: cgImage)
         #else
@@ -818,6 +834,36 @@ final class AetherPlayerSessionController: ObservableObject {
         }
         scrubPreviewCache[bucket] = image
         return image
+    }
+
+    private func logScrubState(_ state: String, _ line: String) {
+        guard lastScrubLogState != state else { return }
+        lastScrubLogState = state
+        AppDiagnosticStore.shared.appendSeekPreviewNote(line)
+    }
+
+    /// FrameExtractor 启用条件：当前地址为回环（spider 代理/
+    /// 自家 direct 代理）或本地文件，且非直播。extractor 由
+    /// 引擎按当前会话源构建（带会话头），地址变化重建。
+    private func extractorIfEligible() -> FrameExtractor? {
+        guard !currentIsLive, let engine,
+              let urlString = currentURLString,
+              let url = URL(string: urlString) else { return nil }
+        let eligible = url.isFileURL
+            || PrebufferCacheService.isLoopbackHost(url.host)
+        guard eligible else { return nil }
+        if frameExtractorURLString == urlString,
+           let frameExtractor {
+            return frameExtractor
+        }
+        let old = frameExtractor
+        frameExtractor = engine.makeFrameExtractor()
+        frameExtractorURLString = frameExtractor == nil
+            ? nil : urlString
+        if let old {
+            Task { await old.shutdown() }
+        }
+        return frameExtractor
     }
 
     func applyPlayScale(_ mode: PlayScaleMode) {
@@ -1728,7 +1774,7 @@ struct AetherPlayerContentView: View {
     @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
     @AppStorage(HawkConfig.PLAY_ASPECT_RATIO) private var playAspectRatioRaw = 0
     @State private var scrubPreviewSeconds: Double?
-    @State private var scrubPreviewLoggedBucket: Int?
+    @State private var scrubSessionBuckets: Set<Int> = []
     @State private var scrubPreviewImage: PlatformImage?
     @State private var scrubTask: Task<Void, Never>?
     @StateObject private var seekPreviewFallback =
@@ -2172,7 +2218,14 @@ struct AetherPlayerContentView: View {
         scrubTask?.cancel()
         guard seekPreviewThumbnail, let seconds,
               controller.durationSeconds > 0 else {
-            if seconds == nil { scrubPreviewImage = nil }
+            if seconds == nil {
+                scrubPreviewImage = nil
+                if scrubSessionBuckets.count > 1 {
+                    AppDiagnosticStore.shared.appendSeekPreviewNote(
+                        "拖动预览汇总 本次拖动\(scrubSessionBuckets.count)桶")
+                }
+                scrubSessionBuckets = []
+            }
             seekPreviewFallback.request(seconds: nil, enabled: false)
             return
         }
@@ -2182,11 +2235,13 @@ struct AetherPlayerContentView: View {
         let fallbackOK = SeekPreviewThumbnailProvider
             .fallbackEligible(urlString: urlString)
         let bucket = Int(seconds / 5)
-        if scrubPreviewLoggedBucket != bucket {
-            scrubPreviewLoggedBucket = bucket
+        // 诊断去重汇总：一次拖动只记首请求，结束记桶数，
+        // 逐桶请求不再刷屏。
+        if scrubSessionBuckets.isEmpty {
             AppDiagnosticStore.shared.appendSeekPreviewNote(
                 "拖动预览请求 \(Int(seconds))s 开关开 AVAsset兜底\(fallbackOK ? "可" : "不可(远程直链/MKV)") 地址\(AppDiagnosticStore.maskedURL(urlString))")
         }
+        scrubSessionBuckets.insert(bucket)
         seekPreviewFallback.request(
             seconds: seconds, enabled: fallbackOK)
         scrubTask = Task { @MainActor in

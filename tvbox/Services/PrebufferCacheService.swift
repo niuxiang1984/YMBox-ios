@@ -681,7 +681,12 @@ final class PrebufferProxyServer: @unchecked Sendable {
               let upstream = String(data: upstreamData, encoding: .utf8),
               let upstreamURL = PrebufferCacheService
                 .validatedHTTPURL(upstream),
-              !PrebufferCacheService.isLoopbackHost(upstreamURL.host)
+              // spider 回环代理（127.0.0.1:9988/spider/...）是
+              // 网盘原画的正常上游，必须放行转发；只挡自家
+              // 代理套自己成环。旧版按回环一律回 400，预载
+              // 备机/命中 load 全被自家代理拒绝（真机 400），
+              // 预拉直连 spider 成功、经代理必失败即此。
+              !PrebufferCacheService.isOwnProxyURL(upstream)
         else {
             connection.send(
                 content: Self.httpResponse(status: 400, body: Data(),
@@ -1105,8 +1110,11 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        // 重定向落到本机不跟随（防代理环/消费引擎地址）。
-        guard !PrebufferCacheService.isLoopbackHost(request.url?.host)
+        // 重定向落到自家代理不跟随（防代理环）；落到
+        // spider 回环代理是网盘正常跳转，放行。
+        guard !(request.url.map {
+            PrebufferCacheService.isOwnProxyURL($0.absoluteString)
+        } ?? false)
         else {
             completionHandler(nil)
             return
