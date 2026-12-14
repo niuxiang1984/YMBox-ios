@@ -125,6 +125,7 @@ class DetailViewModel: ObservableObject {
     }
     private var preparedPlaybacks: [String: PreparedPlayback] = [:]
     private var detailPreloadTask: Task<Void, Never>?
+    private var detailPreloadArmedKey: String?
     private var nextPreloadTask: Task<Void, Never>?
     private var nextPreloadArmedKey: String?
     private var nextPreloadLastFailAt: Date?
@@ -556,7 +557,9 @@ class DetailViewModel: ObservableObject {
     /// 加载完成与切线/选集变化时触发）。三档口径：始终开启/
     /// 仅 Wi-Fi/始终关闭；播放中不重复预载当前集。
     func scheduleDetailPreload() {
-        detailPreloadTask?.cancel()
+        // 三个 onChange（集数/线路/选集）同帧连发：同 key
+        // 在途直接返回，不取消重来（旧版三连触发、两路
+        // 解析被取消刷失败日志，还抢引擎队列）。
         let mode = AppSettings.detailPreloadMode
         guard !isPlaying, let episode = vodInfo?.currentEpisode else {
             AppDiagnosticStore.shared.appendPreloadNote(
@@ -581,6 +584,9 @@ class DetailViewModel: ObservableObject {
                 "详情预载跳过 第\(index + 1)集 已预备")
             return
         }
+        guard detailPreloadArmedKey != key else { return }
+        detailPreloadTask?.cancel()
+        detailPreloadArmedKey = key
         AppDiagnosticStore.shared.appendPreloadNote(
             "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 片头上限8MB")
         detailPreloadTask = Task { [weak self] in
@@ -588,6 +594,9 @@ class DetailViewModel: ObservableObject {
                                         episodeID: episode.url,
                                         byteLimit: 8 * 1024 * 1024,
                                         source: "详情预载")
+            if self?.detailPreloadArmedKey == key {
+                self?.detailPreloadArmedKey = nil
+            }
         }
     }
 
@@ -650,10 +659,10 @@ class DetailViewModel: ObservableObject {
         var diagnostic: String?
         var localProxy = false
         if let sourceKey = vodInfo?.sourceKey,
-           let source = ApiConfig.shared.getSource(key: sourceKey),
-           source.type == 3 {
+           let bean = ApiConfig.shared.getSource(key: sourceKey),
+           bean.type == 3 {
             guard let result = try? await resolveSpiderPlayback(
-                source: source, flag: flag, episodeID: episodeID),
+                source: bean, flag: flag, episodeID: episodeID),
                   !Task.isCancelled else {
                 AppDiagnosticStore.shared.appendPreloadNote(
                     "\(source)失败 第\(index + 1)集 解析失败/取消 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
@@ -689,8 +698,7 @@ class DetailViewModel: ObservableObject {
         // （只备地址，诊断明说）。
         if !PrebufferCacheService.isHLS(finalURL),
            PrebufferCacheService.validatedHTTPURL(finalURL) != nil,
-           !PrebufferCacheService.isLoopbackHost(
-               URL(string: finalURL)?.host) {
+           !PrebufferCacheService.isOwnProxyURL(finalURL) {
             if let proxied = await PrebufferCacheService.shared
                 .proxiedDirectURL(for: finalURL, headers: headers) {
                 finalURL = proxied
@@ -727,6 +735,13 @@ class DetailViewModel: ObservableObject {
             playURL: finalURL, headers: headers, subtitles: subtitles,
             notice: notice, spiderQualityOptions: spiderQuality,
             qualityBaseURL: resolvedURL, diagnostic: diagnostic)
+        // 引擎预热：备机引擎预 load 本集（暂停待命），
+        // 切集/点播放直接接管只切换，不再等 load。
+        if let url = URL(string: finalURL) {
+            AetherPlayerSessionController.preloadStandby(
+                url: url, headers: headers, subtitles: subtitles,
+                source: source)
+        }
         if preparedPlaybacks.count > 4 {
             preparedPlaybacks.removeValue(
                 forKey: preparedPlaybacks.keys.sorted().first ?? key)
@@ -762,6 +777,7 @@ class DetailViewModel: ObservableObject {
     func cancelPreloads(clearPrepared: Bool = false) {
         detailPreloadTask?.cancel()
         detailPreloadTask = nil
+        detailPreloadArmedKey = nil
         nextPreloadTask?.cancel()
         nextPreloadTask = nil
         nextPreloadArmedKey = nil

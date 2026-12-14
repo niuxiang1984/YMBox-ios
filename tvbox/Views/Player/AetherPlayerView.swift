@@ -130,6 +130,93 @@ final class AetherPlayerSessionController: ObservableObject {
         }
     }
 
+    // MARK: - 备机引擎预 load（预载秒切）
+    // 第二引擎后台 load 下一集并暂停待命，切集时接管为
+    // 主引擎只切换播放。AE 官方口径 one engine per app，
+    // 备机与主机并存是试验：预 load 失败静默回退原路径
+    // （预拉缓存喂 load），诊断 [预载] 记备机结果。
+    private static var standbyEngine: AetherEngine?
+    private static var standbyURLString: String?
+    private static var standbyReady = false
+    private static var standbyTask: Task<Void, Never>?
+
+    static func preloadStandby(url: URL, headers: [String: String],
+                               subtitles: [SourceSubtitle],
+                               source: String) {
+        guard standbyURLString != url.absoluteString || !standbyReady
+        else { return }
+        standbyTask?.cancel()
+        standbyEngine?.stop()
+        standbyEngine = nil
+        standbyReady = false
+        standbyURLString = url.absoluteString
+        standbyTask = Task { @MainActor in
+            do {
+                let engine = try AetherEngine()
+                standbyEngine = engine
+                var options = LoadOptions()
+                options.httpHeaders = effectiveHeaders(headers)
+                options.externalSubtitles = subtitles.map { subtitle in
+                    ExternalSubtitleTrack(
+                        url: subtitle.url,
+                        name: subtitle.title.isEmpty ? nil : subtitle.title,
+                        language: subtitle.language,
+                        httpHeaders: subtitle.headers.isEmpty
+                            ? nil : subtitle.headers)
+                }
+                options.preferredSubtitleLanguages =
+                    ["zh-Hans", "zh", "chi", "en"]
+                let profile = startupProfile(url: url, isLive: false)
+                if let probesize = profile.probesize {
+                    options.probesize = probesize
+                }
+                if let maxAnalyze = profile.maxAnalyzeDurationMicroseconds {
+                    options.maxAnalyzeDuration = maxAnalyze
+                }
+                options.progressiveSegmentDelivery = true
+                options.nativeRemoteHLS = false
+                options.forwardBufferSegments = 6
+                options.generatesBackgroundScrubPreviews =
+                    AppSettings.seekPreviewThumbnail
+                options.skipsContainerAttachments = true
+                let startedAt = Date()
+                _ = try await engine.load(
+                    url: url, startPosition: nil, options: options)
+                guard !Task.isCancelled,
+                      standbyURLString == url.absoluteString else {
+                    engine.stop()
+                    return
+                }
+                engine.pause()
+                standbyReady = true
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "备机预load完成 \(source) 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms 切集只切换")
+            } catch {
+                standbyReady = false
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "备机预load失败 \(source) \(error.localizedDescription) 回退预拉缓存路径")
+            }
+        }
+    }
+
+    /// 接管备机：URL 命中且已 load 完成时换引擎。
+    private func adoptStandbyIfReady(url: URL) -> Bool {
+        guard Self.standbyReady,
+              Self.standbyURLString == url.absoluteString,
+              let standby = Self.standbyEngine else { return false }
+        engine?.stop()
+        Self.standbyEngine = nil
+        Self.standbyURLString = nil
+        Self.standbyReady = false
+        engine = standby
+        Self.sharedEngine = standby
+        cancellables.removeAll()
+        subscribe(standby)
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "备机接管切集 只切换播放")
+        return true
+    }
+
     init() {
         let (created, error) = Self.makeEngine()
         engine = created
@@ -179,6 +266,19 @@ final class AetherPlayerSessionController: ObservableObject {
         currentHeaders = headers
         currentSubtitles = sourceSubtitles
         currentIsLive = isLive
+        if !isLive, startPosition <= 0, adoptStandbyIfReady(url: url) {
+            loadGeneration += 1
+            didReportFailure = false
+            didReportEnded = false
+            playbackError = nil
+            isPreparing = false
+            scrubPreviewCache.removeAll()
+            surfaceRevision += 1
+            engine?.play()
+            applyPlaybackRate()
+            refreshTracksAndFacts()
+            return
+        }
         liveResetCount = 0
         didNativeFallback = false
         didCertProxyFallback = false
@@ -570,9 +670,19 @@ final class AetherPlayerSessionController: ObservableObject {
                 "AE缓存帧不支持 \(Int(seconds))s supportsCacheBackedStills=false")
             return nil
         }
-        guard let cgImage = await engine.scrubThumbnail(
-                atSeconds: Double(bucket) * 5 + 2.5)
-        else {
+        // 桶中心未命中时邻近偏移重试：后台预览帧按段生产，
+        // 精确秒数常落空，±5/±10 秒内有帧即可显。
+        var cgImage: CGImage?
+        for offset in [0.0, -5, 5, -10, 10] {
+            let target = Double(bucket) * 5 + 2.5 + offset
+            guard target >= 0 else { continue }
+            if let frame = await engine.scrubThumbnail(
+                atSeconds: target) {
+                cgImage = frame
+                break
+            }
+        }
+        guard let cgImage else {
             AppDiagnosticStore.shared.appendSeekPreviewNote(
                 "AE缓存帧未命中 \(Int(seconds))s（段未生产/未缓存）")
             return nil
@@ -1247,6 +1357,9 @@ final class AetherPlayerSessionController: ObservableObject {
     func selectAudioTrack(id: Int) {}
     func selectSubtitleTrack(id: Int?) {}
     func scrubPreviewImage(seconds: Double) async -> PlatformImage? { nil }
+    static func preloadStandby(url: URL, headers: [String: String],
+                               subtitles: [SourceSubtitle],
+                               source: String) {}
     func applyPlayScale(_ mode: PlayScaleMode) {}
     func togglePictureInPicture() {}
 }
@@ -1432,6 +1545,7 @@ struct AetherPlayerContentView: View {
     @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
     @AppStorage(HawkConfig.PLAY_ASPECT_RATIO) private var playAspectRatioRaw = 0
     @State private var scrubPreviewSeconds: Double?
+    @State private var scrubPreviewLoggedBucket: Int?
     @State private var scrubPreviewImage: PlatformImage?
     @State private var scrubTask: Task<Void, Never>?
     @StateObject private var seekPreviewFallback =
@@ -1883,8 +1997,12 @@ struct AetherPlayerContentView: View {
         // 时露出（scrubPreviewImage ?? fallback.image）。
         let fallbackOK = SeekPreviewThumbnailProvider
             .fallbackEligible(urlString: urlString)
-        AppDiagnosticStore.shared.appendSeekPreviewNote(
-            "拖动预览请求 \(Int(seconds))s 开关开 AVAsset兜底\(fallbackOK ? "可" : "不可(远程直链/MKV)") 地址\(AppDiagnosticStore.maskedURL(urlString))")
+        let bucket = Int(seconds / 5)
+        if scrubPreviewLoggedBucket != bucket {
+            scrubPreviewLoggedBucket = bucket
+            AppDiagnosticStore.shared.appendSeekPreviewNote(
+                "拖动预览请求 \(Int(seconds))s 开关开 AVAsset兜底\(fallbackOK ? "可" : "不可(远程直链/MKV)") 地址\(AppDiagnosticStore.maskedURL(urlString))")
+        }
         seekPreviewFallback.request(
             seconds: seconds, enabled: fallbackOK)
         scrubTask = Task { @MainActor in

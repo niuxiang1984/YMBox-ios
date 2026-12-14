@@ -35,10 +35,16 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
     static func fallbackEligible(urlString: String) -> Bool {
         guard let url = URL(string: urlString) else { return false }
         if url.isFileURL { return true }
-        if url.host == "127.0.0.1" || url.host == "localhost" {
-            return true
-        }
         let ext = url.pathExtension.lowercased()
+        // 回环 spider 代理无扩展名（网盘 MKV 常态）：AVAsset
+        // 解不了 MKV 容器，旧版按回环放行恒抽帧失败还抢
+        // 带宽；只放行自家 playlist/direct.mp4 等可解形态，
+        // 其余靠 AE 缓存帧。
+        if url.host == "127.0.0.1" || url.host == "localhost" {
+            return ["/playlist.m3u8", "/localplaylist.m3u8"]
+                .contains(url.path)
+                || ["mp4", "mov", "m4v"].contains(ext)
+        }
         if ["m3u8", "m3u", "mp4", "mov", "m4v"].contains(ext) {
             return true
         }
@@ -131,7 +137,11 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
         let cgImage: CGImage? = await withCheckedContinuation { continuation in
             generator.generateCGImagesAsynchronously(
                 forTimes: [NSValue(time: time)]
-            ) { _, cgImage, _, result, _ in
+            ) { _, cgImage, _, result, error in
+                if result != .succeeded, let error {
+                    AppDiagnosticStore.shared.appendSeekPreviewNote(
+                        "AVAsset抽帧错误 \(error.localizedDescription)")
+                }
                 continuation.resume(
                     returning: result == .succeeded ? cgImage : nil)
             }

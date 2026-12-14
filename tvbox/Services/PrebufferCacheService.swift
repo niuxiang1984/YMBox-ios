@@ -156,6 +156,17 @@ final class PrebufferCacheService {
             && labels.allSatisfy { Int($0).map { (0...255).contains($0) } ?? false }
     }
 
+    /// 自家代理地址判定（防 direct 代理套自己成环）。
+    /// CatVod spider 回环代理（127.0.0.1:9988/spider/...）
+    /// 不是自家代理：网盘原画正是这种地址，旧版一律按
+    /// 回环挡掉，预拉恒 0KB、引擎 load 等网盘探文件。
+    nonisolated static func isOwnProxyURL(_ urlString: String) -> Bool {
+        guard let url = validatedHTTPURL(urlString),
+              isLoopbackHost(url.host) else { return false }
+        return ["/playlist.m3u8", "/localplaylist.m3u8", "/seg", "/direct"]
+            .contains(url.path) || url.path.hasPrefix("/direct.")
+    }
+
     /// 改写结果校验：必须是自家回环代理形态
     /// http://127.0.0.1:<合法端口>/playlist.m3u8|localplaylist.m3u8|seg|direct[.ext]，
     /// 端口与监听端口一致（给了 expectedPort 时）。
@@ -236,7 +247,7 @@ final class PrebufferCacheService {
     func proxiedDirectURL(for urlString: String,
                           headers: [String: String]) async -> String? {
         guard Self.validatedHTTPURL(urlString) != nil,
-              !Self.isLoopbackHost(URL(string: urlString)?.host),
+              !Self.isOwnProxyURL(urlString),
               !Self.isHLS(urlString) else { return nil }
         guard let proxied = await proxy.directURL(
             upstream: urlString, headers: headers),
@@ -275,7 +286,7 @@ final class PrebufferCacheService {
         // token 时效内 Range 可复用；预载地址 10 分钟过期
         // 重新解析，缓存按完整地址 key 不串集。
         guard let url = Self.validatedHTTPURL(urlString),
-              !Self.isLoopbackHost(url.host) else { return 0 }
+              !Self.isOwnProxyURL(urlString) else { return 0 }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 60
@@ -283,21 +294,21 @@ final class PrebufferCacheService {
                                  delegate: ProxyTrustDelegate.shared,
                                  delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        func fetchRange(_ range: String) async -> (Data, HTTPURLResponse)? {
+        // 流式限量拉取：spider/网盘代理可能忽略 Range 回
+        // 200 整文件（5GB），session.data 会整包进内存。
+        // delegate 逐块收满上限即取消，200 也只截片头。
+        func fetchRange(_ range: String, cap: Int) async -> (Data, HTTPURLResponse)? {
             var request = URLRequest(url: url)
             request.timeoutInterval = 20
             request.setValue(range, forHTTPHeaderField: "Range")
             for (key, value) in headers {
                 request.setValue(value, forHTTPHeaderField: key)
             }
-            guard let (data, response) = try? await session.data(for: request),
-                  let http = response as? HTTPURLResponse,
-                  http.statusCode == 206 || http.statusCode == 200,
-                  !data.isEmpty else { return nil }
-            return (data, http)
+            return await PreloadRangeFetcher.fetch(
+                request: request, cap: cap, session: session)
         }
         guard let (data, http) = await fetchRange(
-            "bytes=0-\(max(byteLimit - 1, 0))") else { return 0 }
+            "bytes=0-\(max(byteLimit - 1, 0))", cap: byteLimit) else { return 0 }
         // 200=服务器忽略 Range 整文件回：只截片头存，
         // 总长取 Content-Length（可能为整文件长）。
         let capped = Data(data.prefix(byteLimit))
@@ -330,7 +341,8 @@ final class PrebufferCacheService {
         let tailLimit: Int64 = 2 * 1024 * 1024
         if total > Int64(byteLimit) + tailLimit,
            let (tailData, _) = await fetchRange(
-               "bytes=\(total - tailLimit)-\(total - 1)"),
+               "bytes=\(total - tailLimit)-\(total - 1)",
+               cap: Int(tailLimit)),
            tailData.count > 0 {
             try? Data(tailData.suffix(Int(tailLimit))).write(
                 to: dir.appendingPathComponent(key + ".tail"))
@@ -379,6 +391,83 @@ final class PrebufferCacheService {
 }
 
 // MARK: - 本地 HTTP 缓存代理
+
+/// 预拉限量拉取：delegate 收块满 cap 即取消任务，
+/// 防忽略 Range 的上游把整文件灌进内存。
+private final class PreloadRangeFetcher: NSObject,
+    URLSessionDataDelegate, @unchecked Sendable {
+    private var data = Data()
+    private var http: HTTPURLResponse?
+    private var continuation: CheckedContinuation<(Data, HTTPURLResponse)?, Never>?
+    private let cap: Int
+    private var task: URLSessionDataTask?
+    private init(cap: Int) { self.cap = cap }
+
+    static func fetch(request: URLRequest, cap: Int,
+                      session: URLSession) async -> (Data, HTTPURLResponse)? {
+        let fetcher = PreloadRangeFetcher(cap: cap)
+        return await withCheckedContinuation { continuation in
+            fetcher.continuation = continuation
+            // session 的 delegate 是 ProxyTrustDelegate（证书），
+            // 这里用独立 session 挂自己并转发 trust 接受。
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 20
+            config.timeoutIntervalForResource = 60
+            let own = URLSession(configuration: config,
+                                 delegate: fetcher, delegateQueue: nil)
+            let task = own.dataTask(with: request)
+            fetcher.task = task
+            task.resume()
+            _ = session
+        }
+    }
+
+    private func finish() {
+        guard let continuation else { return }
+        self.continuation = nil
+        if let http, !data.isEmpty,
+           http.statusCode == 206 || http.statusCode == 200 {
+            continuation.resume(returning: (data, http))
+        } else {
+            continuation.resume(returning: nil)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        http = response as? HTTPURLResponse
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        let room = cap - self.data.count
+        if room > 0 { self.data.append(data.prefix(room)) }
+        if self.data.count >= cap {
+            task?.cancel()
+            finish()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        finish()
+        session.invalidateAndCancel()
+    }
+
+    func urlSession(_ session: URLSession,
+                    didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod
+            == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+}
 
 /// 续体一次性回值盒：超时与迟到回调竞速时只许首个 claim
 /// 者 resume，防 withCheckedContinuation 重复 resume 崩溃。
@@ -452,7 +541,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
     func directURL(upstream: String, headers: [String: String]) async -> String? {
         guard let upstreamURL = PrebufferCacheService
                 .validatedHTTPURL(upstream),
-              !PrebufferCacheService.isLoopbackHost(upstreamURL.host),
+              !PrebufferCacheService.isOwnProxyURL(upstream),
               let port = await ensureStarted() else { return nil }
         let token = registerSession(headers: headers)
         let ext = upstreamURL.pathExtension.lowercased()
