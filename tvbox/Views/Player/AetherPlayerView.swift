@@ -525,6 +525,26 @@ final class AetherPlayerSessionController: ObservableObject {
         // 脱离层级，AVKit 崩溃高发；期间不重建。
         if pictureInPictureController?.isPictureInPictureActive == true { return }
         #endif
+        // 暂停进后台回前台：保留现有 surface 的最后一帧，
+        // 不重建、不 seek、不重 load。旧版无条件
+        // surfaceRevision+=1 拆掉 surface，暂停帧被清成
+        // 黑屏，自动续播再等引擎重新出画/缓冲（用户真机
+        // 「卡一下缓冲黑屏再播放」）。暂停态 clock 没走，
+        // 无音画漂移要对齐；续播走
+        // resumePlaybackOnForeground 只 engine.play()。
+        // 已结束/报错/无当前资源时照常重建走恢复路径。
+        if !wantsPlay, isOwner, currentURLString != nil,
+           playbackError == nil {
+            if let engine, case .ended = engine.state {
+                // 已播完不保留，走下方重建。
+            } else {
+                #if os(iOS)
+                AppDiagnosticStore.shared.appendPiPNote(
+                    "回前台暂停保留帧 不重建surface不seek")
+                #endif
+                return
+            }
+        }
         surfaceRevision += 1
         if wantsPlay, isOwner {
             engine?.play()

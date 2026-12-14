@@ -322,13 +322,20 @@ final class BadgeSVGRenderer {
         // image/svg+xml 文档加载 + JS 改根节点尺寸的旧路子
         // 在真机上产出过空白图（徽章整行不显），HTML 文档
         // 渲染路径可靠得多；宽高比已按 viewBox 定框，不变形。
+        // 中文徽章豆腐块：远程包 SVG 的 text 常只写
+        // Windows 字体（微软雅黑等）或不写 font-family，
+        // SVG 以 <img> 加载是隔离文档、不继承页面字体，
+        // WebKit 无 CJK 回退就出 □□。渲染前给 SVG 内注入
+        // 样式强制系统 CJK 字体回退链（PingFang SC 等系统
+        // 字体在 SVG 图像文档内可用），不改图形本身。
+        let renderData = Self.svgWithCJKFontFallback(data)
         let html = """
             <!DOCTYPE html><html><head><meta charset="utf-8">\
             <meta name="viewport" content="width=device-width,initial-scale=1">\
             <style>html,body{margin:0;padding:0;background:transparent;\
             width:100%;height:100%;overflow:hidden}\
             img{display:block;width:100%;height:100%}</style></head>\
-            <body><img src="data:image/svg+xml;base64,\(data.base64EncodedString())">\
+            <body><img src="data:image/svg+xml;base64,\(renderData.base64EncodedString())">\
             </body></html>
             """
         let loaded = await navDelegate.load(
@@ -481,6 +488,23 @@ final class BadgeSVGRenderer {
         }
     }
 
+    /// 给 SVG 注入 CJK 字体回退样式（见 renderOnce 注释）：
+    /// 插在根 <svg ...> 开标签之后；解析不到根标签原样返回。
+    nonisolated static func svgWithCJKFontFallback(_ data: Data) -> Data {
+        guard let text = String(data: data, encoding: .utf8),
+              let root = text.range(of: "<svg", options: .caseInsensitive),
+              let close = text.range(of: ">", range: root.upperBound..<text.endIndex)
+        else { return data }
+        // 自闭合根标签无内容可注入。
+        if text[..<close.lowerBound].hasSuffix("/") { return data }
+        let style = "<style>text,tspan{font-family:-apple-system,"
+            + "'PingFang SC','Hiragino Sans GB','Noto Sans CJK SC',"
+            + "'Microsoft YaHei',sans-serif !important}</style>"
+        var out = text
+        out.insert(contentsOf: style, at: close.upperBound)
+        return Data(out.utf8)
+    }
+
     private nonisolated static func looksLikeSVG(_ data: Data) -> Bool {
         let head = data.prefix(2048)
         guard let text = String(data: head, encoding: .utf8) else {
@@ -536,7 +560,10 @@ final class BadgeSVGRenderer {
         let dir = caches.appendingPathComponent("BadgeSVG", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir,
                                                  withIntermediateDirectories: true)
-        let hash = SHA256.hash(data: Data(key.utf8))
+        // v2：CJK 字体回退注入前渲染的中文徽章是豆腐块，
+        // 旧磁盘缓存按 URL 命中会永久顶替；换哈希命名空间
+        // 让旧缓存自然失效重渲染。
+        let hash = SHA256.hash(data: Data(("v2:" + key).utf8))
             .map { String(format: "%02x", $0) }.joined()
         return dir.appendingPathComponent("\(hash).png")
     }
