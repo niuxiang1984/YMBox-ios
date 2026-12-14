@@ -302,6 +302,23 @@ final class AetherPlayerSessionController: ObservableObject {
         }
     }
 
+    /// 释放备机引擎：退出播放后备机（含已 load 的缓冲段与
+    /// 保活管线）旧版从不释放，与主引擎双份常驻，后台
+    /// 内存压力下易被系统杀进程，切回像闪退/冷启动
+    /// （2026-12-15 后台切回闪退，上次会话止于进后台、
+    /// 无崩溃信号行，与后台被杀吻合）。退出播放即释放，
+    /// 下次详情预载/预载下一集重新建。
+    static func releaseStandby() {
+        standbyTask?.cancel()
+        standbyTask = nil
+        standbyEngine?.stop()
+        standbyEngine = nil
+        standbyURLString = nil
+        standbyReady = false
+        standbyInFlight = false
+        standbyStartPosition = 0
+    }
+
     /// 接管备机：URL 命中且已 load 完成时换引擎。
     /// 起播点与备机 load 点不一致（片头/续播）也接管，
     /// 接管后 seek 补齐——旧版起播点 >0 直接跳过接管
@@ -740,6 +757,7 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     func stop() {
+        Self.releaseStandby()
         PowerDiagnosticMonitor.shared.sessionEnded()
         SparseMediaCache.shared.cancelPrefetch(reason: "退出播放器")
         continuousCacheURL = nil
@@ -2490,6 +2508,7 @@ struct AetherPlayerContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                CrashLogStore.breadcrumb("回前台播放恢复")
                 controller.refreshSurface(
                     resyncAfterBackground: wentToBackground)
                 // 回前台清除灵动岛（视频/音频前台均不显示）；

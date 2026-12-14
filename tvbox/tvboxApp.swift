@@ -64,7 +64,12 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
             forName: UIApplication.willEnterForegroundNotification,
             object: nil, queue: .main
         ) { _ in
-            Task { await SpiderGatewayService.shared.heartbeatOrHeal() }
+            CrashLogStore.markForeground()
+            Task {
+                CrashLogStore.breadcrumb("引擎心跳开始")
+                await SpiderGatewayService.shared.heartbeatOrHeal()
+                CrashLogStore.breadcrumb("引擎心跳完成")
+            }
         }
         return true
     }

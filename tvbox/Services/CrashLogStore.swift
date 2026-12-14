@@ -120,6 +120,18 @@ enum CrashLogStore {
         breadcrumb("进后台")
     }
 
+    /// 回前台重建 marker 并记阶段：旧版进后台清 marker 后
+    /// 不再重建，回前台崩溃/被杀后诊断误报「上次会话
+    /// 正常」且无回前台阶段（2026-12-15 后台切回闪退，
+    /// 上次会话只剩进后台一条，无法区分崩溃与后台被杀）。
+    static func markForeground() {
+        if let markerURL {
+            let stamp = ISO8601DateFormatter().string(from: Date())
+            try? Data(stamp.utf8).write(to: markerURL, options: .atomic)
+        }
+        breadcrumb("回前台")
+    }
+
     /// 面包屑：关键阶段环形落盘（最近 12 条），只写阶段名
     /// 不含地址凭据。
     static func breadcrumb(_ stage: String) {
