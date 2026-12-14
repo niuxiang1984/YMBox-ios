@@ -939,12 +939,14 @@ final class AetherPlayerSessionController: ObservableObject {
         if cgImage == nil, durationSeconds > 0 {
             let fraction = seconds / durationSeconds
             let proxyURL = currentURLString
-            if SparseMediaCache.shared.isCached(
-                proxyURL: proxyURL, fraction: fraction),
-               let fileURL = await Task.detached(priority: .utility) {
-                   SparseMediaCache.shared.materializedPreviewFile(
-                       proxyURL: proxyURL, fraction: fraction)
-               }.value,
+            let materialized: URL? = SparseMediaCache.shared.isCached(
+                proxyURL: proxyURL, fraction: fraction)
+                ? await Task.detached(priority: .utility) {
+                    SparseMediaCache.shared.materializedPreviewFile(
+                        proxyURL: proxyURL, fraction: fraction)
+                }.value
+                : nil
+            if let fileURL = materialized,
                let local = await Self.localFileThumbnail(
                 fileURL: fileURL, seconds: seconds) {
                 cgImage = local
