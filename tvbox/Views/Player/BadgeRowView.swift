@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 左下媒体徽章行（对齐 YMBox Android PlayerBadges.PlayerBadgeRow）：
-/// Logo 下方一排，高度 15（用户 2026-12-14 要求整体缩小 1/3），间距 3，
+/// Logo 下方一排，高度 19（15 基础上再增大 1/4，用户 2026-12-14），间距 4，
 /// 图标只约束高度、宽度按自身比例、上限高 ×6。
 /// 图标为 SVG 真渲染图（BadgeSVGRenderer）；渲染失败的徽章隐藏，
 /// 不显文字徽章；全部失败整行不占高。
@@ -46,9 +46,9 @@ struct BadgeRowView: View {
         // 渲染转 PNG 缓存 / 远程位图直解，BadgeSVGRenderer）。
         // 旧版只显本地 PNG 命中的徽章，其他包图标全被过滤；
         // 且 frame(maxWidth:132) 让每枚占满 132 宽、间距看似
-        // 很开。现按图片真实宽高比定宽，间距恒 3。
-        // 恒占高 15 保证 .task 挂载。
-        HStack(alignment: .bottom, spacing: 3) {
+        // 很开。现按图片真实宽高比定宽，间距恒 4。
+        // 恒占高 19 保证 .task 挂载。
+        HStack(alignment: .bottom, spacing: 4) {
             ForEach(badges) { badge in
                 if let image = images[badge.id] {
                     badgeImage(image, name: badge.name)
@@ -56,7 +56,7 @@ struct BadgeRowView: View {
             }
             Spacer(minLength: 0)
         }
-        .frame(height: 15, alignment: .bottomLeading)
+        .frame(height: 19, alignment: .bottomLeading)
         .clipped()
         .task(id: taskKey) {
             let matched = await BadgeStore.shared.matchBadges(candidates: sources)
@@ -72,10 +72,10 @@ struct BadgeRowView: View {
         }
     }
 
-    /// 显示宽按真实宽高比（高 15，上限 90=高×6 同 Android 比例）。
+    /// 显示宽按真实宽高比（高 19，上限 114=高×6 同 Android 比例）。
     private static func displayWidth(for image: PlatformImage) -> CGFloat {
-        guard image.size.height > 0 else { return 15 }
-        return min(90, max(6, 15 * image.size.width / image.size.height))
+        guard image.size.height > 0 else { return 19 }
+        return min(114, max(8, 19 * image.size.width / image.size.height))
     }
 
     @ViewBuilder
@@ -84,13 +84,13 @@ struct BadgeRowView: View {
         Image(nsImage: image)
             .resizable()
             .aspectRatio(contentMode: .fit)
-            .frame(width: Self.displayWidth(for: image), height: 15)
+            .frame(width: Self.displayWidth(for: image), height: 19)
             .accessibilityLabel(name)
         #else
         Image(uiImage: image)
             .resizable()
             .aspectRatio(contentMode: .fit)
-            .frame(width: Self.displayWidth(for: image), height: 15)
+            .frame(width: Self.displayWidth(for: image), height: 19)
             .accessibilityLabel(name)
         #endif
     }

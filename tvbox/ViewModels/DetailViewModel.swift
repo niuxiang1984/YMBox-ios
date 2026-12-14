@@ -46,7 +46,40 @@ class DetailViewModel: ObservableObject {
     /// 是否处于播放态。
     @Published var isPlaying = false
     /// 当前实际播放地址（可能是原始地址，也可能是清晰度切换后的子流地址）。
+    /// 切集解析期间保留上一集地址不置空：播放器不卸载、
+    /// 尾帧保留，禁止黑屏解析占位闪现（用户 2026-12-14
+    /// 自动切集黑屏花瓣「正在解析播放地址」约 3 秒）。
+    /// 新地址发布时整体替换，播放器 onChange 接管/正式 load。
     @Published var playUrl: String?
+    /// 新集地址解析中（预载未命中等待在途/正式解析/净化代理）。
+    /// 宿主据此在尾帧上叠加宽限后花瓣，不挂全屏占位。
+    @Published var isResolvingPlayback = false
+    /// 本轮解析起点（宽限/诊断时长口径）。
+    private(set) var resolveStartedAt: Date?
+    /// TMDB 刮削名（详情页回填）：片头标记可能按此名保存，
+    /// 备机按片头点预 load 时与资源名/清洗名一并试。
+    var tmdbTitleForSkipMarks: String = ""
+
+    /// 解析开始：记起点。预载命中同步消费时随即结束，
+    /// 占位不显示（诊断记时长）。
+    private func beginResolveTracking(reason: String) {
+        isResolvingPlayback = true
+        resolveStartedAt = Date()
+        _ = reason
+    }
+
+    /// 解析结束（新地址发布/命中消费/失败）：诊断记
+    /// 解析耗时与占位是否越过宽限显示。
+    private func endResolveTracking(outcome: String) {
+        guard isResolvingPlayback else { return }
+        isResolvingPlayback = false
+        let elapsed = resolveStartedAt.map {
+            Int(Date().timeIntervalSince($0) * 1000) } ?? 0
+        resolveStartedAt = nil
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "解析占位 \(outcome) 解析耗时\(elapsed)ms "
+            + (elapsed > 1200 ? "越宽限尾帧叠加花瓣" : "宽限内未显示"))
+    }
     /// Spider playerContent 返回的播放请求头，供播放器适配层使用。
     @Published var playbackHeaders: [String: String] = [:]
     @Published var sourceSubtitles: [SourceSubtitle] = []
@@ -163,6 +196,8 @@ class DetailViewModel: ObservableObject {
         // 换源重载时清掉上一源的播放态，避免旧地址串到新详情。
         cancelPreloads(clearPrepared: true)
         isPlaying = false
+        isResolvingPlayback = false
+        resolveStartedAt = nil
         playUrl = nil
         playbackHeaders = [:]
         sourceSubtitles = []
@@ -461,9 +496,10 @@ class DetailViewModel: ObservableObject {
                 "解析\(resolveElapsedMs.map { "\($0)ms" } ?? "—")"
                 + " · 净化/代理0ms（直连）"
             playUrl = url
+            endResolveTracking(outcome: "地址发布")
             return
         }
-        playUrl = nil
+        // 净化/代理改写期间保留上一集尾帧，不置空卸载播放器。
         let headers = playbackHeaders
         let flag = selectedFlag
         let rewriteStartedAt = Date()
@@ -529,6 +565,7 @@ class DetailViewModel: ObservableObject {
                 "解析\(resolveMs.map { "\($0)ms" } ?? "—")"
                 + " · 净化/代理\(Int(Date().timeIntervalSince(rewriteStartedAt) * 1000))ms（\(stage)）"
             self.playUrl = finalURL
+            self.endResolveTracking(outcome: "地址发布")
             PrebufferCacheService.shared.evictIfNeeded()
         }
     }
@@ -546,6 +583,7 @@ class DetailViewModel: ObservableObject {
         playbackResolveTask?.cancel()
         playbackResolveTask = nil
         playbackResolveToken = UUID()
+        endResolveTracking(outcome: "停止播放取消")
         isPlaying = false
     }
 
@@ -574,7 +612,7 @@ class DetailViewModel: ObservableObject {
             playbackDiagnostic = Self.diagnostic(
                 stage: "直连重试", urlString: rawPlayURL ?? episode.url)
             isPlaying = true
-            playUrl = nil
+            // fail-open 重解析保留当前帧，不挂黑屏占位。
             // 二次触发定性：刚消费预载命中又失败走 fail-open，
             // 与手动/自动切集双触发区分（真机命中后 2 秒
             // 又正式解析即此路径，根源是命中地址 load 失败）。
@@ -636,9 +674,10 @@ class DetailViewModel: ObservableObject {
     }
 
     func updatePlaybackProgress(seconds: Double, duration: Double? = nil) {
-        // 解析新集期间 playUrl 为空，旧集迟到进度一律不收，
+        // 解析新集期间保留旧集尾帧，旧集迟到进度一律不收，
         // 防新集起播点被旧集片尾进度污染。
-        guard seconds.isFinite, playUrl != nil else { return }
+        guard seconds.isFinite, playUrl != nil,
+              !isResolvingPlayback else { return }
         realtimeProgressSeconds = max(seconds, 0)
         if let duration, duration.isFinite, duration > 0 {
             lastKnownDurationSeconds = duration
@@ -934,10 +973,14 @@ class DetailViewModel: ObservableObject {
         // 名与清洗名两口径（标记按播放页 showName 存）。
         if let url = URL(string: finalURL) {
             let rawName = vodInfo?.name ?? ""
-            let intro = max(
-                AppSettings.skipMarks(show: rawName).intro,
-                AppSettings.skipMarks(
-                    show: TmdbService.cleanTitle(rawName)).intro)
+            // 片头标记保存键口径不一（播放页 showName 可能是
+            // TMDB 名/资源名）：资源名、清洗名、TMDB 名全试，
+            // 备机按片头点预 load，片尾触发切集接管零 seek。
+            let intro = [rawName,
+                         TmdbService.cleanTitle(rawName),
+                         tmdbTitleForSkipMarks]
+                .map { AppSettings.skipMarks(show: $0).intro }
+                .max() ?? 0
             AetherPlayerSessionController.preloadStandby(
                 url: url, headers: headers, subtitles: subtitles,
                 source: source, startPosition: Double(intro))
@@ -1031,6 +1074,7 @@ class DetailViewModel: ObservableObject {
         AppDiagnosticStore.shared.startupTimingNote = ""
         resolveElapsedMs = nil
 
+        beginResolveTracking(reason: reason)
         let key = preparedKey(flag: flag, index: selectedEpisodeIndex,
                               episodeID: episodeID)
         if consumePreparedIfFresh(key: key, reason: reason) { return }
@@ -1043,7 +1087,7 @@ class DetailViewModel: ObservableObject {
            let inflight = prepareTasks[key] {
             AppDiagnosticStore.shared.appendPreloadNote(
                 "等待在途预载复用 第\(selectedEpisodeIndex + 1)集 来源\(reason)")
-            playUrl = nil
+            // 等待在途期间保留上一集尾帧，不卸载播放器挂占位。
             playbackResolveTask = Task { [weak self] in
                 _ = await inflight.value
                 guard let self, !Task.isCancelled,
@@ -1105,6 +1149,7 @@ class DetailViewModel: ObservableObject {
         AppDiagnosticStore.shared.startupTimingNote =
             "预载命中 解析0ms · 净化/代理0ms（预载期完成）"
         playUrl = prepared.playURL
+        endResolveTracking(outcome: "预载命中不挂占位")
         return true
     }
 
@@ -1129,7 +1174,8 @@ class DetailViewModel: ObservableObject {
             return
         }
 
-        playUrl = nil
+        // 正式解析保留上一集尾帧（首次点播 playUrl 本就为空，
+        // 宿主走占位但花瓣/文案同样宽限后才显）。
         let resolveStartedAt = Date()
         playbackResolveTask = Task { [source, episodeID, flag] in
             do {
@@ -1154,7 +1200,7 @@ class DetailViewModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled, playbackResolveToken == token else { return }
                 playbackHeaders = [:]
-                playUrl = nil
+                endResolveTracking(outcome: "解析失败")
                 isPlaying = false
                 errorMessage = error.localizedDescription
                 playbackResolveFailedCount += 1

@@ -625,6 +625,18 @@ final class AetherPlayerSessionController: ObservableObject {
         return result
     }
 
+    /// 切集前暂停保帧：只 pause 不 stop，上一集尾帧保留
+    /// 到新集接管/正式 load 出画，禁止黑屏解析占位。
+    /// 所有权/当前地址保留，play() 接管时 stop 旧机、
+    /// 正式 load 同机换源；迟到 ended 封死防重复切集。
+    func pauseForEpisodeSwitch() {
+        guard isOwner else { return }
+        wantsPlay = false
+        didReportEnded = true
+        engine?.pause()
+        isPlaying = false
+    }
+
     func stop() {
         SparseMediaCache.shared.cancelPrefetch(reason: "退出播放器")
         cachedFractions = []

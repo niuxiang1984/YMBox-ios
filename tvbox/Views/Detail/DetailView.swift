@@ -45,6 +45,10 @@ struct DetailView: View {
     #if os(iOS)
     /// 解析占位挂载登记：占位期同样禁导航 pop/保方向。
     @State private var placeholderMountID = UUID()
+    /// 解析花瓣/文案宽限后才显（切集保留尾帧叠加，
+    /// 首次点播占位同样宽限，禁止黑屏占位闪现）。
+    @State private var resolveOverlayVisible = false
+    @State private var resolveOverlayShownAt: Date?
     #endif
     /// 音频模式（唱片页）开关：详情音乐键置 true 打开，
     /// 播放器功能行「音频」置 true 切入；返回语义见
@@ -570,6 +574,8 @@ struct DetailView: View {
         .task(id: displayName + "|" + displayYear) {
             guard TmdbSettings.isActive else { tmdbMatch = nil; return }
             tmdbMatch = await TmdbService.shared.match(name: displayName, year: displayYear)
+            // 备机按片头点预 load 需试 TMDB 名口径的片头标记。
+            viewModel.tmdbTitleForSkipMarks = tmdbMatch?.title ?? "" 
         }
         // 海报样式=轮播：仅详情头图 10 秒交叉淡入轮换 TMDB 海报组（交叉淡入淡出）；
         // 固定/随机档不启动。Reduce Motion 不自动轮换。
@@ -782,6 +788,49 @@ struct DetailView: View {
                 // 关触摸，防盲点旋转钮把刚恢复的竖屏又切回
                 // 横屏（覆盖层本身不吃触摸，会穿透到播放器）。
                 .allowsHitTesting(!discExiting)
+                // 切集解析中：上一集尾帧保留，花瓣/解析文案
+                // 宽限 1.2 秒后才叠加（预载命中/备机接管
+                // 宽限内出画，全程不黑屏不挂占位）。
+                if viewModel.isResolvingPlayback, resolveOverlayVisible {
+                    VStack(spacing: 16) {
+                        YimiPetalLoadingView(size: 44)
+                        Text("正在解析播放地址…")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .shadow(color: .black.opacity(0.6), radius: 6)
+                    }
+                    .allowsHitTesting(false)
+                }
+                // 解析失败保留尾帧时错误叠加可见（旧版靠占位页）。
+                if let message = viewModel.errorMessage, !message.isEmpty,
+                   !viewModel.isPlaying, !viewModel.isResolvingPlayback {
+                    VStack(spacing: 16) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 36))
+                            .foregroundStyle(AppTheme.primary)
+                        Text(message)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                        HStack(spacing: 12) {
+                            Button("重试") {
+                                viewModel.errorMessage = nil
+                                if viewModel.playCurrent() {
+                                    saveHistoryForCurrentEpisode()
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button("关闭") {
+                                closeFullScreenCoverAfterPortraitRestore()
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
+                        }
+                    }
+                    .padding(24)
+                    .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20))
+                }
             } else {
                 // Spider 解析中先全屏占位，地址到达后自动切到播放器；
                 // 解析失败必须在全屏内可见（底层 Toast 被盖住等于静默失败），
@@ -825,7 +874,9 @@ struct DetailView: View {
                                 .tint(.white)
                             }
                         }
-                    } else {
+                    } else if resolveOverlayVisible {
+                        // 首次点播无尾帧可保留：黑底与光碟入场衔接，
+                        // 花瓣/文案宽限后才显，不闪占位。
                         VStack(spacing: 16) {
                             YimiPetalLoadingView(size: 44)
                             Text("正在解析播放地址…")
@@ -849,6 +900,30 @@ struct DetailView: View {
                     }
                 }
             }
+            // 解析宽限计时：1.2 秒内出画不显花瓣/文案；
+            // 越宽限才叠加并记诊断，结束记显示时长。
+            Color.clear
+                .frame(width: 0, height: 0)
+                .task(id: viewModel.isResolvingPlayback) {
+                    guard viewModel.isResolvingPlayback else {
+                        if let shownAt = resolveOverlayShownAt {
+                            AppDiagnosticStore.shared.appendPreloadNote(
+                                "解析占位已显示 时长\(Int(Date().timeIntervalSince(shownAt) * 1000))ms 尾帧保留叠加")
+                        }
+                        resolveOverlayVisible = false
+                        resolveOverlayShownAt = nil
+                        return
+                    }
+                    resolveOverlayVisible = false
+                    resolveOverlayShownAt = nil
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    guard !Task.isCancelled,
+                          viewModel.isResolvingPlayback else { return }
+                    resolveOverlayVisible = true
+                    resolveOverlayShownAt = Date()
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "解析占位显示 宽限1.2s已过 \(viewModel.playUrl == nil ? "首次点播占位" : "尾帧保留叠加")")
+                }
             if discExiting {
                 DetailDiscTransitionOverlay(
                     posterURL: URL.posterURL(from: displayPic),
@@ -2435,15 +2510,11 @@ struct DetailView: View {
 
     private func playPreviousEpisode() {
         guard viewModel.selectedEpisodeIndex > 0 else { return }
-        // 先停旧集再发布新集地址：预载命中/采集直连时
-        // playPrevious 同步发布 playUrl，SwiftUI 可能在
-        // withAnimation 内即刷新起播新集；旧版发布后才
-        // stop()，把刚起播的新会话所有权/回调清掉，引擎
-        // load 继续成孤儿（画面播但 0x0 无进度无法暂停，
-        // 退出因非 owner 不停引擎、声音继续）。
+        // 同 playNextEpisodeIfNeeded：暂停保帧不 stop，
+        // 新集 play() 接管/换源时再处置旧机。
         sharedSystemController.stop()
         sharedMPVController.stop()
-        sharedAetherController.stop()
+        sharedAetherController.pauseForEpisodeSwitch()
         var moved = false
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
             moved = viewModel.playPrevious()
@@ -2551,6 +2622,7 @@ struct DetailView: View {
             },
             onSelectEpisode: { index in
                 guard index != viewModel.selectedEpisodeIndex else { return }
+                sharedAetherController.pauseForEpisodeSwitch()
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                     viewModel.selectEpisode(index: index)
                 }
@@ -2612,7 +2684,9 @@ struct DetailView: View {
     /// tick，旧进度写进新集会让下一集起播跳到片尾（设片尾
     /// 后自动切集失效/下一集跳片尾根源）。地址不符直接丢。
     private func handlePlaybackProgress(url: String, _ seconds: Double, _ duration: Double?) {
-        guard viewModel.playUrl == url else { return }
+        // 切集解析期保留旧地址尾帧：旧集进度不回写新集。
+        guard viewModel.playUrl == url,
+              !viewModel.isResolvingPlayback else { return }
         viewModel.observePlaybackEvidence(seconds: seconds, playing: sharedSystemController.isActuallyPlaying || sharedMPVController.isActuallyPlaying || sharedAetherController.isActuallyPlaying)
         viewModel.updatePlaybackProgress(seconds: seconds, duration: duration)
         persistHistoryIfNeeded(force: false, currentProgress: seconds)
@@ -2699,20 +2773,22 @@ struct DetailView: View {
     private func handlePlaybackEnded(url: String) {
         // 旧集迟到的 ended/片尾触发（手动切集解析中）不许
         // 再切一集；身份不符丢弃。
-        guard viewModel.playUrl == url else { return }
+        guard viewModel.playUrl == url,
+              !viewModel.isResolvingPlayback else { return }
         guard AppSettings.autoPlayNext else { return }
         playNextEpisodeIfNeeded()
     }
 
     private func playNextEpisodeIfNeeded() {
         guard canPlayNextEpisode else { return }
-        // 先停旧集再发布新集地址（同 playPreviousEpisode）：
-        // 同步发布路径下发布后 stop() 会清掉新会话所有权，
-        // 引擎成孤儿继续播、UI 0x0 无进度无法暂停、退出
-        // 不停声。先停也防旧集进度回写污染新集起播点。
+        // 切集只暂停保帧不 stop：stop 毁尾帧+卸载播放器
+        // 挂黑屏解析占位（片尾触发自动切集约 3 秒）。
+        // 新地址发布后 play() 接管备机时 stop 旧机/正式
+        // load 同机换源，所有权不被清、不会成孤儿；
+        // 解析期进度/ended 回调由 isResolvingPlayback 封死。
         sharedSystemController.stop()
         sharedMPVController.stop()
-        sharedAetherController.stop()
+        sharedAetherController.pauseForEpisodeSwitch()
         var moved = false
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
             moved = viewModel.playNext()
