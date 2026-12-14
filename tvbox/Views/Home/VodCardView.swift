@@ -55,7 +55,7 @@ struct VodCardView: View {
         .task(id: video.resourceID) {
             tmdbPosterPaths = []
             guard !isConfigCenterItem, TmdbSettings.isActive,
-                  let match = await TmdbService.shared.match(name: video.name, year: video.year) else {
+                  let match = await TmdbService.shared.matchPoster(name: video.name, year: video.year) else {
                 return
             }
             // 选图池：有无字海报时只在无字组内取（固定/随机同口径）。

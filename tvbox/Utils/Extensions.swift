@@ -798,6 +798,19 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
             loadedImage = cached
             return
         }
+        // 低清先行：高清未缓存且无垫底图时，并发主动加载本片
+        // 低清预览（w780/w500）先上屏，高清到了再替换。旧版
+        // 预览只查缓存、从不主动下，冷启动只能等 w1280 全图。
+        if loadedImage == nil,
+           let preview = previewURLs.first(where: { $0 != url }) {
+            Task { @MainActor in
+                if let image = try? await ImageLoader.shared.load(
+                    url: preview, maxPixelSize: 800),
+                   loadedImage == nil, !Task.isCancelled {
+                    loadedImage = image
+                }
+            }
+        }
 
         do {
             let image = try await ImageLoader.shared.load(url: url, maxPixelSize: maxPixelSize)
@@ -967,13 +980,37 @@ final class ImageLoader {
         return image
     }
 
+    /// 预取队列：最多 3 路并发，余下排队；可见图 load 不走
+    /// 此队列直接抢连接。旧版预取无上限，同 host 连接（6）
+    /// 被邻页预取占满，当前大海报反而等。
+    private var prefetchQueue: [(url: URL, maxPixelSize: CGFloat)] = []
+    private var activePrefetches = 0
+
     /// 预取到内存+磁盘缓存（Hero 前后页/详情头图），失败静默。
     func prefetch(urls: [URL], maxPixelSize: CGFloat) {
         for url in urls {
             let key = url.absoluteString + "|" + String(Int(maxPixelSize))
-            guard ImageCache.shared.get(forKey: key) == nil, inFlight[key] == nil else { continue }
+            guard ImageCache.shared.get(forKey: key) == nil,
+                  inFlight[key] == nil,
+                  !prefetchQueue.contains(where: {
+                      $0.url == url && $0.maxPixelSize == maxPixelSize
+                  }) else { continue }
+            prefetchQueue.append((url, maxPixelSize))
+        }
+        pumpPrefetchQueue()
+    }
+
+    private func pumpPrefetchQueue() {
+        while activePrefetches < 3, !prefetchQueue.isEmpty {
+            let item = prefetchQueue.removeFirst()
+            activePrefetches += 1
             Task(priority: .utility) { [weak self] in
-                _ = try? await self?.load(url: url, maxPixelSize: maxPixelSize)
+                _ = try? await self?.load(url: item.url,
+                                          maxPixelSize: item.maxPixelSize)
+                await MainActor.run {
+                    self?.activePrefetches -= 1
+                    self?.pumpPrefetchQueue()
+                }
             }
         }
     }

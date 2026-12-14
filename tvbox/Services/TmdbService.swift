@@ -186,7 +186,7 @@ var largePosterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: 
 /// FULL 档（Android PosterSize.FULL）：竖屏 Hero（屏宽像素 >800 时 Android 即取 original）。
 var fullPosterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: "original")}
 var backdropURL: URL? { TmdbSettings.imageURL(path: backdropPath, size: "w1280")}
-var logoURL: URL? { TmdbSettings.imageURL(path: logoPath, size: "original")}
+var logoURL: URL? { TmdbSettings.imageURL(path: logoPath, size: "w780")}
 var ratingText: String? { rating > 0 ? String(format: "%.1f", rating) : nil}
 }
 
@@ -195,6 +195,10 @@ static let shared = TmdbService()
 
 private var memoryCache: [String: TmdbMatch?] = [:]
 private var inFlight: [String: Task<TmdbMatch?, Never>] = [:]
+/// 海报快速路径缓存（search+images，不含详情元数据）：Hero/卡片先出图，
+/// 完整匹配后台补齐落盘，详情页仍走 match() 全量。
+private var posterCache: [String: TmdbMatch?] = [:]
+private var posterInFlight: [String: Task<TmdbMatch?, Never>] = [:]
 /// 本会话已补拉过 Logo 的缓存键（成功/确认无 Logo 才记，失败不记待重试）。
 private var logoRevalidated: Set<String> = []
 /// 本会话已后台重选过图片的缓存键（旧缓存无字组自愈，失败不记待重试）。
@@ -247,6 +251,76 @@ inFlight[cacheKey] = nil
 return result
 }
 
+/// 海报快速匹配（Hero/卡片）：只走 search+images 两请求，
+/// 不等 detail(append credits/videos 大包)。Android Hero 同样
+/// 只 resolveTextlessPoster(search+images)，详情元数据另拉；
+/// iOS 旧版 Hero 等全量 match 三请求齐了才出图，是大海报
+/// 慢的主因。完整匹配后台补齐供详情页用。
+func matchPoster(name: String, year: String) async -> TmdbMatch? {
+guard TmdbSettings.isActive else { return nil}
+let query = Self.cleanTitle(name)
+guard !query.isEmpty else { return nil}
+let yearInt = Int(year.prefix(4)) ?? 0
+let cacheKey = Self.normalize(query) + "|" + String(yearInt) + "|" + TmdbSettings.selectionSignature
+if let cached = memoryCache[cacheKey] {
+if let cached { revalidateInBackground(cached, cacheKey: cacheKey) }
+return cached
+}
+if let disk = Self.diskCache()[cacheKey] {
+memoryCache[cacheKey] = disk
+revalidateInBackground(disk, cacheKey: cacheKey)
+return disk
+}
+if let cached = posterCache[cacheKey] { return cached }
+if let task = posterInFlight[cacheKey] { return await task.value }
+let task = Task<TmdbMatch?, Never> { [weak self] in
+guard let self else { return nil }
+return await self.fetchPosterMatch(query: query, year: yearInt, cacheKey: cacheKey)
+}
+posterInFlight[cacheKey] = task
+let result = await task.value
+posterInFlight[cacheKey] = nil
+if result != nil { startFullMatchInBackground(query: query, year: yearInt, cacheKey: cacheKey) }
+return result
+}
+
+private func fetchPosterMatch(query: String, year: Int, cacheKey: String) async -> TmdbMatch? {
+var components = URLComponents(string: TmdbSettings.apiBase + "/3/search/multi")
+components?.queryItems = [
+URLQueryItem(name: "query", value: query),
+URLQueryItem(name: "language", value: "zh-CN"),
+URLQueryItem(name: "include_adult", value: "false"),
+]
+guard let searchURL = components?.url,
+let searchData = await request(searchURL),
+let hit = Self.pickBest(searchData, name: query, year: year) else {
+posterCache[cacheKey] = .some(nil)
+return nil
+}
+var match = hit
+if let images = await fetchImages(mediaType: hit.mediaType, id: hit.id) {
+match = Self.applyImageSelection(match, images)
+}
+posterCache[cacheKey] = match
+return match
+}
+
+/// 后台补齐完整匹配（详情元数据/演职员），与 match() 共用在途合并。
+private func startFullMatchInBackground(query: String, year: Int, cacheKey: String) {
+guard memoryCache[cacheKey] == nil, inFlight[cacheKey] == nil else { return }
+let task = Task<TmdbMatch?, Never> { [weak self] in
+guard let self else { return nil }
+return await self.fetchMatch(query: query, year: year, cacheKey: cacheKey)
+}
+inFlight[cacheKey] = task
+Task { [weak self] in
+_ = await task.value
+await self?.clearInFlight(cacheKey)
+}
+}
+
+private func clearInFlight(_ cacheKey: String) { inFlight[cacheKey] = nil }
+
 /// 图片缓存独立清理（Rex 同名项）：清内存图、磁盘 URLCache 与
 /// TMDB 匹配/选图落盘缓存，下次按当前选图设置重新选图。
 @MainActor
@@ -259,6 +333,7 @@ Task { await shared.clearMemoryCaches() }
 
 private func clearMemoryCaches() {
 memoryCache.removeAll()
+posterCache.removeAll()
 logoRevalidated.removeAll()
 episodesCache.removeAll()
 personCache.removeAll()
@@ -292,8 +367,6 @@ func seasonEpisodes(match: TmdbMatch, season: Int) async -> [TmdbEpisodeInfo] {
 guard TmdbSettings.isActive, match.mediaType == "tv" else { return [] }
 let key = "\(match.id)|\(season)"
 if let cached = episodesCache[key] { return cached }
-await acquire()
-defer { release() }
 var components = URLComponents(
 string: TmdbSettings.apiBase + "/3/tv/\(match.id)/season/\(season)")
 components?.queryItems = [URLQueryItem(name: "language", value: "zh-CN")]
@@ -320,8 +393,6 @@ return parsed
 func person(id: Int) async -> TmdbPersonInfo? {
 guard TmdbSettings.isActive, id > 0 else { return nil }
 if let cached = personCache[id] { return cached }
-await acquire()
-defer { release() }
 var result = await fetchPerson(id: id, language: "zh-CN")
 if result?.biography.isEmpty != false {
 if let english = await fetchPerson(id: id, language: "en-US") {
@@ -340,7 +411,6 @@ return result
 /// 站源演职员无 personId 时按姓名搜人物再取简介。
 func personByName(_ name: String) async -> TmdbPersonInfo? {
 guard TmdbSettings.isActive else { return nil }
-await acquire()
 var components = URLComponents(string: TmdbSettings.apiBase + "/3/search/person")
 components?.queryItems = [
 URLQueryItem(name: "query", value: name),
@@ -348,7 +418,6 @@ URLQueryItem(name: "language", value: "zh-CN"),
 ]
 let data: Data?
 if let url = components?.url { data = await request(url) } else { data = nil }
-release()
 guard let data,
 let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
 let results = json["results"] as? [[String: Any]],
@@ -378,8 +447,6 @@ func similar(match: TmdbMatch) async -> [TmdbSimilarItem] {
 guard TmdbSettings.isActive else { return [] }
 let key = match.mediaType + "|\(match.id)"
 if let cached = similarCache[key] { return cached }
-await acquire()
-defer { release() }
 for endpoint in ["recommendations", "similar"] {
 var components = URLComponents(
 string: TmdbSettings.apiBase + "/3/\(match.mediaType)/\(match.id)/\(endpoint)")
@@ -414,8 +481,6 @@ return []
 func trailerKey(match: TmdbMatch) async -> String? {
 if let key = match.trailerKey { return key }
 guard TmdbSettings.isActive else { return nil }
-await acquire()
-defer { release() }
 for language in ["zh-CN", "en-US"] {
 var components = URLComponents(
 string: TmdbSettings.apiBase + "/3/\(match.mediaType)/\(match.id)/videos")
@@ -431,8 +496,6 @@ return nil
 // MARK: 请求
 
 private func fetchMatch(query: String, year: Int, cacheKey: String) async -> TmdbMatch? {
-await acquire()
-defer { release()}
 var components = URLComponents(string: TmdbSettings.apiBase + "/3/search/multi")
 components?.queryItems = [
 URLQueryItem(name: "query", value: query),
@@ -509,7 +572,6 @@ private func finishRevalidate(_ cacheKey: String) { revalidating.remove(cacheKey
 private func revalidate(_ match: TmdbMatch, cacheKey: String) async -> TmdbMatch {
 var current = match
 if current.releaseDate == nil, current.seasons == nil, current.networks == nil, current.originalLanguage == nil {
-await acquire()
 var components = URLComponents(
 string: TmdbSettings.apiBase + "/3/\(current.mediaType)/\(current.id)")
 components?.queryItems = [
@@ -519,7 +581,6 @@ URLQueryItem(name: "include_image_language", value: "zh,en,null"),
 ]
 let data: Data?
 if let url = components?.url { data = await request(url) } else { data = nil }
-release()
 if let data {
 current = Self.mergeDetail(current, data)
 memoryCache[cacheKey] = current
@@ -528,9 +589,7 @@ Self.storeDisk(cacheKey, current)
 }
 if current.textlessPosterPaths == nil,
 !imageRevalidated.contains(cacheKey) {
-await acquire()
 let images = await fetchImages(mediaType: current.mediaType, id: current.id)
-release()
 if let images {
 imageRevalidated.insert(cacheKey)
 let oldLogo = current.logoPath
@@ -545,9 +604,7 @@ return await revalidateLogo(current, cacheKey: cacheKey)
 
 private func revalidateLogo(_ match: TmdbMatch, cacheKey: String) async -> TmdbMatch {
 guard match.logoPath == nil, !logoRevalidated.contains(cacheKey) else { return match}
-await acquire()
 let fetched = await fetchLogoPath(mediaType: match.mediaType, id: match.id)
-release()
 switch fetched {
 case .some(.some(let path)):
 logoRevalidated.insert(cacheKey)
@@ -667,6 +724,11 @@ return ((a["width"] as? NSNumber)?.intValue ?? 0)
 }
 
 private func request(_ url: URL) async -> Data? {
+// 限流按单请求计（同 Android semaphore.withPermit）：旧版整条
+// 匹配链（search+detail+images）占一个名额，首页几十张卡片
+// 排队把 Hero 匹配堵在后面。
+await acquire()
+defer { release() }
 var req = URLRequest(url: url)
 req.timeoutInterval = 12
 let key = TmdbSettings.effectiveApiKey
@@ -732,7 +794,8 @@ posterPaths: [poster],
 backdropPath: item["backdrop_path"] as? String,
 logoPath: nil,
 cast: [],
-overview: item["overview"] as? String ?? ""
+overview: item["overview"] as? String ?? "",
+releaseDate: date.isEmpty ? nil : date
 ),
 year: Int(date.prefix(4)) ?? 0,
 language: item["original_language"] as? String ?? ""

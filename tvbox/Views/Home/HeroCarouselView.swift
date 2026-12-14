@@ -483,10 +483,10 @@ struct HeroCarouselView: View {
     private func heroPreviewURLs(_ video: Movie.Video) -> [URL] {
         let match = tmdbCache[video.resourceID]
         return [
-            URL.posterURL(from: video.pic),
+            match?.selectedPosterURL(name: video.name, size: "w780"),
             match?.selectedPosterURL(name: video.name, size: "w500"),
+            URL.posterURL(from: video.pic),
             match?.backdropURL,
-            match?.selectedPosterURL(name: video.name, size: "w1280"),
         ].compactMap { $0 }
     }
 
@@ -620,15 +620,19 @@ struct HeroCarouselView: View {
         var urls: [URL] = []
         var previewURLs: [URL] = []
         var logoURLs: [URL] = []
-        for offset in [-2, -1, 0, 1, 2] {
+        // 只预取当前+下一张高清与 Logo，±1/±2 只预取低清预览：
+        // 旧版 5 页×(高清+4 预览+Logo) 约 30 路同 host 请求，
+        // 当前大海报反而排在预取后面（连接上限 6）。
+        for offset in [0, 1, -1, 2, -2] {
             let index = (currentIndex + offset + videos.count) % videos.count
             let data = pageData(for: videos[index])
-            if let url = data.url { urls.append(url) }
-            if let logoURL = data.logoURL { logoURLs.append(logoURL) }
-            // 本片预取图（站点图/TMDB w500）一并预取低档并
-            // 立即解码进缓存（ShouldCacheImmediately），
-            // 高清未到时垫底、滑入帧不现解码。
-            previewURLs.append(contentsOf: data.previewURLs)
+            if offset == 0 || offset == 1 {
+                if let url = data.url { urls.append(url) }
+                if let logoURL = data.logoURL { logoURLs.append(logoURL) }
+            }
+            if let preview = data.previewURLs.first {
+                previewURLs.append(preview)
+            }
         }
         ImageLoader.shared.prefetch(urls: urls, maxPixelSize: 1600)
         ImageLoader.shared.prefetch(urls: previewURLs, maxPixelSize: 540)
@@ -643,7 +647,7 @@ struct HeroCarouselView: View {
             deferredLoadGeneration += 1
             let generation = deferredLoadGeneration
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 450_000_000)
+                try? await Task.sleep(nanoseconds: 150_000_000)
                 guard deferredLoadGeneration == generation,
                       !isDragging, !isSettling else { return }
                 loadTmdb()
@@ -661,7 +665,7 @@ struct HeroCarouselView: View {
             guard tmdbCache[video.resourceID] == nil,
                   pendingTmdbCache[video.resourceID] == nil else { continue }
             Task { @MainActor in
-                guard let match = await TmdbService.shared.match(
+                guard let match = await TmdbService.shared.matchPoster(
                     name: video.name, year: video.year) else { return }
                 // 滑动/吸附途中到达的结果先挂起：应用会触发
                 // 换图/换 Logo/整页重排，落位后再一次性应用，
