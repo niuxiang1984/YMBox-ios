@@ -712,17 +712,34 @@ class DetailViewModel: ObservableObject {
             return
         }
         guard detailPreloadArmedKey != key else { return }
+        // 选集/线路已变（如缓存详情先按历史集触发、随后
+        // 续播状态/刷新改到将要点播的集）：真取消旧集在途
+        // 解析+片头拉取，不让无关集继续抢连接（旧版只取消
+        // 外层 Task，prepareTasks 里的解析照跑 24 秒）。
+        if let oldKey = detailPreloadArmedKey, oldKey != key {
+            prepareTasks[oldKey]?.cancel()
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "详情预载取消旧集 改预载第\(index + 1)集")
+        }
         detailPreloadTask?.cancel()
         detailPreloadArmedKey = key
-        AppDiagnosticStore.shared.appendPreloadNote(
-            "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 片头上限8MB")
         detailPreloadTask = Task { [weak self] in
-            _ = await self?.trackedPrepare(
+            // 防抖：详情上屏后线路/集/续播状态常在数百毫秒
+            // 内连变，等稳定后再触发，只预载将要点播的集。
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard let self, !Task.isCancelled,
+                  self.detailPreloadArmedKey == key,
+                  !self.isPlaying,
+                  self.selectedFlag == flag,
+                  self.selectedEpisodeIndex == index else { return }
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 片头上限8MB")
+            _ = await self.trackedPrepare(
                 key: key, flag: flag, index: index,
                 episodeID: episode.url,
                 byteLimit: 8 * 1024 * 1024, source: "详情预载")
-            if self?.detailPreloadArmedKey == key {
-                self?.detailPreloadArmedKey = nil
+            if self.detailPreloadArmedKey == key {
+                self.detailPreloadArmedKey = nil
             }
         }
     }
@@ -798,6 +815,11 @@ class DetailViewModel: ObservableObject {
         let startedAt = Date()
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
         guard preparedPlaybacks[key] == nil else { return true }
+        // 预载优先：解析+片头拉取期间暂停缓存预拉，
+        // 防抢上游连接致片头 0KB。备机 load 由其自身
+        // 继续持有闸门（见 preloadStandby）。
+        SparseMediaCache.shared.beginPreloadPriority()
+        defer { SparseMediaCache.shared.endPreloadPriority() }
         var resolvedURL = episodeID
         var headers: [String: String] = [:]
         if let key = vodInfo?.sourceKey,
@@ -881,8 +903,21 @@ class DetailViewModel: ObservableObject {
         // 是代理地址时不能拿它拉（回环守卫/串 key）。
         let prefetchTarget = PrebufferCacheService.isHLS(finalURL)
             ? finalURL : resolvedURL
-        let fetched = await PrebufferCacheService.shared.prefetchHead(
-            urlString: prefetchTarget, headers: headers, byteLimit: byteLimit)
+        // 直链片头走稀疏缓存块：已落盘复用、缺块单飞拉取，
+        // 与正式播放/缓存预拉同块合并，不重复拉；不可缓存
+        // （不支持 Range）回退原片头预拉。HLS 维持分片预拉。
+        var fetched = 0
+        if let preparedIdentity,
+           !PrebufferCacheService.isHLS(resolvedURL) {
+            fetched = await SparseMediaCache.shared.prefetchHeadBlocks(
+                identity: preparedIdentity, upstreamString: resolvedURL,
+                headers: headers, byteLimit: byteLimit)
+        }
+        if fetched == 0, !Task.isCancelled {
+            fetched = await PrebufferCacheService.shared.prefetchHead(
+                urlString: prefetchTarget, headers: headers,
+                byteLimit: byteLimit)
+        }
         guard !Task.isCancelled else { return false }
         let kind = PrebufferCacheService.isHLS(resolvedURL)
             ? "HLS" : "直链"

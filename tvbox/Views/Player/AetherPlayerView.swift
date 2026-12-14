@@ -195,7 +195,11 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyEngine = nil
         standbyReady = false
         standbyURLString = url.absoluteString
+        // 备机 load 期间缓存预拉让路（闸门计数，load 结束
+        // 释放并恢复被挂起的预拉），防抢连接拖慢备机。
+        SparseMediaCache.shared.beginPreloadPriority()
         standbyTask = Task { @MainActor in
+            defer { SparseMediaCache.shared.endPreloadPriority() }
             do {
                 let engine = try AetherEngine()
                 configureBackgroundRetention(engine)
@@ -936,35 +940,74 @@ final class AetherPlayerSessionController: ObservableObject {
         // （MP4/MOV），无第二连接不抢带宽；MKV 本地
         // AVAsset 解不了，落到下方抽帧器——其请求经自家
         // 代理命中落盘块直喂，同样不走上游。
+        var failureReason = "缓存帧未覆盖"
         if cgImage == nil, durationSeconds > 0 {
             let fraction = seconds / durationSeconds
             let proxyURL = currentURLString
-            let materialized: URL? = SparseMediaCache.shared.isCached(
+            let cached = SparseMediaCache.shared.isCached(
                 proxyURL: proxyURL, fraction: fraction)
+            let materialized: URL? = cached
                 ? await Task.detached(priority: .utility) {
                     SparseMediaCache.shared.materializedPreviewFile(
                         proxyURL: proxyURL, fraction: fraction)
                 }.value
                 : nil
-            if let fileURL = materialized,
-               let local = await Self.localFileThumbnail(
-                fileURL: fileURL, seconds: seconds) {
-                cgImage = local
-                hitSource = "落盘缓存本地抽帧"
+            if let fileURL = materialized {
+                // 已缓存段本地抽帧多试邻近秒（关键帧稀疏时
+                // 精确秒常落空），确保缓存段命中。
+                for offset in [0.0, -5, 5, -15, 15] {
+                    let target = seconds + offset
+                    guard target >= 0 else { continue }
+                    if let local = await Self.localFileThumbnail(
+                        fileURL: fileURL, seconds: target) {
+                        cgImage = local
+                        hitSource = "落盘缓存本地抽帧"
+                        break
+                    }
+                }
+                if cgImage == nil {
+                    failureReason = "已缓存段本地抽帧失败(MKV/无关键帧)"
+                }
+            } else if cached {
+                failureReason = "已缓存段物化失败(头块缺失)"
             }
         }
         // 缓存帧未覆盖（未播远段/阶梯未爬到）：FrameExtractor
         // 第二 demuxer 任意时间点抽关键帧。spider 回环地址
         // 多连接可复用（预拉/备机/正式播放已证）；远程直链
-        // 不开第二连接，仍只显时间不假预览。
-        if cgImage == nil, let extractor = extractorIfEligible() {
-            cgImage = await extractor.thumbnail(
-                at: Double(bucket) * 5 + 2.5, maxWidth: 320)
-            if cgImage != nil { hitSource = "FrameExtractor抽帧" }
+        // 不开第二连接，仍只显时间不假预览。精确桶落空时
+        // 邻近关键帧重试（±5/±15/±30s），失败原因进诊断。
+        if cgImage == nil {
+            if let extractor = extractorIfEligible() {
+                let startedAt = Date()
+                for offset in [0.0, -5, 5, -15, 15, -30, 30] {
+                    if Task.isCancelled { break }
+                    let target = Double(bucket) * 5 + 2.5 + offset
+                    guard target >= 0,
+                          durationSeconds <= 0
+                            || target < durationSeconds else { continue }
+                    if let frame = await extractor.thumbnail(
+                        at: target, maxWidth: 320) {
+                        cgImage = frame
+                        hitSource = offset == 0
+                            ? "FrameExtractor抽帧"
+                            : "FrameExtractor邻近抽帧\(Int(offset))s"
+                        break
+                    }
+                }
+                if cgImage == nil {
+                    let elapsed = Date().timeIntervalSince(startedAt)
+                    failureReason = elapsed > 4
+                        ? "抽帧超时/连接慢(\(String(format: "%.1f", elapsed))s)"
+                        : "抽帧无关键帧/连接失败"
+                }
+            } else {
+                failureReason = "抽帧不可(远程直链不开第二连接)"
+            }
         }
         guard let cgImage else {
-            logScrubState("未命中",
-                          "拖动预览未命中 \(Int(seconds))s（缓存帧未覆盖且抽帧不可/失败）")
+            logScrubState("未命中\(failureReason)",
+                          "拖动预览未命中 \(Int(seconds))s（\(failureReason)）")
             return nil
         }
         logScrubState("命中\(hitSource)",

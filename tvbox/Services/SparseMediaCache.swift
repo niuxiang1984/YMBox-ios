@@ -54,6 +54,30 @@ final class SparseMediaCache: @unchecked Sendable {
     private var prefetchTask: Task<Void, Never>?
     private var prefetchKey: String?
     private var prefetchState = "未预拉"
+    /// 预载优先闸门：详情预载/预载下一集/备机 load 期间
+    /// 暂停缓存预拉，防抢上游连接致预拉片头 0KB、备机
+    /// load 拖到十几秒。计数嵌套，归零恢复被挂起的预拉。
+    private var preloadPriorityCount = 0
+    private var suspendedPrefetch: (proxyURL: String?, fraction: Double)?
+    private var lastPrefetchRequest: (proxyURL: String?, fraction: Double)?
+    /// 块级单飞：同集同块并发请求（引擎多路 Range/预拉/
+    /// 抽帧）合并为一次上游拉取，等待者吃同一结果；
+    /// 首拉者边收边喂，其余等整块落盘后读切片。
+    private var inflightBlocks: [String: (token: UUID,
+        task: Task<BlockFetchOutcome, Never>)] = [:]
+    private var blockFailureCount = 0
+    private var blockCancelCount = 0
+    private var blockRetryCount = 0
+
+    struct BlockFetchOutcome {
+        var http: HTTPURLResponse?
+        var data: Data
+        var errorCode: Int?
+        var cancelled: Bool
+        var isSuccess: Bool {
+            http?.statusCode == 206 || (http == nil && !data.isEmpty)
+        }
+    }
     #if os(iOS)
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     #endif
@@ -303,6 +327,188 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.lock()
         if approxTotalBytes >= 0 { approxTotalBytes += bytes }
         lock.unlock()
+    }
+
+    // MARK: - 预载优先闸门
+
+    func beginPreloadPriority() {
+        lock.lock()
+        preloadPriorityCount += 1
+        let first = preloadPriorityCount == 1
+        if first, prefetchTask != nil {
+            suspendedPrefetch = lastPrefetchRequest
+        }
+        lock.unlock()
+        if first { cancelPrefetch(reason: "预载优先", keepSuspended: true) }
+    }
+
+    func endPreloadPriority() {
+        lock.lock()
+        preloadPriorityCount = max(preloadPriorityCount - 1, 0)
+        var resume: (proxyURL: String?, fraction: Double)?
+        if preloadPriorityCount == 0 {
+            resume = suspendedPrefetch
+            suspendedPrefetch = nil
+        }
+        lock.unlock()
+        if let resume {
+            startPrefetch(proxyURL: resume.proxyURL,
+                          positionFraction: resume.fraction)
+        }
+    }
+
+    var isPreloadPriorityActive: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return preloadPriorityCount > 0
+    }
+
+    // MARK: - 块级单飞拉取
+
+    /// 同块单飞：已有在途拉取直接等同一结果（streamed=false，
+    /// 调用方从整块数据切所需段）；首拉者 streamed=true，
+    /// onChunk 边收边喂。真失败重试 1 次；取消类错误
+    /// （引擎断开/切集）不记失败、不重试。诊断只汇总计数，
+    /// 不逐块刷屏。成功整块落盘（只存完整块）。
+    func fetchBlock(key: String, index: Int64, expected: Int64,
+                    upstream: URL, headers: [String: String],
+                    onChunk: ((Data) -> Void)? = nil) async
+        -> (outcome: BlockFetchOutcome, streamed: Bool) {
+        if hasBlock(key: key, index: index, expected: expected),
+           let data = try? Data(contentsOf: blockURL(key, index)),
+           Int64(data.count) == expected {
+            return (BlockFetchOutcome(http: nil, data: data,
+                                      errorCode: nil, cancelled: false),
+                    false)
+        }
+        let flightKey = "\(key)|\(index)"
+        lock.lock()
+        if let existing = inflightBlocks[flightKey] {
+            lock.unlock()
+            return (await existing.task.value, false)
+        }
+        let token = UUID()
+        let task = Task<BlockFetchOutcome, Never> { [weak self] in
+            guard let self else {
+                return BlockFetchOutcome(http: nil, data: Data(),
+                                         errorCode: nil, cancelled: true)
+            }
+            return await self.fetchBlockWithRetry(
+                key: key, index: index, expected: expected,
+                upstream: upstream, headers: headers, onChunk: onChunk)
+        }
+        inflightBlocks[flightKey] = (token, task)
+        lock.unlock()
+        let outcome = await task.value
+        lock.lock()
+        if inflightBlocks[flightKey]?.token == token {
+            inflightBlocks.removeValue(forKey: flightKey)
+        }
+        lock.unlock()
+        return (outcome, true)
+    }
+
+    private func fetchBlockWithRetry(
+        key: String, index: Int64, expected: Int64,
+        upstream: URL, headers: [String: String],
+        onChunk: ((Data) -> Void)?) async -> BlockFetchOutcome {
+        let blockStart = index * Self.blockSize
+        var last = BlockFetchOutcome(http: nil, data: Data(),
+                                     errorCode: nil, cancelled: false)
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                lock.lock(); blockRetryCount += 1; lock.unlock()
+                // 重试不重复喂流：首拉已喂的部分由调用方按
+                // 整块数据补齐缺口（forwarded 计数对账）。
+            }
+            var request = URLRequest(url: upstream)
+            request.timeoutInterval = 30
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            for (name, value) in headers {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+            request.setValue(
+                "bytes=\(blockStart)-\(blockStart + expected - 1)",
+                forHTTPHeaderField: "Range")
+            let result = await RangeBlockFetcher.fetchDetailed(
+                request: request, cap: Int(expected), require206: true,
+                onChunk: attempt == 0 ? onChunk : nil)
+            last = BlockFetchOutcome(
+                http: result.http, data: result.data,
+                errorCode: result.errorCode,
+                cancelled: result.errorCode == NSURLErrorCancelled)
+            if last.cancelled {
+                lock.lock(); blockCancelCount += 1; lock.unlock()
+                return last
+            }
+            if last.http?.statusCode == 206,
+               Int64(last.data.count) == expected {
+                writeBlock(key: key, index: index, data: last.data,
+                           expected: expected)
+                return last
+            }
+        }
+        lock.lock(); blockFailureCount += 1; lock.unlock()
+        return last
+    }
+
+    /// 预载片头走稀疏缓存块：已落盘块直接复用计数，
+    /// 缺块经单飞拉取落盘（含尾块供 MKV 索引探测），
+    /// 不再与正式播放/缓存预拉重复拉同一片头。
+    /// 返回已备字节数（片头+尾块），不可缓存返回 0。
+    func prefetchHeadBlocks(identity: String, upstreamString: String,
+                            headers: [String: String],
+                            byteLimit: Int) async -> Int {
+        guard let upstream = URL(string: upstreamString) else { return 0 }
+        let key = PrebufferCacheService.cacheKey(for: identity)
+        if context(forKey: key) == nil {
+            _ = register(identity: identity, upstream: upstreamString,
+                         headers: headers, isHLS: false,
+                         playlistProxyURL: nil, limitBytes: 0)
+        }
+        guard let validated = await validate(
+            key: key, upstream: upstream, headers: headers)
+        else { return 0 }
+        let total = validated.total
+        let headBlocks = max(
+            (Int64(byteLimit) + Self.blockSize - 1) / Self.blockSize, 1)
+        var prepared: Int64 = 0
+        var index: Int64 = 0
+        while index < headBlocks, !Task.isCancelled {
+            let expected = min(Self.blockSize,
+                               total - index * Self.blockSize)
+            guard expected > 0 else { break }
+            if hasBlock(key: key, index: index, expected: expected) {
+                prepared += expected
+            } else {
+                let (outcome, _) = await fetchBlock(
+                    key: key, index: index, expected: expected,
+                    upstream: upstream, headers: headers)
+                if outcome.cancelled { return Int(prepared) }
+                if Int64(outcome.data.count) == expected {
+                    prepared += expected
+                } else {
+                    break
+                }
+            }
+            index += 1
+        }
+        // 尾块（MKV Cues/时长探测常读尾部）。
+        let lastIndex = (total - 1) / Self.blockSize
+        if lastIndex >= headBlocks, !Task.isCancelled {
+            let expected = min(Self.blockSize,
+                               total - lastIndex * Self.blockSize)
+            if hasBlock(key: key, index: lastIndex, expected: expected) {
+                prepared += expected
+            } else {
+                let (outcome, _) = await fetchBlock(
+                    key: key, index: lastIndex, expected: expected,
+                    upstream: upstream, headers: headers)
+                if Int64(outcome.data.count) == expected {
+                    prepared += expected
+                }
+            }
+        }
+        return Int(prepared)
     }
 
     /// 写盘守卫：全局占用达上限或磁盘余量不足 1GB 时只
@@ -590,6 +796,13 @@ final class SparseMediaCache: @unchecked Sendable {
               let key = Self.cacheKey(fromProxyURL: proxyURL),
               let ctx = context(forKey: key) else { return }
         lock.lock()
+        lastPrefetchRequest = (proxyURL, positionFraction)
+        if preloadPriorityCount > 0 {
+            // 预载进行中：挂起待闸门归零恢复，不抢连接。
+            suspendedPrefetch = (proxyURL, positionFraction)
+            lock.unlock()
+            return
+        }
         if prefetchKey == key, prefetchTask != nil {
             lock.unlock()
             return
@@ -613,12 +826,13 @@ final class SparseMediaCache: @unchecked Sendable {
         }
     }
 
-    func cancelPrefetch(reason: String) {
+    func cancelPrefetch(reason: String, keepSuspended: Bool = false) {
         lock.lock()
         let had = prefetchTask != nil
         prefetchTask?.cancel()
         prefetchTask = nil
         prefetchKey = nil
+        if !keepSuspended { suspendedPrefetch = nil }
         if had { prefetchState = "已停（\(reason)）" }
         lock.unlock()
         endBackgroundTaskIfNeeded()
@@ -668,27 +882,17 @@ final class SparseMediaCache: @unchecked Sendable {
                     return
                 }
             }
-            var request = URLRequest(url: upstream)
-            request.timeoutInterval = 30
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            for (name, value) in ctx.headers {
-                request.setValue(value, forHTTPHeaderField: name)
-            }
-            request.setValue(
-                "bytes=\(blockStart)-\(blockStart + expected - 1)",
-                forHTTPHeaderField: "Range")
-            guard let (http, data) = await RangeBlockFetcher.fetch(
-                request: request, cap: Int(expected),
-                require206: true, onChunk: nil),
-                  http.statusCode == 206,
-                  Int64(data.count) == expected else {
+            // 单飞拉取：与引擎正式播放同块合并，不互相断流；
+            // 取消（恢复播放/预载优先/退出）静默停，不记失败。
+            let (outcome, _) = await fetchBlock(
+                key: ctx.key, index: index, expected: expected,
+                upstream: upstream, headers: ctx.headers)
+            if outcome.cancelled || Task.isCancelled { return }
+            guard Int64(outcome.data.count) == expected else {
                 lock.lock(); prefetchState = "预拉中断（上游失败）"
                 lock.unlock()
-                log("预拉块失败 index=\(index) 停止预拉")
                 return
             }
-            writeBlock(key: ctx.key, index: index, data: data,
-                       expected: expected)
             index += 1
         }
         touchMeta(ctx.key)
@@ -717,7 +921,7 @@ final class SparseMediaCache: @unchecked Sendable {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         for urlString in segmentURLs[start...] {
-            if Task.isCancelled { return }
+            if Task.isCancelled || isPreloadPriorityActive { return }
             if ctx.limitBytes > 0,
                totalCachedBytes() > ctx.limitBytes {
                 evict(limitBytes: ctx.limitBytes, protecting: ctx.key)
@@ -871,11 +1075,15 @@ final class SparseMediaCache: @unchecked Sendable {
         let hit = hitBytes
         let miss = missBytes
         let state = prefetchState
+        let failures = blockFailureCount
+        let cancels = blockCancelCount
+        let retries = blockRetryCount
         lock.unlock()
         let total = hit + miss
         let rate = total > 0 ? Int(Double(hit) * 100 / Double(total)) : 0
         return "落盘\(totalCachedBytes() / 1024 / 1024)MB · 命中率\(rate)%"
             + "（命中\(hit / 1024 / 1024)MB/拉取\(miss / 1024 / 1024)MB）"
+            + " · 块失败\(failures) 取消\(cancels) 重试\(retries)"
             + " · 预拉：\(state) · 开关\(AppSettings.prebufferToFile ? "开" : "关")"
             + " · 退出删除\(AppSettings.prebufferClearOnClose ? "开" : "关")"
     }
@@ -897,8 +1105,8 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
     @unchecked Sendable {
     private var data = Data()
     private var http: HTTPURLResponse?
-    private var continuation:
-        CheckedContinuation<(HTTPURLResponse, Data)?, Never>?
+    private var continuation: CheckedContinuation<
+        (http: HTTPURLResponse?, data: Data, errorCode: Int?), Never>?
     private let cap: Int
     private let require206: Bool
     private let onChunk: ((Data) -> Void)?
@@ -906,6 +1114,7 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
     private var session: URLSession?
     private let lock = NSLock()
     private var finished = false
+    private var errorCode: Int?
 
     private init(cap: Int, require206: Bool,
                  onChunk: ((Data) -> Void)?) {
@@ -918,6 +1127,19 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
                       require206: Bool = false,
                       onChunk: ((Data) -> Void)?) async
         -> (HTTPURLResponse, Data)? {
+        let result = await fetchDetailed(
+            request: request, cap: cap, require206: require206,
+            onChunk: onChunk)
+        guard let http = result.http else { return nil }
+        return (http, result.data)
+    }
+
+    /// 带错误码版：区分取消（-999，引擎断开/切集，不记
+    /// 失败）与真断流/超时（重试后汇总计数）。
+    static func fetchDetailed(request: URLRequest, cap: Int,
+                              require206: Bool = false,
+                              onChunk: ((Data) -> Void)?) async
+        -> (http: HTTPURLResponse?, data: Data, errorCode: Int?) {
         let fetcher = RangeBlockFetcher(cap: cap, require206: require206,
                                         onChunk: onChunk)
         return await withTaskCancellationHandler {
@@ -949,11 +1171,7 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
         self.continuation = nil
         lock.unlock()
         session?.finishTasksAndInvalidate()
-        if let http {
-            continuation?.resume(returning: (http, data))
-        } else {
-            continuation?.resume(returning: nil)
-        }
+        continuation?.resume(returning: (http, data, errorCode))
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
@@ -993,6 +1211,9 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
+        if let error {
+            errorCode = (error as NSError).code
+        }
         finish()
     }
 
@@ -1143,21 +1364,14 @@ final class CachedDirectStream: @unchecked Sendable {
                 position += want
                 continue
             }
-            // 未命中：整块 Range 拉取，边收边喂请求所需段，
-            // 收满整块落盘（部分块不存，防半块当整块喂）。
-            var request = URLRequest(url: upstream)
-            request.timeoutInterval = 30
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            for (name, value) in headers {
-                request.setValue(value, forHTTPHeaderField: name)
-            }
-            request.setValue(
-                "bytes=\(blockStart)-\(blockStart + blockExpected - 1)",
-                forHTTPHeaderField: "Range")
+            // 未命中：块级单飞拉取。首拉者边收边喂请求
+            // 所需段；同块等待者（引擎多路 Range/预拉/抽帧
+            // 并发）等整块后从数据补切片，不重复拉上游、
+            // 不互相断流。收满整块落盘（部分块不存）。
             var forwarded: Int64 = 0
-            let result = await RangeBlockFetcher.fetch(
-                request: request, cap: Int(blockExpected),
-                require206: true) { chunk in
+            let (outcome, streamed) = await cache.fetchBlock(
+                key: key, index: index, expected: blockExpected,
+                upstream: upstream, headers: headers) { chunk in
                 // chunk 在 fetcher 串行队列：只转发落在
                 // [offset, offset+want) 的部分，发送完成
                 // 信号做背压，防内存堆积。
@@ -1171,19 +1385,29 @@ final class CachedDirectStream: @unchecked Sendable {
                     in: Int(from)..<Int(to))
                 self.sendBlocking(slice)
             }
-            guard let (http, data) = result,
-                  http.statusCode == 206,
-                  Int64(data.count) == blockExpected else {
-                // 已发头后上游失败：断流明示，引擎走换线/
-                // 重解析；不写半块、不拼数据。
-                SparseMediaCache.shared.log(
-                    "缓存块拉取失败 index=\(index) status=\(result?.0.statusCode ?? -1) 断流")
+            if Task.isCancelled || outcome.cancelled {
+                // 引擎已断开/切集：静默收尾，不记失败刷屏。
                 await finishConnection()
                 return
             }
+            guard Int64(outcome.data.count) == blockExpected else {
+                // 已发头后上游真失败（已重试 1 次）：断流
+                // 明示，引擎走换线/重解析；不写半块、不拼
+                // 数据。诊断只在汇总计数，不逐块刷屏。
+                await finishConnection()
+                return
+            }
+            if !streamed || forwarded < offset + want {
+                // 等待者或首拉重试补齐：从整块数据补发
+                // 尚未喂出的部分。
+                let sentUpTo = streamed ? max(forwarded, offset) : offset
+                let from = min(sentUpTo, offset + want)
+                if from < offset + want {
+                    await send(outcome.data.subdata(
+                        in: Int(from)..<Int(offset + want)))
+                }
+            }
             cache.noteMiss(bytes: want)
-            cache.writeBlock(key: key, index: index, data: data,
-                             expected: blockExpected)
             position += want
         }
         await finishConnection()
