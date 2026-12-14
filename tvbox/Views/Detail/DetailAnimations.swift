@@ -526,18 +526,18 @@ struct DetailDiscTransitionOverlay: View {
         finishAfter ?? (isExit ? Self.exitDuration : Self.enterDuration)
     }
 
-    /// 出场反向旋转补偿角（度）：点返回同帧请求恢复竖屏，
-    /// 系统约 0.4s 旋转动画把整窗从横屏转角插值到 0；
-    /// 逐帧读 presentation transform 的转角并反向施加到
-    /// 覆盖层，净转角恒 0，碟机不跟着横转竖。转角载体
-    /// 可能是 window 也可能是 root VC view（随系统版本），
-    /// 两处都读、取转角大者，不叠加防双倍补偿。仅 iPhone
-    /// 出场生效：竖屏/iPad/进场转角恒 0。取不到时回 0，
-    /// 机身/光碟淡入（0.08/0.15s）盖住最初几帧。
+    /// 反向旋转补偿角（度）：出场点返回同帧请求恢复竖屏、
+    /// 入场黑底全满后请求横屏，系统约 0.4s 旋转动画把整窗
+    /// 转角插值；逐帧读 presentation transform 的转角并
+    /// 反向施加到覆盖层，净转角恒 0，碟机不跟着转屏
+    /// （Rex 入场黑屏约 0.7s 藏旋转，录屏 2026-12-14）。
+    /// 转角载体可能是 window 也可能是 root VC view（随
+    /// 系统版本），两处都读、取转角大者，不叠加防双倍
+    /// 补偿。仅 iPhone 生效，iPad 保持方向转角恒 0。
+    /// 取不到时回 0，淡入盖住最初几帧。
     private var counterRotationDegrees: Double {
         #if os(iOS)
-        guard isExit,
-              UIDevice.current.userInterfaceIdiom == .phone,
+        guard UIDevice.current.userInterfaceIdiom == .phone,
               let scene = UIApplication.shared.connectedScenes
                   .compactMap({ $0 as? UIWindowScene }).first,
               let window = scene.keyWindow else { return 0 }
@@ -572,18 +572,20 @@ struct DetailDiscTransitionOverlay: View {
                 } else {
                     ZStack {
                         // 不旋转的黑底垫层：反向补偿旋转时
-                        // scene 黑底四角扫动不露下层。
-                        if isExit {
+                        // scene 黑底四角扫动不露下层。入场
+                        // 前段详情页形变可见不垫黑，黑底全满
+                        // （约 0.55s 后）才垫并开始转横屏。
+                        let elapsed = max(context.date
+                            .timeIntervalSince(effectiveStartDate), 0)
+                        if isExit || elapsed > 0.55 {
                             Color.black
                         }
-                        scene(size: geometry.size,
-                              time: max(context.date
-                                  .timeIntervalSince(effectiveStartDate), 0))
-                            // 出场反向旋转补偿：系统横转竖动画
-                            // 期间整窗 presentation transform 带
-                            // 转角，覆盖层反向转回，碟机视觉上
-                            // 静止竖屏顶部（对齐 Rex），零黑屏
-                            // 等待。稳态转角 0，无副作用。
+                        scene(size: geometry.size, time: elapsed)
+                            // 反向旋转补偿：系统转屏动画期间
+                            // 整窗 presentation transform 带转角，
+                            // 覆盖层反向转回，碟机视觉上静止
+                            // 竖屏几何（对齐 Rex），零黑屏等待。
+                            // 稳态转角 0，无副作用。
                             .rotationEffect(.degrees(counterRotationDegrees))
                     }
                 }
@@ -623,7 +625,10 @@ struct DetailDiscTransitionOverlay: View {
         // iPhone 横屏时按竖屏参考尺寸算几何（短边/长边互换），
         // 关 cover 前后逐帧同位，不跳位；iPad/竖屏用实际尺寸。
         #if os(iOS)
-        let phoneLandscape = isExit && sizeW > sizeH
+        // 入场同理：黑底全满后已请求横屏，覆盖层后段在
+        // 横屏几何里仍按竖屏参考尺寸绘制，播放器挂载时
+        // 方向已落定，不再竖转横露旋转。
+        let phoneLandscape = sizeW > sizeH
             && UIDevice.current.userInterfaceIdiom == .phone
         #else
         let phoneLandscape = false

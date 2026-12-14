@@ -2867,6 +2867,16 @@ struct DetailView: View {
         guard !discEntering, !showFullScreen else { return }
         captureDiscDetailSnapshot()
         discEntering = true
+        #if os(iOS)
+        // 入场黑底约 0.55s 全满后提前请求横屏：旋转在
+        // 黑底+覆盖层反向补偿下完成（Rex 黑屏藏旋转），
+        // 播放器挂载时方向已落定直接横屏出现，不露
+        // 竖转横。iPad allowLandscape 只放掩码不转几何。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.60) {
+            guard discEntering else { return }
+            PlayerOrientation.allowLandscape()
+        }
+        #endif
         DispatchQueue.main.asyncAfter(
             deadline: .now() + DetailDiscTransitionOverlay.enterDuration
         ) {
