@@ -927,6 +927,21 @@ class DetailViewModel: ObservableObject {
             }
         }
         guard !Task.isCancelled else { return false }
+        // 引擎预热提前：备机预 load 与片头预拉并行，不再
+        // 串行等预拉完才启动（真机多次切集时备机差 0.5
+        // 秒未就绪、只能正式 load 缓冲约 3 秒）。备机按
+        // 片头跳过点 load，切集接管零 seek。片名键试资源
+        // 名与清洗名两口径（标记按播放页 showName 存）。
+        if let url = URL(string: finalURL) {
+            let rawName = vodInfo?.name ?? ""
+            let intro = max(
+                AppSettings.skipMarks(show: rawName).intro,
+                AppSettings.skipMarks(
+                    show: TmdbService.cleanTitle(rawName)).intro)
+            AetherPlayerSessionController.preloadStandby(
+                url: url, headers: headers, subtitles: subtitles,
+                source: source, startPosition: Double(intro))
+        }
         // 片头预拉：HLS 分片落盘；直链按原始地址拉片头+
         // 片尾（代理按原始地址 key 喂缓存），finalURL 已
         // 是代理地址时不能拿它拉（回环守卫/串 key）。
@@ -957,13 +972,6 @@ class DetailViewModel: ObservableObject {
             playURL: finalURL, headers: headers, subtitles: subtitles,
             notice: notice, spiderQualityOptions: spiderQuality,
             qualityBaseURL: resolvedURL, diagnostic: diagnostic)
-        // 引擎预热：备机引擎预 load 本集（暂停待命），
-        // 切集/点播放直接接管只切换，不再等 load。
-        if let url = URL(string: finalURL) {
-            AetherPlayerSessionController.preloadStandby(
-                url: url, headers: headers, subtitles: subtitles,
-                source: source)
-        }
         if preparedPlaybacks.count > 4 {
             preparedPlaybacks.removeValue(
                 forKey: preparedPlaybacks.keys.sorted().first ?? key)

@@ -431,6 +431,9 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     /// 片头/片尾标记与音频模式、设置滑杆共用同一键。
     @State private var skipIntroSeconds = 0
     @State private var skipOutroSeconds = 0
+    /// 缓冲花瓣宽限：isPreparing 持续满 1.2 秒才显示
+    /// （对齐 YMBox），切集 1 秒内出画不闪花瓣。
+    @State private var showBufferingPetal = false
     @AppStorage(HawkConfig.SUBTITLE_SIZE) private var subtitleSize = 17.0
     @AppStorage(HawkConfig.SUBTITLE_BOTTOM) private var subtitleBottom = 72.0
     @AppStorage(HawkConfig.SUBTITLE_BG) private var subtitleBG = 0.35
@@ -1479,7 +1482,8 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
 
     @ViewBuilder
     private var bufferingLayer: some View {
-        if model.isPreparing, model.errorMessage == nil {
+        if showBufferingPetal, model.isPreparing,
+           model.errorMessage == nil {
             VStack(spacing: 14) {
                 YimiPetalLoadingView(size: 48)
                 if let text = model.bufferingText, !text.isEmpty {
@@ -1490,6 +1494,20 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             }
             .allowsHitTesting(false)
         }
+        Color.clear
+            .frame(width: 0, height: 0)
+            .task(id: model.isPreparing) {
+                if model.isPreparing {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    guard !Task.isCancelled, model.isPreparing
+                    else { return }
+                    showBufferingPetal = true
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "缓冲花瓣显示（宽限1.2s已过）")
+                } else {
+                    showBufferingPetal = false
+                }
+            }
     }
 
     private func errorLayer(message: String) -> some View {

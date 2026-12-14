@@ -99,6 +99,10 @@ final class AetherPlayerSessionController: ObservableObject {
     private var didReportEnded = false
     private var loadGeneration = 0
     private var loadTask: Task<Void, Never>?
+    /// 切集计时诊断：play 入口时刻与走的路径（备机接管/
+    /// 等备机接管/正式 load），真播放时记切集→出画耗时。
+    private var switchStartedAt: Date?
+    private var switchPath = ""
     private var firstFrameWatchdogTask: Task<Void, Never>?
     private var seekTask: Task<Void, Never>?
     /// 长后台暂停恢复：进后台时刻、待恢复进度、引擎是否
@@ -184,16 +188,26 @@ final class AetherPlayerSessionController: ObservableObject {
     private static var standbyURLString: String?
     private static var standbyReady = false
     private static var standbyTask: Task<Void, Never>?
+    /// 备机 load 的起播点（片头跳过点）：切集起播点与之
+    /// 一致时接管零 seek；不一致接管后 seek 补齐，不再
+    /// 因起播点 >0 整段跳过接管走正式 load（自动切集
+    /// 设了片头时缓冲约 3 秒带花瓣即此）。
+    private static var standbyStartPosition: Double = 0
+    /// 备机 load 在途（切集时可短等接管，见 play）。
+    private static var standbyInFlight = false
 
     static func preloadStandby(url: URL, headers: [String: String],
                                subtitles: [SourceSubtitle],
-                               source: String) {
+                               source: String,
+                               startPosition: Double = 0) {
         guard standbyURLString != url.absoluteString || !standbyReady
         else { return }
         standbyTask?.cancel()
         standbyEngine?.stop()
         standbyEngine = nil
         standbyReady = false
+        standbyInFlight = true
+        standbyStartPosition = max(startPosition, 0)
         standbyURLString = url.absoluteString
         // 备机 load 期间缓存预拉让路（闸门计数，load 结束
         // 释放并恢复被挂起的预拉），防抢连接拖慢备机。
@@ -231,18 +245,41 @@ final class AetherPlayerSessionController: ObservableObject {
                 options.skipsContainerAttachments = true
                 let startedAt = Date()
                 _ = try await engine.load(
-                    url: url, startPosition: nil, options: options)
+                    url: url,
+                    startPosition: standbyStartPosition > 0
+                        ? standbyStartPosition : nil,
+                    options: options)
                 guard !Task.isCancelled,
                       standbyURLString == url.absoluteString else {
                     engine.stop()
                     return
                 }
                 engine.pause()
+                // load 返回只代表可播，缓冲段可能只有起播
+                // 最小量，接管 play 后立刻 rebuffering 闪
+                // 花瓣。暂停待命期间等缓冲涨到起播点+8 秒
+                // （封顶 4 秒，涨不动就按现有量就绪，诊断
+                // 记实际缓冲秒数供真机判断暂停是否停产）。
+                let bufferDeadline = Date().addingTimeInterval(4)
+                while Date() < bufferDeadline,
+                      !Task.isCancelled,
+                      standbyURLString == url.absoluteString,
+                      engine.clock.bufferedPosition
+                          < standbyStartPosition + 8 {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                }
+                guard !Task.isCancelled,
+                      standbyURLString == url.absoluteString else {
+                    engine.stop()
+                    return
+                }
                 standbyReady = true
+                standbyInFlight = false
                 AppDiagnosticStore.shared.appendPreloadNote(
-                    "备机预load完成 \(source) 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms 切集只切换")
+                    "备机预load完成 \(source) 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms 起播点\(Int(standbyStartPosition))s 缓冲到\(Int(engine.clock.bufferedPosition))s 切集只切换")
             } catch {
                 standbyReady = false
+                standbyInFlight = false
                 AppDiagnosticStore.shared.appendPreloadNote(
                     "备机预load失败 \(source) \(error.localizedDescription) 回退预拉缓存路径")
             }
@@ -250,20 +287,30 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     /// 接管备机：URL 命中且已 load 完成时换引擎。
-    private func adoptStandbyIfReady(url: URL) -> Bool {
+    /// 起播点与备机 load 点不一致（片头/续播）也接管，
+    /// 接管后 seek 补齐——旧版起播点 >0 直接跳过接管
+    /// 走正式 load，自动切集缓冲约 3 秒带花瓣。
+    private func adoptStandbyIfReady(url: URL,
+                                     startPosition: Double) -> Bool {
         guard Self.standbyReady,
               Self.standbyURLString == url.absoluteString,
               let standby = Self.standbyEngine else { return false }
+        let standbyStart = Self.standbyStartPosition
         engine?.stop()
         Self.standbyEngine = nil
         Self.standbyURLString = nil
         Self.standbyReady = false
+        Self.standbyInFlight = false
+        Self.standbyStartPosition = 0
         engine = standby
         Self.sharedEngine = standby
         cancellables.removeAll()
         subscribe(standby)
         AppDiagnosticStore.shared.appendPreloadNote(
-            "备机接管切集 只切换播放")
+            "备机接管切集 只切换播放 起播点\(Int(startPosition))s 备机点\(Int(standbyStart))s 缓冲到\(Int(standby.clock.bufferedPosition))s")
+        if abs(startPosition - standbyStart) > 2 {
+            seek(to: startPosition)
+        }
         return true
     }
 
@@ -318,24 +365,76 @@ final class AetherPlayerSessionController: ObservableObject {
         currentHeaders = headers
         currentSubtitles = sourceSubtitles
         currentIsLive = isLive
-        if !isLive, startPosition <= 0, adoptStandbyIfReady(url: url) {
-            loadGeneration += 1
-            didReportFailure = false
-            didReportEnded = false
-            playbackError = nil
-            isPreparing = false
-            scrubPreviewCache.removeAll()
-            surfaceRevision += 1
-            engine.play()
-            applyPlaybackRate()
-            refreshTracksAndFacts()
+        switchStartedAt = Date()
+        durationSeconds = 0
+        if !isLive,
+           adoptStandbyIfReady(url: url, startPosition: startPosition) {
+            switchPath = "备机接管"
+            finishAdoptedStandby()
             return
         }
+        // 备机在途未就绪（真机多次切集后 0.5 秒备机才
+        // 完成）：短等至多 2.5 秒接管，花瓣有 1.2 秒
+        // 宽限不闪；等不到再正式 load，不无限等。
+        if !isLive, Self.standbyInFlight,
+           Self.standbyURLString == url.absoluteString {
+            switchPath = "等备机接管"
+            isPreparing = true
+            loadGeneration += 1
+            let generation = loadGeneration
+            loadTask?.cancel()
+            loadTask = Task { @MainActor [weak self] in
+                let deadline = Date().addingTimeInterval(2.5)
+                while Date() < deadline, !Task.isCancelled {
+                    if Self.standbyReady { break }
+                    if !Self.standbyInFlight { break }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                guard let self, !Task.isCancelled,
+                      self.loadGeneration == generation,
+                      self.currentURLString == url.absoluteString,
+                      self.isOwner else { return }
+                if self.adoptStandbyIfReady(
+                    url: url, startPosition: startPosition) {
+                    self.finishAdoptedStandby()
+                    return
+                }
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "等备机超时/失败 转正式load")
+                self.switchPath = "等备机超时正式load"
+                self.liveResetCount = 0
+                self.didNativeFallback = false
+                self.didCertProxyFallback = false
+                self.nativeFallbackNote = ""
+                self.startLoad(url: url, startPosition: startPosition)
+            }
+            return
+        }
+        switchPath = "正式load"
         liveResetCount = 0
         didNativeFallback = false
         didCertProxyFallback = false
         nativeFallbackNote = ""
         startLoad(url: url, startPosition: startPosition)
+    }
+
+    /// 备机接管后起播：播的是接管后的 self.engine。
+    /// 旧版 play() 局部 engine 常量仍指向已被 stop 的
+    /// 旧引擎，engine.play() 播旧机、备机白预 load，
+    /// 切集仍缓冲约 3 秒带花瓣即此。
+    private func finishAdoptedStandby() {
+        loadGeneration += 1
+        didReportFailure = false
+        didReportEnded = false
+        playbackError = nil
+        isPreparing = false
+        durationSeconds = 0
+        bufferedSeconds = nil
+        scrubPreviewCache.removeAll()
+        surfaceRevision += 1
+        engine?.play()
+        applyPlaybackRate()
+        refreshTracksAndFacts()
     }
 
     private func startLoad(url: URL, startPosition: Double,
@@ -780,6 +879,11 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 恢复后首次真正播放：记后台时长与恢复耗时，
     /// 验证缓冲是否还随后台时长增长。
     private func noteForegroundRecoveryPlaying() {
+        if let switchAt = switchStartedAt {
+            switchStartedAt = nil
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "切集出画 路径\(switchPath) 耗时\(Int(Date().timeIntervalSince(switchAt) * 1000))ms")
+        }
         guard let startedAt = foregroundRecoveryStartedAt else { return }
         foregroundRecoveryStartedAt = nil
         let elapsed = Date().timeIntervalSince(startedAt)
