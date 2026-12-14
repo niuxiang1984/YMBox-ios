@@ -69,6 +69,16 @@ final class AppDiagnosticStore: ObservableObject {
             cacheNote = String(cacheNote.suffix(4000))
         }
     }
+    /// 耗电独立段：播放会话电量/掉电速率、热状态变化时刻
+    /// 及当时弹幕/预缓存/解码状态、每分钟采样汇总。
+    @Published var powerNote = ""
+    func appendPowerNote(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        powerNote += "\n[\(stamp)] \(line)"
+        if powerNote.count > 8000 {
+            powerNote = String(powerNote.suffix(8000))
+        }
+    }
     @Published var badgeSection = "（未匹配：徽章匹配未被调用，播放页未挂载或未进全屏）"
 
     private init() {}
@@ -177,6 +187,8 @@ final class AppDiagnosticStore: ObservableObject {
         [缓存]
         \(SparseMediaCache.shared.diagnosticSummary())\(cacheNote)
 
+        [耗电]\(powerNote.isEmpty ? "\n（无记录：未播放）" : powerNote)
+
         [预载]\(preloadNote.isEmpty ? "\n（无记录：未触发预载或开关关）" : preloadNote)
 
         [拖动预览]\(seekPreviewNote.isEmpty ? "\n（无记录：未拖动或开关关）" : seekPreviewNote)
@@ -193,5 +205,210 @@ final class AppDiagnosticStore: ObservableObject {
         #if os(iOS)
         UIPasteboard.general.string = report()
         #endif
+    }
+}
+
+/// 耗电诊断采样（用户 2026-12-15：2 倍速 50 分钟掉
+/// 23 格伴发热，要看什么耗电严重）。播放会话开始/结束
+/// 记电量与掉电速率，播放中每分钟采样一行：电量、热
+/// 状态、亮度、CPU（task 累计 CPU 时间差/墙钟）、内存
+/// （resident）、解码格式/分辨率/倍速、弹幕活跃、连续
+/// 预缓存本会话拉取量与均速、雾效是否暂停、备机待命
+/// 累计时长。热状态变化单独记时刻 + 当时上下文快照，
+/// 对应发热时谁在跑。采样本身每分钟一次，开销可忽略。
+@MainActor
+final class PowerDiagnosticMonitor {
+    static let shared = PowerDiagnosticMonitor()
+
+    struct Context {
+        var isPlaying = false
+        var format = "无"
+        var size = "0x0"
+        var rate: Float = 1
+        var danmakuActive = 0
+        var mistPaused = false
+        var standby = false
+        var cacheFetchedBytes: Int64 = 0
+    }
+
+    var contextProvider: (() -> Context)?
+
+    private var sessionStartedAt: Date?
+    private var sessionStartLevel: Float = -1
+    private var lastSampleAt: Date?
+    private var lastCPUSeconds: Double = 0
+    private var cacheStartBytes: Int64 = 0
+    private var standbySeconds: Double = 0
+    private var sampleTask: Task<Void, Never>?
+    private var thermalObserver: NSObjectProtocol?
+
+    private init() {
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.recordThermalChange() }
+        }
+    }
+
+    private var batteryLevel: Float {
+        #if os(iOS)
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        return UIDevice.current.batteryLevel
+        #else
+        return -1
+        #endif
+    }
+
+    private var batteryStateText: String {
+        #if os(iOS)
+        switch UIDevice.current.batteryState {
+        case .charging: return "充电中"
+        case .full: return "已充满"
+        case .unplugged: return "未充电"
+        default: return "未知"
+        }
+        #else
+        return "未知"
+        #endif
+    }
+
+    private var thermalText: String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "正常"
+        case .fair: return "微热"
+        case .serious: return "发热"
+        case .critical: return "严重发热"
+        @unknown default: return "未知"
+        }
+    }
+
+    private var brightnessText: String {
+        #if os(iOS)
+        return "\(Int(UIScreen.main.brightness * 100))%"
+        #else
+        return "未知"
+        #endif
+    }
+
+    /// task 累计 CPU 秒与常驻内存 MB（mach task_info）。
+    private func cpuAndMemory() -> (cpuSeconds: Double, memoryMB: Double) {
+        var info = task_basic_info()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_basic_info>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_BASIC_INFO),
+                          $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return (0, 0) }
+        let cpu = Double(info.user_time.seconds)
+            + Double(info.user_time.microseconds) / 1_000_000
+            + Double(info.system_time.seconds)
+            + Double(info.system_time.microseconds) / 1_000_000
+        return (cpu, Double(info.resident_size) / 1048576)
+    }
+
+    private func levelText(_ level: Float) -> String {
+        level < 0 ? "未知" : "\(Int((level * 100).rounded()))%"
+    }
+
+    private func context() -> Context {
+        contextProvider?() ?? Context()
+    }
+
+    private func contextText(_ ctx: Context) -> String {
+        let cacheMB = Double(max(ctx.cacheFetchedBytes - cacheStartBytes, 0))
+            / 1048576
+        let elapsed = sessionStartedAt.map {
+            max(Date().timeIntervalSince($0), 1)
+        } ?? 1
+        return "解码\(ctx.format) \(ctx.size) 倍速\(ctx.rate)x"
+            + " 播放中\(ctx.isPlaying) 弹幕活跃\(ctx.danmakuActive)"
+            + " 预缓存本会话\(Int(cacheMB))MB"
+            + " 均速\(String(format: "%.2f", cacheMB / elapsed))MB/s"
+            + " 雾效暂停\(ctx.mistPaused ? "是" : "否")"
+            + " 备机待命累计\(Int(standbySeconds))s"
+    }
+
+    func sessionStarted() {
+        guard sessionStartedAt == nil else { return }
+        sessionStartedAt = Date()
+        sessionStartLevel = batteryLevel
+        lastSampleAt = Date()
+        lastCPUSeconds = cpuAndMemory().cpuSeconds
+        cacheStartBytes = context().cacheFetchedBytes
+        standbySeconds = 0
+        AppDiagnosticStore.shared.appendPowerNote(
+            "会话开始 电量\(levelText(sessionStartLevel)) \(batteryStateText)"
+            + " 热状态\(thermalText) 亮度\(brightnessText)"
+            + " 低电量模式\(ProcessInfo.processInfo.isLowPowerModeEnabled)")
+        sampleTask?.cancel()
+        sampleTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                guard !Task.isCancelled else { return }
+                self?.sample()
+            }
+        }
+    }
+
+    func sessionEnded() {
+        guard let started = sessionStartedAt else { return }
+        sampleTask?.cancel()
+        sampleTask = nil
+        let minutes = Date().timeIntervalSince(started) / 60
+        let level = batteryLevel
+        var drainText = "掉电未知"
+        if sessionStartLevel >= 0, level >= 0, minutes > 0.5 {
+            let drained = Double(sessionStartLevel - level) * 100
+            drainText = "掉电\(String(format: "%.0f", drained))格"
+                + " 速率\(String(format: "%.1f", drained / minutes * 60))%/小时"
+        }
+        AppDiagnosticStore.shared.appendPowerNote(
+            "会话结束 时长\(Int(minutes))分钟 电量\(levelText(level))"
+            + " \(drainText) 热状态\(thermalText) "
+            + contextText(context()))
+        sessionStartedAt = nil
+        contextProvider = nil
+    }
+
+    private func sample() {
+        guard sessionStartedAt != nil else { return }
+        let now = Date()
+        let ctx = context()
+        if ctx.standby, let last = lastSampleAt {
+            standbySeconds += now.timeIntervalSince(last)
+        }
+        let (cpu, memoryMB) = cpuAndMemory()
+        var cpuText = "CPU未知"
+        if let last = lastSampleAt {
+            let wall = max(now.timeIntervalSince(last), 1)
+            let used = max(cpu - lastCPUSeconds, 0)
+            cpuText = "CPU\(Int(used / wall * 100))%"
+        }
+        lastSampleAt = now
+        lastCPUSeconds = cpu
+        let level = batteryLevel
+        var drainText = ""
+        if let started = sessionStartedAt, sessionStartLevel >= 0,
+           level >= 0 {
+            let hours = max(now.timeIntervalSince(started) / 3600, 0.01)
+            let drained = Double(sessionStartLevel - level) * 100
+            drainText = " 累计掉电\(String(format: "%.0f", drained))格"
+                + " 速率\(String(format: "%.1f", drained / hours))%/小时"
+        }
+        AppDiagnosticStore.shared.appendPowerNote(
+            "采样 电量\(levelText(level))\(drainText)"
+            + " 热状态\(thermalText) 亮度\(brightnessText)"
+            + " \(cpuText) 内存\(Int(memoryMB))MB "
+            + contextText(ctx))
+    }
+
+    private func recordThermalChange() {
+        guard sessionStartedAt != nil else { return }
+        AppDiagnosticStore.shared.appendPowerNote(
+            "热状态变化→\(thermalText) 电量\(levelText(batteryLevel))"
+            + " 亮度\(brightnessText) " + contextText(context()))
     }
 }

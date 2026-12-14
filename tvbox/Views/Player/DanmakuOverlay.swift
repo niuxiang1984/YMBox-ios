@@ -202,7 +202,9 @@ private final class DanmakuHostView: NSView {
 /// 调度 tick（0.2s，仅播放时）只处理可见窗口：提前 2.5s 预渲染
 /// 进场、过期删层；轨道贪心按需增量推进，seek/切集/改设置时从
 /// 当前窗口前重起一轮，不再全量测 14463 条。
-private final class DanmakuEngine {
+final class DanmakuEngine {
+    /// 最近活跃弹幕数（耗电诊断采样读，tick 诊断节流更新）。
+    static var lastActiveCount = 0
     /// 同屏上限（对齐旧版 60；默认 3 行时实际远低于此）。
     private static let maxActive = 60
     /// 进场预渲染提前量（秒），把栅格化摊到进场前。
@@ -686,6 +688,7 @@ private final class DanmakuEngine {
         if !items.isEmpty,
            lastDiagnosticAt.map({ Date().timeIntervalSince($0) >= 2 }) ?? true {
             lastDiagnosticAt = Date()
+            Self.lastActiveCount = active.count
             diagnosedFingerprint = fingerprint
             let layerCount = active.values.reduce(0) {
                 $0 + 2 + $1.animated.reduce(0) {

@@ -340,6 +340,24 @@ final class AetherPlayerSessionController: ObservableObject {
         self.onPlaybackEnded = onPlaybackEnded
         self.onPlaybackFailed = onPlaybackFailed
         wantsPlay = true
+        // 耗电诊断会话（切集同会话不重开，stop 时结算）。
+        PowerDiagnosticMonitor.shared.contextProvider = { [weak self] in
+            var ctx = PowerDiagnosticMonitor.Context()
+            guard let self else { return ctx }
+            ctx.isPlaying = self.isPlaying
+            ctx.format = self.engine.map { "\($0.videoFormat)" } ?? "无"
+            ctx.size = "\(Int(self.videoSize.width))x\(Int(self.videoSize.height))"
+            ctx.rate = self.effectivePlaybackRate
+            ctx.danmakuActive = DanmakuEngine.lastActiveCount
+            // 全屏播放期详情雾效已暂停（DetailView mistPaused
+            // 含 showFullScreen），采样如实标注。
+            ctx.mistPaused = true
+            ctx.standby = Self.standbyReady || Self.standbyInFlight
+            ctx.cacheFetchedBytes =
+                SparseMediaCache.shared.fetchedBytesSnapshot()
+            return ctx
+        }
+        PowerDiagnosticMonitor.shared.sessionStarted()
         // 连续预缓存：起播后从播放点顺序向前拉，播放时
         // 限速让路（时长已知后由 refreshCachedFractions
         // 启动，锚点取真实播放位置而非 0）。
@@ -710,6 +728,7 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     func stop() {
+        PowerDiagnosticMonitor.shared.sessionEnded()
         SparseMediaCache.shared.cancelPrefetch(reason: "退出播放器")
         continuousCacheURL = nil
         cachedFractions = []

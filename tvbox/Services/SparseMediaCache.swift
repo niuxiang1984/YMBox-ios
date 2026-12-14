@@ -1252,6 +1252,12 @@ final class SparseMediaCache: @unchecked Sendable {
 
     // MARK: - 诊断
 
+    /// 累计上游拉取字节（耗电诊断会话差值用）。
+    func fetchedBytesSnapshot() -> Int64 {
+        lock.lock(); defer { lock.unlock() }
+        return missBytes
+    }
+
     func diagnosticSummary() -> String {
         lock.lock()
         let hit = hitBytes
