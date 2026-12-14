@@ -17,7 +17,14 @@ private final class SwipeBackGestureDelegate: NSObject, UIGestureRecognizerDeleg
     weak var navigationController: UINavigationController?
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard let nav = navigationController else { return true }
+        // 播放层是详情页同窗口 overlay，仍在导航栈内：调出
+        // 控制栏后右滑会被 iOS 26 全屏 pop 接走串到别的页，
+        // 且方向会话未恢复导致整页锁横屏。播放/解析/音频
+        // 会话进行中一律禁 pop，退出只走播放器返回钮。
+        let playbackActive = MainActor.assumeIsolated {
+            PlayerOrientation.isPlaybackSessionActive
+        }
+        guard !playbackActive, let nav = navigationController else { return false }
         return nav.viewControllers.count > 1 && nav.transitionCoordinator == nil
     }
 }

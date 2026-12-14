@@ -88,6 +88,41 @@ enum PlayerOrientation {
     /// 取消之后、解析超 0.6 秒即先竖后横。
     @MainActor private static var sessionActive = false
 
+    /// 播放层/解析占位当前挂载集合。播放层是同窗口 overlay，
+    /// 仍在详情页导航栈内：侧滑 pop 必须靠 sessionActive
+    /// 把关（见 SwipeBack）；挂载集合则兜底任何绕过门禁的
+    /// 串页——播放层真卸载且无新层接管时恢复竖屏，不让
+    /// 别的页面被横屏掩码永久锁住。
+    @MainActor private static var overlayMounts: Set<UUID> = []
+
+    @MainActor static var isPlaybackSessionActive: Bool {
+        sessionActive || !overlayMounts.isEmpty
+    }
+
+    @MainActor
+    static func registerPlaybackOverlay(_ id: UUID) {
+        overlayMounts.insert(id)
+        sessionActive = true
+        pendingRestore?.cancel()
+        pendingRestore = nil
+    }
+
+    @MainActor
+    static func unregisterPlaybackOverlay(_ id: UUID) {
+        overlayMounts.remove(id)
+        guard overlayMounts.isEmpty, sessionActive else { return }
+        // 切集时占位/新播放器会先挂载再卸载旧层，集合不空；
+        // 真串页/异常卸载集合归零，宽限后恢复方向。正常退出
+        // 已 force restore 清 sessionActive，不会走到这里。
+        pendingRestore?.cancel()
+        pendingRestore = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled, overlayMounts.isEmpty else { return }
+            pendingRestore = nil
+            performRestore()
+        }
+    }
+
     @MainActor
     static func allowLandscape() {
         pendingRestore?.cancel()
@@ -137,6 +172,7 @@ enum PlayerOrientation {
     static func enterAudioMode() {
         pendingRestore?.cancel()
         pendingRestore = nil
+        sessionActive = true
         guard UIDevice.current.userInterfaceIdiom == .phone else {
             mask = .allButUpsideDown
             return

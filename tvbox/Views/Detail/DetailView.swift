@@ -42,6 +42,10 @@ struct DetailView: View {
     @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
 
     @State private var showFullScreen = false
+    #if os(iOS)
+    /// 解析占位挂载登记：占位期同样禁导航 pop/保方向。
+    @State private var placeholderMountID = UUID()
+    #endif
     /// 音频模式（唱片页）开关：详情音乐键置 true 打开，
     /// 播放器功能行「音频」置 true 切入；返回语义见
     /// audioReturnToDetail。
@@ -785,11 +789,15 @@ struct DetailView: View {
                 ZStack {
                     Color.black.ignoresSafeArea()
                         .onAppear {
+                            PlayerOrientation.registerPlaybackOverlay(placeholderMountID)
                             // 切集解析占位保持横屏：播放器卸载的
                             // 延迟恢复在此取消，不先竖后横。
                             if !audioMode {
                                 PlayerOrientation.keepCurrentForEpisodeSwitch()
                             }
+                        }
+                        .onDisappear {
+                            PlayerOrientation.unregisterPlaybackOverlay(placeholderMountID)
                         }
                     if let message = viewModel.errorMessage, !message.isEmpty,
                        !viewModel.isPlaying {
@@ -2979,6 +2987,9 @@ struct FullScreenPlayerView: View {
     var audioReturnToDetail: Binding<Bool> = .constant(false)
     @Environment(\.dismiss) private var dismiss
     @State private var showEpisodeSheet = false
+    #if os(iOS)
+    @State private var overlayMountID = UUID()
+    #endif
 
     private func close() {
         #if os(iOS)
@@ -3107,6 +3118,10 @@ struct FullScreenPlayerView: View {
                 .ignoresSafeArea()
 
         }
+        #if os(iOS)
+        .onAppear { PlayerOrientation.registerPlaybackOverlay(overlayMountID) }
+        .onDisappear { PlayerOrientation.unregisterPlaybackOverlay(overlayMountID) }
+        #endif
         // 选集弹窗（横屏右侧抽屉玻璃白字；竖屏系统 sheet
         // 半屏玻璃透视频→上滑全屏流光壁纸，主题字色）。
         .episodeSheetPresenter(isPresented: $showEpisodeSheet) {
