@@ -79,6 +79,13 @@ final class AetherPlayerSessionController: ObservableObject {
     private var currentURLString: String?
     private var currentHeaders: [String: String] = [:]
     private var currentSubtitles: [SourceSubtitle] = []
+    /// 字幕按剧记忆键（视图层起播前写入，与画面比例同口径）。
+    var subtitleShowKey = ""
+    /// 本剧字幕是否要开：未选过（nil）默认关，不自动开
+    /// 内嵌/在线字幕；手动开过才在切集时自动选轨。
+    private var subtitleWanted: Bool {
+        AppSettings.subtitleEnabled(show: subtitleShowKey) == true
+    }
     private var currentIsLive = false
     private var wantsPlay = false
     /// 拖动预览 5 秒桶缓存（AE 缓存帧命中后复用，拖回秒出）。
@@ -208,7 +215,8 @@ final class AetherPlayerSessionController: ObservableObject {
     static func preloadStandby(url: URL, headers: [String: String],
                                subtitles: [SourceSubtitle],
                                source: String,
-                               startPosition: Double = 0) {
+                               startPosition: Double = 0,
+                               showKeys: [String] = []) {
         guard standbyURLString != url.absoluteString || !standbyReady
         else { return }
         standbyTask?.cancel()
@@ -237,8 +245,12 @@ final class AetherPlayerSessionController: ObservableObject {
                         httpHeaders: subtitle.headers.isEmpty
                             ? nil : subtitle.headers)
                 }
-                options.preferredSubtitleLanguages =
-                    ["zh-Hans", "zh", "chi", "en"]
+                // 未手动开过字幕的剧不给偏好语言，备机不
+                // 自动选轨（每集自动开字幕即此）。
+                if AppSettings.subtitleEnabled(anyOf: showKeys) == true {
+                    options.preferredSubtitleLanguages =
+                        ["zh-Hans", "zh", "chi", "en"]
+                }
                 let profile = startupProfile(url: url, isLive: false)
                 if let probesize = profile.probesize {
                     options.probesize = probesize
@@ -563,7 +575,10 @@ final class AetherPlayerSessionController: ObservableObject {
                 language: subtitle.language,
                 httpHeaders: subtitle.headers.isEmpty ? nil : subtitle.headers)
         }
-        options.preferredSubtitleLanguages = ["zh-Hans", "zh", "chi", "en"]
+        if subtitleWanted {
+            options.preferredSubtitleLanguages =
+                ["zh-Hans", "zh", "chi", "en"]
+        }
         // 秒播口径（对照 ReelFlow 桥接显式传参形态，数值按
         // AE 7.82 文档默认值收紧，非 ReelFlow 数值）：
         // AE 默认探针预算 VOD 50MiB/60s、直播 50MiB/15s，
@@ -1126,6 +1141,8 @@ final class AetherPlayerSessionController: ObservableObject {
             engine.clearSubtitle()
         }
         selectedSubtitleTrackID = id
+        AppSettings.setSubtitleEnabled(
+            show: subtitleShowKey, enabled: id != nil)
     }
 
     /// 导入/在线下载的外挂字幕：追加外挂轨并同地址同进度
@@ -1137,6 +1154,9 @@ final class AetherPlayerSessionController: ObservableObject {
         currentSubtitles.removeAll { $0.url == url }
         currentSubtitles.append(SourceSubtitle(
             title: title, url: url, language: "zh", headers: [:]))
+        // 用户主动导入/下载字幕即手动开，本剧记住。
+        AppSettings.setSubtitleEnabled(
+            show: subtitleShowKey, enabled: true)
         startLoad(url: mediaURL,
                   startPosition: max(currentTimeSeconds, 0))
     }
@@ -1620,6 +1640,14 @@ final class AetherPlayerSessionController: ObservableObject {
         engine.$activeSubtitleTrackIndex
             .sink { [weak self] index in
                 guard let self, self.isOwner else { return }
+                // 未手动开过却被引擎/容器默认自动选轨：
+                // 立即清掉，默认关闭口径守住。
+                if index != nil, !self.subtitleWanted {
+                    self.engine?.clearSubtitle()
+                    self.selectedSubtitleTrackID = nil
+                    self.subtitleCues = []
+                    return
+                }
                 self.selectedSubtitleTrackID = index
             }
             .store(in: &cancellables)
@@ -1725,7 +1753,8 @@ final class AetherPlayerSessionController: ObservableObject {
         subtitleTracks = engine.subtitleTracks.map {
             PlayerTrackChoice(id: $0.id, name: Self.trackName($0))
         }
-        selectedSubtitleTrackID = engine.activeSubtitleTrackIndex
+        selectedSubtitleTrackID = subtitleWanted
+            ? engine.activeSubtitleTrackIndex : nil
         if engine.sourceVideoWidth == 0, !engine.audioTracks.isEmpty,
            isPlaying || !isPreparing {
             isAudioOnly = true
@@ -2044,11 +2073,14 @@ final class AetherPlayerSessionController: ObservableObject {
     func setRateTransient(_ rate: Float) {}
     func restorePlaybackRate() {}
     func selectAudioTrack(id: Int) {}
+    var subtitleShowKey = ""
     func selectSubtitleTrack(id: Int?) {}
     func scrubPreviewImage(seconds: Double) async -> PlatformImage? { nil }
     static func preloadStandby(url: URL, headers: [String: String],
                                subtitles: [SourceSubtitle],
-                               source: String) {}
+                               source: String,
+                               startPosition: Double = 0,
+                               showKeys: [String] = []) {}
     func applyPlayScale(_ mode: PlayScaleMode) {}
     func togglePictureInPicture() {}
 }
@@ -2789,6 +2821,7 @@ struct AetherPlayerContentView: View {
             ? (AetherPlayerSessionController.supportedPlaybackRates
                 .min(by: { abs($0 - savedRate) < abs($1 - savedRate) }) ?? 1.0)
             : 1.0
+        controller.subtitleShowKey = aspectShowKey
         controller.play(
             url: url,
             startPosition: max(startPosition, 0),

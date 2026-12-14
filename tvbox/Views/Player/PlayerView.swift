@@ -1024,6 +1024,7 @@ struct AVPlayerContentView: View {
         ]
         // 监听 AVPlayerItem 状态，捕获加载失败的具体原因
         if let item = player.currentItem {
+            subtitles.showKey = aspectShowKey
             subtitles.bind(to: item)
             loadAudioTracks(for: item)
             let itemObserver = item.observe(\.status, options: [.new]) { observedItem, _ in

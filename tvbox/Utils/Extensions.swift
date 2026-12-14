@@ -1,6 +1,5 @@
 import SwiftUI
 import ImageIO
-import CryptoKit
 
 #if os(macOS)
 import AppKit
@@ -213,6 +212,30 @@ enum AppSettings {
         var dict = UserDefaults.standard.dictionary(forKey: aspectByShowKey) ?? [:]
         dict[key] = [scale, ratio]
         UserDefaults.standard.set(dict, forKey: aspectByShowKey)
+    }
+    // 字幕开关按剧保存（与片头片尾同口径以剧名为键）：
+    // 未选过返回 nil=默认关闭，不自动开内嵌/在线字幕；
+    // 用户手动开/关后落盘，切集沿用本剧选择。
+    private static let subtitleByShowKey = "play_subtitle_by_show"
+    static func subtitleEnabled(show: String) -> Bool? {
+        let key = show.trimmingCharacters(in: .whitespaces)
+        guard !key.isEmpty,
+              let dict = UserDefaults.standard.dictionary(forKey: subtitleByShowKey)
+        else { return nil }
+        return dict[key] as? Bool
+    }
+    static func subtitleEnabled(anyOf shows: [String]) -> Bool? {
+        for show in shows {
+            if let value = subtitleEnabled(show: show) { return value }
+        }
+        return nil
+    }
+    static func setSubtitleEnabled(show: String, enabled: Bool) {
+        let key = show.trimmingCharacters(in: .whitespaces)
+        guard !key.isEmpty else { return }
+        var dict = UserDefaults.standard.dictionary(forKey: subtitleByShowKey) ?? [:]
+        dict[key] = enabled
+        UserDefaults.standard.set(dict, forKey: subtitleByShowKey)
     }
     static func setSkipMarks(show: String, intro: Int, outro: Int) {
         let key = show.trimmingCharacters(in: .whitespaces)
@@ -730,14 +753,9 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
         // 切 Hero 明显）。同 URL 低档位缓存（卡片 540）也先顶上，
         // 高清图就绪再无闪烁替换；高清未缓存时用本片预取图
         // 垫底，都没有就空着，绝不借其他片的图。
-        // 主图已落盘时不拿低清预览垫底：冷启动磁盘高清
-        // 直接上屏，避免先模糊再变清（用户闪退重进反馈）。
         _loadedImage = State(initialValue:
             Self.cachedImage(url: url, maxPixelSize: maxPixelSize)
-            ?? (url.map { ImageLoader.hasDiskData(url: $0) } == true
-                ? nil
-                : Self.cachedPreview(previewURLs: previewURLs,
-                                     excluding: url)))
+            ?? Self.cachedPreview(previewURLs: previewURLs, excluding: url))
     }
 
     /// 本片预取图缓存命中（任一档位），排除与主图相同的 URL。
@@ -794,9 +812,8 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
         if Self.cachedImage(url: url, maxPixelSize: maxPixelSize) == nil {
             if keepPreviousOnURLChange, loadedImage != nil {
                 // 同一片内换高清图：旧图（本片站点/预取图）垫底。
-            } else if !ImageLoader.hasDiskData(url: url) {
+            } else {
                 // 本片预取图垫底，无缓存空着，不借其他片图。
-                // 主图已落盘则等磁盘高清，不先上低清预览。
                 loadedImage = Self.cachedPreview(previewURLs: previewURLs, excluding: url)
             }
         }
@@ -808,7 +825,7 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
         // 低清先行：高清未缓存且无垫底图时，并发主动加载本片
         // 低清预览（w780/w500）先上屏，高清到了再替换。旧版
         // 预览只查缓存、从不主动下，冷启动只能等 w1280 全图。
-        if loadedImage == nil, !ImageLoader.hasDiskData(url: url),
+        if loadedImage == nil,
            let preview = previewURLs.first(where: { $0 != url }) {
             Task { @MainActor in
                 if let image = try? await ImageLoader.shared.load(
@@ -908,7 +925,7 @@ final class ImageLoader {
     
     /// CatVod may return a desktop client's virtual imageProxy URL. Fetch its
     /// original image ourselves instead of depending on that client's listener.
-    nonisolated static func makeImageRequest(url: URL) throws -> URLRequest {
+    static func makeImageRequest(url: URL) throws -> URLRequest {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
             throw ImageLoadError.invalidURL
         }
@@ -987,67 +1004,29 @@ final class ImageLoader {
         return image
     }
 
-    /// 预取队列：最多 3 路并发，余下按优先级排队（数值大
-    /// 先下：Hero 当前页 3 > 邻页 2 > 卡片 1 > 后台 0）；
-    /// 可见图 load 不走此队列直接抢连接。旧版预取无上限，
-    /// 同 host 连接（6）被邻页预取占满，当前大海报反而等。
-    private var prefetchQueue: [(url: URL, maxPixelSize: CGFloat,
-                                 priority: Int, seq: Int,
-                                 group: String)] = []
+    /// 预取队列：最多 3 路并发，余下排队；可见图 load 不走
+    /// 此队列直接抢连接。旧版预取无上限，同 host 连接（6）
+    /// 被邻页预取占满，当前大海报反而等。
+    private var prefetchQueue: [(url: URL, maxPixelSize: CGFloat)] = []
     private var activePrefetches = 0
-    private var prefetchSeq = 0
 
-    /// 预取到内存+磁盘缓存（Hero 前后页/详情头图/search
-    /// 图预热），失败静默。已排队同图只升优先级不重复入队。
-    func prefetch(urls: [URL], maxPixelSize: CGFloat, priority: Int = 0,
-                  group: String = "") {
+    /// 预取到内存+磁盘缓存（Hero 前后页/详情头图），失败静默。
+    func prefetch(urls: [URL], maxPixelSize: CGFloat) {
         for url in urls {
             let key = url.absoluteString + "|" + String(Int(maxPixelSize))
             guard ImageCache.shared.get(forKey: key) == nil,
-                  inFlight[key] == nil else { continue }
-            if let index = prefetchQueue.firstIndex(where: {
-                $0.url == url && $0.maxPixelSize == maxPixelSize
-            }) {
-                if priority > prefetchQueue[index].priority {
-                    prefetchQueue[index].priority = priority
-                }
-                if prefetchQueue[index].group.isEmpty {
-                    prefetchQueue[index].group = group
-                }
-                continue
-            }
-            prefetchSeq += 1
-            prefetchQueue.append((url, maxPixelSize, priority, prefetchSeq, group))
+                  inFlight[key] == nil,
+                  !prefetchQueue.contains(where: {
+                      $0.url == url && $0.maxPixelSize == maxPixelSize
+                  }) else { continue }
+            prefetchQueue.append((url, maxPixelSize))
         }
         pumpPrefetchQueue()
     }
 
-    /// 取消排队中不在保留集内的预取（窗口外过期项，借鉴
-    /// 261124 窗口外下载取消）。只取消未开始的排队项：
-    /// 已在飞的可能与可见图 load 合并，取消会误伤上屏图。
-    /// keys 为 "url|档位"；只取消同 group 的排队项，不误伤
-    /// search 图预热/卡片/详情轮播等其它来源的排队预取。
-    func cancelQueuedPrefetches(group: String, keeping keys: Set<String>) {
-        prefetchQueue.removeAll {
-            $0.group == group
-                && !keys.contains($0.url.absoluteString + "|"
-                                  + String(Int($0.maxPixelSize)))
-        }
-    }
-
     private func pumpPrefetchQueue() {
         while activePrefetches < 3, !prefetchQueue.isEmpty {
-            var best = 0
-            for index in prefetchQueue.indices.dropFirst() {
-                let candidate = prefetchQueue[index]
-                let current = prefetchQueue[best]
-                if candidate.priority > current.priority
-                    || (candidate.priority == current.priority
-                        && candidate.seq < current.seq) {
-                    best = index
-                }
-            }
-            let item = prefetchQueue.remove(at: best)
+            let item = prefetchQueue.removeFirst()
             activePrefetches += 1
             Task(priority: .utility) { [weak self] in
                 _ = try? await self?.load(url: item.url,
@@ -1060,110 +1039,8 @@ final class ImageLoader {
         }
     }
 
-    // MARK: 自有磁盘图片缓存
-    //
-    // URLCache 落盘受响应头/容量淘汰/进程崩溃未刷盘影响，
-    // 高清大海报显示过却没真落盘，闪退重进只能重下、先出
-    // 低清预览。改为自有文件缓存：下载解码成功后先写盘
-    // 再返回上屏，冷启动直接读文件零网络。目录独立于
-    // PrebufferCache，影视缓存清理（退出删/启动清理）绝不
-    // 碰它；仅设置里手动清图片缓存才删。
-
-    nonisolated static var diskDataDirectory: URL {
-        let caches = FileManager.default.urls(
-            for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return caches.appendingPathComponent(
-            "TVBox/ImageDataCache", isDirectory: true)
-    }
-
-    nonisolated private static func diskDataFile(for url: URL) -> URL {
-        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
-        let name = digest.map { String(format: "%02x", $0) }.joined()
-        return diskDataDirectory.appendingPathComponent(name)
-    }
-
-    /// 主图是否已落盘（按与 load 相同的 URL 变换口径）。
-    nonisolated static func hasDiskData(url: URL) -> Bool {
-        guard let prepared = try? makeImageRequest(url: url).url
-        else { return false }
-        return FileManager.default.fileExists(
-            atPath: diskDataFile(for: prepared).path)
-    }
-
-    nonisolated private static func readDiskData(
-        for url: URL) async -> Data? {
-        let file = diskDataFile(for: url)
-        return await Task.detached(priority: .userInitiated) {
-            try? Data(contentsOf: file)
-        }.value
-    }
-
-    nonisolated private static func storeDiskData(
-        _ data: Data, for url: URL) async {
-        let file = diskDataFile(for: url)
-        await Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-            try? fm.createDirectory(
-                at: diskDataDirectory,
-                withIntermediateDirectories: true)
-            // 原子写：崩溃不留半截文件冒充缓存。
-            try? data.write(to: file, options: .atomic)
-            pruneDiskDataIfNeeded()
-        }.value
-    }
-
-    /// 超 300MB 按最旧优先淘汰（写盘后顺带检查）。
-    nonisolated private static func pruneDiskDataIfNeeded() {
-        let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(
-            at: diskDataDirectory,
-            includingPropertiesForKeys: [
-                .fileSizeKey, .contentModificationDateKey])
-        else { return }
-        var files: [(url: URL, size: Int, date: Date)] = []
-        var total = 0
-        for item in items {
-            let values = try? item.resourceValues(forKeys: [
-                .fileSizeKey, .contentModificationDateKey])
-            let size = values?.fileSize ?? 0
-            total += size
-            files.append((item, size,
-                          values?.contentModificationDate ?? .distantPast))
-        }
-        guard total > diskCacheCapacity else { return }
-        for file in files.sorted(by: { $0.date < $1.date }) {
-            if total <= diskCacheCapacity { break }
-            try? fm.removeItem(at: file.url)
-            total -= file.size
-        }
-    }
-
-    nonisolated static func diskDataUsage() -> Int {
-        let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(
-            at: diskDataDirectory,
-            includingPropertiesForKeys: [.fileSizeKey])
-        else { return 0 }
-        return items.reduce(0) {
-            $0 + ((try? $1.resourceValues(
-                forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-        }
-    }
-
     private func loadUncached(url: URL, maxPixelSize: CGFloat = 420) async throws -> PlatformImage {
         var request = try Self.makeImageRequest(url: url)
-        // 磁盘文件缓存命中：本地读+解码，零网络。
-        if let preparedURL = request.url,
-           let data = await Self.readDiskData(for: preparedURL) {
-            if let image = try await Self.decodeImage(
-                data: data, maxPixelSize: maxPixelSize) {
-                return image
-            }
-            // 坏文件删掉走网络重下，不钉死。
-            try? FileManager.default.removeItem(
-                at: Self.diskDataFile(for: preparedURL))
-        }
         // 大图（Hero/详情）优先于分区小图抢连接。
         if maxPixelSize >= 800 { request.networkServiceType = .responsiveData }
         var lastError: Error = ImageLoadError.invalidData
@@ -1214,12 +1091,7 @@ final class ImageLoader {
                 ) else {
                     throw ImageLoadError.invalidData
                 }
-                // 先落盘再上屏：显示过的高清图必然已在磁盘，
-                // 闪退/杀进程重进直接本地命中，不靠 URLCache
-                // 的响应头与异步刷盘。
-                if let preparedURL = request.url {
-                    await Self.storeDiskData(data, for: preparedURL)
-                }
+                
                 return image
             } catch is CancellationError {
                 throw CancellationError()
@@ -1241,15 +1113,11 @@ final class ImageLoader {
     }
     
     var cacheUsage: (memory: Int, disk: Int) {
-        (urlCache.currentMemoryUsage,
-         urlCache.currentDiskUsage + Self.diskDataUsage())
+        (urlCache.currentMemoryUsage, urlCache.currentDiskUsage)
     }
-
-    /// 手动清图片缓存（设置/TMDB 设置调用）：URLCache 与
-    /// 自有磁盘图片一并清。影视缓存清理不走这里。
+    
     func clearCache() {
         urlCache.removeAllCachedResponses()
-        try? FileManager.default.removeItem(at: Self.diskDataDirectory)
     }
 
     static func validateImagePayload(

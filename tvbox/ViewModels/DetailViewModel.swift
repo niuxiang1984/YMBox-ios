@@ -985,7 +985,9 @@ class DetailViewModel: ObservableObject {
                 .max() ?? 0
             AetherPlayerSessionController.preloadStandby(
                 url: url, headers: headers, subtitles: subtitles,
-                source: source, startPosition: Double(intro))
+                source: source, startPosition: Double(intro),
+                showKeys: [rawName, TmdbService.cleanTitle(rawName),
+                           tmdbTitleForSkipMarks])
         }
         // 片头预拉：HLS 分片落盘；直链按原始地址拉片头+
         // 片尾（代理按原始地址 key 喂缓存），finalURL 已

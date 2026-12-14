@@ -4,6 +4,8 @@ import AVFoundation
 @MainActor
 final class SystemSubtitleController {
     let state = SubtitleState()
+    /// 字幕按剧记忆键（视图层 bind 前写入）。
+    var showKey = ""
     private var item: AVPlayerItem?
     private var group: AVMediaSelectionGroup?
     private var options: [AVMediaSelectionOption] = []
@@ -47,11 +49,18 @@ final class SystemSubtitleController {
         group = nil
         options = []
         state.reset()
+        // 本剧手动开过才自动选轨，未选过保持关闭。
+        if AppSettings.subtitleEnabled(show: showKey) == true {
+            state.selection = .automatic
+        }
     }
 
     func select(_ selection: SubtitleSelection) {
         if case .track(let id) = selection, !state.tracks.contains(where: { $0.id == id }) { return }
         state.selection = selection
+        // 手动开/关按剧记住，切集沿用；未选过默认关。
+        AppSettings.setSubtitleEnabled(
+            show: showKey, enabled: selection != .off)
         applySelection()
     }
 

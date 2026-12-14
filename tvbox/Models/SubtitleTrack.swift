@@ -44,7 +44,8 @@ enum SubtitleSelection: Equatable {
 @MainActor
 final class SubtitleState: ObservableObject {
     @Published var tracks: [SubtitleTrack] = []
-    @Published var selection: SubtitleSelection = .automatic
+    // 默认关闭：未选过不自动开字幕，用户手动选后按剧记住。
+    @Published var selection: SubtitleSelection = .off
     @Published var selectedTrackID: Int?
     @Published var isLoading = true
     @Published var statusMessage: String?
@@ -53,7 +54,7 @@ final class SubtitleState: ObservableObject {
     func reset() {
         tracks = []
         statusMessage = nil
-        selection = .automatic
+        selection = .off
         selectedTrackID = nil
         isLoading = true
         unavailableMessage = "当前视频未提供可选字幕轨"
