@@ -28,6 +28,23 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
     private static let bucketSeconds = 5.0
     private static let cacheLimit = 60
 
+    /// AVAsset 抽帧兜底适用范围：本地文件、回环代理
+    /// （网盘/净化/预缓冲，地址可复用）、HLS、MP4/MOV。
+    /// 远程直链 MKV 等不兜底：系统解不了且第二连接可能
+    /// 消费一次性地址；那类只靠 AE 缓存帧（已播段）。
+    static func fallbackEligible(urlString: String) -> Bool {
+        guard let url = URL(string: urlString) else { return false }
+        if url.isFileURL { return true }
+        if url.host == "127.0.0.1" || url.host == "localhost" {
+            return true
+        }
+        let ext = url.pathExtension.lowercased()
+        if ["m3u8", "m3u", "mp4", "mov", "m4v"].contains(ext) {
+            return true
+        }
+        return urlString.lowercased().contains(".m3u8")
+    }
+
     /// 切集/换线时调用：地址变化清缓存与在途请求。
     func configure(urlString: String, headers: [String: String]) {
         let key = urlString

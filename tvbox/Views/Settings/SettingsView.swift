@@ -1140,7 +1140,7 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "rectangle.on.rectangle",
                         title: "拖动时预览画面",
-                        subtitle: "拖动进度时显示目标时间画面",
+                        subtitle: "已播段缓存帧，未播段 HLS/MP4 抽帧",
                         isOn: $seekPreviewThumbnail
                     )
                 }

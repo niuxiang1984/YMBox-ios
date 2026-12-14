@@ -78,6 +78,8 @@ final class AetherPlayerSessionController: ObservableObject {
     private var currentSubtitles: [SourceSubtitle] = []
     private var currentIsLive = false
     private var wantsPlay = false
+    /// 拖动预览 5 秒桶缓存（AE 缓存帧命中后复用，拖回秒出）。
+    private var scrubPreviewCache: [Int: PlatformImage] = [:]
     /// 长按倍速临时档生效中：期间各处倍速重申不得覆盖
     /// 临时档，松开 restorePlaybackRate 清除并恢复设定档。
     private var isTransientRateActive = false
@@ -207,6 +209,7 @@ final class AetherPlayerSessionController: ObservableObject {
         videoSize = .zero
         netSpeedText = "0B/s"
         badgeRuntimeSources = []
+        scrubPreviewCache.removeAll()
         surfaceRevision += 1
 
         var options = LoadOptions()
@@ -241,7 +244,7 @@ final class AetherPlayerSessionController: ObservableObject {
         // progressiveSegmentDelivery 文档默认 true（边写边
         // 供段，慢链路省一整段下载），显式写死防版本漂移；
         // forwardBufferSegments 6（默认 10 段约 40s，起播期
-        // 生产者抢带宽）；关后台拖动预览预生成、跳过 MKV
+        // 生产者抢带宽）；拖动预览开关开时后台预生成预览帧、跳过 MKV
         // 附件读取，首帧优先。
         let profile = Self.startupProfile(url: url, isLive: currentIsLive)
         if let probesize = profile.probesize {
@@ -258,7 +261,8 @@ final class AetherPlayerSessionController: ObservableObject {
         options.forwardBufferSegments = AppSettings.prebufferToFile
             ? min(max(Int(PrebufferCacheService.shared.bufferDurations().max / 5), 8), 16)
             : 6
-        options.generatesBackgroundScrubPreviews = false
+        options.generatesBackgroundScrubPreviews =
+            AppSettings.seekPreviewThumbnail && !currentIsLive
         options.skipsContainerAttachments = true
         if profile.audioOnly { options.audioOnly = true }
         startupProfileNote = profile.note
@@ -549,17 +553,31 @@ final class AetherPlayerSessionController: ObservableObject {
                   startPosition: max(currentTimeSeconds, 0))
     }
 
+    /// AE 缓存帧：只覆盖已生产/已缓存段（拖到未播远处
+    /// 可能无帧），无第二连接、不消费一次性地址；5 秒桶
+    /// 缓存上限 60。未命中由视图层 AVAsset 抽帧兜底
+    /// （仅 HLS/MP4/本地/回环代理，见 SeekPreview 注释）。
     func scrubPreviewImage(seconds: Double) async -> PlatformImage? {
-        guard let engine, isOwner, engine.supportsCacheBackedStills,
-              let cgImage = await engine.scrubThumbnail(atSeconds: seconds)
+        guard isOwner, seconds.isFinite, seconds >= 0 else { return nil }
+        let bucket = Int(seconds / 5)
+        if let cached = scrubPreviewCache[bucket] { return cached }
+        guard let engine, engine.supportsCacheBackedStills,
+              let cgImage = await engine.scrubThumbnail(
+                atSeconds: Double(bucket) * 5 + 2.5)
         else { return nil }
         #if os(iOS)
-        return UIImage(cgImage: cgImage)
+        let image = UIImage(cgImage: cgImage)
         #else
-        return NSImage(cgImage: cgImage,
-                       size: NSSize(width: cgImage.width,
-                                    height: cgImage.height))
+        let image = NSImage(cgImage: cgImage,
+                            size: NSSize(width: cgImage.width,
+                                         height: cgImage.height))
         #endif
+        if scrubPreviewCache.count >= 60 {
+            scrubPreviewCache.removeValue(
+                forKey: scrubPreviewCache.keys.min() ?? bucket)
+        }
+        scrubPreviewCache[bucket] = image
+        return image
     }
 
     func applyPlayScale(_ mode: PlayScaleMode) {
@@ -1402,6 +1420,8 @@ struct AetherPlayerContentView: View {
     @State private var scrubPreviewSeconds: Double?
     @State private var scrubPreviewImage: PlatformImage?
     @State private var scrubTask: Task<Void, Never>?
+    @StateObject private var seekPreviewFallback =
+        SeekPreviewThumbnailProvider()
     @State private var sleepPreventionOwner = UUID()
     @State private var videoZoomScale: CGFloat = 1.0
     @State private var isBoosting = false
@@ -1503,7 +1523,7 @@ struct AetherPlayerContentView: View {
                     onLongPressStart: startBoost,
                     onLongPressEnd: endBoost,
                     isLocked: chrome.locked,
-                    seekPreviewImage: scrubPreviewImage,
+                    seekPreviewImage: scrubPreviewImage ?? seekPreviewFallback.image,
                     controlsVisible: chrome.showControls,
                     popupPresented: chrome.popupPresented,
                     isFullScreen: isFullScreen,
@@ -1587,6 +1607,8 @@ struct AetherPlayerContentView: View {
                 }
             }
             #endif
+            seekPreviewFallback.configure(
+                urlString: urlString, headers: headers)
             startPlayback()
             scheduleDanmaku()
             chrome.wake()
@@ -1596,6 +1618,8 @@ struct AetherPlayerContentView: View {
         .onChange(of: urlString) { _, _ in
             endBoost()
             scrubPreviewImage = nil
+            seekPreviewFallback.configure(
+                urlString: urlString, headers: headers)
             startPlayback()
             scheduleDanmaku()
             chrome.wake()
@@ -1705,7 +1729,7 @@ struct AetherPlayerContentView: View {
         #if os(iOS)
         model.screenshotAvailable = false
         #endif
-        model.seekPreviewImage = scrubPreviewImage
+        model.seekPreviewImage = scrubPreviewImage ?? seekPreviewFallback.image
         return model
     }
 
@@ -1837,12 +1861,23 @@ struct AetherPlayerContentView: View {
         guard seekPreviewThumbnail, let seconds,
               controller.durationSeconds > 0 else {
             if seconds == nil { scrubPreviewImage = nil }
+            seekPreviewFallback.request(seconds: nil, enabled: false)
             return
         }
+        // AVAsset 抽帧兜底（HLS/MP4/本地/回环代理）与 AE
+        // 缓存帧并行：AE 命中优先显示，兜底图只在 AE 无帧
+        // 时露出（scrubPreviewImage ?? fallback.image）。
+        seekPreviewFallback.request(
+            seconds: seconds,
+            enabled: SeekPreviewThumbnailProvider
+                .fallbackEligible(urlString: urlString))
         scrubTask = Task { @MainActor in
+            // 80ms 节流：快速拖动只在落点附近取帧。
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled else { return }
             let image = await controller.scrubPreviewImage(seconds: seconds)
             guard !Task.isCancelled else { return }
-            scrubPreviewImage = image
+            if let image { scrubPreviewImage = image }
         }
     }
 
