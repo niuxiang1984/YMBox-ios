@@ -229,6 +229,7 @@ final class PowerDiagnosticMonitor {
         var mistPaused = false
         var standby = false
         var cacheFetchedBytes: Int64 = 0
+        var route = "无"
     }
 
     var contextProvider: (() -> Context)?
@@ -323,7 +324,7 @@ final class PowerDiagnosticMonitor {
         let elapsed = sessionStartedAt.map {
             max(Date().timeIntervalSince($0), 1)
         } ?? 1
-        return "解码\(ctx.format) \(ctx.size) 倍速\(ctx.rate)x"
+        return "解码\(ctx.format) \(ctx.size) 路线\(ctx.route) 倍速\(ctx.rate)x"
             + " 播放中\(ctx.isPlaying) 弹幕活跃\(ctx.danmakuActive)"
             + " 预缓存本会话\(Int(cacheMB))MB"
             + " 均速\(String(format: "%.2f", cacheMB / elapsed))MB/s"

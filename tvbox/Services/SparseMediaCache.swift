@@ -49,6 +49,7 @@ final class SparseMediaCache: @unchecked Sendable {
     private var materializedBlocks: [String: Set<Int64>] = [:]
     private var currentKey: String?
     private var approxTotalBytes: Int64 = -1
+    private var lastEvictScanAt = Date.distantPast
     private var hitBytes: Int64 = 0
     private var missBytes: Int64 = 0
     private var prefetchTask: Task<Void, Never>?
@@ -577,6 +578,16 @@ final class SparseMediaCache: @unchecked Sendable {
     /// （HLS 分片/片头），当前集块永不淘汰。
     func evict(limitBytes: Int64, protecting key: String?) {
         guard limitBytes > 0 else { return }
+        // 耗电：达上限且当前集占满时淘汰删不掉任何东西，
+        // 旧版每写一块都全目录扫描。30s 内只扫一次。
+        lock.lock()
+        let sinceScan = Date().timeIntervalSince(lastEvictScanAt)
+        if sinceScan < 30, approxTotalBytes > limitBytes {
+            lock.unlock()
+            return
+        }
+        lastEvictScanAt = Date()
+        lock.unlock()
         lock.lock()
         let key = key ?? currentKey
         lock.unlock()

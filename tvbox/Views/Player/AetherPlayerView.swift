@@ -167,6 +167,11 @@ final class AetherPlayerSessionController: ObservableObject {
     ) {
         engine.retainsVideoPipelineWhenBackgrounded = true
         engine.backgroundTeardownGraceSeconds = 3600
+        // 耗电大头：AE 字幕提前量默认 60s，MKV 上会开
+        // 第二 demuxer 把整片再读一遍（2 倍速时总 IO 约
+        // 4 倍码率）。主字幕无偏移 UI，第二字幕延迟是
+        // 宿主自绘，不依赖提前量，直接关零。
+        engine.maximumSubtitleOffsetSeconds = 0
     }
 
     private static func makeEngine() -> (AetherEngine?, String?) {
@@ -244,8 +249,10 @@ final class AetherPlayerSessionController: ObservableObject {
                 options.progressiveSegmentDelivery = true
                 options.nativeRemoteHLS = false
                 options.forwardBufferSegments = 6
-                options.generatesBackgroundScrubPreviews =
-                    AppSettings.seekPreviewThumbnail
+                // 后台 scrub 阶梯抽帧关：拖动时按需抽帧
+                // (scrubThumbnail/FrameExtractor) 功能不丢，
+                // 播放期不再后台爬关键帧耗电。
+                options.generatesBackgroundScrubPreviews = false
                 options.skipsContainerAttachments = true
                 let startedAt = Date()
                 _ = try await engine.load(
@@ -348,6 +355,7 @@ final class AetherPlayerSessionController: ObservableObject {
             ctx.format = self.engine.map { "\($0.videoFormat)" } ?? "无"
             ctx.size = "\(Int(self.videoSize.width))x\(Int(self.videoSize.height))"
             ctx.rate = self.effectivePlaybackRate
+            ctx.route = self.engine.map { $0.videoRoute.rawValue } ?? "无"
             ctx.danmakuActive = DanmakuEngine.lastActiveCount
             // 全屏播放期详情雾效已暂停（DetailView mistPaused
             // 含 showFullScreen），采样如实标注。
@@ -593,8 +601,7 @@ final class AetherPlayerSessionController: ObservableObject {
         options.forwardBufferSegments = AppSettings.prebufferToFile
             ? min(max(Int(PrebufferCacheService.shared.bufferDurations().max / 5), 8), 16)
             : 6
-        options.generatesBackgroundScrubPreviews =
-            AppSettings.seekPreviewThumbnail && !currentIsLive
+        options.generatesBackgroundScrubPreviews = false
         options.skipsContainerAttachments = true
         if profile.audioOnly { options.audioOnly = true }
         startupProfileNote = profile.note
@@ -894,7 +901,7 @@ final class AetherPlayerSessionController: ObservableObject {
     func refreshCachedFractions(force: Bool = false) {
         let now = Date()
         guard force
-            || now.timeIntervalSince(lastCacheFractionPollAt) >= 2
+            || now.timeIntervalSince(lastCacheFractionPollAt) >= 5
         else { return }
         lastCacheFractionPollAt = now
         // 时长已知且本集未启动连续预缓存：从播放点启动
@@ -904,8 +911,11 @@ final class AetherPlayerSessionController: ObservableObject {
             startCachePrefetch()
             return
         }
-        cachedFractions = SparseMediaCache.shared.cachedFractions(
+        let fractions = SparseMediaCache.shared.cachedFractions(
             proxyURL: currentURLString)
+        if fractions != cachedFractions {
+            cachedFractions = fractions
+        }
     }
 
     /// 暂停后台回前台续播：管线已释放/引擎已死直接
@@ -1546,7 +1556,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 耗电: AE 时钟高频推送, @Published 逐 tick 驱动
                 // chrome 整页重渲染。进度发布 0.2s 步进、进度
                 // 回调 1s 节流(近尾/预载触发点不节流)。
-                if abs(time - self.currentTimeSeconds) >= 0.2
+                if abs(time - self.currentTimeSeconds) >= 0.5
                     || time < self.currentTimeSeconds {
                     self.currentTimeSeconds = time
                 }
@@ -1572,7 +1582,13 @@ final class AetherPlayerSessionController: ObservableObject {
         engine.clock.$bufferedPosition
             .sink { [weak self] buffered in
                 guard let self, self.isOwner else { return }
-                self.bufferedSeconds = buffered > 0 ? buffered : nil
+                let value: Double? = buffered > 0 ? buffered : nil
+                if let value, let old = self.bufferedSeconds,
+                   abs(value - old) < 1 {
+                    // 1s 内变化不发布，防 10Hz 整页重渲染
+                } else if value != self.bufferedSeconds {
+                    self.bufferedSeconds = value
+                }
                 self.refreshCachedFractions()
             }
             .store(in: &cancellables)
@@ -1746,9 +1762,9 @@ final class AetherPlayerSessionController: ObservableObject {
             return
         }
         let now = Date()
-        if !badgeRuntimeSources.isEmpty,
-           let last = lastBadgeFactsRefreshAt,
-           now.timeIntervalSince(last) < 10 {
+        if let last = lastBadgeFactsRefreshAt,
+           now.timeIntervalSince(last)
+               < (badgeRuntimeSources.isEmpty ? 2 : 10) {
             return
         }
         lastBadgeFactsRefreshAt = now

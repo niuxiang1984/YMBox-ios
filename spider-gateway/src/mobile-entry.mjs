@@ -74,7 +74,7 @@ export async function startMobileGateway(bridge, dependencies = {}) {
     } finally {
       relistening = false;
     }
-  }, 2_000);
+  }, 15_000);
   watchdog.unref?.();
   return gateway;
 }

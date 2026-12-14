@@ -96,7 +96,7 @@ struct AnimatedMistBackground: View, Equatable {
                 // 机制下随上滑进度淡入（进度已是 smoothstep），
                 // 停顶进度为 0 时不渲染，海报区不出现。
                 if scrollMists, heroColor != nil, heroProgress > 0.01 {
-                    FlowingLightMists()
+                    FlowingLightMists(paused: mistPaused)
                         .opacity(heroProgress)
                 }
             }
