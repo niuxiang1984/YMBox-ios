@@ -908,6 +908,10 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 ],
                 startPoint: .top, endPoint: .bottom
             )
+            // 渐变底不吞点：底栏空白区点按要穿到手势层隐藏
+            // 控制栏（顶栏渐变早已关命中，底栏漏了，用户
+            // 2026-12-14 报告点下半屏不隐藏）。
+            .allowsHitTesting(false)
         )
         .foregroundStyle(.white)
     }

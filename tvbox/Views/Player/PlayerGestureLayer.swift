@@ -170,7 +170,12 @@ struct PlayerGestureLayer: View {
     }
 
     /// 控制栏按钮区判定（顶栏/底栏/侧边旋转锁钮），区内手势让给按钮。
-    private func isInChromeZone(_ location: CGPoint, in geometry: GeometryProxy) -> Bool {
+    /// 点按只避让真按钮/进度条行：旧版底避让横屏 156pt 把
+    /// Logo/徽章行右侧空白也算按钮区，控制栏显示时点下半屏
+    /// 空白不隐藏、只有点上半屏才隐藏（用户 2026-12-14 报告）。
+    /// 拖动/长按保留宽避让，起手在底栏区不抢进度条与按钮。
+    private func isInChromeZone(_ location: CGPoint, in geometry: GeometryProxy,
+                                forTap: Bool = false) -> Bool {
         guard controlsVisible, !isLocked else { return false }
         let size = geometry.size
         if isFullScreen {
@@ -178,8 +183,12 @@ struct PlayerGestureLayer: View {
             // 顶/底栏已避安全区下移/上抬，避让区同步跟随，
             // 否则竖屏返回钮落在手势区内被抢点。
             let insets = geometry.safeAreaInsets
-            if location.y < insets.top + (portrait ? 72 : 84) { return true }
-            if location.y > size.height - insets.bottom - (portrait ? 220 : 156) { return true }
+            let topZone = portrait ? 72 : (forTap ? 64 : 84)
+            if location.y < insets.top + topZone { return true }
+            // 横屏点按底避让只含进度条行+按钮行（约 112pt），
+            // Logo/徽章行空白可点隐藏；竖屏控件行数多，保持原值。
+            let bottomZone = portrait ? 220 : (forTap ? 112 : 156)
+            if location.y > size.height - insets.bottom - bottomZone { return true }
             // 侧边按钮：左右边缘、垂直居中。
             if (location.x < 88 || location.x > size.width - 88),
                abs(location.y - size.height / 2) < 44 { return true }
@@ -193,11 +202,11 @@ struct PlayerGestureLayer: View {
 
     private func tapGestures(in geometry: GeometryProxy) -> some Gesture {
         let single = SpatialTapGesture(count: 1).onEnded { value in
-            guard !isInChromeZone(value.location, in: geometry) else { return }
+            guard !isInChromeZone(value.location, in: geometry, forTap: true) else { return }
             onToggleControls()
         }
         let double = SpatialTapGesture(count: 2).onEnded { value in
-            guard !isInChromeZone(value.location, in: geometry) else { return }
+            guard !isInChromeZone(value.location, in: geometry, forTap: true) else { return }
             guard !isLocked else {
                 onToggleControls()
                 return
