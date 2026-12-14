@@ -50,6 +50,16 @@ final class AppDiagnosticStore: ObservableObject {
             seekPreviewNote = String(seekPreviewNote.suffix(4000))
         }
     }
+    /// 回前台恢复独立段：长后台暂停后引擎/管线健康检查、
+    /// 探活播放、超时同地址重载/失败换线逐条记录。
+    @Published var foregroundNote = ""
+    func appendForegroundNote(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        foregroundNote += "\n[\(stamp)] \(line)"
+        if foregroundNote.count > 4000 {
+            foregroundNote = String(foregroundNote.suffix(4000))
+        }
+    }
     @Published var badgeSection = "（未匹配：徽章匹配未被调用，播放页未挂载或未进全屏）"
 
     private init() {}
@@ -150,6 +160,8 @@ final class AppDiagnosticStore: ObservableObject {
 
         [弹幕]
         \(danmakuSection)
+
+        [回前台恢复]\(foregroundNote.isEmpty ? "\n（无记录）" : foregroundNote)
 
         [画中画]\(pipNote.isEmpty ? "\n（无记录）" : pipNote)
 
