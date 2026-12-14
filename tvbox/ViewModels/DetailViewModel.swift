@@ -288,9 +288,22 @@ class DetailViewModel: ObservableObject {
         }
     }
     
-    /// 选择剧集并播放
+    /// 选择剧集并播放（手动选集/自动切集/上一集/下一集
+    /// 共用）：切走后自动删上一集影视缓存，预载下一集的
+    /// 缓存保留；切回上一集重新解析、重新缓存。
     func selectEpisode(index: Int) {
         guard selectedEpisodeIndex != index || !isPlaying else { return }
+        // 切集前捕获上一集身份（当前清晰度档+自动档），
+        // 起播新集后再删，避免引擎仍在读旧集缓存。
+        let previousIndex = selectedEpisodeIndex
+        let previousFlag = selectedFlag
+        let previousIdentities: [String] =
+            (isPlaying && index != previousIndex)
+            ? [currentCacheIdentity,
+               cacheIdentity(
+                   flag: previousFlag, index: previousIndex,
+                   episodeID: vodInfo?.currentEpisode?.url ?? "")]
+            : []
         autoSwitchTriedFlags = []
         selectedEpisodeIndex = index
         vodInfo?.playIndex = index
@@ -305,6 +318,28 @@ class DetailViewModel: ObservableObject {
             isPlaying = true
             beginPlayback(episodeID: episode.url, flag: selectedFlag,
                           reason: "选集/切集")
+        }
+        if !previousIdentities.isEmpty {
+            // 上一集预备结果一并失效：切回时重新解析缓存，
+            // 不消费指向已删缓存的旧预载地址。下一集预载
+            // （不同集序号）不受影响。
+            let prefix = "\(previousFlag)|\(previousIndex)|"
+            for key in preparedPlaybacks.keys
+            where key.hasPrefix(prefix) {
+                preparedPlaybacks.removeValue(forKey: key)
+            }
+            for key in prepareTasks.keys where key.hasPrefix(prefix) {
+                prepareTasks[key]?.cancel()
+                prepareTasks.removeValue(forKey: key)
+            }
+            var seen = Set<String>()
+            for identity in previousIdentities
+            where seen.insert(identity).inserted
+                && identity != currentCacheIdentity {
+                SparseMediaCache.shared.deleteEpisode(
+                    identity: identity,
+                    reason: "切集删上一集 第\(previousIndex + 1)集")
+            }
         }
     }
     
@@ -373,20 +408,14 @@ class DetailViewModel: ObservableObject {
             + "|\(PlaybackQualityOption.autoIdentifier)"
     }
 
-    /// 退出播放器删除本集缓存（开关开时返回退出调用；
-    /// 播放界面切后台不算退出、不调用）。
-    func deleteCurrentEpisodeCacheOnExit() {
+    /// 退出播放器删除全部影视资源缓存（开关开时返回
+    /// 退出调用；播放界面切后台不算退出、不调用）。
+    /// TMDB/弹幕/图片/详情缓存保留。预备结果一并失效，
+    /// 防再点播消费指向已删缓存的旧预载地址。
+    func deleteAllMediaCacheOnExit() {
         guard AppSettings.prebufferClearOnClose else { return }
-        SparseMediaCache.shared.deleteEpisode(
-            identity: currentCacheIdentity, reason: "返回退出播放器")
-        // 预载/自动档身份一并删，防换清晰度后旧档残留。
-        let autoIdentity = cacheIdentity(
-            flag: selectedFlag, index: selectedEpisodeIndex,
-            episodeID: vodInfo?.currentEpisode?.url ?? "")
-        if autoIdentity != currentCacheIdentity {
-            SparseMediaCache.shared.deleteEpisode(
-                identity: autoIdentity, reason: "返回退出播放器")
-        }
+        cancelPreloads(clearPrepared: true)
+        SparseMediaCache.shared.clearAll(reason: "返回退出播放器")
     }
 
     /// 发布播放地址：m3u8 且去广告开时先净化（短超时，

@@ -95,9 +95,10 @@ struct tvboxApp: App {
     @StateObject private var networkMonitor = NetworkMonitor.shared
 
     init() {
-        // 退出删除开关开时清上次会话缓存（返回退出未删净/
-        // 后台被彻底关闭）；开关关保留跨会话复用。切后台
-        // 不触发此路径（进程未重启）。
+        // 退出删除开关开时清上次会话全部影视资源缓存
+        // （返回退出未删净/后台被彻底关闭；TMDB/弹幕/
+        // 图片缓存保留）；开关关保留复用。切后台不触发
+        // 此路径（进程未重启）。
         SparseMediaCache.shared.handleLaunchCleanup()
     }
     

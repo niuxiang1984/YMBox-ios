@@ -675,11 +675,11 @@ struct DetailView: View {
                 sharedMPVController.stop()
                 sharedAetherController.stop()
                 viewModel.stopPlayback()
-                // 退出播放器删除本集缓存（开关默认开）：返回
-                // 退出才删，播放界面切后台不算退出不删；
-                // 彻底关闭 App 由下次启动清理。下载/净化
-                // 文件不受影响。
-                viewModel.deleteCurrentEpisodeCacheOnExit()
+                // 退出播放器删除全部影视资源缓存（开关默认
+                // 开）：返回退出才删，播放界面切后台不算
+                // 退出不删；彻底关闭 App 由下次启动清理。
+                // TMDB/弹幕/图片缓存与下载文件不受影响。
+                viewModel.deleteAllMediaCacheOnExit()
             }
         }
         #if os(macOS)

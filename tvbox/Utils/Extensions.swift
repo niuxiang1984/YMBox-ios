@@ -57,8 +57,10 @@ struct HawkConfig {
     static let PREBUFFER_WIFI_LIMIT_MB = "prebuffer_wifi_limit_mb"
     /// 蜂窝落盘缓存上限 MB（同档，默认 1024）。
     static let PREBUFFER_CELLULAR_LIMIT_MB = "prebuffer_cellular_limit_mb"
-    /// 关闭播放器时清空视频缓存（默认开）：返回退出删本集，
-    /// 彻底关闭 App 下次启动清，切后台不删。
+    /// 关闭播放器时清空视频缓存（默认开）：返回退出删
+    /// 全部影视资源缓存（不含 TMDB/弹幕/图片缓存），
+    /// 彻底关闭 App 下次启动清，切后台不删。切集删
+    /// 上一集不受此开关控制（始终删，预载下一集保留）。
     static let PREBUFFER_CLEAR_ON_CLOSE = "prebuffer_clear_on_close"
     /// 预载下一集（临时默认关，见 M3U8_PURIFY）。
     static let PRELOAD_NEXT_EPISODE = "preload_next_episode"

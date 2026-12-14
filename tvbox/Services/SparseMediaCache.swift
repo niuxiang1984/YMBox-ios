@@ -631,16 +631,32 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// 退出播放器删除本集缓存（开关开时返回退出调用；
-    /// 切后台不调用）。含稀疏块、HLS 分片、预载片头。
+    /// 删除单集影视缓存（切集删上一集调用；预载下一集
+    /// 的缓存是另一集身份，不受影响）。含稀疏块、HLS
+    /// 分片、预载片头/片尾、预览物化文件。只取消本集
+    /// 预拉，不误停新集预拉。
     func deleteEpisode(identity: String, reason: String) {
         let key = PrebufferCacheService.cacheKey(for: identity)
-        cancelPrefetch(reason: "退出删除")
+        lock.lock()
+        let ownPrefetch = prefetchKey == key
+        if let suspended = suspendedPrefetch,
+           Self.cacheKey(fromProxyURL: suspended.proxyURL) == key {
+            suspendedPrefetch = nil
+        }
+        if let last = lastPrefetchRequest,
+           Self.cacheKey(fromProxyURL: last.proxyURL) == key {
+            lastPrefetchRequest = nil
+        }
+        lock.unlock()
+        if ownPrefetch { cancelPrefetch(reason: reason) }
         var removed = Self.directorySize(episodeDirectory(key))
         purgeEpisodeFiles(key)
         lock.lock()
         let segments = hlsSegments.removeValue(forKey: key) ?? []
+        hlsDurations.removeValue(forKey: key)
+        uncacheableUpstream.removeValue(forKey: key)
         let ctx = contexts.removeValue(forKey: key)
+        contextOrder.removeAll { $0 == key }
         if currentKey == key { currentKey = nil }
         lock.unlock()
         let fm = FileManager.default
@@ -663,43 +679,50 @@ final class SparseMediaCache: @unchecked Sendable {
         try? FileManager.default.removeItem(at: previewFileURL(key))
         lock.lock(); materializedBlocks.removeValue(forKey: key)
         lock.unlock()
-        log("退出删除本集缓存 \(reason) 释放\(removed / 1024 / 1024)MB")
+        log("删除本集影视缓存 \(reason) 释放\(removed / 1024 / 1024)MB")
     }
 
     /// 启动清理：开关开时上次会话（返回退出未删净/后台被
-    /// 彻底关闭）缓存整清；开关关保留跨会话复用。
+    /// 彻底关闭）全部影视资源缓存整清；开关关保留复用。
     func handleLaunchCleanup() {
         guard AppSettings.prebufferClearOnClose else {
-            log("启动保留缓存（退出删除开关关）")
+            log("启动保留影视缓存（退出删除开关关）")
             return
         }
-        let size = Self.directorySize(PrebufferCacheService.cacheDirectory)
-        guard size > 0 else { return }
-        try? FileManager.default.removeItem(
-            at: PrebufferCacheService.cacheDirectory)
-        lock.lock()
-        approxTotalBytes = 0
-        validatedUpstream.removeAll()
-        hlsSegments.removeAll()
-        lock.unlock()
-        log("启动清理上次会话缓存 释放\(size / 1024 / 1024)MB")
+        clearAll(reason: "启动清理上次会话")
     }
 
+    /// 删除全部影视资源缓存：只清 PrebufferCache 目录
+    /// （所有集稀疏块/HLS 分片/预载片头片尾）与预览
+    /// 物化临时文件。TMDB 海报/Logo/匹配、弹幕、图片、
+    /// 详情缓存不在此目录，不受影响；下载文件亦然。
     func clearAll(reason: String) {
         cancelPrefetch(reason: reason)
         let size = Self.directorySize(PrebufferCacheService.cacheDirectory)
         try? FileManager.default.removeItem(
             at: PrebufferCacheService.cacheDirectory)
+        let tmp = FileManager.default.temporaryDirectory
+        for item in (try? FileManager.default
+            .contentsOfDirectory(atPath: tmp.path)) ?? []
+        where item.hasPrefix("ymbox-cache-preview-") {
+            try? FileManager.default.removeItem(
+                at: tmp.appendingPathComponent(item))
+        }
         lock.lock()
         approxTotalBytes = 0
         validatedUpstream.removeAll()
+        uncacheableUpstream.removeAll()
         hlsSegments.removeAll()
+        hlsDurations.removeAll()
         contexts.removeAll()
         contextOrder.removeAll()
         materializedBlocks.removeAll()
+        suspendedPrefetch = nil
+        lastPrefetchRequest = nil
         currentKey = nil
         lock.unlock()
-        log("清空全部缓存 \(reason) 释放\(size / 1024 / 1024)MB")
+        log("删除全部影视缓存 \(reason) 释放\(size / 1024 / 1024)MB"
+            + "（TMDB/弹幕/图片缓存保留）")
     }
 
     // MARK: - 进度条缓存区间（实际落盘）
