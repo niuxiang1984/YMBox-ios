@@ -2184,8 +2184,8 @@ struct AetherPlayerContentView: View {
     @AppStorage(HawkConfig.SEEK_PREVIEW_THUMBNAIL)
     private var seekPreviewThumbnail = true
     @StateObject private var danmakuLoader = DanmakuLoader()
-    @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
-    @AppStorage(HawkConfig.PLAY_ASPECT_RATIO) private var playAspectRatioRaw = 0
+    @State private var playScaleRaw = 0
+    @State private var playAspectRatioRaw = 0
     @State private var scrubPreviewSeconds: Double?
     @State private var scrubSessionBuckets: Set<Int> = []
     @State private var scrubPreviewImage: PlatformImage?
@@ -2213,6 +2213,21 @@ struct AetherPlayerContentView: View {
     }
 
     private var isFullScreen: Bool { chromeContext?.isFullScreen == true }
+    /// 按剧记忆键（与片头片尾标记同口径：剧名）。
+    private var aspectShowKey: String {
+        let name = chromeContext?.showName ?? ""
+        return name.isEmpty ? danmakuTitle : name
+    }
+    private func loadPlayAspectForShow() {
+        let saved = AppSettings.playAspect(show: aspectShowKey)
+        playScaleRaw = saved.scale
+        playAspectRatioRaw = saved.ratio
+        controller.applyPlayScale(playScale)
+    }
+    private func savePlayAspectForShow() {
+        AppSettings.setPlayAspect(show: aspectShowKey,
+                                  scale: playScaleRaw, ratio: playAspectRatioRaw)
+    }
     private var playScale: PlayScaleMode { PlayScaleMode.from(raw: playScaleRaw) }
     private var playAspectRatio: PlayAspectRatioMode {
         PlayAspectRatioMode.from(raw: playAspectRatioRaw)
@@ -2359,6 +2374,7 @@ struct AetherPlayerContentView: View {
             }
         }
         #endif
+        .onChange(of: chromeContext?.showName) { _, _ in loadPlayAspectForShow() }
         .onChange(of: danmakuTitle) { _, _ in scheduleDanmaku() }
         .onChange(of: danmakuEpisode) { _, _ in scheduleDanmaku() }
         // TMDB 匹配迟到/集映射补齐：以校正档重拉（旧弹幕保留
@@ -2379,6 +2395,7 @@ struct AetherPlayerContentView: View {
             #endif
             seekPreviewFallback.configure(
                 urlString: urlString, headers: headers)
+            loadPlayAspectForShow()
             startPlayback()
             scheduleDanmaku()
             chrome.wake()
@@ -2543,11 +2560,13 @@ struct AetherPlayerContentView: View {
         actions.onSearchOnlineSubtitle = { showOnlineSubtitle = true }
         actions.onSelectPlayScale = { mode in
             playScaleRaw = mode.rawValue
+            savePlayAspectForShow()
             controller.applyPlayScale(mode)
             chrome.showOSD(text: "画面适配：\(mode.title)")
         }
         actions.onSelectPlayAspectRatio = { mode in
             playAspectRatioRaw = mode.rawValue
+            savePlayAspectForShow()
             chrome.showOSD(text: "画面比例：\(mode.title)")
         }
         #if os(iOS)

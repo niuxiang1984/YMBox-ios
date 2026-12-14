@@ -192,6 +192,27 @@ enum AppSettings {
         dict[key] = rate
         UserDefaults.standard.set(dict, forKey: rateByShowKey)
     }
+    // 画面适配+比例按剧保存（与片头片尾同口径以剧名为键）：
+    // 剧名→[填充档, 比例档]；未设过的剧用旧全局值作首次默认
+    // （设置页仍改全局默认），播放页设置只写本剧。
+    private static let aspectByShowKey = "play_aspect_by_show"
+    static func playAspect(show: String) -> (scale: Int, ratio: Int) {
+        let key = show.trimmingCharacters(in: .whitespaces)
+        if !key.isEmpty,
+           let dict = UserDefaults.standard.dictionary(forKey: aspectByShowKey),
+           let pair = dict[key] as? [Int], pair.count == 2 {
+            return (pair[0], pair[1])
+        }
+        return (UserDefaults.standard.integer(forKey: HawkConfig.PLAY_SCALE),
+                UserDefaults.standard.integer(forKey: HawkConfig.PLAY_ASPECT_RATIO))
+    }
+    static func setPlayAspect(show: String, scale: Int, ratio: Int) {
+        let key = show.trimmingCharacters(in: .whitespaces)
+        guard !key.isEmpty else { return }
+        var dict = UserDefaults.standard.dictionary(forKey: aspectByShowKey) ?? [:]
+        dict[key] = [scale, ratio]
+        UserDefaults.standard.set(dict, forKey: aspectByShowKey)
+    }
     static func setSkipMarks(show: String, intro: Int, outro: Int) {
         let key = show.trimmingCharacters(in: .whitespaces)
         guard !key.isEmpty else { return }

@@ -480,10 +480,23 @@ struct AVPlayerContentView: View {
     @State private var videoZoomScale: CGFloat = 1.0
     /// 画面适配方式（播放设置 PLAY_SCALE）：适应屏幕/填满屏幕/拉伸填满（Rex 三档）；
     /// 播放器内切换与设置页共用同一键，跨集保留。
-    @AppStorage(HawkConfig.PLAY_SCALE) private var playScaleRaw = 0
+    @State private var playScaleRaw = 0
+    private var aspectShowKey: String {
+        let name = chromeContext?.showName ?? ""
+        return name.isEmpty ? danmakuTitle : name
+    }
+    private func loadPlayAspectForShow() {
+        let saved = AppSettings.playAspect(show: aspectShowKey)
+        playScaleRaw = saved.scale
+        playAspectRatioRaw = saved.ratio
+    }
+    private func savePlayAspectForShow() {
+        AppSettings.setPlayAspect(show: aspectShowKey,
+                                  scale: playScaleRaw, ratio: playAspectRatioRaw)
+    }
     private var playScale: PlayScaleMode { PlayScaleMode.from(raw: playScaleRaw) }
     /// 画面比例（PLAY_ASPECT_RATIO）：原始/16:9/4:3/21:9，与适配方式组合。
-    @AppStorage(HawkConfig.PLAY_ASPECT_RATIO) private var playAspectRatioRaw = 0
+    @State private var playAspectRatioRaw = 0
     private var playAspectRatio: PlayAspectRatioMode {
         PlayAspectRatioMode.from(raw: playAspectRatioRaw)
     }
@@ -620,6 +633,7 @@ struct AVPlayerContentView: View {
         #endif
         // 切集时地址先变、片名/集名后到（或反之）：任一变化都重拉，
         // Loader 按 key 去重，同集不重复请求。
+        .onChange(of: chromeContext?.showName) { _, _ in loadPlayAspectForShow() }
         .onChange(of: danmakuTitle) { _, _ in loadDanmaku() }
         .onChange(of: danmakuEpisode) { _, _ in loadDanmaku() }
         // TMDB 匹配迟到/集映射补齐：以校正档重拉（旧弹幕保留
@@ -645,6 +659,7 @@ struct AVPlayerContentView: View {
             }
             #endif
             PlayerAudioSession.activate()
+            loadPlayAspectForShow()
             syncRateFromSettings()
             setupPlayer()
             seekPreview.configure(urlString: urlString, headers: headers)
@@ -780,10 +795,12 @@ struct AVPlayerContentView: View {
         actions.onSelectAudioTrack = { selectAudioTrack(id: $0) }
         actions.onSelectPlayScale = { mode in
             playScaleRaw = mode.rawValue
+            savePlayAspectForShow()
             chrome.showOSD(text: "画面适配：\(mode.title)")
         }
         actions.onSelectPlayAspectRatio = { mode in
             playAspectRatioRaw = mode.rawValue
+            savePlayAspectForShow()
             chrome.showOSD(text: "画面比例：\(mode.title)")
         }
         #if os(iOS)
