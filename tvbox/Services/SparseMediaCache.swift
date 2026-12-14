@@ -66,10 +66,18 @@ final class SparseMediaCache: @unchecked Sendable {
     private var lastPrefetchRequest: (proxyURL: String?, fraction: Double,
                                       playing: Bool)?
     /// 连续预缓存（用户 2026-12-14：从播放点一直往前连续
-    /// 缓存，不是一段一段）：单流顺序拉取，播放限速让路、
-    /// 暂停全速；anchor 为本轮连续起点，缓存条只画
+    /// 缓存，不是一段一段）：单流顺序拉取。2026-12-15 改
+    /// 全速策略：首帧后立即网速拉满到上限/集尾，拉完即停
+    /// （射频突发后闲置，比全程限速慢拉更省电）；仅播放
+    /// 缓冲不足/卡顿时自动让路降速，暂停全速，低电量
+    /// 播放限速。anchor 为本轮连续起点，缓存条只画
     /// anchor 起的连续区间，散段不画，条连贯增长。
     private var prefetchPlaying = false
+    /// 播放健康度（播放器上报）：缓冲领先墙钟秒数与是否
+    /// 卡顿/重缓冲，决定全速还是让路降速。
+    private var playbackBufferAheadSeconds: Double?
+    private var playbackStruggling = false
+    private var lastThrottleMode = "全速"
     private var prefetchGeneration = 0
     private var continuousAnchor: [String: Double] = [:]
     private var continuousFrontier: Double = 0
@@ -993,9 +1001,9 @@ final class SparseMediaCache: @unchecked Sendable {
 
     // MARK: - 连续预缓存
 
-    /// 连续预缓存：起播后从播放点单流顺序向前拉到上限/
-    /// 集尾，播放/暂停都继续（播放限速让路正式播放、
-    /// 暂停全速）；seek 后 forceRestart 从新位置重新连续
+    /// 连续预缓存：首帧后从播放点单流顺序全速向前拉到
+    /// 上限/集尾，播放/暂停都继续（缓冲不足自动让路
+    /// 降速、暂停全速）；seek 后 forceRestart 从新位置重新连续
     /// 拉，已缓存块跳过不重拉。预载下一集期间闸门挂起
     /// 让路。开关关不拉。切后台申请有限后台时间，系统
     /// 回收即停，回前台由播放器再次调用续拉。
@@ -1055,7 +1063,7 @@ final class SparseMediaCache: @unchecked Sendable {
         prefetchState = "连续预缓存中"
         lock.unlock()
         beginBackgroundTaskIfNeeded()
-        log("连续预缓存启动 \(ctx.isHLS ? "HLS" : "直链") 起点\(Int(fraction * 100))% \(playing ? "播放限速" : "暂停全速") 上限\(ctx.limitBytes / 1024 / 1024)MB")
+        log("连续预缓存启动 \(ctx.isHLS ? "HLS" : "直链") 起点\(Int(fraction * 100))% \(playing ? "播放全速" : "暂停全速") 上限\(ctx.limitBytes / 1024 / 1024)MB")
         prefetchTask = Task { [weak self] in
             guard let self else { return }
             if ctx.isHLS {
@@ -1111,22 +1119,67 @@ final class SparseMediaCache: @unchecked Sendable {
         } ?? 0.1
         let frontier = continuousFrontier
         lock.unlock()
-        log("连续预缓存结束 已连续到\(Int(frontier * 100))% 本轮拉取\(fetched / 1024 / 1024)MB 均速\(String(format: "%.1f", Double(fetched) / 1048576 / elapsed))MB/s 现有缓存\(totalCachedBytes() / 1024 / 1024)MB")
+        log("连续预缓存结束 已连续到\(Int(frontier * 100))% 本轮拉取\(fetched / 1024 / 1024)MB 全速均速\(String(format: "%.1f", Double(fetched) / 1048576 / elapsed))MB/s 完成耗时\(String(format: "%.1f", elapsed))s 现有缓存\(totalCachedBytes() / 1024 / 1024)MB")
     }
 
-    /// 播放时限速让路：目标约 2MB/s（用户 2026-12-15：
-    /// 1MB/s 缓存条基本不动；2MB/s 不抢正式流又看得见
-    /// 增速）。按本块实际拉取耗时补睡到 字节/2MBps，
-    /// 拉取本身慢则不额外睡；低电量模式降到约 0.5MB/s，
-    /// 暂停仍全速补缓存。
+    /// 播放器上报播放健康度：缓冲领先（墙钟秒，已按倍速
+    /// 折算）与卡顿/重缓冲状态。模式变化记诊断，防刷屏
+    /// 只在全速↔让路切换时记一行。
+    func updatePlaybackHealth(bufferAheadSeconds: Double?,
+                              struggling: Bool) {
+        lock.lock()
+        playbackBufferAheadSeconds = bufferAheadSeconds
+        playbackStruggling = struggling
+        let mode = throttleModeLocked()
+        let changed = mode != lastThrottleMode
+        if changed { lastThrottleMode = mode }
+        let running = prefetchTask != nil
+        lock.unlock()
+        if changed, running {
+            let ahead = bufferAheadSeconds.map {
+                String(format: "%.1f", $0)
+            } ?? "未知"
+            log("连续预缓存\(mode) 缓冲领先\(ahead)s 卡顿=\(struggling)")
+        }
+    }
+
+    /// 当前限速档：全速 / 让路降速约 2MB/s（缓冲领先
+    /// <10 墙钟秒）/ 卡顿让路约 0.5MB/s / 低电量播放
+    /// 约 0.5MB/s。暂停恒全速（低电量暂停亦全速，
+    /// 拉完即停、射频闲置）。须持 lock 调用。
+    private func throttleModeLocked() -> String {
+        guard prefetchPlaying else { return "全速" }
+        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            return "低电量限速"
+        }
+        if playbackStruggling { return "卡顿让路降速" }
+        if let ahead = playbackBufferAheadSeconds, ahead < 10 {
+            return "缓冲不足让路降速"
+        }
+        return "全速"
+    }
+
+    private func throttleRateLocked() -> Double? {
+        switch throttleModeLocked() {
+        case "低电量限速", "卡顿让路降速":
+            return 512.0 * 1024
+        case "缓冲不足让路降速":
+            return 2.0 * 1024 * 1024
+        default:
+            return nil
+        }
+    }
+
+    /// 全速策略（用户 2026-12-15）：缓冲健康不睡、网速
+    /// 拉满，缓存完即停；缓冲不足/卡顿/低电量才按档
+    /// 补睡让路正式播放。按本块实际拉取耗时补睡到
+    /// 字节/档位速率，拉取本身慢则不额外睡。
     private func throttleIfPlaying(fetchedBytes: Int64,
                                    startedAt: Date) async {
         lock.lock()
-        let playing = prefetchPlaying
+        let rate = throttleRateLocked()
         lock.unlock()
-        guard playing, fetchedBytes > 0 else { return }
-        let rate = ProcessInfo.processInfo.isLowPowerModeEnabled
-            ? 512.0 * 1024 : 2.0 * 1024 * 1024
+        guard let rate, fetchedBytes > 0 else { return }
         let target = Double(fetchedBytes) / rate
         let elapsed = Date().timeIntervalSince(startedAt)
         if target > elapsed {
@@ -1386,7 +1439,7 @@ final class SparseMediaCache: @unchecked Sendable {
 
     /// 连续预缓存累计拉取字节（耗电诊断会话差值用）。
     /// 旧版返回 missBytes（正式播放+备机+预缓存经代理的
-    /// 全部 miss），均速记出 2.5-8MB/s 与播放限速口径
+    /// 全部 miss），均速记出 2.5-8MB/s 与连续流口径
     /// 对不上；现只计连续流自己拉的字节。
     func fetchedBytesSnapshot() -> Int64 {
         lock.lock(); defer { lock.unlock() }

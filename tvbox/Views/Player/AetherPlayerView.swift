@@ -433,9 +433,10 @@ final class AetherPlayerSessionController: ObservableObject {
             return ctx
         }
         PowerDiagnosticMonitor.shared.sessionStarted()
-        // 连续预缓存：起播后从播放点顺序向前拉，播放时
-        // 限速让路（时长已知后由 refreshCachedFractions
-        // 启动，锚点取真实播放位置而非 0）。
+        // 连续预缓存：首帧后立即从播放点顺序全速向前拉
+        // （recordFirstFrame 启动；时长后到则由
+        // refreshCachedFractions 补启动，锚点取真实
+        // 播放位置而非 0；缓冲不足自动让路降速）。
         guard let engine else {
             playbackError = "AetherEngine 初始化失败：\(engineCreateError ?? "未知错误")"
             isPreparing = false
@@ -959,10 +960,30 @@ final class AetherPlayerSessionController: ObservableObject {
         }
     }
 
-    /// 连续预缓存：从当前播放点顺序向前落盘到上限/集尾，
-    /// 播放限速、暂停全速；seek 后 forceRestart 换锚点。
+    /// 播放卡顿/重缓冲状态（phase/state 上报缓存让路）。
+    private var cachePlaybackStruggling = false
+
+    /// 上报播放健康度给连续预缓存：缓冲领先按倍速折算
+    /// 墙钟秒，<10s 或卡顿时缓存让路降速，其余全速。
+    private func reportCachePlaybackHealth() {
+        let ahead = bufferedSeconds.map {
+            max(0, ($0 - currentTimeSeconds)
+                / max(effectivePlaybackRate, 0.5))
+        }
+        SparseMediaCache.shared.updatePlaybackHealth(
+            bufferAheadSeconds: ahead,
+            struggling: wantsPlay && cachePlaybackStruggling)
+    }
+
+    /// 连续预缓存：首帧后从当前播放点顺序全速落盘到
+    /// 上限/集尾，拉完即停；缓冲不足让路、暂停全速；
+    /// seek 后 forceRestart 换锚点。首帧前不启动，
+    /// 不与起播探针抢带宽。
     private func startCachePrefetch(forceRestart: Bool = false) {
-        guard !currentIsLive, durationSeconds > 0 else { return }
+        guard !currentIsLive, durationSeconds > 0,
+              firstFrameRecordedGeneration == loadGeneration
+        else { return }
+        reportCachePlaybackHealth()
         continuousCacheURL = currentURLString
         SparseMediaCache.shared.startPrefetch(
             proxyURL: currentURLString,
@@ -985,7 +1006,9 @@ final class AetherPlayerSessionController: ObservableObject {
         // 挂起则更新恢复点为当前播放点；被停/失败/闸门
         // 泄漏恢复后自动重启。旧版只在地址变化时启动
         // 一次，被预载优先停掉后永不恢复、缓存条不动。
+        reportCachePlaybackHealth()
         if isOwner, !currentIsLive, durationSeconds > 0,
+           firstFrameRecordedGeneration == loadGeneration,
            currentURLString != nil, playbackError == nil {
             continuousCacheURL = currentURLString
             SparseMediaCache.shared.startPrefetch(
@@ -1114,7 +1137,7 @@ final class AetherPlayerSessionController: ObservableObject {
             beginForegroundRecovery()
         } else {
             wantsPlay = true
-            // 恢复播放：连续流切换播放限速档，不停。
+            // 恢复播放：连续流切换播放全速档（缓冲不足让路），不停。
             startCachePrefetch()
             if case .ended = engine.state {
                 reloadAt(0)
@@ -1612,7 +1635,16 @@ final class AetherPlayerSessionController: ObservableObject {
                 switch phase {
                 case .loading, .rebuffering, .stalled, .seeking:
                     self.isPreparing = true
+                    // 首帧后卡顿/重缓冲：连续预缓存让路降速，
+                    // 不与正式播放抢带宽。
+                    if self.firstFrameRecordedGeneration
+                        == self.loadGeneration {
+                        self.cachePlaybackStruggling = true
+                        self.reportCachePlaybackHealth()
+                    }
                 case .playing:
+                    self.cachePlaybackStruggling = false
+                    self.reportCachePlaybackHealth()
                     self.isPlaying = true
                     self.isPreparing = false
                     self.noteForegroundRecoveryPlaying()
@@ -1625,6 +1657,8 @@ final class AetherPlayerSessionController: ObservableObject {
                         self.onPlaybackEnded?()
                     }
                 case .paused, .error:
+                    self.cachePlaybackStruggling = false
+                    self.reportCachePlaybackHealth()
                     // phase 侧暂停/结束也要清 isPlaying：只靠
                     // state 侧清，phase 已停而 state 未变时
                     // isPlaying 卡 true，灵动岛/锁屏一直显
@@ -1676,6 +1710,9 @@ final class AetherPlayerSessionController: ObservableObject {
                 } else if value != self.bufferedSeconds {
                     self.bufferedSeconds = value
                 }
+                // 缓冲领先变化即时上报：不足让路、恢复全速，
+                // 不等 5 秒轮询。
+                self.reportCachePlaybackHealth()
                 self.refreshCachedFractions()
             }
             .store(in: &cancellables)
@@ -1684,6 +1721,8 @@ final class AetherPlayerSessionController: ObservableObject {
                 guard let self, self.isOwner, duration.isFinite, duration > 0
                 else { return }
                 self.durationSeconds = duration
+                // 时长后到且首帧已出：立即启动全速预缓存。
+                self.startCachePrefetch()
             }
             .store(in: &cancellables)
         engine.$audioTracks
@@ -1994,6 +2033,10 @@ final class AetherPlayerSessionController: ObservableObject {
         """
         // 首帧已出，补算被起播期推迟的徽章运行时事实。
         refreshBadgeFacts(telemetry: engine?.liveTelemetry)
+        // 首帧后立即全速连续预缓存（用户 2026-12-15：
+        // 网速拉满、缓存完即停更省电；缓冲不足自动
+        // 让路降速）。时长未到时由 duration sink 补启动。
+        startCachePrefetch()
     }
 
     private func reportFailure(message: String) {
