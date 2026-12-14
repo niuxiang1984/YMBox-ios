@@ -351,7 +351,7 @@ struct DetailView: View {
                 // iOS 26 原生 toolbar 承接返回/收藏（见
                 // nativeTopBarContent），overlay 只在低版本/macOS
                 // 显示自绘圆钮。
-                if !usesNativeTopBar && !discRevealing {
+                if !usesNativeTopBar && !discRevealing && !showFullScreen {
                     topBar
                         .padding(.horizontal, 12)
                         .padding(.top, 4)
@@ -413,7 +413,7 @@ struct DetailView: View {
         // 透明度跟随系统清透/着色/降低透明度），导航栏背景隐藏、
         // 海报仍延伸到栏下；低版本隐藏系统导航栏走自绘圆钮。
         // dock 两条路径都隐藏。
-        .detailTopBar(native: usesNativeTopBar && !discRevealing) { nativeTopBarContent }
+        .detailTopBar(native: usesNativeTopBar && !discRevealing && !showFullScreen) { nativeTopBarContent }
         .toolbar(.hidden, for: .tabBar)
         // 详情全屏：通知根视图隐藏悬浮 dock（旧版 dock 浮层一直盖在
         // 详情底部，看起来不是全屏）。
@@ -720,14 +720,22 @@ struct DetailView: View {
         }
         #endif
         #if os(iOS)
-        .fullScreenCover(isPresented: $showFullScreen, onDismiss: {
-            isFullScreenDismissing = false
-            discExiting = false
-            // discRevealing 已在出场开始时同钟预置并在
-            // cover 之下运行，此处不新建、不重启计时，
-            // 光碟放大与详情露出同一时钟，无跟不上。
-        }) {
-            fullScreenCoverContent
+        // 播放层同窗口 overlay，不走 fullScreenCover：cover 的
+        // UIKit dismiss 转场压不住（disablesAnimations 无效），
+        // 光碟放大满屏后整页仍下移飞出露下层真详情。overlay
+        // 撤除即瞬时接管，窗口本身即详情，无转场无飞出。
+        .overlay {
+            if showFullScreen {
+                fullScreenCoverContent
+                    .ignoresSafeArea()
+                    .transition(.identity)
+            }
+        }
+        .onChange(of: showFullScreen) { _, presented in
+            if !presented {
+                isFullScreenDismissing = false
+                discExiting = false
+            }
         }
         #endif
     }

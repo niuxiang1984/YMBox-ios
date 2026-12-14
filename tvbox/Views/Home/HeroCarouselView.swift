@@ -536,7 +536,7 @@ struct HeroCarouselView: View {
         }
         // 羽化带 220→380（用户真机见硬边）：终点仍在海报
         // 底，起点上移拉长过渡，亮海报无硬边。
-        let start = min(max(1 - 460 / max(height, 1), 0.20), 0.62) // 460: 海报内标题在 Logo 区前淡出，防双标题重叠
+        let start = min(max(1 - 210 / max(height, 1), 0.42), 0.66) // 同详情页：羽化带下移从 Logo 顶部开始（210）
         let gradient = longFeatherMask(start: start)
         cachedFeatherMask = (height, gradient)
         return gradient

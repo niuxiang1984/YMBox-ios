@@ -1435,7 +1435,19 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
 
     @ViewBuilder
     private func osdLayer(topInset: CGFloat) -> some View {
-        if state.osdIcon != nil || state.osdText != nil {
+        // 双击播放/暂停：系统液态玻璃圆钮居中（用户 2026-12-14）。
+        if state.osdText == nil,
+           let icon = state.osdIcon,
+           icon == "play.fill" || icon == "pause.fill" {
+            Image(systemName: icon)
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 76, height: 76)
+                .glassCircle(interactive: false, clear: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+        } else if state.osdIcon != nil || state.osdText != nil {
             VStack {
                 HStack(spacing: 10) {
                     if let icon = state.osdIcon {

@@ -84,15 +84,13 @@ struct BadgeRowView: View {
         Image(nsImage: image)
             .resizable()
             .aspectRatio(contentMode: .fit)
-            .frame(height: 22)
-            .frame(maxWidth: 132, alignment: .leading)
+            .frame(width: Self.displayWidth(for: image), height: 22)
             .accessibilityLabel(name)
         #else
         Image(uiImage: image)
             .resizable()
             .aspectRatio(contentMode: .fit)
-            .frame(height: 22)
-            .frame(maxWidth: 132, alignment: .leading)
+            .frame(width: Self.displayWidth(for: image), height: 22)
             .accessibilityLabel(name)
         #endif
     }
