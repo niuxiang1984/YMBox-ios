@@ -8,6 +8,8 @@ import SwiftData
 struct ContinueWatchingRow: View {
     @Environment(\.homeHeroTextColor) private var heroTextColor
     @Environment(\.homePushAction) private var pushAction
+    /// 长按删除单条历史（连带记录-历史，同一份 VodRecord）。
+    @Environment(\.modelContext) private var modelContext
     /// 容器宽（首页传入），卡宽约半屏。
     var containerWidth: CGFloat = 390
     @Query(sort: \VodRecord.updateTime, order: .reverse)
@@ -33,6 +35,13 @@ struct ContinueWatchingRow: View {
                                 card(item, width: cardWidth)
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    deleteRecord(item)
+                                } label: {
+                                    Label("删除记录", systemImage: "trash")
+                                }
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
@@ -42,6 +51,17 @@ struct ContinueWatchingRow: View {
         }
         .task(id: records.prefix(12).map(\.vodId).joined(separator: ",")) {
             await loadStills()
+        }
+    }
+
+    /// 删除单条历史：VodRecord 与记录-历史同一份，删掉两处一起消失。
+    private func deleteRecord(_ item: VodRecord) {
+        stillURLs[item.vodId] = nil
+        modelContext.delete(item)
+        do {
+            try modelContext.save()
+        } catch {
+            print("删除历史记录失败: \(error)")
         }
     }
 
