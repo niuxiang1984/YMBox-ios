@@ -345,7 +345,7 @@ struct DetailView: View {
                                        heroProgress: (scrollProgress(size: containerSize) * 48).rounded() / 48,
                                        // 上滑后终点背景上加 YMMusic 两团雾随进度淡入（同首页，用户 2026-12-12）。
                                        scrollMists: true,
-                                       mistPaused: discRevealing || discEntering)
+                                       mistPaused: discRevealing || discEntering || showFullScreen)
                     .ignoresSafeArea()
                     .opacity(discRevealing || discExiting ? 0 : 1)
 

@@ -995,14 +995,18 @@ final class SparseMediaCache: @unchecked Sendable {
         log("连续预缓存结束 已连续到\(Int(frontier * 100))% 本轮拉取\(fetched / 1024 / 1024)MB 均速\(String(format: "%.1f", Double(fetched) / 1048576 / elapsed))MB/s 现有缓存\(totalCachedBytes() / 1024 / 1024)MB")
     }
 
-    /// 播放时限速让路：每拉一块（4MB）歇 1 秒，连续流
-    /// 约 ≤4MB/s，正式播放带宽优先；暂停不歇全速。
+    /// 播放时限速让路（耗电审计 2026-12-15：4MB/s 连续
+    /// 拉取+落盘与 2 倍速播放流叠加，射频/闪存双倍功耗）：
+    /// 每拉一块（4MB）歇 4 秒，连续流约 ≤1MB/s；低电量
+    /// 模式播放时歇 30 秒近乎停拉，暂停仍全速补缓存。
     private func throttleIfPlaying() async {
         lock.lock()
         let playing = prefetchPlaying
         lock.unlock()
         if playing {
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+            try? await Task.sleep(
+                nanoseconds: lowPower ? 30_000_000_000 : 4_000_000_000)
         }
     }
 

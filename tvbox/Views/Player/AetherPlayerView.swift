@@ -127,6 +127,7 @@ final class AetherPlayerSessionController: ObservableObject {
     private var badgeProbe: BadgeMediaProbe.Result?
     private var badgeProbeURL: String?
     private var lastNetSpeedUpdateAt: Date?
+    private var lastProgressCallbackAt: Date?
     private var startupProfileNote = ""
     /// 当前 load 是否走了 nativeRemoteHLS（AVPlayer 直交，
     /// remoteBypass）：真机 nativeItemFailed 首帧未到时自动
@@ -1523,11 +1524,22 @@ final class AetherPlayerSessionController: ObservableObject {
             .sink { [weak self] time in
                 guard let self, self.isOwner, time.isFinite, time >= 0
                 else { return }
-                if abs(time - self.currentTimeSeconds) > 0.01 {
+                // 耗电: AE 时钟高频推送, @Published 逐 tick 驱动
+                // chrome 整页重渲染。进度发布 0.2s 步进、进度
+                // 回调 1s 节流(近尾/预载触发点不节流)。
+                if abs(time - self.currentTimeSeconds) >= 0.2
+                    || time < self.currentTimeSeconds {
                     self.currentTimeSeconds = time
                 }
-                self.onProgressChanged?(
-                    time, self.durationSeconds > 0 ? self.durationSeconds : nil)
+                let nearEnd = self.durationSeconds > 0
+                    && self.durationSeconds - time <= 200
+                if nearEnd || self.lastProgressCallbackAt.map({
+                    Date().timeIntervalSince($0) >= 1
+                }) ?? true {
+                    self.lastProgressCallbackAt = Date()
+                    self.onProgressChanged?(
+                        time, self.durationSeconds > 0 ? self.durationSeconds : nil)
+                }
                 // 播完兜底：AE 有时不发 ended 只停在尾帧，
                 // 距尾 0.5s 内且曾播放即报结束切下一集。
                 if self.durationSeconds > 10, self.wantsPlay,
@@ -1717,7 +1729,7 @@ final class AetherPlayerSessionController: ObservableObject {
         let now = Date()
         if !badgeRuntimeSources.isEmpty,
            let last = lastBadgeFactsRefreshAt,
-           now.timeIntervalSince(last) < 2 {
+           now.timeIntervalSince(last) < 10 {
             return
         }
         lastBadgeFactsRefreshAt = now
