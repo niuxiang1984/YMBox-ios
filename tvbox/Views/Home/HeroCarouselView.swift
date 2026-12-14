@@ -280,6 +280,7 @@ struct HeroCarouselView: View {
         // 挂祖先 UIScrollView 并行识别，横向占优才接管，纵向滚动
         // 不抢；触摸不拦截、点击照常进搜索（滑动中抑制点击）。
         .onAppear {
+            seedTmdbFromDisk()
             refreshRenderedPages()
             refreshPageData()
             reportColor()
@@ -299,6 +300,7 @@ struct HeroCarouselView: View {
             isSettling = false
             pendingTmdbCache = [:]
             onSlideStateChange(false)
+            seedTmdbFromDisk()
             refreshRenderedPages()
             refreshPageData()
             reportColor()
@@ -656,6 +658,22 @@ struct HeroCarouselView: View {
     /// TMDB 增强加载。deferred=true 时延后 450ms 再跑
     /// （落位后调用）：吸附动画与落位重栅格先完成，预取
     /// 解码/匹配请求不抢帧；期间起滑即作废本轮。
+    /// 冷启动同步种子：当前±2 页先用落盘匹配（全量/快速
+    /// 结果）定图源，首帧即 TMDB 大海报 URL，图片本体从
+    /// URLCache 磁盘本地读，零网络；快速结果的 detail
+    /// 补全由 loadTmdb 的 matchPoster 后台触发。
+    private func seedTmdbFromDisk() {
+        guard TmdbSettings.isActive, !videos.isEmpty else { return }
+        for offset in [0, 1, -1, 2, -2] {
+            let index = (currentIndex + offset + videos.count) % videos.count
+            let video = videos[index]
+            guard tmdbCache[video.resourceID] == nil,
+                  let match = TmdbService.synchronousDiskMatch(
+                    name: video.name, year: video.year) else { continue }
+            tmdbCache[video.resourceID] = match
+        }
+    }
+
     private func loadTmdb(deferred: Bool = false) {
         if deferred {
             deferredLoadGeneration += 1
@@ -682,7 +700,10 @@ struct HeroCarouselView: View {
         var seenIndices = Set<Int>()
         for (index, priority) in prioritized where seenIndices.insert(index).inserted {
             let video = videos[index]
-            guard tmdbCache[video.resourceID] == nil,
+            // 落盘种子是快速结果时仍要走 matchPoster 触发
+            // 后台补 detail（其本身同步命中不发 API 请求）。
+            guard tmdbCache[video.resourceID] == nil
+                    || tmdbCache[video.resourceID]?.isPosterOnly == true,
                   pendingTmdbCache[video.resourceID] == nil else { continue }
             Task { @MainActor in
                 guard let match = await TmdbService.shared.matchPoster(

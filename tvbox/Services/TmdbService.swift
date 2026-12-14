@@ -207,8 +207,66 @@ lhs.rawValue < rhs.rawValue
 }
 }
 
+/// 落盘匹配表同步快照：冷启动 Hero 首帧同步命中落盘匹配
+/// （借鉴 261124 匹配缓存落盘同步命中），不先闪站点图再等
+/// actor 异步返回。整表只解码一次，actor 写入时同步更新，
+/// 清缓存时置空防复活。图片本体仍走 URLCache 磁盘本地读。
+final class TmdbDiskSnapshot: @unchecked Sendable {
+static let shared = TmdbDiskSnapshot()
+static let key = "tmdb_match_cache_v1"
+private let lock = NSLock()
+private var table: [String: TmdbMatch]?
+private init() {}
+func loadedTable() -> [String: TmdbMatch] {
+lock.lock()
+defer { lock.unlock() }
+if let table { return table }
+var decoded: [String: TmdbMatch] = [:]
+if let data = UserDefaults.standard.data(forKey: Self.key),
+let value = try? JSONDecoder().decode(
+[String: TmdbMatch].self, from: data) {
+decoded = value
+}
+table = decoded
+return decoded
+}
+func match(forKey key: String) -> TmdbMatch? {
+loadedTable()[key]
+}
+func set(_ match: TmdbMatch, forKey key: String) {
+lock.lock()
+defer { lock.unlock() }
+if table == nil { table = [:] }
+table?[key] = match
+}
+func invalidate() {
+lock.lock()
+defer { lock.unlock() }
+table = [:]
+}
+}
+
 actor TmdbService {
 static let shared = TmdbService()
+
+/// 冷启动同步命中落盘匹配（全量或快速结果均可先出图，
+/// 快速结果的 detail 补全仍由 matchPoster 后台触发）。
+nonisolated static func synchronousDiskMatch(name: String,
+year: String) -> TmdbMatch? {
+guard TmdbSettings.isActive else { return nil }
+let query = cleanTitle(name)
+guard !query.isEmpty else { return nil }
+let yearInt = Int(year.prefix(4)) ?? 0
+let cacheKey = normalize(query) + "|" + String(yearInt)
++ "|" + TmdbSettings.selectionSignature
+return TmdbDiskSnapshot.shared.match(forKey: cacheKey)
+}
+
+/// 进后台立即落盘待写表，杀进程重进不丢快速结果。
+func flushDiskPersist() {
+diskPersistGeneration += 1
+persistDisk(generation: diskPersistGeneration)
+}
 
 private var memoryCache: [String: TmdbMatch?] = [:]
 private var inFlight: [String: Task<TmdbMatch?, Never>] = [:]
@@ -455,7 +513,8 @@ posterCache.removeAll()
 posterImagesApplied.removeAll()
 negativeCache.removeAll()
 fullMatchFailedAt.removeAll()
-diskCacheMemory = nil
+diskCacheMemory = [:]
+TmdbDiskSnapshot.shared.invalidate()
 diskPersistGeneration += 1
 logoRevalidated.removeAll()
 imageRevalidated.removeAll()
@@ -1168,7 +1227,7 @@ return ((a["vote_average"] as? NSNumber)?.doubleValue ?? 0)
 
 // MARK: 片名清洗/归一化（简化版 Android cleanTitle/normalizeForMatch）
 
-static func cleanTitle(_ raw: String) -> String {
+nonisolated static func cleanTitle(_ raw: String) -> String {
 var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 if let slash = text.firstIndex(of: "/") {
 text = String(text[..<slash]).trimmingCharacters(in: .whitespaces)
@@ -1221,7 +1280,7 @@ options: [.regularExpression,.caseInsensitive]
 return text.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : text
 }
 
-static func normalize(_ raw: String) -> String {
+nonisolated static func normalize(_ raw: String) -> String {
 let cleaned = cleanTitle(raw).replacingOccurrences(of: "剧场版", with: "剧场")
 let punctuation = CharacterSet(charactersIn: " \t！？!?，,。、；;：:·～~…—－“”‘’\"'（）()[]《》〈〉")
 return cleaned.lowercased()
@@ -1231,7 +1290,7 @@ return cleaned.lowercased()
 
 // MARK: 落盘缓存（UserDefaults JSON，上限 300 条）
 
-private static let diskKey = "tmdb_match_cache_v1"
+private static let diskKey = TmdbDiskSnapshot.key
 /// 落盘整表只解码一次并内存持有：旧版每次命中/写入都
 /// 整表重复解码，首页几十张卡片反复解 300 条 JSON。
 private var diskCacheMemory: [String: TmdbMatch]?
@@ -1239,13 +1298,8 @@ private var diskPersistGeneration = 0
 
 private func diskEntry(_ key: String) -> TmdbMatch? {
 if diskCacheMemory == nil {
-if let data = UserDefaults.standard.data(forKey: Self.diskKey),
-let decoded = try? JSONDecoder().decode(
-[String: TmdbMatch].self, from: data) {
-diskCacheMemory = decoded
-} else {
-diskCacheMemory = [:]
-}
+// 与同步快照共用一次解码结果，整表全程只解码一次。
+diskCacheMemory = TmdbDiskSnapshot.shared.loadedTable()
 }
 return diskCacheMemory?[key]
 }
@@ -1263,6 +1317,7 @@ if cache.count > 300 {
 for stale in cache.keys.prefix(cache.count - 300) { cache[stale] = nil }
 }
 diskCacheMemory = cache
+TmdbDiskSnapshot.shared.set(match, forKey: key)
 scheduleDiskPersist()
 }
 

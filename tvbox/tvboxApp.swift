@@ -46,6 +46,9 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
             ) { note in
                 if note.name == UIApplication.didEnterBackgroundNotification {
                     CrashLogStore.markCleanExit()
+                    // TMDB 匹配表合并落盘立即刷盘：杀进程重进
+                    // Hero 仍同步命中落盘匹配，不重新拉大海报。
+                    Task { await TmdbService.shared.flushDiskPersist() }
                 }
                 ImageCache.shared.clear()
                 Task { @MainActor in
