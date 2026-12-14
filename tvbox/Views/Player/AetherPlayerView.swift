@@ -208,7 +208,8 @@ final class AetherPlayerSessionController: ObservableObject {
     static func preloadStandby(url: URL, headers: [String: String],
                                subtitles: [SourceSubtitle],
                                source: String,
-                               startPosition: Double = 0) {
+                               startPosition: Double = 0,
+                               showKeys: [String] = []) {
         guard standbyURLString != url.absoluteString || !standbyReady
         else { return }
         standbyTask?.cancel()
@@ -237,8 +238,12 @@ final class AetherPlayerSessionController: ObservableObject {
                         httpHeaders: subtitle.headers.isEmpty
                             ? nil : subtitle.headers)
                 }
-                options.preferredSubtitleLanguages =
-                    ["zh-Hans", "zh", "chi", "en"]
+                // 未手动开过字幕的剧不给偏好语言，备机不
+                // 自动选轨（每集自动开字幕即此）。
+                if AppSettings.subtitleEnabled(anyOf: showKeys) == true {
+                    options.preferredSubtitleLanguages =
+                        ["zh-Hans", "zh", "chi", "en"]
+                }
                 let profile = startupProfile(url: url, isLive: false)
                 if let probesize = profile.probesize {
                     options.probesize = probesize
@@ -2048,7 +2053,9 @@ final class AetherPlayerSessionController: ObservableObject {
     func scrubPreviewImage(seconds: Double) async -> PlatformImage? { nil }
     static func preloadStandby(url: URL, headers: [String: String],
                                subtitles: [SourceSubtitle],
-                               source: String) {}
+                               source: String,
+                               startPosition: Double = 0,
+                               showKeys: [String] = []) {}
     func applyPlayScale(_ mode: PlayScaleMode) {}
     func togglePictureInPicture() {}
 }

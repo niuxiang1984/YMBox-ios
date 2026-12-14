@@ -65,7 +65,7 @@ struct DanmakuOverlay: View {
     }
 }
 
-private struct DanmakuConfig {
+struct DanmakuConfig {
     var width: CGFloat
     var height: CGFloat
     var alpha: Double
