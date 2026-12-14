@@ -315,7 +315,13 @@ final class SparseMediaCache: @unchecked Sendable {
         let tmp = dir.appendingPathComponent("block-\(index).tmp")
         let dst = blockURL(key, index)
         do {
-            try data.write(to: tmp, options: .atomic)
+            // 直写 tmp 再 move：.atomic 会再套一层临时文件
+            // 写+rename，播放期每 4MB 一次纯多余 IO。
+            try? FileManager.default.removeItem(at: tmp)
+            FileManager.default.createFile(atPath: tmp.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: tmp)
+            try handle.write(contentsOf: data)
+            try handle.close()
             try? FileManager.default.removeItem(at: dst)
             try FileManager.default.moveItem(at: tmp, to: dst)
         } catch {
@@ -1347,6 +1353,21 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
 
     /// 带错误码版：区分取消（-999，引擎断开/切集，不记
     /// 失败）与真断流/超时（重试后汇总计数）。
+    /// 共享 session：旧版每 4MB 块新建 URLSession+队列，
+    /// 播放期每几秒建拆一次连接池/队列纯耗电。共享
+    /// session 按 task 路由到各 fetcher，连接复用。
+    private static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 300
+        config.httpMaximumConnectionsPerHost = 6
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 4
+        return URLSession(configuration: config,
+                          delegate: RangeBlockRouter.shared,
+                          delegateQueue: queue)
+    }()
+
     static func fetchDetailed(request: URLRequest, cap: Int,
                               require206: Bool = false,
                               onChunk: ((Data) -> Void)?) async
@@ -1356,17 +1377,9 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 fetcher.continuation = continuation
-                let config = URLSessionConfiguration.ephemeral
-                config.timeoutIntervalForRequest = 30
-                config.timeoutIntervalForResource = 300
-                let queue = OperationQueue()
-                queue.maxConcurrentOperationCount = 1
-                let session = URLSession(configuration: config,
-                                         delegate: fetcher,
-                                         delegateQueue: queue)
-                fetcher.session = session
-                let task = session.dataTask(with: request)
+                let task = sharedSession.dataTask(with: request)
                 fetcher.task = task
+                RangeBlockRouter.shared.register(fetcher, for: task)
                 task.resume()
             }
         } onCancel: {
@@ -1381,7 +1394,7 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
         let continuation = self.continuation
         self.continuation = nil
         lock.unlock()
-        session?.finishTasksAndInvalidate()
+        if let task { RangeBlockRouter.shared.unregister(task) }
         continuation?.resume(returning: (http, data, errorCode))
     }
 
@@ -1409,9 +1422,17 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
             finish()
             return
         }
-        let slice = data.prefix(room)
-        self.data.append(slice)
-        onChunk?(Data(slice))
+        // 零拷贝转发：整块未截断时直接把 URLSession 的
+        // Data 交给下游（append 保留一份落盘用），不再
+        // Data(slice) 多拷一遍；截断时才切。
+        if data.count <= room {
+            self.data.append(data)
+            onChunk?(data)
+        } else {
+            let slice = data.prefix(room)
+            self.data.append(slice)
+            onChunk?(Data(slice))
+        }
         if self.data.count >= cap, data.count > room {
             // 上游给的比 cap 多（忽略 Range 整文件）：截断
             // 取消，调用方按状态码/字节数判不可缓存。
@@ -1452,6 +1473,61 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
             completionHandler(nil)
             return
         }
+        completionHandler(request)
+    }
+}
+
+
+/// 共享 session 的 delegate 路由：按 task 分发到 fetcher。
+final class RangeBlockRouter: NSObject, URLSessionDataDelegate,
+    @unchecked Sendable {
+    static let shared = RangeBlockRouter()
+    private let lock = NSLock()
+    private var fetchers: [Int: RangeBlockFetcher] = [:]
+
+    func register(_ fetcher: RangeBlockFetcher, for task: URLSessionTask) {
+        lock.lock(); fetchers[task.taskIdentifier] = fetcher; lock.unlock()
+    }
+    func unregister(_ task: URLSessionTask) {
+        lock.lock(); fetchers.removeValue(forKey: task.taskIdentifier); lock.unlock()
+    }
+    private func fetcher(for task: URLSessionTask) -> RangeBlockFetcher? {
+        lock.lock(); defer { lock.unlock() }
+        return fetchers[task.taskIdentifier]
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let f = fetcher(for: dataTask) else { completionHandler(.cancel); return }
+        f.urlSession(session, dataTask: dataTask, didReceive: response,
+                     completionHandler: completionHandler)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        fetcher(for: dataTask)?.urlSession(session, dataTask: dataTask, didReceive: data)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        fetcher(for: task)?.urlSession(session, task: task, didCompleteWithError: error)
+    }
+    func urlSession(_ session: URLSession,
+                    didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod
+            == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard !(request.url.map {
+            PrebufferCacheService.isOwnProxyURL($0.absoluteString)
+        } ?? false) else { completionHandler(nil); return }
         completionHandler(request)
     }
 }
@@ -1592,9 +1668,13 @@ final class CachedDirectStream: @unchecked Sendable {
                 let to = min(offset + want - chunkStart,
                              Int64(chunk.count))
                 guard to > from else { return }
-                let slice = chunk.subdata(
-                    in: Int(from)..<Int(to))
-                self.sendBlocking(slice)
+                // 整 chunk 落在所需区间内零拷贝直发。
+                if from == 0, to == Int64(chunk.count) {
+                    self.sendBlocking(chunk)
+                } else {
+                    self.sendBlocking(chunk.subdata(
+                        in: Int(from)..<Int(to)))
+                }
             }
             if Task.isCancelled || outcome.cancelled {
                 // 引擎已断开/切集：静默收尾，不记失败刷屏。
