@@ -83,8 +83,9 @@ test("Baidu episodes require Baidu cookie and resolve via sharedownload", async 
     { baiduCookie: "BDUSS=fixture-value-long" }, async (url, options) => {
       calls.push(String(url));
       if (String(url).includes("d.pcs.baidu.com")) {
-        // 并行探活：五形态同时发，任一形态 206 即胜出。
-        assert.equal(options.headers.Range, "bytes=0-1023");
+        // 并行探活：多形态同时发（含无 Range 形态），任一 206 即胜出。
+        assert.ok(options.headers.Range === undefined
+          || options.headers.Range === "bytes=0-1023");
         return new Response("x", { status: 206,
           headers: { "content-type": "video/mp4" } });
       }
@@ -97,7 +98,7 @@ test("Baidu episodes require Baidu cookie and resolve via sharedownload", async 
   assert.equal(result.url, "https://d.pcs.baidu.com/file/x");
   assert.equal(result.localProxy, false);
   assert.match(result.diagnostic,
-    /分享直链 百度直链探活 胜出=\S+ 探活耗时\d+ms（并行\d+形态）｜\S+ 206@d\.pcs\.baidu\.com video\/mp4 胜出/);
+    /分享直链 百度直链探活 胜出=\S+ 探活耗时\d+ms（并行\d+形态）｜.*206@d\.pcs\.baidu\.com video\/mp4 胜出/);
   // tplconfig + sharedownload + 并行探活（胜出即返回，不等其余形态）。
   assert.ok(calls.length >= 3);
 });

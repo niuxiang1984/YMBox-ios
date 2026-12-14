@@ -137,11 +137,20 @@ async function baiduDlinkProbe(link, cookie, fetchValue) {
       header: { "User-Agent": BAIDU_UA,
                 Referer: "https://pan.baidu.com/", Cookie: cookie } },
     { label: "netdisk无Cookie",
-      header: { "User-Agent": "netdisk;13.0.0;PC;PC-Windows;10.0.19045;WindowsBaiduYunGuanJia" } }
+      header: { "User-Agent": "netdisk;13.0.0;PC;PC-Windows;10.0.19045;WindowsBaiduYunGuanJia" } },
+    // Transfer (filemetas) dlinks also answer the P2SP client UA,
+    // and some PCS nodes reject a small Range probe outright while
+    // serving a plain GET; cover both shapes before declaring 403.
+    { label: "P2SP+BDUSS",
+      header: { "User-Agent": "netdisk;P2SP;3.0.0.8;netdisk;11.12.3;ANG-AN00;android-android;10.0;JSbridge4.4.0;jointBridge;1.1.0;",
+                ...(bduss ? { Cookie: bduss } : {}) } },
+    { label: "netdisk+BDUSS无Range", noRange: true,
+      header: { "User-Agent": "netdisk;13.0.0;PC;PC-Windows;10.0.19045;WindowsBaiduYunGuanJia",
+                ...(bduss ? { Cookie: bduss } : {}) } }
   ];
   const seen = new Set();
   const unique = candidates.filter(candidate => {
-    const key = JSON.stringify(candidate.header);
+    const key = JSON.stringify([candidate.header, candidate.noRange === true]);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -150,6 +159,11 @@ async function baiduDlinkProbe(link, cookie, fetchValue) {
   const finish = (header, winner, notes) => ({
     header,
     localProxy: winner === null,
+    // Every shape answered 403: the dlink itself refuses this
+    // session (stale BDUSS/STOKEN for download), local proxying
+    // the same headers cannot help — caller reports re-login.
+    rejected403: winner === null && notes.length > 0
+      && notes.every(note => note.includes("403@")),
     diagnostic: `百度直链探活 胜出=${winner ?? "无（全拒，走本地代理）"}`
       + ` 探活耗时${Date.now() - startedAt}ms（并行${unique.length}形态）`
       + (notes.length ? `｜${notes.join("；")}` : "")
@@ -165,7 +179,9 @@ async function baiduDlinkProbe(link, cookie, fetchValue) {
       let probe = null;
       for (let hop = 0; hop <= 5; hop += 1) {
         probe = await fetchValue(target, {
-          headers: { ...candidate.header, Range: "bytes=0-1023" },
+          headers: candidate.noRange
+            ? { ...candidate.header }
+            : { ...candidate.header, Range: "bytes=0-1023" },
           redirect: "manual",
           signal: controller.signal });
         chain.push(`${probe.status}@${probeHost(target)}`);
@@ -285,6 +301,11 @@ async function baiduTransferFallback({ file, shareid, uk, cookie, headers, fetch
     const link = metaBody?.list?.[0]?.dlink || metaBody?.info?.[0]?.dlink;
     if (link) {
       const probe = await baiduDlinkProbe(link, cookie, fetchValue);
+      if (probe.rejected403) {
+        return { error: `转存直链全形态403（${probe.diagnostic}），`
+          + "百度登录态对下载已失效，请在配置中心重新登录百度网盘",
+          authRequired: true };
+      }
       return { parse: 0, jx: 0, url: link, header: probe.header,
                diagnostic: `转存直链 ${probe.diagnostic}`,
                localProxy: probe.localProxy };
@@ -447,6 +468,11 @@ async function playBaiduEpisode(file, credentials, fetchValue) {
         // Baidu dlinks reject browser UAs (403); spider convention is
         // the pan.baidu.com client UA for playback.
         const probe = await baiduDlinkProbe(link, cookie, fetchValue);
+        if (probe.rejected403) {
+          throw new GatewayError("CLOUD_AUTH_REQUIRED",
+            `百度直链全形态403（${probe.diagnostic}，${diag()}），`
+              + "百度登录态对下载已失效，请在配置中心重新登录百度网盘", 401);
+        }
         return { parse: 0, jx: 0, url: link, header: probe.header,
                  diagnostic: `分享直链 ${probe.diagnostic}`,
                  localProxy: probe.localProxy };
@@ -468,9 +494,11 @@ async function playBaiduEpisode(file, credentials, fetchValue) {
         file, shareid, uk, cookie, headers, fetchValue, diag
       }).catch(error => ({ error: error?.message || "转存兜底失败" }));
       if (transferred?.url) return transferred;
-      throw new GatewayError("CLOUD_PLAYBACK_FAILED",
+      throw new GatewayError(
+        transferred?.authRequired ? "CLOUD_AUTH_REQUIRED" : "CLOUD_PLAYBACK_FAILED",
         `百度播放地址解析失败（sharedownload errno ${errno}，转存兜底：`
-          + `${transferred?.error || "未取到直链"}，${diag()}）`, 502);
+          + `${transferred?.error || "未取到直链"}，${diag()}）`,
+        transferred?.authRequired ? 401 : 502);
     }
     if (errno === 112 && attempt === 0) continue;
     const auth = errno === -6;
