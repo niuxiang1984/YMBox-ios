@@ -183,11 +183,11 @@ struct PlayerGestureLayer: View {
             // 顶/底栏已避安全区下移/上抬，避让区同步跟随，
             // 否则竖屏返回钮落在手势区内被抢点。
             let insets = geometry.safeAreaInsets
-            let topZone = portrait ? 72 : (forTap ? 64 : 84)
+            let topZone: CGFloat = portrait ? 72 : (forTap ? 64 : 84)
             if location.y < insets.top + topZone { return true }
             // 横屏点按底避让只含进度条行+按钮行（约 112pt），
             // Logo/徽章行空白可点隐藏；竖屏控件行数多，保持原值。
-            let bottomZone = portrait ? 220 : (forTap ? 112 : 156)
+            let bottomZone: CGFloat = portrait ? 220 : (forTap ? 112 : 156)
             if location.y > size.height - insets.bottom - bottomZone { return true }
             // 侧边按钮：左右边缘、垂直居中。
             if (location.x < 88 || location.x > size.width - 88),

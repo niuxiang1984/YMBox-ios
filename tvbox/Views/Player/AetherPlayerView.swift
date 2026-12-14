@@ -2464,22 +2464,24 @@ struct AetherPlayerContentView: View {
                 #endif
             }
         }
-        .onDisappear {
-            endBoost()
-            scrubTask?.cancel()
-            danmakuDelayTask?.cancel()
-            danmakuLoader.cancel()
-            PlayerIdleTimer.shared.end(owner: sleepPreventionOwner)
-            PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
-            #if os(iOS)
-            // 音频中切内核重建不恢复（保存的视频方向要留给
-            // 退出音频）；关播放路径已在关 cover 前 restore。
-            if isFullScreen, audioMode?.wrappedValue != true {
-                PlayerOrientation.restore()
-            }
-            #endif
-            if sharedController == nil { controller.stop() }
+        .onDisappear { handleDisappear() }
+    }
+
+    private func handleDisappear() {
+        endBoost()
+        scrubTask?.cancel()
+        danmakuDelayTask?.cancel()
+        danmakuLoader.cancel()
+        PlayerIdleTimer.shared.end(owner: sleepPreventionOwner)
+        PlayerNowPlaying.shared.end(owner: sleepPreventionOwner)
+        #if os(iOS)
+        // 音频中切内核重建不恢复（保存的视频方向要留给
+        // 退出音频）；关播放路径已在关 cover 前 restore。
+        if isFullScreen, audioMode?.wrappedValue != true {
+            PlayerOrientation.restore()
         }
+        #endif
+        if sharedController == nil { controller.stop() }
     }
 
     private var chromeModel: PlayerChromeModel {

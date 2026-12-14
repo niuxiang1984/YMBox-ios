@@ -842,12 +842,11 @@ struct DetailDiscTransitionOverlay: View {
                     let s = max(discW / w, 0.01)
                     Group {
                         #if os(macOS)
-                        Image(nsImage: detailSnapshot).resizable()
+                        Image(nsImage: detailSnapshot).resizable().interpolation(.medium)
                         #else
-                        Image(uiImage: detailSnapshot).resizable()
+                        Image(uiImage: detailSnapshot).resizable().interpolation(.medium)
                         #endif
                     }
-                    .interpolation(.medium)
                     .frame(width: w, height: h)
                     .clipShape(RevealWindowShape(
                         height: discH / s,
