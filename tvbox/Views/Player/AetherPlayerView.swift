@@ -93,6 +93,9 @@ final class AetherPlayerSessionController: ObservableObject {
     private var loadReturnedAt: Date?
     private var firstFrameRecordedGeneration = 0
     private var lastBadgeFactsRefreshAt: Date?
+    /// 文件头探针结果（补 AE 不暴露的编码/位深/帧率/轨语言）。
+    private var badgeProbe: BadgeMediaProbe.Result?
+    private var badgeProbeURL: String?
     private var lastNetSpeedUpdateAt: Date?
     private var startupProfileNote = ""
     /// 当前 load 是否走了 nativeRemoteHLS（AVPlayer 直交，
@@ -1151,7 +1154,9 @@ final class AetherPlayerSessionController: ObservableObject {
         case .hdr10: facts.dynamicRangeRaw = "HDR10"
         case .hdr10Plus: facts.dynamicRangeRaw = "HDR10+"
         case .hlg: facts.dynamicRangeRaw = "HLG"
-        case .sdr: facts.dynamicRangeRaw = ""
+        // SDR 是 AE 明示的真实档位，徽章包有 SDR 枚；
+        // 旧版留空恒少一枚。
+        case .sdr: facts.dynamicRangeRaw = "SDR"
         }
         if let mbps = telemetry?.instantBitrateMbps
             ?? telemetry?.averageBitrateMbps, mbps > 0, mbps.isFinite {
@@ -1172,8 +1177,49 @@ final class AetherPlayerSessionController: ObservableObject {
             facts.sampleRate = audio.sampleRate
             facts.audioBitrate = Int(min(max(audio.bitrate, 0), 100_000_000))
         }
+        // 文件头探针：每地址探一次（预拉片头/回环 Range），
+        // 补编码/位深/帧率/容器；探到后重算候选。
+        if let urlString = currentURLString, badgeProbeURL != urlString {
+            badgeProbeURL = urlString
+            badgeProbe = nil
+            let headers = currentHeaders
+            Task { [weak self] in
+                let probed = await BadgeMediaProbe.probe(
+                    urlString: urlString, headers: headers)
+                guard let self, self.badgeProbeURL == urlString,
+                      let probed else { return }
+                self.badgeProbe = probed
+                self.lastBadgeFactsRefreshAt = nil
+                self.refreshBadgeFacts(
+                    telemetry: self.engine?.liveTelemetry)
+            }
+        }
+        if let probed = badgeProbe?.facts {
+            if facts.videoCodecRaw.isEmpty {
+                facts.videoCodecRaw = probed.videoCodecRaw
+            }
+            if facts.bitDepth <= 0 { facts.bitDepth = probed.bitDepth }
+            if facts.frameRate <= 0 { facts.frameRate = probed.frameRate }
+            if facts.containerMime.isEmpty {
+                facts.containerMime = probed.containerMime
+            }
+            if facts.width <= 0 { facts.width = probed.width }
+            if facts.height <= 0 { facts.height = probed.height }
+            if facts.channels <= 0 { facts.channels = probed.channels }
+            if facts.sampleRate <= 0 {
+                facts.sampleRate = probed.sampleRate
+            }
+            // 探针动态范围（PQ/HLG/DV）优先于 AE 泛称 SDR。
+            if !probed.dynamicRangeRaw.isEmpty {
+                facts.dynamicRangeRaw = probed.dynamicRangeRaw
+            }
+        }
         var sources = BadgeRuntimeSources.candidates(
             facts: facts, urlString: currentURLString ?? "")
+        for extra in badgeProbe?.extraCandidates ?? []
+        where !sources.contains(extra) {
+            sources.append(extra)
+        }
         // 对照 YMBox 完整多枚：字幕轨语言（简中/繁中/英字）与
         // 全部音轨名（国语/粤语/Atmos）也是候选，只靠标题命中
         // 不了语言类徽章。
@@ -1184,6 +1230,21 @@ final class AetherPlayerSessionController: ObservableObject {
         for track in engine.audioTracks {
             let name = track.name.trimmingCharacters(in: .whitespaces)
             if !name.isEmpty, !sources.contains(name) { sources.append(name) }
+            // 全部音轨编码（非当前轨的 DTS/Atmos 类也成候选）。
+            let label = BadgeRuntimeSources.audioCodecLabel(
+                [track.codec, track.profile ?? "",
+                 track.isAtmos ? "Atmos" : ""]
+                    .filter { !$0.isEmpty }.joined(separator: " "))
+            if !label.isEmpty, !sources.contains(label) {
+                sources.append(label)
+            }
+            if track.channels > 0 {
+                let channels = BadgeRuntimeSources.channelsLabel(
+                    track.channels)
+                if !channels.isEmpty, !sources.contains(channels) {
+                    sources.append(channels)
+                }
+            }
         }
         if sources != badgeRuntimeSources {
             badgeRuntimeSources = sources

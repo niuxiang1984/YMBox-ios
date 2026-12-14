@@ -523,6 +523,11 @@ enum BadgeRuntimeSources {
         add(resolutionText(facts))
         add(sizeText(facts))
         add(dynamicRangeText(facts))
+        // 位深独立成候选：SDR 10bit 片动态范围与 10Bit
+        // 两枚都真，旧版二选一恒少一枚（YMBox 靠 Format
+        // 位深命中 10Bit，我们 AE 不暴露靠探文件头补）。
+        if facts.bitDepth >= 12 { add("12bit") }
+        else if facts.bitDepth >= 10 { add("10bit") }
         add(videoCodecText(facts))
         add(frameRateText(facts))
         add(bitrateText(facts.videoBitrate))
@@ -582,8 +587,6 @@ enum BadgeRuntimeSources {
         }
         if raw.contains("hdr") { return "HDR" }
         if raw.contains("sdr") { return "SDR" }
-        if facts.bitDepth >= 12 { return "12bit" }
-        if facts.bitDepth >= 10 { return "10bit" }
         return ""
     }
 
@@ -740,5 +743,377 @@ enum BadgeRuntimeSources {
 
     private static func trimZeros(_ value: String) -> String {
         value.hasSuffix(".0") ? String(value.dropLast(2)) : value
+    }
+}
+
+// MARK: - 文件头探针（补 AE 不暴露的运行时事实）
+
+/// AE 不暴露视频编码/位深/帧率/轨语言，同片 YMBox（ExoPlayer
+/// Format 全量）能显 6-8 枚、我们只有 3-4 枚，差的正是
+/// HEVC/10Bit/语言类。探文件头补：MKV 解析 EBML Tracks
+/// （CodecID/DefaultDuration/Colour/Channels/Language/Name），
+/// MP4/MOV 扫 stsd fourcc + colr。只探本机回环/本地文件/
+/// 预拉已落盘片头，远程直链不发第二连接防消费一次性地址；
+/// 探不到留空不造假。
+enum BadgeMediaProbe {
+    struct Result {
+        var facts = BadgeRuntimeFacts()
+        /// 轨语言/轨名/全部音轨编码等额外候选。
+        var extraCandidates: [String] = []
+        var note = ""
+    }
+
+    private static let headLimit = 2 * 1024 * 1024
+
+    static func probe(urlString: String,
+                      headers: [String: String]) async -> Result? {
+        // 1) 预拉片头已落盘：零网络直接解析。
+        let headFile = PrebufferCacheService.headsDirectory
+            .appendingPathComponent(
+                PrebufferCacheService.cacheKey(for: urlString) + ".head")
+        if let data = try? Data(contentsOf: headFile), data.count > 64 {
+            return parse(data: data, source: "预拉片头")
+        }
+        // 2) 本地文件读头。
+        if urlString.hasPrefix("file://"),
+           let url = URL(string: urlString),
+           let handle = try? FileHandle(forReadingFrom: url) {
+            defer { try? handle.close() }
+            if let data = try? handle.read(upToCount: headLimit),
+               data.count > 64 {
+                return parse(data: data, source: "本地文件头")
+            }
+            return nil
+        }
+        // 3) 本机回环（spider/direct 代理）Range 拉头；
+        //    远程地址不探（一次性 token 风险）。
+        guard let url = URL(string: urlString),
+              PrebufferCacheService.isLoopbackHost(url.host)
+        else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        request.setValue("bytes=0-\(headLimit - 1)",
+                         forHTTPHeaderField: "Range")
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        guard let data = await CappedFetcher.fetch(
+            request: request, cap: headLimit), data.count > 64
+        else { return nil }
+        return parse(data: data, source: "回环Range片头")
+    }
+
+    static func parse(data: Data, source: String) -> Result? {
+        let bytes = [UInt8](data)
+        if bytes.count > 4, bytes[0] == 0x1A, bytes[1] == 0x45,
+           bytes[2] == 0xDF, bytes[3] == 0xA3 {
+            return parseMatroska(bytes: bytes, source: source)
+        }
+        if bytes.count > 8,
+           String(bytes: bytes[4..<8], encoding: .ascii) == "ftyp" {
+            return parseMP4(bytes: bytes, source: source)
+        }
+        return nil
+    }
+
+    // MARK: Matroska EBML
+
+    private struct Track {
+        var type: Int = 0
+        var codecID = ""
+        var language = ""
+        var name = ""
+        var defaultDurationNs: UInt64 = 0
+        var bitDepth = 0
+        var transfer = 0
+        var channels = 0
+        var sampleRate = 0
+        var width = 0
+        var height = 0
+    }
+
+    private static func parseMatroska(bytes: [UInt8],
+                                      source: String) -> Result? {
+        let masters: Set<UInt32> = [
+            0x1A45DFA3, 0x18538067, 0x114D9B74, 0x1549A966,
+            0x1654AE6B, 0xAE, 0xE0, 0xE1, 0x55B0, 0xB9,
+            0x1941A469, 0x1043A770, 0x1254C367, 0x7373,
+        ]
+        var tracks: [Track] = []
+        var current: Track?
+        var stack: [(id: UInt32, end: Int)] = []
+        var pos = 0
+        func readVint(at start: Int, keepMarker: Bool)
+            -> (value: UInt64, length: Int)? {
+            guard start < bytes.count, bytes[start] != 0 else { return nil }
+            var mask: UInt8 = 0x80
+            var length = 1
+            while length <= 8, bytes[start] & mask == 0 {
+                mask >>= 1
+                length += 1
+            }
+            guard length <= 8, start + length <= bytes.count else { return nil }
+            var value: UInt64 = keepMarker
+                ? UInt64(bytes[start])
+                : UInt64(bytes[start] & ~mask)
+            for i in 1..<length {
+                value = (value << 8) | UInt64(bytes[start + i])
+            }
+            return (value, length)
+        }
+        while pos < bytes.count {
+            while let top = stack.last, pos >= top.end {
+                stack.removeLast()
+                if top.id == 0xAE, let track = current {
+                    tracks.append(track)
+                    current = nil
+                }
+            }
+            guard let idVint = readVint(at: pos, keepMarker: true) else { break }
+            let id = UInt32(idVint.value)
+            pos += idVint.length
+            guard let sizeVint = readVint(at: pos, keepMarker: false)
+            else { break }
+            pos += sizeVint.length
+            let unknownSize = sizeVint.value
+                == (UInt64(1) << UInt64(7 * sizeVint.length)) - 1
+            let end = unknownSize
+                ? bytes.count
+                : min(bytes.count, pos + Int(min(sizeVint.value,
+                                                 UInt64(bytes.count))))
+            if masters.contains(id) {
+                if id == 0xAE { current = Track() }
+                // Cluster（0x1F43B675）不进：Tracks 在其前，
+                // 进了只会扫媒体数据误读。
+                stack.append((id, end))
+                continue
+            }
+            if id == 0x1F43B675 { break }
+            let payload = Array(bytes[pos..<end])
+            if current != nil {
+                switch id {
+                case 0x83: current?.type = intValue(payload)
+                case 0x86: current?.codecID = stringValue(payload)
+                case 0x22B59C: current?.language = stringValue(payload)
+                case 0x536E: current?.name = stringValue(payload)
+                case 0x23E383:
+                    current?.defaultDurationNs = uintValue(payload)
+                case 0x55B2: current?.bitDepth = intValue(payload)
+                case 0x55BA: current?.transfer = intValue(payload)
+                case 0x9F: current?.channels = intValue(payload)
+                case 0xB5: current?.sampleRate = int(floatValue(payload))
+                case 0xB0: current?.width = intValue(payload)
+                case 0xBA: current?.height = intValue(payload)
+                default: break
+                }
+            }
+            pos = end
+        }
+        if let track = current { tracks.append(track) }
+        guard !tracks.isEmpty else { return nil }
+        var result = Result()
+        result.facts.containerMime = "video/x-matroska"
+        for track in tracks {
+            appendTrack(track, into: &result)
+        }
+        result.note = "\(source) MKV轨\(tracks.count)"
+        return result
+    }
+
+    private static func appendTrack(_ track: Track, into result: inout Result) {
+        let language = languageCandidate(track.language)
+        if !language.isEmpty { result.extraCandidates.append(language) }
+        if !track.name.isEmpty { result.extraCandidates.append(track.name) }
+        switch track.type {
+        case 1: // 视频
+            if result.facts.videoCodecRaw.isEmpty {
+                result.facts.videoCodecRaw = track.codecID
+            }
+            if result.facts.width <= 0 { result.facts.width = track.width }
+            if result.facts.height <= 0 { result.facts.height = track.height }
+            if track.bitDepth > 0 { result.facts.bitDepth = track.bitDepth }
+            if track.transfer == 16 {
+                result.facts.dynamicRangeRaw = "HDR10"
+            } else if track.transfer == 18 {
+                result.facts.dynamicRangeRaw = "HLG"
+            }
+            if track.defaultDurationNs > 0 {
+                let fps = 1_000_000_000.0 / Double(track.defaultDurationNs)
+                if fps >= 5, fps <= 120 { result.facts.frameRate = fps }
+            }
+        case 2: // 音频：全部音轨编码都成候选（第二音轨 DTS 类）
+            let label = BadgeRuntimeSources.audioCodecLabel(track.codecID)
+            if !label.isEmpty { result.extraCandidates.append(label) }
+            if result.facts.audioCodecRaw.isEmpty {
+                result.facts.audioCodecRaw = track.codecID
+                result.facts.channels = track.channels
+                result.facts.sampleRate = track.sampleRate
+            }
+        default:
+            break
+        }
+    }
+
+    private static func languageCandidate(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "chi", "zho", "cmn", "zh", "chs": return "中文"
+        case "cht", "zht": return "繁体字"
+        case "yue": return "粤语"
+        case "eng", "en": return "English"
+        case "jpn", "ja": return "日语"
+        case "kor", "ko": return "韩语"
+        default: return ""
+        }
+    }
+
+    private static func uintValue(_ payload: [UInt8]) -> UInt64 {
+        payload.reduce(0) { ($0 << 8) | UInt64($1) }
+    }
+
+    private static func intValue(_ payload: [UInt8]) -> Int {
+        Int(min(uintValue(payload), UInt64(Int.max)))
+    }
+
+    private static func stringValue(_ payload: [UInt8]) -> String {
+        String(bytes: payload, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func floatValue(_ payload: [UInt8]) -> Double {
+        if payload.count == 4 {
+            var bits: UInt32 = 0
+            for byte in payload { bits = (bits << 8) | UInt32(byte) }
+            return Double(Float(bitPattern: bits))
+        }
+        if payload.count == 8 {
+            var bits: UInt64 = 0
+            for byte in payload { bits = (bits << 8) | UInt64(byte) }
+            return Double(bitPattern: bits)
+        }
+        return 0
+    }
+
+    // MARK: MP4/MOV
+
+    private static func parseMP4(bytes: [UInt8], source: String) -> Result? {
+        var result = Result()
+        let brand = String(bytes: bytes[8..<min(12, bytes.count)],
+                           encoding: .ascii) ?? ""
+        result.facts.containerMime = brand.hasPrefix("qt")
+            ? "video/quicktime" : "video/mp4"
+        let videoCodecs = ["hev1", "hvc1", "avc1", "av01", "vp09",
+                           "dvh1", "dvhe"]
+        for codec in videoCodecs where contains(bytes, codec) {
+            result.facts.videoCodecRaw = codec
+            break
+        }
+        for codec in ["mp4a", "ac-3", "ec-3", "dtsc", "dtsh", "Opus"]
+        where contains(bytes, codec) {
+            let label = BadgeRuntimeSources.audioCodecLabel(codec)
+            if !label.isEmpty { result.extraCandidates.append(label) }
+            if result.facts.audioCodecRaw.isEmpty {
+                result.facts.audioCodecRaw = codec
+            }
+        }
+        if contains(bytes, "dvcC") || contains(bytes, "dvvC") {
+            result.facts.dynamicRangeRaw = "Dolby Vision"
+        } else if let transfer = colrTransfer(bytes) {
+            if transfer == 16 { result.facts.dynamicRangeRaw = "HDR10" }
+            else if transfer == 18 { result.facts.dynamicRangeRaw = "HLG" }
+        }
+        guard !result.facts.videoCodecRaw.isEmpty
+                || !result.extraCandidates.isEmpty else { return nil }
+        result.note = "\(source) MP4"
+        return result
+    }
+
+    private static func contains(_ bytes: [UInt8], _ needle: String) -> Bool {
+        let pattern = [UInt8](needle.utf8)
+        guard pattern.count <= bytes.count else { return false }
+        for start in 0...(bytes.count - pattern.count) {
+            if Array(bytes[start..<(start + pattern.count)]) == pattern {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// colr nclx 的 transfer_characteristics（16=PQ/HDR10，18=HLG）。
+    private static func colrTransfer(_ bytes: [UInt8]) -> Int? {
+        let pattern = [UInt8]("colr".utf8)
+        guard pattern.count + 8 <= bytes.count else { return nil }
+        for start in 0...(bytes.count - pattern.count - 8) {
+            guard Array(bytes[start..<(start + 4)]) == pattern else { continue }
+            let type = String(bytes: bytes[(start + 4)..<(start + 8)],
+                              encoding: .ascii)
+            guard type == "nclx" else { continue }
+            let transfer = (Int(bytes[start + 10]) << 8)
+                | Int(bytes[start + 11])
+            return transfer
+        }
+        return nil
+    }
+
+    /// 限量拉取：收满 cap 即取消，防忽略 Range 的回环代理
+    /// 把整文件灌进内存。
+    private final class CappedFetcher: NSObject, URLSessionDataDelegate,
+        @unchecked Sendable {
+        private var data = Data()
+        private var continuation: CheckedContinuation<Data?, Never>?
+        private let cap: Int
+        private var task: URLSessionDataTask?
+        private var session: URLSession?
+
+        private init(cap: Int) { self.cap = cap }
+
+        static func fetch(request: URLRequest, cap: Int) async -> Data? {
+            let fetcher = CappedFetcher(cap: cap)
+            return await withCheckedContinuation { continuation in
+                fetcher.continuation = continuation
+                let config = URLSessionConfiguration.ephemeral
+                config.timeoutIntervalForRequest = 8
+                config.timeoutIntervalForResource = 15
+                let session = URLSession(configuration: config,
+                                         delegate: fetcher,
+                                         delegateQueue: nil)
+                fetcher.session = session
+                let task = session.dataTask(with: request)
+                fetcher.task = task
+                task.resume()
+            }
+        }
+
+        private func finish() {
+            guard let continuation else { return }
+            self.continuation = nil
+            session?.invalidateAndCancel()
+            continuation.resume(returning: data.isEmpty ? nil : data)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            if let http = response as? HTTPURLResponse,
+               http.statusCode != 200, http.statusCode != 206 {
+                completionHandler(.cancel)
+                finish()
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive data: Data) {
+            self.data.append(data)
+            if self.data.count >= cap {
+                task?.cancel()
+                finish()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
+            finish()
+        }
     }
 }

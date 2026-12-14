@@ -142,7 +142,14 @@ class DetailViewModel: ObservableObject {
             store.register(configURL: config.configUrl, sources: config.sourceBeanList)
             verificationContext = store.context(configURL: config.configUrl, source: source)
         }
-        isLoading = true
+        // 详情缓存秒开：命中先上屏，后台刷新换新（见下方）。
+        // initialInfo（资源列表刚验过的详情）优先于缓存。
+        let cacheKey = DetailInfoCache.key(
+            configURL: config.configUrl,
+            sourceKey: video.sourceKey, videoID: video.id)
+        let cachedInfo = initialInfo == nil
+            ? DetailInfoCache.cached(key: cacheKey) : nil
+        isLoading = cachedInfo == nil
         errorMessage = nil
         playbackNotice = nil
         vodInfo = nil
@@ -158,7 +165,44 @@ class DetailViewModel: ObservableObject {
         lastKnownDurationSeconds = 0
         resetQualityState()
         defer { isLoading = false }
-        
+
+        if let cachedInfo {
+            applyDetail(cachedInfo)
+            // 后台刷新：拉到新详情无感替换（保留当前线路/集，
+            // 播放中只更新缓存不换列表防串集）；失败保留缓存
+            // 不报错。刷新任务不绑页面生命周期，退出再进
+            // 读到的已是新缓存。
+            let sourceKey = video.sourceKey
+            let videoID = video.id
+            Task { [weak self] in
+                guard let source = ApiConfig.shared.getSource(key: sourceKey),
+                      let fresh = try? await SourceService.shared.getDetail(
+                          sourceBean: source, vodId: videoID),
+                      let fresh, !fresh.playFlags.isEmpty
+                else { return }
+                DetailInfoCache.store(key: cacheKey, info: fresh)
+                guard let self, !self.isPlaying,
+                      self.vodInfo?.id == fresh.id,
+                      self.vodInfo?.sourceKey == fresh.sourceKey
+                else { return }
+                let flag = self.selectedFlag
+                let index = self.selectedEpisodeIndex
+                var info = fresh
+                if info.playFlags.contains(flag) {
+                    info.playFlag = flag
+                    let count = info.playUrlMap[flag]?.count ?? 0
+                    info.playIndex = count > 0
+                        ? min(max(index, 0), count - 1) : 0
+                }
+                let resume = self.resumeSeconds
+                self.applyDetail(info)
+                // 后台刷新不吞历史续播进度。
+                self.resumeSeconds = resume
+                self.realtimeProgressSeconds = resume
+            }
+            return
+        }
+
         do {
             let detail: VodInfo?
             if let initialInfo {
@@ -172,15 +216,9 @@ class DetailViewModel: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             if let info = detail {
-                self.vodInfo = info
-                self.selectedFlag = info.playFlag
-                self.selectedEpisodeIndex = info.playIndex
-                self.resumeSeconds = 0
-                self.realtimeProgressSeconds = 0
-                if let episode = info.currentEpisode {
-                    updateQualityOptions(for: episode.url, resetSelection: true)
-                } else {
-                    resetQualityState()
+                DetailInfoCache.store(key: cacheKey, info: info)
+                applyDetail(info)
+                if info.currentEpisode == nil {
                     errorMessage = "该资源未返回剧集，请返回资源列表重试或选择其他来源"
                 }
             } else {
@@ -192,6 +230,21 @@ class DetailViewModel: ObservableObject {
         
     }
     
+    /// 详情上屏（缓存/新拉共用）：线路/集取 info 自带值，
+    /// 历史续播由页面随后 applyPlaybackState 覆盖。
+    private func applyDetail(_ info: VodInfo) {
+        vodInfo = info
+        selectedFlag = info.playFlag
+        selectedEpisodeIndex = info.playIndex
+        resumeSeconds = 0
+        realtimeProgressSeconds = 0
+        if let episode = info.currentEpisode {
+            updateQualityOptions(for: episode.url, resetSelection: true)
+        } else {
+            resetQualityState()
+        }
+    }
+
     /// 选择线路（手动换线重置自动换线已试集；
     /// 自动换线走 autoSwitchLine 保留进度）。
     func selectFlag(_ flag: String, resumeSeconds newResume: Double = 0,
