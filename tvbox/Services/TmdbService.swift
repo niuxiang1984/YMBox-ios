@@ -907,19 +907,39 @@ var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 if let slash = text.firstIndex(of: "/") {
 text = String(text[..<slash]).trimmingCharacters(in: .whitespaces)
 }
-// 去括号组与季号、尾部画质/版本标签。
+// 仅供 TMDB 查询/匹配清洗，显示名不走这里（片名后（臻彩）等保留展示）。
+// 词表对齐 YMBox Android TmdbApi.cleanTitle。
 text = text.replacingOccurrences(
-of: #"\[[^\]]*\]|]*】"#,
+of: #"[\u200B-\u200F\u2060\uFEFF\u00AD]"#,
 with: "", options:.regularExpression
+)
+// 去方括号组与季号。
+text = text.replacingOccurrences(
+of: #"[\[【][^\]】]*[\]】]"#,
+with: "", options:.regularExpression
+)
+// 去括号画质/版本标签组：单标签（臻彩）（真彩）（2026）（国语版）
+// 及复合标签（臻彩4K）（4K·杜比视界）（臻彩版）（臻彩视听）。
+let label = #"(?:\d{4}|国语版|粤语版|台版|港版|日版|美版|韩版|泰版|未删减|无删减|删减版|修复版|导演剪辑版|加长版|杜比视界|杜比全景声|杜比|全景声|真彩|臻彩|帧享|巨幕|高帧|高码|无水印|国语|粤语|英语|中字|双语|原声|高清|超清|蓝光|原画|全集|完结|抢先版|HDR|2160P|1080I|1080P|720P|4K|8K|HD|BD|TS|TC|DVD|WEB-?DL|BluRay|REMUX|H\.?265|H264|X265|X264|HEVC|60帧|120帧|60FPS|120FPS)"#
+text = text.replacingOccurrences(
+of: #"[（(]\s*"# + label + #"(?:[\s·/、,，-]*(?:"# + label + #"|版|视听))*\s*[)）]"#,
+with: "", options: [.regularExpression,.caseInsensitive]
 )
 text = text.replacingOccurrences(
 of: #"第[一二三四五六七八九十百零两0-9]+[季部]"#,
 with: "", options:.regularExpression
 )
-let trailing = #"\s*(更新至\d+集|连载至\d+集|杜比视界|杜比全景声|全景声|中英双字|国语版|粤语版|台版|港版|日版|美版|英版|韩版|未删减|无删减|删减版|加长版|导演剪辑版|完结|国语|粤语|英语|中字|双语|原声|高清|超清|蓝光|HDR|2160P|1080P|720P|4K|8K|HD|HEVC|X265|X264|60帧|120帧|杜比)$"#
+// 尾部裸标签（无括号的臻彩/真彩等）与尾部含画质词的括号组反复剥离，
+// 覆盖「片名 臻彩」「片名（臻彩修复）」等词表外组合。
+let trailing = #"\s*(更新至\d+集|连载至\d+集|杜比视界|杜比全景声|全景声|中英双字|国语版|粤语版|台版|港版|日版|美版|英版|韩版|泰版|未删减|无删减|删减版|修复版|加长版|导演剪辑版|完结|国语|粤语|英语|中字|双语|原声|高清|超清|蓝光|真彩|臻彩|帧享|巨幕|高帧|高码|无水印|HDR|2160P|1080I|1080P|720P|4K|8K|HD|H\.265|H265|HEVC|X265|X264|60帧|120帧|60FPS|120FPS|杜比)$"#
+let trailingQualityParen = #"\s*[（(][^（()）]{0,24}(?:臻彩|真彩|帧享|巨幕|高码|高帧|画质|杜比|HDR|4K|8K|蓝光|超清|高清|无水印|全景声|原画|修复|60帧|120帧)[^（()）]{0,24}[）)]$"#
 var previous = ""
 while previous != text {
 previous = text
+text = text.replacingOccurrences(
+of: trailingQualityParen, with: "",
+options: [.regularExpression,.caseInsensitive]
+).trimmingCharacters(in: .whitespaces)
 text = text.replacingOccurrences(
 of: trailing, with: "",
 options: [.regularExpression,.caseInsensitive]
