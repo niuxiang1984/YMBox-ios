@@ -1127,12 +1127,12 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "forward.end.alt",
                         title: "预载下一集",
-                        subtitle: "本集缓冲完成后提前加载下一集",
+                        subtitle: "剩余 3 分钟时提前解析下一集并预拉片头",
                         isOn: $preloadNextEpisode
                     )
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsHelpRow(
-                        text: "本集缓冲完成后，提前加载下一集的部分内容，减少切换时的等待。"
+                        text: "剩余 3 分钟时提前解析下一集地址，HLS 预拉片头分片落盘；直链只备地址不预拉，避免消费一次性链接。默认关闭。"
                     )
                 }
 
@@ -1156,7 +1156,7 @@ struct SettingsView: View {
                     }
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsHelpRow(
-                        text: "在详情页选定资源后，先加载少量视频数据，减少起播等待。需要服务器支持。"
+                        text: "在详情页选定资源后提前解析地址，HLS 预拉片头分片；直链只备地址。预载地址 10 分钟过期自动重新解析。默认始终关闭。"
                     )
                 }
 

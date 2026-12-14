@@ -253,7 +253,11 @@ final class AetherPlayerSessionController: ObservableObject {
         options.progressiveSegmentDelivery = true
         options.nativeRemoteHLS = profile.nativeRemoteHLS && !forceIngest
         currentNativeRemoteHLS = options.nativeRemoteHLS
-        options.forwardBufferSegments = 6
+        // 预缓冲开时按 Wi-Fi/蜂窝上限换算向前缓冲段数
+        // （约 5s/段，钳 8...16）；关时保持起播优先的 6 段。
+        options.forwardBufferSegments = AppSettings.prebufferToFile
+            ? min(max(Int(PrebufferCacheService.shared.bufferDurations().max / 5), 8), 16)
+            : 6
         options.generatesBackgroundScrubPreviews = false
         options.skipsContainerAttachments = true
         if profile.audioOnly { options.audioOnly = true }
@@ -1158,7 +1162,7 @@ final class AetherPlayerSessionController: ObservableObject {
         阶段 \(stage) · 头 \(headerNote) · 键 \(currentHeaders.keys.sorted().joined(separator: ","))
         AetherEngine 7.82.0 · state=\(engine.map { "\($0.state)" } ?? "无") · errorInfo.kind=\(kind) · videoRoute=\(route) · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无")
         尺寸 \(Int(videoSize.width))x\(Int(videoSize.height)) · 音轨 \(audioTracks.count) · 字幕轨 \(subtitleTracks.count) · 倍速 \(playbackRate)x · prebuffer=\(AppSettings.prebufferToFile)
-        起播 \(startupProfileNote) · progressiveSegmentDelivery=开 · forwardBufferSegments=6 · 首帧未到（load 后 \(loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1)ms 失败）
+        起播 \(startupProfileNote) · progressiveSegmentDelivery=开 · forwardBufferSegments=\(AppSettings.prebufferToFile ? "预缓冲" : "6") · 首帧未到（load 后 \(loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1)ms 失败）
         分段 \(AppDiagnosticStore.shared.startupTimingNote.isEmpty ? "解析段未记录（直连/下载/直播）" : AppDiagnosticStore.shared.startupTimingNote) · load返回 \(loadReturnedAt == nil ? "未返回" : "已返回")
         \(nativeFallbackNote.isEmpty ? "原生HLS回退 未触发（非native路径或已出首帧）" : nativeFallbackNote + " · 回退后仍失败")
         单发直连（原生HLS回退外无重试梯队/看门狗，防重复消费一次性地址）

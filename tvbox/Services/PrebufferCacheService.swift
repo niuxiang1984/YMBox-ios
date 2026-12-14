@@ -197,8 +197,11 @@ final class PrebufferCacheService {
     /// HLS 地址改写为本地缓存代理地址；开关关/非 HLS/代理
     /// 起不来返回 nil，调用方回退原地址（绝不阻塞起播）。
     func proxiedPlaylistURL(for urlString: String,
-                            headers: [String: String]) async -> String? {
-        guard AppSettings.prebufferToFile,
+                            headers: [String: String],
+                            force: Bool = false) async -> String? {
+        // force：详情预载/预载下一集单独开启时也走缓存代理
+        // 拉片头分片落盘，正式起播命中；不依赖预缓冲开关。
+        guard force || AppSettings.prebufferToFile,
               Self.validatedHTTPURL(urlString) != nil,
               Self.isHLS(urlString) else {
             return nil
@@ -250,12 +253,15 @@ final class PrebufferCacheService {
     func prefetchHead(urlString: String, headers: [String: String],
                       byteLimit: Int) async {
         if Self.isHLS(urlString),
-           let proxied = await proxiedPlaylistURL(for: urlString, headers: headers),
+           let proxied = await proxiedPlaylistURL(for: urlString, headers: headers, force: true),
            let playlistURL = URL(string: proxied) {
             await prefetchSegments(playlistURL: playlistURL, byteLimit: byteLimit)
             return
         }
-        guard let url = Self.validatedHTTPURL(urlString) else { return }
+        // 直链片头 Range 会提前消费一次性 token 且文件不被
+        // 播放器复用：仅预缓冲开时暖连接，预载单独开时跳过。
+        guard AppSettings.prebufferToFile,
+              let url = Self.validatedHTTPURL(urlString) else { return }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.setValue("bytes=0-\(max(byteLimit - 1, 0))",

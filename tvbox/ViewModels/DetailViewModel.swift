@@ -638,7 +638,7 @@ class DetailViewModel: ObservableObject {
         guard !Task.isCancelled else { return }
         if PrebufferCacheService.isHLS(finalURL),
            let proxied = await PrebufferCacheService.shared
-               .proxiedPlaylistURL(for: finalURL, headers: headers) {
+               .proxiedPlaylistURL(for: finalURL, headers: headers, force: true) {
             finalURL = proxied
         } else if finalURL.hasPrefix("file://"),
                   let proxied = await PrebufferCacheService.shared
@@ -658,12 +658,11 @@ class DetailViewModel: ObservableObject {
             }
         }
         guard !Task.isCancelled else { return }
-        // 片头预拉会提前消费播放地址（一次性 token 源站正式
-        // 起播即失效）：仅预缓冲开时才预拉，关时只备地址。
-        if AppSettings.prebufferToFile {
-            await PrebufferCacheService.shared.prefetchHead(
-                urlString: finalURL, headers: headers, byteLimit: byteLimit)
-        }
+        // HLS 片头分片经缓存代理落盘、起播命中（预载开关
+        // 单独开也生效）；直链不预拉防消费一次性 token，
+        // 只备已解析地址（见 prefetchHead 内守卫）。
+        await PrebufferCacheService.shared.prefetchHead(
+            urlString: finalURL, headers: headers, byteLimit: byteLimit)
         guard !Task.isCancelled else { return }
         preparedPlaybacks[key] = PreparedPlayback(
             flag: flag, index: index, episodeID: episodeID,
