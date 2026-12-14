@@ -104,6 +104,11 @@ final class AetherPlayerSessionController: ObservableObject {
     private var pendingForegroundRecoveryPosition: Double?
     private var pendingForegroundEngineDead = false
     private var foregroundRecoveryTask: Task<Void, Never>?
+    /// 本次回前台的后台时长与恢复起播时刻：诊断记
+    /// 「后台 Xs → 点播放/自动续播 → 真正播放耗时」，
+    /// 验证缓冲是否还随后台时长增长。
+    private var foregroundBackgroundSeconds: Double = 0
+    private var foregroundRecoveryStartedAt: Date?
     private var loadStartedAt: Date?
     private var loadReturnedAt: Date?
     private var firstFrameRecordedGeneration = 0
@@ -135,11 +140,30 @@ final class AetherPlayerSessionController: ObservableObject {
     private static var sharedEngine: AetherEngine?
     private static var sharedEngineError: String?
 
+    /// 暂停切后台保活（AE 官方 Background behaviour）：
+    /// 默认暂停视频进后台只保留 15 秒宽限
+    /// （backgroundTeardownGraceSeconds），超时引擎主动
+    /// 释放视频管线（wedge-safe teardown），回前台点播放
+    /// 要重建 producer+重探针+重新拉流缓冲，后台越久
+    /// 连接/令牌越凉、缓冲越久（用户真机）。开
+    /// retainsVideoPipelineWhenBackgrounded 让暂停管线
+    /// 穿过后台挂起保留（须在进后台前设置，故引擎创建
+    /// 即设）；宽限同步拉到 1 小时兜底。代价：系统可能
+    /// 已失效解码会话，回前台 play 无进展时由恢复看门狗
+    /// reloadAtCurrentPosition 兜底（见 beginForegroundRecovery）。
+    private static func configureBackgroundRetention(
+        _ engine: AetherEngine
+    ) {
+        engine.retainsVideoPipelineWhenBackgrounded = true
+        engine.backgroundTeardownGraceSeconds = 3600
+    }
+
     private static func makeEngine() -> (AetherEngine?, String?) {
         if let sharedEngine { return (sharedEngine, nil) }
         if let sharedEngineError { return (nil, sharedEngineError) }
         do {
             let created = try AetherEngine()
+            configureBackgroundRetention(created)
             sharedEngine = created
             return (created, nil)
         } catch {
@@ -171,6 +195,7 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyTask = Task { @MainActor in
             do {
                 let engine = try AetherEngine()
+                configureBackgroundRetention(engine)
                 standbyEngine = engine
                 var options = LoadOptions()
                 options.httpHeaders = effectiveHeaders(headers)
@@ -500,6 +525,7 @@ final class AetherPlayerSessionController: ObservableObject {
         backgroundedAt = nil
         pendingForegroundRecoveryPosition = nil
         pendingForegroundEngineDead = false
+        foregroundRecoveryStartedAt = nil
         #if os(iOS)
         if let pip = pictureInPictureController, pip.isPictureInPictureActive {
             pip.stopPictureInPicture()
@@ -561,11 +587,20 @@ final class AetherPlayerSessionController: ObservableObject {
                     Date().timeIntervalSince($0)
                 } ?? 0
                 backgroundedAt = nil
-                // 短后台保留帧；长后台（≥60s）系统可能已释放
-                // 视频管线/引擎连接，盲目保留+play 会黑屏缓冲
-                // 且暂停/播放都无用（真机）。先健康检查并重建
-                // surface，续播时探活，4 秒无进展同进度重载。
-                if backgroundSeconds < 60 {
+                foregroundBackgroundSeconds = backgroundSeconds
+                // AE 暂停后台默认 15 秒宽限后释放管线并置
+                // needsForegroundVideoRestore；已开
+                // retainsVideoPipelineWhenBackgrounded 保活，
+                // 以该标志为准判定管线是否真被释放，不再按
+                // 60 秒猜。管线保留：不拆 surface、保留暂停
+                // 帧，点播放/自动续播直接 play（缓冲段还在），
+                // 2.5 秒无进展再 reload 兜底失效解码会话。
+                // 管线已释放：不白等探活，续播直接
+                // reloadAtCurrentPosition（保留 reader/段缓存/
+                // 原选项，比全量 startLoad 重探针快）。
+                let needsRestore =
+                    engine?.needsForegroundVideoRestore ?? false
+                if backgroundSeconds < 15, !needsRestore {
                     AppDiagnosticStore.shared.appendForegroundNote(
                         "短后台\(Int(backgroundSeconds))s 暂停保留帧")
                     return
@@ -583,10 +618,17 @@ final class AetherPlayerSessionController: ObservableObject {
                 }()
                 pendingForegroundRecoveryPosition =
                     currentIsLive ? 0 : max(currentTimeSeconds, 0)
-                pendingForegroundEngineDead = dead
-                surfaceRevision += 1
+                pendingForegroundEngineDead = dead || needsRestore
+                // 管线保留时不拆 surface（拆了暂停帧清黑屏）；
+                // 已释放/已死才重建 surface 等 reload 出画。
+                if dead || needsRestore {
+                    surfaceRevision += 1
+                }
+                let verdict = needsRestore
+                    ? "管线已释放待reloadAtCurrentPosition"
+                    : (dead ? "引擎已死待重载" : "管线保留探活播放")
                 AppDiagnosticStore.shared.appendForegroundNote(
-                    "长后台\(Int(backgroundSeconds))s 健康检查 state=\(stateNote) phase=\(phaseNote) 首帧=\(firstFrame) 时长=\(Int(durationSeconds))s 进度=\(Int(currentTimeSeconds))s 判定=\(dead ? "引擎已死待重载" : "探活播放")")
+                    "后台\(Int(backgroundSeconds))s 健康检查 state=\(stateNote) phase=\(phaseNote) 首帧=\(firstFrame) 时长=\(Int(durationSeconds))s 进度=\(Int(currentTimeSeconds))s needsRestore=\(needsRestore) 判定=\(verdict)")
                 return
             }
         }
@@ -616,9 +658,13 @@ final class AetherPlayerSessionController: ObservableObject {
         }
     }
 
-    /// 长后台续播：引擎明显死亡直接同地址同进度重载；
-    /// 否则先 play 探活，4 秒内未真正播放且进度未推进
-    /// 判定管线已死，同地址同进度重载。重载再失败走
+    /// 暂停后台回前台续播：管线已释放/引擎已死直接
+    /// reloadAtCurrentPosition（AE 会话保留重建：保留
+    /// reader、段缓存与原 LoadOptions，不重跑探针预算，
+    /// 比全量 startLoad 快）；reload 被拒/抛错才全量
+    /// startLoad 同地址同进度。管线保留则直接 play 吃
+    /// 已缓冲段，2.5 秒未真正播放且进度未推进判定解码
+    /// 会话已失效，走同一 reload 路径。重载再失败走
     /// reportFailure→宿主自动换线/新解析，不无限重试。
     private func beginForegroundRecovery() {
         guard isOwner, let engine,
@@ -630,10 +676,11 @@ final class AetherPlayerSessionController: ObservableObject {
         pendingForegroundEngineDead = false
         wantsPlay = true
         PlayerAudioSession.activate()
+        foregroundRecoveryStartedAt = Date()
         if dead {
             AppDiagnosticStore.shared.appendForegroundNote(
-                "引擎已死 同地址重载 seek原进度\(Int(position))s")
-            startLoad(url: url, startPosition: position)
+                "后台\(Int(foregroundBackgroundSeconds))s 管线已释放 reloadAtCurrentPosition 原进度\(Int(position))s")
+            reloadAtCurrentPositionOrFullLoad(url: url, position: position)
             return
         }
         let startClock = currentTimeSeconds
@@ -641,10 +688,10 @@ final class AetherPlayerSessionController: ObservableObject {
         engine.play()
         applyPlaybackRate()
         AppDiagnosticStore.shared.appendForegroundNote(
-            "探活播放 进度\(Int(position))s 4秒看门狗")
+            "后台\(Int(foregroundBackgroundSeconds))s 管线保留直play 进度\(Int(position))s 2.5秒看门狗")
         foregroundRecoveryTask?.cancel()
         foregroundRecoveryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
             guard let self, !Task.isCancelled, self.isOwner,
                   self.loadGeneration == generation,
                   self.wantsPlay else { return }
@@ -655,9 +702,52 @@ final class AetherPlayerSessionController: ObservableObject {
                 return
             }
             AppDiagnosticStore.shared.appendForegroundNote(
-                "探活失败 isPlaying=\(self.isPlaying) 进度推进\(String(format: "%.1f", advanced))s 同地址重载 seek原进度\(Int(position))s")
-            self.startLoad(url: url, startPosition: position)
+                "探活失败 isPlaying=\(self.isPlaying) 进度推进\(String(format: "%.1f", advanced))s reloadAtCurrentPosition 原进度\(Int(position))s")
+            self.foregroundRecoveryStartedAt = Date()
+            self.reloadAtCurrentPositionOrFullLoad(
+                url: url, position: position)
         }
+    }
+
+    /// AE 会话保留重建；抛错/被拒回退全量 startLoad。
+    /// reload 完成仍要 play（恢复意图是播放）并重申倍速。
+    private func reloadAtCurrentPositionOrFullLoad(
+        url: URL, position: Double
+    ) {
+        guard let engine else { return }
+        isPreparing = true
+        let generation = loadGeneration
+        Task { @MainActor [weak self] in
+            do {
+                try await engine.reloadAtCurrentPosition()
+                guard let self, self.isOwner,
+                      self.loadGeneration == generation else { return }
+                if self.wantsPlay {
+                    engine.play()
+                    self.applyPlaybackRate()
+                }
+                AppDiagnosticStore.shared.appendForegroundNote(
+                    "reloadAtCurrentPosition完成 已play")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, self.isOwner,
+                      self.loadGeneration == generation else { return }
+                AppDiagnosticStore.shared.appendForegroundNote(
+                    "reloadAtCurrentPosition失败 \(error.localizedDescription) 回退全量重载")
+                self.startLoad(url: url, startPosition: position)
+            }
+        }
+    }
+
+    /// 恢复后首次真正播放：记后台时长与恢复耗时，
+    /// 验证缓冲是否还随后台时长增长。
+    private func noteForegroundRecoveryPlaying() {
+        guard let startedAt = foregroundRecoveryStartedAt else { return }
+        foregroundRecoveryStartedAt = nil
+        let elapsed = Date().timeIntervalSince(startedAt)
+        AppDiagnosticStore.shared.appendForegroundNote(
+            "恢复播放 后台\(Int(foregroundBackgroundSeconds))s 点播放→播放耗时\(String(format: "%.1f", elapsed))s")
     }
 
     func togglePlayback() {
@@ -668,6 +758,7 @@ final class AetherPlayerSessionController: ObservableObject {
             wantsPlay = false
             foregroundRecoveryTask?.cancel()
             foregroundRecoveryTask = nil
+            foregroundRecoveryStartedAt = nil
             engine.pause()
         } else if pendingForegroundRecoveryPosition != nil {
             beginForegroundRecovery()
@@ -1059,6 +1150,7 @@ final class AetherPlayerSessionController: ObservableObject {
                     self.isPlaying = true
                     self.isPreparing = false
                     self.playbackError = nil
+                    self.noteForegroundRecoveryPlaying()
                     // 起播跃迁重申设定倍速（内部 play 已把
                     // 速率重置回 1x，见 applyPlaybackRate）。
                     self.applyPlaybackRate()
@@ -1088,6 +1180,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 case .playing:
                     self.isPlaying = true
                     self.isPreparing = false
+                    self.noteForegroundRecoveryPlaying()
                     self.applyPlaybackRate()
                 case .ended:
                     self.isPlaying = false
