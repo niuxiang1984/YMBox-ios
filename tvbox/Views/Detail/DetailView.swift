@@ -2472,10 +2472,15 @@ struct DetailView: View {
     private var fullScreenHostContext: FullScreenHostContext {
         let episodeName = viewModel.vodInfo?.currentEpisode?.name
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        // 左上标题对齐 YMBox：多集「片名 第X集」，TMDB 当前集
-        // 剧情标题异步补「- 剧情标题」（映射按集序取，不串集；
-        // 取不到保持基础标题）；单集/电影只片名。
-        var playerTitle = displayName
+        // 左上标题（用户 2026-12-14）：片名只显 TMDB 刮削名，
+        // 不含资源名（臻彩）等后缀；无 TMDB 匹配用 cleanTitle
+        // 清洗名。格式「片名 第X集 - TMDB 集简介标题」，无集
+        // 标题只「片名 第X集」；单集/电影只片名。详情页
+        // displayName 保留资源名后缀，不受影响。
+        let tmdbTitle = tmdbMatch?.title
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var playerTitle = tmdbTitle.isEmpty
+            ? TmdbService.cleanTitle(displayName) : tmdbTitle
         if viewModel.currentEpisodes.count > 1 {
             playerTitle += " 第\(viewModel.selectedEpisodeIndex + 1)集"
             let plotTitle = tmdbEpisodeByIndex[viewModel.selectedEpisodeIndex]?
