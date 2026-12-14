@@ -79,6 +79,15 @@ final class AppDiagnosticStore: ObservableObject {
             powerNote = String(powerNote.suffix(8000))
         }
     }
+    /// 海报独立段：Hero 匹配覆盖/当前页高清状态 + 匹配
+    /// 无结果逐条（2026-12-15 滑大海报闪退+高清不出）。
+    @Published var heroSection = "（未进首页）"
+    @Published var heroNote = ""
+    func appendHeroNote(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        heroNote += "\n[\(stamp)] \(line)"
+        if heroNote.count > 4000 { heroNote = String(heroNote.suffix(4000)) }
+    }
     @Published var badgeSection = "（未匹配：徽章匹配未被调用，播放页未挂载或未进全屏）"
 
     private init() {}
@@ -196,7 +205,7 @@ final class AppDiagnosticStore: ObservableObject {
         [徽章]
         \(badgeSection)\n\(audioInsetNote)
 
-        [崩溃]
+        [海报]\n        \(heroSection)\(heroNote)\n\n        [崩溃]
         \(CrashLogStore.diagnosticSection())
         """
     }

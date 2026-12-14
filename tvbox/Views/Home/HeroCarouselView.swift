@@ -213,7 +213,7 @@ struct HeroCarouselView: View {
             // iOS 原生分页滚动（TabView .page = UIScrollView paging）：
             // 跟手/吸附/惯性全系统，不再自绘 pan+offset。
             TabView(selection: $currentIndex) {
-                ForEach(Array(videos.enumerated()), id: \.element.resourceID) { index, video in
+                ForEach(Array(videos.enumerated()), id: \.offset) { index, video in
                     HeroPageView(
                         video: video,
                         data: pageData(for: video),
@@ -307,7 +307,28 @@ struct HeroCarouselView: View {
             loadTmdb()
             scheduleNeighborColorPrecompute(delay: 0.8)
         }
-        .onChange(of: currentIndex) { _, _ in refreshRenderedPages(); reportColor(); dragEndCount += 1 }
+        .onChange(of: currentIndex) { _, newIndex in
+            // 原生分页手动滑动只改 currentIndex，旧版此处不触发
+            // loadTmdb：滑到初始 ±2 之外的页永远不匹配 TMDB，
+            // 高清海报 10 分钟也不出（2026-12-15 用户报告）。
+            // 自动轮播走 slide() 自带 load，手动滑必须在此补。
+            guard videos.indices.contains(newIndex) else {
+                currentIndex = 0
+                return
+            }
+            refreshRenderedPages()
+            reportColor()
+            dragEndCount += 1
+            CrashLogStore.breadcrumb(
+                "Hero滑到 \(newIndex + 1)/\(videos.count) "
+                + "高清匹配\(tmdbCache[videos[newIndex].resourceID] == nil ? "无" : "有")")
+            seedTmdbFromDisk()
+            refreshPageData()
+            applyPendingTmdb()
+            loadTmdb(deferred: true)
+            scheduleNeighborColorPrecompute(delay: 0.7)
+            reportHeroDiagnostic()
+        }
         .onChange(of: tmdbCache) { _, _ in refreshPageData() }
         .onChange(of: containerWidth) { _, _ in refreshPageData() }
         .onChange(of: [homeCoverStyle, posterStyle]) { _, _ in refreshPageData() }
@@ -628,8 +649,10 @@ struct HeroCarouselView: View {
         for offset in [0, 1, -1, 2, -2] {
             let index = (currentIndex + offset + videos.count) % videos.count
             let data = pageData(for: videos[index])
-            if offset == 0 || offset == 1 {
+            if abs(offset) <= 2 {
                 if let url = data.url { urls.append(url) }
+            }
+            if offset == 0 || offset == 1 {
                 if let logoURL = data.logoURL { logoURLs.append(logoURL) }
             }
             if let preview = data.previewURLs.first {
@@ -639,12 +662,12 @@ struct HeroCarouselView: View {
         // 窗口外排队预取取消（已滑走的页不再占连接），
         // 当前/下一页高清与 Logo 优先级高于低清预览。
         var keepKeys = Set<String>()
-        for url in urls { keepKeys.insert(url.absoluteString + "|1600") }
+        for url in urls { keepKeys.insert(url.absoluteString + "|1280") }
         for url in previewURLs { keepKeys.insert(url.absoluteString + "|540") }
         for url in logoURLs { keepKeys.insert(url.absoluteString + "|800") }
         ImageLoader.shared.cancelQueuedPrefetches(group: "hero-neighbor",
                                                   keeping: keepKeys)
-        ImageLoader.shared.prefetch(urls: urls, maxPixelSize: 1600,
+        ImageLoader.shared.prefetch(urls: urls, maxPixelSize: 1280,
                                     priority: TmdbPriority.neighbor.rawValue,
                                     group: "hero-neighbor")
         ImageLoader.shared.prefetch(urls: previewURLs, maxPixelSize: 540,
@@ -688,15 +711,20 @@ struct HeroCarouselView: View {
         }
         prefetchNeighborImages()
         guard TmdbSettings.isActive, !videos.isEmpty else { return }
-        // API 限流优先级：当前页 > 邻页（±1）> ±2（卡片级），
-        // 卡片与后台补全排在其后（见 TmdbPriority）。
-        let prioritized: [(index: Int, priority: TmdbPriority)] = [
-            (currentIndex, .hero),
-            ((currentIndex + 1) % videos.count, .neighbor),
-            ((currentIndex - 1 + videos.count) % videos.count, .neighbor),
-            ((currentIndex + 2) % videos.count, .card),
-            ((currentIndex - 2 + videos.count) % videos.count, .card),
-        ]
+        // 全 20 张都排匹配，按距当前页距离定优先级：旧版只拉
+        // ±2，手动滑远的页（且滑页不触发 load）高清永不出。
+        // 限流 4 路按优先级出队，近页先行、远页后台补齐，
+        // 停留几分钟整条 Hero 高清齐全。距离按环形最短路。
+        let count = videos.count
+        let prioritized: [(index: Int, priority: TmdbPriority)] =
+            videos.indices.map { index in
+                let raw = abs(index - currentIndex)
+                let distance = min(raw, count - raw)
+                let priority: TmdbPriority = distance == 0 ? .hero
+                    : distance == 1 ? .neighbor
+                    : distance == 2 ? .card : .background
+                return (index, priority)
+            }.sorted { $0.priority.rawValue > $1.priority.rawValue }
         var seenIndices = Set<Int>()
         for (index, priority) in prioritized where seenIndices.insert(index).inserted {
             let video = videos[index]
@@ -708,7 +736,11 @@ struct HeroCarouselView: View {
             Task { @MainActor in
                 guard let match = await TmdbService.shared.matchPoster(
                     name: video.name, year: video.year,
-                    priority: priority) else { return }
+                    priority: priority) else {
+                    AppDiagnosticStore.shared.appendHeroNote(
+                        "匹配无结果 第\(index + 1)张 \(video.name)")
+                    return
+                }
                 // 滑动/吸附途中到达的结果先挂起：应用会触发
                 // 换图/换 Logo/整页重排，落位后再一次性应用，
                 // 跟手帧率不被网络回包时机打断。
@@ -725,8 +757,26 @@ struct HeroCarouselView: View {
                     reportColor()
                 }
                 scheduleNeighborColorPrecompute(delay: 0.4)
+                reportHeroDiagnostic()
             }
         }
+    }
+
+    /// 海报诊断汇总：匹配覆盖/当前页高清缓存命中，滑页与
+    /// 匹配到达时更新，诊断 [海报] 段一眼看卡在哪。
+    private func reportHeroDiagnostic() {
+        let matched = videos.filter { tmdbCache[$0.resourceID] != nil }.count
+        var currentNote = "无当前页"
+        if let video = currentVideo {
+            let data = pageData(for: video)
+            let hdCached = CachedAsyncImage<EmptyView, EmptyView>
+                .cachedImage(url: data.url, maxPixelSize: 1280) != nil
+            currentNote = "当前第\(currentIndex + 1)/\(videos.count)张 "
+                + "\(video.name) 匹配\(tmdbCache[video.resourceID] == nil ? "无" : "有") "
+                + "高清图\(data.url == nil ? "无URL" : hdCached ? "已缓存" : "未缓存")"
+        }
+        AppDiagnosticStore.shared.heroSection =
+            "\(currentNote) · 已匹配 \(matched)/\(videos.count)"
     }
 
     /// 落位后应用滑动期间挂起的 TMDB 结果（一次性合并，
@@ -1224,7 +1274,7 @@ private struct HeroPosterImageView: View, Equatable {
     let height: CGFloat
 
     var body: some View {
-        CachedAsyncImage(url: url, maxPixelSize: 1600,
+        CachedAsyncImage(url: url, maxPixelSize: 1280,
                          keepPreviousOnURLChange: true,
                          previewURLs: previewURLs) { image in
             // Rex 口径：海报完整适配（fit 顶对齐），不 fill
