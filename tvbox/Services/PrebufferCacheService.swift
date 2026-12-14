@@ -250,55 +250,104 @@ final class PrebufferCacheService {
     /// 落盘（正式播放命中缓存）；直链 Range 拉前 byteLimit
     /// 字节存 heads（暖连接/服务器，播放器不复用该文件）。
     /// 任何失败静默放弃（服务器不支持 Range 等）。
+    /// 返回实际预拉字节数（0=跳过/失败），供预载诊断定性。
+    @discardableResult
     func prefetchHead(urlString: String, headers: [String: String],
-                      byteLimit: Int) async {
+                      byteLimit: Int) async -> Int {
+        // 已是本机代理 playlist（预载先改写再预拉的常态）：
+        // 直接拉它分片。旧版再走 proxiedPlaylistURL 被回环
+        // 守卫挡回 nil、落到直链分支跳过，HLS 片头从未预拉。
+        if Self.isHLS(urlString),
+           Self.isLoopbackHost(URL(string: urlString)?.host),
+           let playlistURL = URL(string: urlString) {
+            return await prefetchSegments(playlistURL: playlistURL, byteLimit: byteLimit)
+        }
         if Self.isHLS(urlString),
            let proxied = await proxiedPlaylistURL(for: urlString, headers: headers, force: true),
            let playlistURL = URL(string: proxied) {
-            await prefetchSegments(playlistURL: playlistURL, byteLimit: byteLimit)
-            return
+            return await prefetchSegments(playlistURL: playlistURL, byteLimit: byteLimit)
         }
-        // 直链片头 Range 会提前消费一次性 token 且文件不被
-        // 播放器复用：仅预缓冲开时暖连接，预载单独开时跳过。
-        guard AppSettings.prebufferToFile,
-              let url = Self.validatedHTTPURL(urlString) else { return }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 15
-        request.setValue("bytes=0-\(max(byteLimit - 1, 0))",
-                         forHTTPHeaderField: "Range")
-        for (key, value) in headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
+        // 直链（网盘原画等）：Range 预拉片头落盘+片尾
+        // （MKV Cues 常在尾部，引擎 load 要探尾），起播经
+        // 本机 direct 代理先喂缓存再续上游（DirectProxyStream
+        // 命中 .head/.tail），load 不再等网盘首字节。旧版
+        // 只备地址不拉数据，load 11.6s/首帧 13.8s 即此。
+        // token 时效内 Range 可复用；预载地址 10 分钟过期
+        // 重新解析，缓存按完整地址 key 不串集。
+        guard let url = Self.validatedHTTPURL(urlString),
+              !Self.isLoopbackHost(url.host) else { return 0 }
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 30
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 60
         let session = URLSession(configuration: config,
                                  delegate: ProxyTrustDelegate.shared,
                                  delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              http.statusCode == 206 || http.statusCode == 200,
-              !data.isEmpty else { return }
-        let capped = data.prefix(byteLimit)
+        func fetchRange(_ range: String) async -> (Data, HTTPURLResponse)? {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 20
+            request.setValue(range, forHTTPHeaderField: "Range")
+            for (key, value) in headers {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            guard let (data, response) = try? await session.data(for: request),
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 206 || http.statusCode == 200,
+                  !data.isEmpty else { return nil }
+            return (data, http)
+        }
+        guard let (data, http) = await fetchRange(
+            "bytes=0-\(max(byteLimit - 1, 0))") else { return 0 }
+        // 200=服务器忽略 Range 整文件回：只截片头存，
+        // 总长取 Content-Length（可能为整文件长）。
+        let capped = Data(data.prefix(byteLimit))
+        var total: Int64 = 0
+        if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+           let tail = cr.split(separator: "/").last,
+           let value = Int64(tail) {
+            total = value
+        } else if http.statusCode == 200,
+                  let length = http.value(forHTTPHeaderField: "Content-Length"),
+                  let value = Int64(length) {
+            total = value
+        }
         let dir = Self.headsDirectory
-        let name = Self.cacheKey(for: urlString) + ".head"
-        Task.detached(priority: .utility) {
-            try? FileManager.default.createDirectory(
-                at: dir, withIntermediateDirectories: true)
-            try? Data(capped).write(to: dir.appendingPathComponent(name))
+        let key = Self.cacheKey(for: urlString)
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        try? capped.write(to: dir.appendingPathComponent(key + ".head"))
+        let meta: [String: Any] = [
+            "total": total,
+            "contentType": http.value(forHTTPHeaderField: "Content-Type")
+                ?? "application/octet-stream",
+        ]
+        if let metaData = try? JSONSerialization.data(withJSONObject: meta) {
+            try? metaData.write(
+                to: dir.appendingPathComponent(key + ".headmeta"))
+        }
+        var fetched = capped.count
+        // 片尾 2MB：MKV 索引/时长探测常读尾部。
+        let tailLimit: Int64 = 2 * 1024 * 1024
+        if total > Int64(byteLimit) + tailLimit,
+           let (tailData, _) = await fetchRange(
+               "bytes=\(total - tailLimit)-\(total - 1)"),
+           tailData.count > 0 {
+            try? Data(tailData.suffix(Int(tailLimit))).write(
+                to: dir.appendingPathComponent(key + ".tail"))
+            fetched += min(tailData.count, Int(tailLimit))
         }
         evictIfNeeded()
+        return fetched
     }
 
-    private func prefetchSegments(playlistURL: URL, byteLimit: Int) async {
+    private func prefetchSegments(playlistURL: URL, byteLimit: Int) async -> Int {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 30
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         guard let (data, _) = try? await session.data(from: playlistURL),
-              let text = String(data: data, encoding: .utf8) else { return }
+              let text = String(data: data, encoding: .utf8) else { return 0 }
         // 主 playlist：先跟随第一个变体（同样经代理改写）。
         var segmentURLs: [URL] = []
         for line in text.split(separator: "\n") {
@@ -309,9 +358,8 @@ final class PrebufferCacheService {
         }
         if segmentURLs.count == 1,
            segmentURLs[0].absoluteString.contains("/playlist.m3u8?") {
-            await prefetchSegments(playlistURL: segmentURLs[0],
+            return await prefetchSegments(playlistURL: segmentURLs[0],
                                    byteLimit: byteLimit)
-            return
         }
         var fetched = 0
         for url in segmentURLs {
@@ -321,6 +369,7 @@ final class PrebufferCacheService {
             }
         }
         evictIfNeeded()
+        return fetched
     }
 
     nonisolated static func cacheKey(for urlString: String) -> String {
@@ -808,6 +857,9 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
     private let lock = NSLock()
     private var pendingBytes = 0
     private var suspended = false
+    /// 预载缓存已喂字节后上游续拉的 Range 覆盖。
+    private var upstreamRangeOverride: String?
+    private var cacheServedBytes = 0
 
     init(connection: NWConnection, upstream: URL,
          headers: [String: String], range: String?,
@@ -821,6 +873,7 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
     }
 
     func start() {
+        if servePreloadCacheIfHit() { return }
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .cancelled, .failed:
@@ -829,6 +882,10 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
                 break
             }
         }
+        startUpstream()
+    }
+
+    private func startUpstream() {
         var request = URLRequest(url: upstream)
         request.httpMethod = headOnly ? "HEAD" : "GET"
         request.timeoutInterval = 30
@@ -847,11 +904,95 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
         task.resume()
     }
 
+    /// 预载片头/片尾缓存命中：先喂缓存字节（本地磁盘，
+    /// 毫秒级），再按偏移续拉上游拼成完整响应。引擎
+    /// load 的 probesize/尾部索引探测直接吃缓存，不等
+    /// 网盘。无缓存/范围不覆盖返回 false 走原转发。
+    private func servePreloadCacheIfHit() -> Bool {
+        guard !headOnly else { return false }
+        let key = PrebufferCacheService.cacheKey(for: upstream.absoluteString)
+        let dir = PrebufferCacheService.headsDirectory
+        guard let metaData = try? Data(
+                contentsOf: dir.appendingPathComponent(key + ".headmeta")),
+              let meta = try? JSONSerialization.jsonObject(
+                with: metaData) as? [String: Any],
+              let total = (meta["total"] as? NSNumber)?.int64Value,
+              total > 0 else { return false }
+        let contentType = meta["contentType"] as? String
+            ?? "application/octet-stream"
+        // 解析请求 Range（bytes=start-end / start- / 无）。
+        var start: Int64 = 0
+        var end: Int64 = total - 1
+        var isRange = false
+        if let range, range.hasPrefix("bytes=") {
+            let parts = range.dropFirst(6).split(separator: "-",
+                                                 omittingEmptySubsequences: false)
+            if parts.count == 2, let value = Int64(parts[0]) {
+                start = value
+                if let value = Int64(parts[1]) { end = min(value, total - 1) }
+                isRange = true
+            } else { return false }
+        }
+        guard start >= 0, end >= start, start < total else { return false }
+        // 找覆盖 start 的缓存段：片头 [0,head) 或片尾 [total-tail,total)。
+        var segment: Data?
+        var segmentStart: Int64 = 0
+        if let head = try? Data(
+            contentsOf: dir.appendingPathComponent(key + ".head")),
+           !head.isEmpty, start < Int64(head.count) {
+            segment = head
+            segmentStart = 0
+        } else if let tail = try? Data(
+            contentsOf: dir.appendingPathComponent(key + ".tail")),
+           !tail.isEmpty {
+            let tailStart = total - Int64(tail.count)
+            if start >= tailStart {
+                segment = tail
+                segmentStart = tailStart
+            }
+        }
+        guard let segment else { return false }
+        let offset = Int(start - segmentStart)
+        let available = segment.count - offset
+        guard available > 0 else { return false }
+        let serveCount = min(Int64(available), end - start + 1)
+        let body = segment.subdata(in: offset..<(offset + Int(serveCount)))
+        let length = end - start + 1
+        var head = "HTTP/1.1 \(isRange ? 206 : 200) \(isRange ? "Partial Content" : "OK")\r\n"
+        head += "Content-Type: \(contentType)\r\n"
+        head += "Content-Length: \(length)\r\n"
+        if isRange {
+            head += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
+        }
+        head += "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+        sentHead = true
+        cacheServedBytes = Int(serveCount)
+        connection.send(content: Data(head.utf8) + body,
+                        completion: .contentProcessed { _ in })
+        let next = start + serveCount
+        if next > end {
+            connection.send(content: nil, contentContext: .finalMessage,
+                            isComplete: true,
+                            completion: .contentProcessed { [weak self] _ in
+                                self?.connection.cancel()
+                                self?.onFinish()
+                            })
+            return true
+        }
+        // 续拉上游剩余范围；响应头已发，上游 didReceive
+        // 不再重复发头（sentHead 守卫见下）。
+        upstreamRangeOverride = "bytes=\(next)-\(end)"
+        startUpstream()
+        return true
+    }
+
     private func applyHeaders(to request: inout URLRequest) {
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        if let range {
+        if let upstreamRangeOverride {
+            request.setValue(upstreamRangeOverride, forHTTPHeaderField: "Range")
+        } else if let range {
             request.setValue(range, forHTTPHeaderField: "Range")
         }
     }
@@ -893,9 +1034,11 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
             completionHandler(.cancel)
             return
         }
-        sentHead = true
-        connection.send(content: Self.responseHead(http),
-                        completion: .contentProcessed { _ in })
+        if !sentHead {
+            sentHead = true
+            connection.send(content: Self.responseHead(http),
+                            completion: .contentProcessed { _ in })
+        }
         completionHandler(.allow)
     }
 

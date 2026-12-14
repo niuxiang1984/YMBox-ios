@@ -127,6 +127,7 @@ class DetailViewModel: ObservableObject {
     private var detailPreloadTask: Task<Void, Never>?
     private var nextPreloadTask: Task<Void, Never>?
     private var nextPreloadArmedKey: String?
+    private var nextPreloadLastFailAt: Date?
     /// 解析令牌，防止异步结果回写到过期状态。
     private var qualityResolveToken = UUID()
     
@@ -587,23 +588,35 @@ class DetailViewModel: ObservableObject {
                               episodeID: episode.url)
         guard preparedPlaybacks[key] == nil, nextPreloadArmedKey != key
         else { return }
+        if let failAt = nextPreloadLastFailAt,
+           Date().timeIntervalSince(failAt) < 30 { return }
         nextPreloadArmedKey = key
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 线路\(selectedFlag)")
         let flag = selectedFlag
         let byteLimit = PrebufferCacheService.shared.isCellular
             ? 8 * 1024 * 1024 : 16 * 1024 * 1024
         nextPreloadTask = Task { [weak self] in
-            await self?.preparePlayback(flag: flag, index: nextIndex,
-                                        episodeID: episode.url,
-                                        byteLimit: byteLimit)
+            let ok = await self?.preparePlayback(
+                flag: flag, index: nextIndex,
+                episodeID: episode.url, byteLimit: byteLimit) ?? false
+            // 失败清 armed 允许重试（30 秒节流）；旧版 armed
+            // 永不清，一次失败整集不再预载且无日志。
+            if !ok, self?.nextPreloadArmedKey == key {
+                self?.nextPreloadArmedKey = nil
+                self?.nextPreloadLastFailAt = Date()
+            }
         }
     }
 
     /// 预备一集：与正式起播同一解析/净化/代理口径，片头
     /// 预拉落盘；失败静默（正式起播时重新解析报错）。
+    @discardableResult
     private func preparePlayback(flag: String, index: Int,
-                                 episodeID: String, byteLimit: Int) async {
+                                 episodeID: String, byteLimit: Int) async -> Bool {
+        let startedAt = Date()
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
-        guard preparedPlaybacks[key] == nil else { return }
+        guard preparedPlaybacks[key] == nil else { return true }
         var resolvedURL = episodeID
         var headers: [String: String] = [:]
         if let key = vodInfo?.sourceKey,
@@ -620,7 +633,11 @@ class DetailViewModel: ObservableObject {
            source.type == 3 {
             guard let result = try? await resolveSpiderPlayback(
                 source: source, flag: flag, episodeID: episodeID),
-                  !Task.isCancelled else { return }
+                  !Task.isCancelled else {
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "预载失败 第\(index + 1)集 解析失败/取消 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
+                return false
+            }
             resolvedURL = result.url
             headers = result.headers
             subtitles = result.subtitles
@@ -635,7 +652,7 @@ class DetailViewModel: ObservableObject {
                 urlString: finalURL, headers: headers)
             finalURL = result.url
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else { return false }
         if PrebufferCacheService.isHLS(finalURL),
            let proxied = await PrebufferCacheService.shared
                .proxiedPlaylistURL(for: finalURL, headers: headers, force: true) {
@@ -646,7 +663,21 @@ class DetailViewModel: ObservableObject {
                                                headers: headers) {
             finalURL = proxied
         }
-        if localProxy, !PrebufferCacheService.isHLS(finalURL) {
+        // 直链预载也走本机 direct 代理：片头/片尾缓存由
+        // 代理喂引擎，load 不等网盘。代理起不来回退直连
+        // （只备地址，诊断明说）。
+        if !PrebufferCacheService.isHLS(finalURL),
+           PrebufferCacheService.validatedHTTPURL(finalURL) != nil,
+           !PrebufferCacheService.isLoopbackHost(
+               URL(string: finalURL)?.host) {
+            if let proxied = await PrebufferCacheService.shared
+                .proxiedDirectURL(for: finalURL, headers: headers) {
+                finalURL = proxied
+            } else {
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "预载直链代理启动失败 第\(index + 1)集 回退直连只备地址")
+            }
+        } else if localProxy, !PrebufferCacheService.isHLS(finalURL) {
             if let proxied = await PrebufferCacheService.shared
                 .proxiedDirectURL(for: finalURL, headers: headers) {
                 finalURL = proxied
@@ -657,13 +688,19 @@ class DetailViewModel: ObservableObject {
                     + "｜本地代理启动失败，回退直连"
             }
         }
-        guard !Task.isCancelled else { return }
-        // HLS 片头分片经缓存代理落盘、起播命中（预载开关
-        // 单独开也生效）；直链不预拉防消费一次性 token，
-        // 只备已解析地址（见 prefetchHead 内守卫）。
-        await PrebufferCacheService.shared.prefetchHead(
-            urlString: finalURL, headers: headers, byteLimit: byteLimit)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else { return false }
+        // 片头预拉：HLS 分片落盘；直链按原始地址拉片头+
+        // 片尾（代理按原始地址 key 喂缓存），finalURL 已
+        // 是代理地址时不能拿它拉（回环守卫/串 key）。
+        let prefetchTarget = PrebufferCacheService.isHLS(finalURL)
+            ? finalURL : resolvedURL
+        let fetched = await PrebufferCacheService.shared.prefetchHead(
+            urlString: prefetchTarget, headers: headers, byteLimit: byteLimit)
+        guard !Task.isCancelled else { return false }
+        let kind = PrebufferCacheService.isHLS(resolvedURL)
+            ? "HLS" : "直链"
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "预载完成 第\(index + 1)集 \(kind) 预拉\(fetched / 1024)KB 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms\(fetched == 0 ? "（未拉到数据，切集仍等引擎load）" : "")")
         preparedPlaybacks[key] = PreparedPlayback(
             flag: flag, index: index, episodeID: episodeID,
             playURL: finalURL, headers: headers, subtitles: subtitles,
@@ -673,6 +710,7 @@ class DetailViewModel: ObservableObject {
             preparedPlaybacks.removeValue(
                 forKey: preparedPlaybacks.keys.sorted().first ?? key)
         }
+        return true
     }
 
     /// Spider 地址解析（35 秒超时），正式起播与预载共用。
@@ -731,7 +769,15 @@ class DetailViewModel: ObservableObject {
         // 不消费，落到正式解析拿新鲜地址——自动切集黑屏 0x0
         // 卡住即消费了过期预载地址且引擎不报错。
         if let prepared = preparedPlaybacks[key],
+           Date().timeIntervalSince(prepared.preparedAt) >= 600 {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "预载过期未消费 第\(selectedEpisodeIndex + 1)集 备好\(Int(Date().timeIntervalSince(prepared.preparedAt)))s前 重新解析")
+            preparedPlaybacks.removeValue(forKey: key)
+        }
+        if let prepared = preparedPlaybacks[key],
            Date().timeIntervalSince(prepared.preparedAt) < 600 {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "预载命中消费 第\(selectedEpisodeIndex + 1)集 备好\(Int(Date().timeIntervalSince(prepared.preparedAt)))s前 解析0ms")
             preparedPlaybacks.removeValue(forKey: key)
             playbackHeaders = prepared.headers
             sourceSubtitles = prepared.subtitles
@@ -756,6 +802,8 @@ class DetailViewModel: ObservableObject {
             playUrl = prepared.playURL
             return
         }
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "预载未命中 第\(selectedEpisodeIndex + 1)集 \(nextPreloadArmedKey == key ? "预载在途未备完" : "无预备结果") 走正式解析")
         // 预载未命中：取消在途预载（详情预加载/预载下一集），
         // 否则它与正式解析在网关队列/带宽上重复竞争，正式
         // 起播排在预载的解析+净化+片头预拉后面。已预备好的

@@ -31,6 +31,15 @@ final class AppDiagnosticStore: ObservableObject {
         pipNote += "\n[\(stamp)] \(line)"
         if pipNote.count > 4000 { pipNote = String(pipNote.suffix(4000)) }
     }
+    /// 预载独立段：预载下一集/详情预载的触发、解析、片头
+    /// 预拉字节、命中/过期/未命中原因逐条记录，定位
+    /// 「开了预载切集仍等几秒」卡在哪一段。
+    @Published var preloadNote = ""
+    func appendPreloadNote(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        preloadNote += "\n[\(stamp)] \(line)"
+        if preloadNote.count > 4000 { preloadNote = String(preloadNote.suffix(4000)) }
+    }
     @Published var badgeSection = "（未匹配：徽章匹配未被调用，播放页未挂载或未进全屏）"
 
     private init() {}
@@ -133,6 +142,8 @@ final class AppDiagnosticStore: ObservableObject {
         \(danmakuSection)
 
         [画中画]\(pipNote.isEmpty ? "\n（无记录）" : pipNote)
+
+        [预载]\(preloadNote.isEmpty ? "\n（无记录：未触发预载或开关关）" : preloadNote)
 
         [徽章]
         \(badgeSection)\n\(audioInsetNote)

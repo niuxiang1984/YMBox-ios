@@ -788,7 +788,7 @@ struct DetailView: View {
                             // 切集解析占位保持横屏：播放器卸载的
                             // 延迟恢复在此取消，不先竖后横。
                             if !audioMode {
-                                PlayerOrientation.allowLandscape()
+                                PlayerOrientation.keepCurrentForEpisodeSwitch()
                             }
                         }
                     if let message = viewModel.errorMessage, !message.isEmpty,

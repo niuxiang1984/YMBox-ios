@@ -80,6 +80,13 @@ enum PlayerOrientation {
     /// onDisappear 恢复）：新播放器/占位页出现即取消，
     /// 切集全程保持横屏不先竖后横。
     @MainActor private static var pendingRestore: Task<Void, Never>?
+    /// 全屏播放会话进行中：切集时播放器卸载/占位/新播放器
+    /// 的 onAppear 不再强制横屏，保持上一集方向（横保持横、
+    /// 竖保持竖）加载；真退出 force restore 清除，下次进
+    /// 播放仍默认横屏。旧版占位/新播放器 allowLandscape
+    /// 恒强制横屏，且 onDisappear 延迟恢复可能排在占位
+    /// 取消之后、解析超 0.6 秒即先竖后横。
+    @MainActor private static var sessionActive = false
 
     @MainActor
     static func allowLandscape() {
@@ -95,7 +102,30 @@ enum PlayerOrientation {
             setMask(.allButUpsideDown)
             return
         }
+        if sessionActive {
+            // 切集重挂载：保持上一集方向，只重申当前掩码
+            // 几何，不强制横屏（上一集竖屏就竖屏加载）。
+            apply(mask)
+            return
+        }
+        sessionActive = true
         apply(.landscape)
+    }
+
+    /// 切集解析占位：取消延迟恢复并保持当前方向加载，
+    /// 不强制横屏。会话未开始（详情直进解析）时按进播放
+    /// 默认横屏口径。
+    @MainActor
+    static func keepCurrentForEpisodeSwitch() {
+        pendingRestore?.cancel()
+        pendingRestore = nil
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+        if savedVideoMask != nil { return }
+        if sessionActive {
+            apply(mask)
+        } else {
+            allowLandscape()
+        }
     }
 
     /// 进入音频模式：手机默认竖屏进入、之后放开掩码随
@@ -190,6 +220,11 @@ enum PlayerOrientation {
             performRestore()
             return
         }
+        // 会话进行中的非强制恢复只来自切集卸载 onDisappear：
+        // 占位可能已先出现取消过一次，卸载后排的延迟恢复
+        // 会在解析超 0.6 秒时把横屏打回竖屏。真退出路径
+        // 全部 force，此处直接忽略，方向保持到下一集。
+        if sessionActive { return }
         pendingRestore = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 600_000_000)
             guard !Task.isCancelled else { return }
@@ -200,6 +235,7 @@ enum PlayerOrientation {
 
     @MainActor
     private static func performRestore() {
+        sessionActive = false
         savedVideoMask = nil
         if UIDevice.current.userInterfaceIdiom == .phone {
             apply(.portrait)
