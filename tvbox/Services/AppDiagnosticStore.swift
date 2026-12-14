@@ -40,6 +40,16 @@ final class AppDiagnosticStore: ObservableObject {
         preloadNote += "\n[\(stamp)] \(line)"
         if preloadNote.count > 4000 { preloadNote = String(preloadNote.suffix(4000)) }
     }
+    /// 拖动预览独立段：开关、AE 缓存帧支持/命中、AVAsset
+    /// 兜底资格/命中逐条记录，定位预览不出图卡在哪路。
+    @Published var seekPreviewNote = ""
+    func appendSeekPreviewNote(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        seekPreviewNote += "\n[\(stamp)] \(line)"
+        if seekPreviewNote.count > 4000 {
+            seekPreviewNote = String(seekPreviewNote.suffix(4000))
+        }
+    }
     @Published var badgeSection = "（未匹配：徽章匹配未被调用，播放页未挂载或未进全屏）"
 
     private init() {}
@@ -144,6 +154,8 @@ final class AppDiagnosticStore: ObservableObject {
         [画中画]\(pipNote.isEmpty ? "\n（无记录）" : pipNote)
 
         [预载]\(preloadNote.isEmpty ? "\n（无记录：未触发预载或开关关）" : preloadNote)
+
+        [拖动预览]\(seekPreviewNote.isEmpty ? "\n（无记录：未拖动或开关关）" : seekPreviewNote)
 
         [徽章]
         \(badgeSection)\n\(audioInsetNote)

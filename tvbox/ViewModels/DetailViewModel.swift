@@ -557,18 +557,37 @@ class DetailViewModel: ObservableObject {
     /// 仅 Wi-Fi/始终关闭；播放中不重复预载当前集。
     func scheduleDetailPreload() {
         detailPreloadTask?.cancel()
-        guard !isPlaying, let episode = vodInfo?.currentEpisode else { return }
         let mode = AppSettings.detailPreloadMode
-        guard mode != 2 else { return }
-        if mode == 1, PrebufferCacheService.shared.isCellular { return }
+        guard !isPlaying, let episode = vodInfo?.currentEpisode else {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "详情预载跳过 档位\(mode) \(isPlaying ? "播放中" : "无当前集")")
+            return
+        }
+        guard mode != 2 else {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "详情预载跳过 档位始终关闭")
+            return
+        }
+        if mode == 1, PrebufferCacheService.shared.isCellular {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "详情预载跳过 仅Wi-Fi且当前蜂窝")
+            return
+        }
         let flag = selectedFlag
         let index = selectedEpisodeIndex
         let key = preparedKey(flag: flag, index: index, episodeID: episode.url)
-        guard preparedPlaybacks[key] == nil else { return }
+        guard preparedPlaybacks[key] == nil else {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "详情预载跳过 第\(index + 1)集 已预备")
+            return
+        }
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 片头上限8MB")
         detailPreloadTask = Task { [weak self] in
             await self?.preparePlayback(flag: flag, index: index,
                                         episodeID: episode.url,
-                                        byteLimit: 8 * 1024 * 1024)
+                                        byteLimit: 8 * 1024 * 1024,
+                                        source: "详情预载")
         }
     }
 
@@ -599,7 +618,8 @@ class DetailViewModel: ObservableObject {
         nextPreloadTask = Task { [weak self] in
             let ok = await self?.preparePlayback(
                 flag: flag, index: nextIndex,
-                episodeID: episode.url, byteLimit: byteLimit) ?? false
+                episodeID: episode.url, byteLimit: byteLimit,
+                source: "预载下一集") ?? false
             // 失败清 armed 允许重试（30 秒节流）；旧版 armed
             // 永不清，一次失败整集不再预载且无日志。
             if !ok, self?.nextPreloadArmedKey == key {
@@ -613,7 +633,8 @@ class DetailViewModel: ObservableObject {
     /// 预拉落盘；失败静默（正式起播时重新解析报错）。
     @discardableResult
     private func preparePlayback(flag: String, index: Int,
-                                 episodeID: String, byteLimit: Int) async -> Bool {
+                                 episodeID: String, byteLimit: Int,
+                                 source: String = "预载") async -> Bool {
         let startedAt = Date()
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
         guard preparedPlaybacks[key] == nil else { return true }
@@ -635,7 +656,7 @@ class DetailViewModel: ObservableObject {
                 source: source, flag: flag, episodeID: episodeID),
                   !Task.isCancelled else {
                 AppDiagnosticStore.shared.appendPreloadNote(
-                    "预载失败 第\(index + 1)集 解析失败/取消 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
+                    "\(source)失败 第\(index + 1)集 解析失败/取消 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
                 return false
             }
             resolvedURL = result.url
@@ -675,7 +696,7 @@ class DetailViewModel: ObservableObject {
                 finalURL = proxied
             } else {
                 AppDiagnosticStore.shared.appendPreloadNote(
-                    "预载直链代理启动失败 第\(index + 1)集 回退直连只备地址")
+                    "\(source)直链代理启动失败 第\(index + 1)集 回退直连只备地址")
             }
         } else if localProxy, !PrebufferCacheService.isHLS(finalURL) {
             if let proxied = await PrebufferCacheService.shared
@@ -700,7 +721,7 @@ class DetailViewModel: ObservableObject {
         let kind = PrebufferCacheService.isHLS(resolvedURL)
             ? "HLS" : "直链"
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载完成 第\(index + 1)集 \(kind) 预拉\(fetched / 1024)KB 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms\(fetched == 0 ? "（未拉到数据，切集仍等引擎load）" : "")")
+            "\(source)完成 第\(index + 1)集 \(kind) 预拉\(fetched / 1024)KB 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms\(fetched == 0 ? "（未拉到数据，切集仍等引擎load）" : "")")
         preparedPlaybacks[key] = PreparedPlayback(
             flag: flag, index: index, episodeID: episodeID,
             playURL: finalURL, headers: headers, subtitles: subtitles,

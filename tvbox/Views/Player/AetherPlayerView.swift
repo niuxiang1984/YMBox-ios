@@ -560,11 +560,25 @@ final class AetherPlayerSessionController: ObservableObject {
     func scrubPreviewImage(seconds: Double) async -> PlatformImage? {
         guard isOwner, seconds.isFinite, seconds >= 0 else { return nil }
         let bucket = Int(seconds / 5)
-        if let cached = scrubPreviewCache[bucket] { return cached }
-        guard let engine, engine.supportsCacheBackedStills,
-              let cgImage = await engine.scrubThumbnail(
+        if let cached = scrubPreviewCache[bucket] {
+            AppDiagnosticStore.shared.appendSeekPreviewNote(
+                "AE缓存帧命中(本地桶) \(Int(seconds))s")
+            return cached
+        }
+        guard let engine, engine.supportsCacheBackedStills else {
+            AppDiagnosticStore.shared.appendSeekPreviewNote(
+                "AE缓存帧不支持 \(Int(seconds))s supportsCacheBackedStills=false")
+            return nil
+        }
+        guard let cgImage = await engine.scrubThumbnail(
                 atSeconds: Double(bucket) * 5 + 2.5)
-        else { return nil }
+        else {
+            AppDiagnosticStore.shared.appendSeekPreviewNote(
+                "AE缓存帧未命中 \(Int(seconds))s（段未生产/未缓存）")
+            return nil
+        }
+        AppDiagnosticStore.shared.appendSeekPreviewNote(
+            "AE缓存帧命中 \(Int(seconds))s")
         #if os(iOS)
         let image = UIImage(cgImage: cgImage)
         #else
@@ -1867,10 +1881,12 @@ struct AetherPlayerContentView: View {
         // AVAsset 抽帧兜底（HLS/MP4/本地/回环代理）与 AE
         // 缓存帧并行：AE 命中优先显示，兜底图只在 AE 无帧
         // 时露出（scrubPreviewImage ?? fallback.image）。
+        let fallbackOK = SeekPreviewThumbnailProvider
+            .fallbackEligible(urlString: urlString)
+        AppDiagnosticStore.shared.appendSeekPreviewNote(
+            "拖动预览请求 \(Int(seconds))s 开关开 AVAsset兜底\(fallbackOK ? "可" : "不可(远程直链/MKV)") 地址\(AppDiagnosticStore.maskedURL(urlString))")
         seekPreviewFallback.request(
-            seconds: seconds,
-            enabled: SeekPreviewThumbnailProvider
-                .fallbackEligible(urlString: urlString))
+            seconds: seconds, enabled: fallbackOK)
         scrubTask = Task { @MainActor in
             // 80ms 节流：快速拖动只在落点附近取帧。
             try? await Task.sleep(nanoseconds: 80_000_000)

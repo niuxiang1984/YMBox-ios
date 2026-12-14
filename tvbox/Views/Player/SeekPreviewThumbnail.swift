@@ -139,10 +139,14 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
         guard generation == requestGeneration else { return }
         currentGenerator = nil
         guard let cgImage else {
+            AppDiagnosticStore.shared.appendSeekPreviewNote(
+                "AVAsset抽帧失败 \(Int(target))s")
             // 取帧失败（MKV 等容器/网络）：保留上一张或只显时间，
             // 不闪烁；同桶不再重复请求（lastRequestedBucket 已记）。
             return
         }
+        AppDiagnosticStore.shared.appendSeekPreviewNote(
+            "AVAsset抽帧命中 \(Int(target))s")
         let preview = Self.platformImage(cgImage)
         store(preview, bucket: bucket)
         image = preview
