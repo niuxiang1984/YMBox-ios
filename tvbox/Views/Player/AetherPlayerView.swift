@@ -271,7 +271,15 @@ final class AetherPlayerSessionController: ObservableObject {
                     startPosition: startPosition > 0 ? startPosition : nil,
                     options: options)
                 guard let self, self.loadGeneration == generation,
-                      self.isOwner else { return }
+                      self.isOwner else {
+                    // 过期 load 在 stop 后才完成会把引擎带回
+                    // 播放成孤儿会话（无 owner、UI 不绑定、
+                    // 退出不停声）；无新 owner 接管时立即停。
+                    if Self.activeController == nil {
+                        engine.stop()
+                    }
+                    return
+                }
                 self.loadReturnedAt = Date()
                 // 用当前设定档（加载期间用户改档不被旧捕获值
                 // 覆盖）；load 返回可能早于引擎内部真正起播，
@@ -379,7 +387,11 @@ final class AetherPlayerSessionController: ObservableObject {
         onPlaybackEnded = nil
         onPlaybackFailed = nil
         loadGeneration += 1
-        if isOwner {
+        // 无 owner 时引擎可能正被孤儿 load 驱动（切集时序
+        // 清掉所有权后 load 继续完成起播）：退出/返回调
+        // stop 必须真停引擎，否则后台声音继续只能杀 App。
+        // 有其他 owner 时不抢停别人的会话。
+        if isOwner || Self.activeController == nil {
             engine?.stop()
             Self.activeController = nil
         }

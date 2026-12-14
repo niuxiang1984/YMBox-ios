@@ -2426,16 +2426,21 @@ struct DetailView: View {
     }
 
     private func playPreviousEpisode() {
+        guard viewModel.selectedEpisodeIndex > 0 else { return }
+        // 先停旧集再发布新集地址：预载命中/采集直连时
+        // playPrevious 同步发布 playUrl，SwiftUI 可能在
+        // withAnimation 内即刷新起播新集；旧版发布后才
+        // stop()，把刚起播的新会话所有权/回调清掉，引擎
+        // load 继续成孤儿（画面播但 0x0 无进度无法暂停，
+        // 退出因非 owner 不停引擎、声音继续）。
+        sharedSystemController.stop()
+        sharedMPVController.stop()
+        sharedAetherController.stop()
         var moved = false
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
             moved = viewModel.playPrevious()
         }
         if moved {
-            // 立即停旧集：解析新集期间旧集继续播会持续回写
-            // 旧进度污染新集起播点（跳片尾）。
-            sharedSystemController.stop()
-            sharedMPVController.stop()
-            sharedAetherController.stop()
             lastPersistedProgress = 0
             saveHistoryForCurrentEpisode()
         }
@@ -2687,17 +2692,20 @@ struct DetailView: View {
     }
 
     private func playNextEpisodeIfNeeded() {
+        guard canPlayNextEpisode else { return }
+        // 先停旧集再发布新集地址（同 playPreviousEpisode）：
+        // 同步发布路径下发布后 stop() 会清掉新会话所有权，
+        // 引擎成孤儿继续播、UI 0x0 无进度无法暂停、退出
+        // 不停声。先停也防旧集进度回写污染新集起播点。
+        sharedSystemController.stop()
+        sharedMPVController.stop()
+        sharedAetherController.stop()
         var moved = false
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
             moved = viewModel.playNext()
         }
 
         if moved {
-            // 立即停旧集：解析新集期间旧集继续播会持续回写
-            // 旧进度污染新集起播点（跳片尾）。
-            sharedSystemController.stop()
-            sharedMPVController.stop()
-            sharedAetherController.stop()
             lastPersistedProgress = 0
             saveHistoryForCurrentEpisode()
         }
