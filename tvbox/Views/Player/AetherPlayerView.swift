@@ -283,7 +283,7 @@ final class AetherPlayerSessionController: ObservableObject {
             isPreparing = false
             scrubPreviewCache.removeAll()
             surfaceRevision += 1
-            engine?.play()
+            engine.play()
             applyPlaybackRate()
             refreshTracksAndFacts()
             return

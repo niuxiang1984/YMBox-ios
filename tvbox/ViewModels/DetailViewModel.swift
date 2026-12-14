@@ -178,7 +178,7 @@ class DetailViewModel: ObservableObject {
                 guard let source = ApiConfig.shared.getSource(key: sourceKey),
                       let fresh = try? await SourceService.shared.getDetail(
                           sourceBean: source, vodId: videoID),
-                      let fresh, !fresh.playFlags.isEmpty
+                      !fresh.playFlags.isEmpty
                 else { return }
                 DetailInfoCache.store(key: cacheKey, info: fresh)
                 guard let self, !self.isPlaying,

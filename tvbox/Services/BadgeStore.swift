@@ -901,7 +901,7 @@ enum BadgeMediaProbe {
                 case 0x55B2: current?.bitDepth = intValue(payload)
                 case 0x55BA: current?.transfer = intValue(payload)
                 case 0x9F: current?.channels = intValue(payload)
-                case 0xB5: current?.sampleRate = int(floatValue(payload))
+                case 0xB5: current?.sampleRate = Int(floatValue(payload))
                 case 0xB0: current?.width = intValue(payload)
                 case 0xBA: current?.height = intValue(payload)
                 default: break
