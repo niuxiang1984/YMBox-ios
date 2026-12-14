@@ -980,29 +980,67 @@ final class ImageLoader {
         return image
     }
 
-    /// 预取队列：最多 3 路并发，余下排队；可见图 load 不走
-    /// 此队列直接抢连接。旧版预取无上限，同 host 连接（6）
-    /// 被邻页预取占满，当前大海报反而等。
-    private var prefetchQueue: [(url: URL, maxPixelSize: CGFloat)] = []
+    /// 预取队列：最多 3 路并发，余下按优先级排队（数值大
+    /// 先下：Hero 当前页 3 > 邻页 2 > 卡片 1 > 后台 0）；
+    /// 可见图 load 不走此队列直接抢连接。旧版预取无上限，
+    /// 同 host 连接（6）被邻页预取占满，当前大海报反而等。
+    private var prefetchQueue: [(url: URL, maxPixelSize: CGFloat,
+                                 priority: Int, seq: Int,
+                                 group: String)] = []
     private var activePrefetches = 0
+    private var prefetchSeq = 0
 
-    /// 预取到内存+磁盘缓存（Hero 前后页/详情头图），失败静默。
-    func prefetch(urls: [URL], maxPixelSize: CGFloat) {
+    /// 预取到内存+磁盘缓存（Hero 前后页/详情头图/search
+    /// 图预热），失败静默。已排队同图只升优先级不重复入队。
+    func prefetch(urls: [URL], maxPixelSize: CGFloat, priority: Int = 0,
+                  group: String = "") {
         for url in urls {
             let key = url.absoluteString + "|" + String(Int(maxPixelSize))
             guard ImageCache.shared.get(forKey: key) == nil,
-                  inFlight[key] == nil,
-                  !prefetchQueue.contains(where: {
-                      $0.url == url && $0.maxPixelSize == maxPixelSize
-                  }) else { continue }
-            prefetchQueue.append((url, maxPixelSize))
+                  inFlight[key] == nil else { continue }
+            if let index = prefetchQueue.firstIndex(where: {
+                $0.url == url && $0.maxPixelSize == maxPixelSize
+            }) {
+                if priority > prefetchQueue[index].priority {
+                    prefetchQueue[index].priority = priority
+                }
+                if prefetchQueue[index].group.isEmpty {
+                    prefetchQueue[index].group = group
+                }
+                continue
+            }
+            prefetchSeq += 1
+            prefetchQueue.append((url, maxPixelSize, priority, prefetchSeq, group))
         }
         pumpPrefetchQueue()
     }
 
+    /// 取消排队中不在保留集内的预取（窗口外过期项，借鉴
+    /// 261124 窗口外下载取消）。只取消未开始的排队项：
+    /// 已在飞的可能与可见图 load 合并，取消会误伤上屏图。
+    /// keys 为 "url|档位"；只取消同 group 的排队项，不误伤
+    /// search 图预热/卡片/详情轮播等其它来源的排队预取。
+    func cancelQueuedPrefetches(group: String, keeping keys: Set<String>) {
+        prefetchQueue.removeAll {
+            $0.group == group
+                && !keys.contains($0.url.absoluteString + "|"
+                                  + String(Int($0.maxPixelSize)))
+        }
+    }
+
     private func pumpPrefetchQueue() {
         while activePrefetches < 3, !prefetchQueue.isEmpty {
-            let item = prefetchQueue.removeFirst()
+            var best = 0
+            for index in prefetchQueue.indices.dropFirst() {
+                let candidate = prefetchQueue[index]
+                let current = prefetchQueue[best]
+                if candidate.priority > current.priority
+                    || (candidate.priority == current.priority
+                        && candidate.seq < current.seq) {
+                    best = index
+                }
+            }
+            let item = prefetchQueue.remove(at: best)
             activePrefetches += 1
             Task(priority: .utility) { [weak self] in
                 _ = try? await self?.load(url: item.url,

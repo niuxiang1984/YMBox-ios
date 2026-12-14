@@ -578,7 +578,8 @@ struct DetailView: View {
         }
         .task(id: displayName + "|" + displayYear) {
             guard TmdbSettings.isActive else { tmdbMatch = nil; return }
-            tmdbMatch = await TmdbService.shared.match(name: displayName, year: displayYear)
+            tmdbMatch = await TmdbService.shared.match(name: displayName, year: displayYear,
+                                                      priority: .hero)
             // 备机按片头点预 load 需试 TMDB 名口径的片头标记。
             viewModel.tmdbTitleForSkipMarks = tmdbMatch?.title ?? "" 
         }

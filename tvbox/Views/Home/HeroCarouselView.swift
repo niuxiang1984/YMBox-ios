@@ -634,9 +634,23 @@ struct HeroCarouselView: View {
                 previewURLs.append(preview)
             }
         }
-        ImageLoader.shared.prefetch(urls: urls, maxPixelSize: 1600)
-        ImageLoader.shared.prefetch(urls: previewURLs, maxPixelSize: 540)
-        ImageLoader.shared.prefetch(urls: logoURLs, maxPixelSize: 800)
+        // 窗口外排队预取取消（已滑走的页不再占连接），
+        // 当前/下一页高清与 Logo 优先级高于低清预览。
+        var keepKeys = Set<String>()
+        for url in urls { keepKeys.insert(url.absoluteString + "|1600") }
+        for url in previewURLs { keepKeys.insert(url.absoluteString + "|540") }
+        for url in logoURLs { keepKeys.insert(url.absoluteString + "|800") }
+        ImageLoader.shared.cancelQueuedPrefetches(group: "hero-neighbor",
+                                                  keeping: keepKeys)
+        ImageLoader.shared.prefetch(urls: urls, maxPixelSize: 1600,
+                                    priority: TmdbPriority.neighbor.rawValue,
+                                    group: "hero-neighbor")
+        ImageLoader.shared.prefetch(urls: previewURLs, maxPixelSize: 540,
+                                    priority: TmdbPriority.card.rawValue,
+                                    group: "hero-neighbor")
+        ImageLoader.shared.prefetch(urls: logoURLs, maxPixelSize: 800,
+                                    priority: TmdbPriority.neighbor.rawValue,
+                                    group: "hero-neighbor")
     }
 
     /// TMDB 增强加载。deferred=true 时延后 450ms 再跑
@@ -656,17 +670,24 @@ struct HeroCarouselView: View {
         }
         prefetchNeighborImages()
         guard TmdbSettings.isActive, !videos.isEmpty else { return }
-        let indices = [currentIndex, (currentIndex + 1) % videos.count,
-                       (currentIndex - 1 + videos.count) % videos.count,
-                       (currentIndex + 2) % videos.count,
-                       (currentIndex - 2 + videos.count) % videos.count]
-        for index in Set(indices) {
+        // API 限流优先级：当前页 > 邻页（±1）> ±2（卡片级），
+        // 卡片与后台补全排在其后（见 TmdbPriority）。
+        let prioritized: [(index: Int, priority: TmdbPriority)] = [
+            (currentIndex, .hero),
+            ((currentIndex + 1) % videos.count, .neighbor),
+            ((currentIndex - 1 + videos.count) % videos.count, .neighbor),
+            ((currentIndex + 2) % videos.count, .card),
+            ((currentIndex - 2 + videos.count) % videos.count, .card),
+        ]
+        var seenIndices = Set<Int>()
+        for (index, priority) in prioritized where seenIndices.insert(index).inserted {
             let video = videos[index]
             guard tmdbCache[video.resourceID] == nil,
                   pendingTmdbCache[video.resourceID] == nil else { continue }
             Task { @MainActor in
                 guard let match = await TmdbService.shared.matchPoster(
-                    name: video.name, year: video.year) else { return }
+                    name: video.name, year: video.year,
+                    priority: priority) else { return }
                 // 滑动/吸附途中到达的结果先挂起：应用会触发
                 // 换图/换 Logo/整页重排，落位后再一次性应用，
                 // 跟手帧率不被网络回包时机打断。

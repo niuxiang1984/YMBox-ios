@@ -132,7 +132,11 @@ struct VodCardView: View {
     private func sitePoster(width: CGFloat) -> some View {
         // CachedAsyncImage 无失败回调：加载中与失败都走 placeholder，
         // 因此占位即首字图，失败时自然停留在首字占位。
-        CachedAsyncImage(url: displayPosterURL, maxPixelSize: 540) { image in
+        // 站点图先上屏、TMDB 图到位再换：保留旧图不闪占位
+        // （借鉴 261124 卡片先站点图到位再换）；.id 按片隔离
+        // 防列表复用串图。
+        CachedAsyncImage(url: displayPosterURL, maxPixelSize: 540,
+                         keepPreviousOnURLChange: true) { image in
             image
                 .resizable()
                 .aspectRatio(contentMode: .fill)
@@ -140,6 +144,7 @@ struct VodCardView: View {
             placeholderImage(width: width)
         }
         .clipped()
+        .id(video.resourceID)
     }
 
     // MARK: 备注解析
