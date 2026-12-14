@@ -99,6 +99,12 @@ struct DetailView: View {
     /// 光碟进出场转场：进场覆盖层 / 出场覆盖层 / 出场后详情页放大长开。
     @State private var discEntering = false
     @State private var discExiting = false
+    /// 入/出场黑屏等方向落定：反向旋转补偿真机失效
+    /// （presentation transform 取不到系统转角，录屏
+    /// 2026-12-15 碟机消失+整层旋转），改黑底藏旋转、
+    /// 方向落定后才播/挂载，碟机全程竖屏几何。
+    @State private var discEnterBlackWait = false
+    @State private var discExitBlackWait = false
     /// 出场方向（对齐 Rex，用户 2026-12-14）：点返回瞬间
     /// 覆盖层立即插入并恢复竖屏，覆盖层逐帧反向旋转补偿
     /// 系统横转竖动画（见 DetailDiscTransitionOverlay），
@@ -399,7 +405,8 @@ struct DetailView: View {
                     DetailDiscTransitionOverlay(
                         posterURL: URL.posterURL(from: displayPic),
                         mode: .enter,
-                        posterHeight: discPosterHeight
+                        posterHeight: discPosterHeight,
+                        suspended: discEnterBlackWait
                     ) {
                         finishDiscEnter()
                     }
@@ -935,7 +942,12 @@ struct DetailView: View {
                     AppDiagnosticStore.shared.appendPreloadNote(
                         "解析占位显示 宽限1.2s已过 \(viewModel.playUrl == nil ? "首次点播占位" : "尾帧保留叠加")")
                 }
-            if discExiting {
+            if discExiting && discExitBlackWait {
+                // 黑屏藏横转竖：方向落定前只盖黑，不挂
+                // 覆盖层（其完成计时也随之延后起算）。
+                Color.black.ignoresSafeArea().zIndex(10)
+            }
+            if discExiting && !discExitBlackWait {
                 DetailDiscTransitionOverlay(
                     posterURL: URL.posterURL(from: displayPic),
                     mode: .exit,
@@ -2258,8 +2270,11 @@ struct DetailView: View {
         // 内完成，黑停顿为零。
         discExitStartDate = Date()
         discExiting = true
+        // 黑底先盖满再恢复竖屏：旋转藏在黑屏里，落定后
+        // 重置时钟播出碟，碟机竖屏顶部直接出现。
+        discExitBlackWait = true
         PlayerOrientation.restore(force: true)
-        beginDiscExitClock()
+        waitForPortraitThenStartDiscExit(attempt: 0)
         #else
         isFullScreenDismissing = true
         showFullScreen = false
@@ -2283,7 +2298,7 @@ struct DetailView: View {
     /// 不透明（0.84s 才退）、光碟在屏中放大途中，详情页
     /// 的同钟 reveal 覆盖层无缝接管同一帧。
     private func finishDiscExit() {
-        guard discExiting, showFullScreen else { return }
+        guard discExiting, showFullScreen, !discExitBlackWait else { return }
         isFullScreenDismissing = true
         // 放大终帧=详情页本体快照铺满，与底下真详情同位；
         // 无动画瞬间关 cover 接管，不滑出、不双层。
@@ -2868,16 +2883,6 @@ struct DetailView: View {
         guard !discEntering, !showFullScreen else { return }
         captureDiscDetailSnapshot()
         discEntering = true
-        #if os(iOS)
-        // 入场黑底约 0.55s 全满后提前请求横屏：旋转在
-        // 黑底+覆盖层反向补偿下完成（Rex 黑屏藏旋转），
-        // 播放器挂载时方向已落定直接横屏出现，不露
-        // 竖转横。iPad allowLandscape 只放掩码不转几何。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.60) {
-            guard discEntering else { return }
-            PlayerOrientation.allowLandscape()
-        }
-        #endif
         DispatchQueue.main.asyncAfter(
             deadline: .now() + DetailDiscTransitionOverlay.enterDuration
         ) {
@@ -2889,8 +2894,19 @@ struct DetailView: View {
     /// 撤覆盖层与呈现播放器同一无动画事务，末帧纯黑底与
     /// 播放器首帧之间不露详情页一帧。
     private func finishDiscEnter() {
-        guard discEntering else { return }
+        guard discEntering, !discEnterBlackWait else { return }
         #if os(iOS)
+        // 碟机段全程竖屏播完（机身在顶部），末帧黑底后
+        // 才请求横屏并等落定再挂播放器：旋转藏黑屏
+        // （Rex 同式约 0.7s），播放器直接横屏出现。
+        if UIDevice.current.userInterfaceIdiom == .phone,
+           !PlayerOrientation.isPhoneLandscape {
+            discEnterBlackWait = true
+            PlayerOrientation.allowLandscape()
+            waitForLandscapeThenMountPlayer(attempt: 0)
+            return
+        }
+        discEnterBlackWait = false
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -2902,6 +2918,40 @@ struct DetailView: View {
         presentFullScreenPlayer()
         #endif
     }
+
+    #if os(iOS)
+    private func waitForLandscapeThenMountPlayer(attempt: Int) {
+        // 轮询方向落定（上限约 1s 防请求被拒卡死黑屏）。
+        if PlayerOrientation.isPhoneLandscape || attempt >= 20 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                guard discEntering else { return }
+                discEnterBlackWait = false
+                finishDiscEnter()
+            }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard discEntering, discEnterBlackWait else { return }
+            waitForLandscapeThenMountPlayer(attempt: attempt + 1)
+        }
+    }
+
+    private func waitForPortraitThenStartDiscExit(attempt: Int) {
+        if !PlayerOrientation.isPhoneLandscape || attempt >= 20 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                guard discExiting, discExitBlackWait else { return }
+                discExitBlackWait = false
+                discExitStartDate = Date()
+                beginDiscExitClock()
+            }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard discExiting, discExitBlackWait else { return }
+            waitForPortraitThenStartDiscExit(attempt: attempt + 1)
+        }
+    }
+    #endif
 
     private func openFullScreenPlayer(afterSheetDismiss: Bool = false) {
         #if os(iOS)

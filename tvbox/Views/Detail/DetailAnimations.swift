@@ -526,39 +526,6 @@ struct DetailDiscTransitionOverlay: View {
         finishAfter ?? (isExit ? Self.exitDuration : Self.enterDuration)
     }
 
-    /// 反向旋转补偿角（度）：出场点返回同帧请求恢复竖屏、
-    /// 入场黑底全满后请求横屏，系统约 0.4s 旋转动画把整窗
-    /// 转角插值；逐帧读 presentation transform 的转角并
-    /// 反向施加到覆盖层，净转角恒 0，碟机不跟着转屏
-    /// （Rex 入场黑屏约 0.7s 藏旋转，录屏 2026-12-14）。
-    /// 转角载体可能是 window 也可能是 root VC view（随
-    /// 系统版本），两处都读、取转角大者，不叠加防双倍
-    /// 补偿。仅 iPhone 生效，iPad 保持方向转角恒 0。
-    /// 取不到时回 0，淡入盖住最初几帧。
-    private var counterRotationDegrees: Double {
-        #if os(iOS)
-        guard UIDevice.current.userInterfaceIdiom == .phone,
-              let scene = UIApplication.shared.connectedScenes
-                  .compactMap({ $0 as? UIWindowScene }).first,
-              let window = scene.keyWindow else { return 0 }
-        func angle(of layer: CALayer?) -> Double {
-            guard let transform = layer?.presentation()?.transform
-            else { return 0 }
-            return atan2(Double(transform.m12),
-                         Double(transform.m11)) * 180 / .pi
-        }
-        let windowAngle = angle(of: window.layer)
-        let rootAngle = angle(of: window.rootViewController?.view.layer)
-        let systemAngle = abs(windowAngle) >= abs(rootAngle)
-            ? windowAngle : rootAngle
-        // 只补偿旋转动画量级（≤90°）；异常大角不跟。
-        guard abs(systemAngle) <= 90.5 else { return 0 }
-        return -systemAngle
-        #else
-        return 0
-        #endif
-    }
-
     var body: some View {
         GeometryReader { geometry in
             // suspended 期间暂停时钟：旧版仍逐帧重建黑底，
@@ -586,7 +553,6 @@ struct DetailDiscTransitionOverlay: View {
                             // 覆盖层反向转回，碟机视觉上静止
                             // 竖屏几何（对齐 Rex），零黑屏等待。
                             // 稳态转角 0，无副作用。
-                            .rotationEffect(.degrees(counterRotationDegrees))
                     }
                 }
             }
