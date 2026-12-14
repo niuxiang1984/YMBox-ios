@@ -486,8 +486,11 @@ struct DetailDiscTransitionOverlay: View {
     /// 出场在全屏 cover 内的时长 DiscExitOutMs+DiscExitTailMs：
     /// 到点关 cover，reveal 覆盖层凭同一时钟继续后段。
     static let exitDuration: Double = 0.82
-    /// 出场全程：出碟 820ms + 交棒后放大 550ms（放慢更流畅）。
-    static let exitTotalDuration: Double = 1.37
+    /// 出场全程：出碟 820ms + 交棒后放大 650ms。已是
+    /// 120fps 上限、加不了帧，拉长放大段等于每帧位移
+    /// 更小（550→650 约降 15% 速度），卡帧感减轻；
+    /// 治本仍是减每帧重活（见 scene 内 reveal/不可见层）。
+    static let exitTotalDuration: Double = 1.47
     /// 交棒时刻：光碟落到交棒点、reveal 开始。
     static let handOverTime: Double = 0.82
 
@@ -675,6 +678,7 @@ struct DetailDiscTransitionOverlay: View {
             ? 50 : Int(50 * clamp01((introT - 0.28) / 0.30))
         var cornerRadius = min(discW, discH) * CGFloat(cornerPercent) / 100
         var gloss = CGFloat(cornerPercent) / 50
+        var revealWindowTop: CGFloat = 0
         let revealing = isExit && t > Self.handOverTime
         if revealing {
             // 交棒后 reveal（Android DetailScreen 同式）：
@@ -687,6 +691,7 @@ struct DetailDiscTransitionOverlay: View {
             // 窗口顶边单调上移至 0、铺满停住：旧版中心与高
             // 不同步插值，快照内容随窗口下移飞出屏幕。
             let windowTop = (handOverY - discInCard * 0.5) * (1 - r)
+            revealWindowTop = windowTop
             discCenterY = windowTop + discH * 0.5
             let k1 = clamp01(r / 0.35)
             let k2 = clamp01((r - 0.35) / 0.65)
@@ -715,20 +720,29 @@ struct DetailDiscTransitionOverlay: View {
 
             // 机身画在最底层：托盘压在它上面，像从机身中间
             // 的胶囊口进出（Android 图层序）。
-            DiscMachineBody(open: 1, slotWidth: slotW)
-                .drawingGroup()
-                .frame(width: bodyW, height: bodyH)
-                .offset(x: bodyX, y: bodyTop)
-                .opacity(exitMachineAlpha)
+            // alpha 归零后整层不挂：旧版 reveal 全程三层
+            // drawingGroup 以 opacity 0 陪跑逐帧合成，出场
+            // 独有、进场没有，是出场卡帧来源之一。
+            if exitMachineAlpha > 0.001 {
+                DiscMachineBody(open: 1, slotWidth: slotW)
+                    .equatable()
+                    .drawingGroup()
+                    .frame(width: bodyW, height: bodyH)
+                    .offset(x: bodyX, y: bodyTop)
+                    .opacity(exitMachineAlpha)
+            }
 
             // 托盘/光碟只从入口中线往下可见：越线裁掉，
             // 等于钻进机身内部；reveal 段窗口长满整屏不裁。
             ZStack(alignment: .topLeading) {
-                DiscTray(glow: 1)
-                    .drawingGroup()
-                    .frame(width: trayW, height: trayH)
-                    .offset(x: trayX, y: trayCenterY - trayH * 0.5)
-                    .opacity(exitMachineAlpha)
+                if exitMachineAlpha > 0.001 {
+                    DiscTray(glow: 1)
+                        .equatable()
+                        .drawingGroup()
+                        .frame(width: trayW, height: trayH)
+                        .offset(x: trayX, y: trayCenterY - trayH * 0.5)
+                        .opacity(exitMachineAlpha)
+                }
 
                 // 光碟按交棒径固定尺寸栅格化一次，逐帧只做
                 // GPU scale/offset 变换：旧版每帧改 frame，
@@ -737,47 +751,59 @@ struct DetailDiscTransitionOverlay: View {
                 // 基准径取本段最大碟径（进场海报径/出场交棒径），
                 // 栅格不放大糊图；光泽单独栅格、opacity 在组外，
                 // 淡入淡出不触发重栅格。
-                let discBase = isExit ? max(discInCard, w) : introStart
-                ZStack {
-                    DiscCard(posterURL: posterURL, gloss: 0)
-                        .drawingGroup()
-                    DiscGloss()
-                        .drawingGroup()
-                        .opacity(gloss)
+                // 光碟淡出后整层不挂（reveal 40ms 后即归零，
+                // 旧版陪跑整个放大段逐帧合成大栅格）。
+                if discAlpha > 0.001 {
+                    let discBase = isExit ? max(discInCard, w) : introStart
+                    ZStack {
+                        DiscCard(posterURL: posterURL, gloss: 0)
+                            .equatable()
+                            .drawingGroup()
+                        if gloss > 0.001 {
+                            DiscGloss()
+                                .equatable()
+                                .drawingGroup()
+                                .opacity(gloss)
+                        }
+                    }
+                    .frame(width: discBase, height: discBase)
+                    .clipShape(RoundedRectangle(
+                        cornerRadius: cornerRadius
+                            * discBase / max(min(discW, discH), 1)))
+                    .scaleEffect(x: discW / discBase,
+                                 y: discH / discBase)
+                    .offset(x: (w - discBase) * 0.5,
+                            y: discCenterY - discBase * 0.5)
+                    .opacity(discAlpha)
                 }
-                .frame(width: discBase, height: discBase)
-                .clipShape(RoundedRectangle(
-                    cornerRadius: cornerRadius
-                        * discBase / max(min(discW, discH), 1)))
-                .scaleEffect(x: discW / discBase,
-                             y: discH / discBase)
-                .offset(x: (w - discBase) * 0.5,
-                        y: discCenterY - discBase * 0.5)
-                .opacity(discAlpha)
 
                 // reveal 窗口本身 = 详情页本体：整屏快照
                 // 等比缩放（scale=窗口宽/屏宽，顶部对齐，
                 // 不非等比拉伸变形），窗口圆角裁剪，黑底上
                 // 放大到整屏即详情页，终帧真页同位接管。
                 if revealing, let detailSnapshot {
-                    ZStack(alignment: .topLeading) {
-                        Group {
-                            #if os(macOS)
-                            Image(nsImage: detailSnapshot).resizable()
-                            #else
-                            Image(uiImage: detailSnapshot).resizable()
-                            #endif
-                        }
-                            .frame(width: w, height: h)
-                            .scaleEffect(discW / w, anchor: .topLeading)
-                            .offset(x: (discW - w * (discW / w)) * 0.5)
+                    // 快照固定 w×h 尺寸、逐帧只改 transform：
+                    // 旧版外框 frame(discW×discH)+clip 每帧变
+                    // 尺寸，整屏 @2x 大图逐帧重排版+重采样+
+                    // 蒙版重绘，进场无快照故流畅、出场卡。
+                    // 窗口裁剪在未缩放坐标里算（高/圆角除以
+                    // scale），scale+offset 由 GPU 合成。
+                    let s = max(discW / w, 0.01)
+                    Group {
+                        #if os(macOS)
+                        Image(nsImage: detailSnapshot).resizable()
+                        #else
+                        Image(uiImage: detailSnapshot).resizable()
+                        #endif
                     }
-                    .frame(width: discW, height: discH,
-                           alignment: .topLeading)
-                    .clipShape(RoundedRectangle(
-                        cornerRadius: cornerRadius))
+                    .interpolation(.medium)
+                    .frame(width: w, height: h)
+                    .clipShape(RevealWindowShape(
+                        height: discH / s,
+                        radius: cornerRadius / s))
+                    .scaleEffect(s, anchor: .topLeading)
                     .offset(x: (w - discW) * 0.5,
-                            y: discCenterY - discH * 0.5)
+                            y: revealWindowTop)
                     .opacity(clamp01(CGFloat(
                         (t - Self.handOverTime) / 0.04)))
                 }
@@ -819,8 +845,24 @@ struct DetailDiscTransitionOverlay: View {
     }
 }
 
+/// reveal 窗口裁剪（未缩放坐标）：宽占满、高度/圆角
+/// 由调用方按 scale 换算，逐帧只变两个 CGFloat。
+private struct RevealWindowShape: Shape {
+    var height: CGFloat
+    var radius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let h = min(max(height, 0), rect.height)
+        return Path(roundedRect: CGRect(x: 0, y: 0,
+                                        width: rect.width, height: h),
+                    cornerRadius: min(max(radius, 0), h * 0.5))
+    }
+}
+
 /// 光碟：封面 + 黑胶光泽 + 中心孔（Android DiscCard/DiscGloss 同规格）。
-private struct DiscCard: View {
+/// Equatable：TimelineView 120fps 重建场景时等值跳过 body，
+/// 不逐帧重查海报缓存/重绘 Canvas。
+private struct DiscCard: View, Equatable {
     let posterURL: URL?
     var gloss: CGFloat = 1
 
@@ -839,7 +881,7 @@ private struct DiscCard: View {
     }
 }
 
-private struct DiscGloss: View {
+private struct DiscGloss: View, Equatable {
     var body: some View {
         Canvas { context, size in
             let r = min(size.width, size.height) / 2
@@ -886,7 +928,7 @@ private struct DiscGloss: View {
 }
 
 /// 弹出托盘：面板 + 圆形托盘 + 中心转轴（Android DiscTray 同规格）。
-private struct DiscTray: View {
+private struct DiscTray: View, Equatable {
     var glow: CGFloat
 
     var body: some View {
@@ -921,7 +963,7 @@ private struct DiscTray: View {
 
 /// 碟机机身：细长机身 + 入口缝（Android DiscMachineBody 同规格，
 /// 票根与光碟转场共用）。
-struct DiscMachineBody: View {
+struct DiscMachineBody: View, Equatable {
     var open: CGFloat
     var slotWidth: CGFloat
 
