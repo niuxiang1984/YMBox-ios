@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CatVodManager } from '../src/catvod-manager.mjs';
+import { CatVodManager, migrateEngineConfig } from '../src/catvod-manager.mjs';
 
 const artifact = {
   path: fileURLToPath(new URL('../fixtures/fake-catvod-home-cache.js', import.meta.url)),
@@ -70,4 +70,21 @@ test('stopping a session removes its disposable database', async (t) => {
     await delay(10);
   }
   assert.deepEqual(await readdir(root), []);
+});
+
+test('config migrates across bundle digest change', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-migrate-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const oldDir = path.join(root, 'old-digest');
+  const newDir = path.join(root, 'new-digest');
+  await mkdir(oldDir); await mkdir(newDir);
+  await writeFile(path.join(oldDir, 'db.json'), JSON.stringify({ quark: 'login' }));
+  const result = await migrateEngineConfig(root, newDir);
+  assert.equal(result.migrated, true);
+  assert.deepEqual(JSON.parse(await readFile(path.join(newDir, 'db.json'), 'utf8')), { quark: 'login' });
+  // Existing valid db is backed up, never overwritten by migration.
+  await writeFile(path.join(newDir, 'db.json'), JSON.stringify({ quark: 'newer' }));
+  const again = await migrateEngineConfig(root, newDir);
+  assert.equal(again.migrated, false);
+  assert.deepEqual(JSON.parse(await readFile(path.join(root, '.config-backup', 'db.json'), 'utf8')), { quark: 'newer' });
 });

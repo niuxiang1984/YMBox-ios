@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { attachBoundedLineReader } from "./bounded-lines.mjs";
@@ -8,6 +8,57 @@ import { GatewayError } from "./errors.mjs";
 import { CatVodResponseCache, responseCacheKey } from "./catvod-response-cache.mjs";
 
 const runnerPath = fileURLToPath(new URL("./catvod-runner.mjs", import.meta.url));
+
+// The persistent runtime dir is keyed by bundle digest, so an interface
+// update (new JS bundle) starts the engine in a fresh directory and the
+// /website config center (netdisk logins in db.json) looks wiped even
+// though the old digest dir still holds it. Before spawning, migrate the
+// newest valid db.json from sibling digest dirs / the rolling backup
+// into the current dir when it has none, and keep a rolling backup of
+// the current db so a later digest change or truncation can recover.
+const CONFIG_BACKUP_DIR = ".config-backup";
+
+async function validConfigDB(file) {
+  try {
+    const info = await stat(file);
+    if (!info.isFile() || info.size <= 2 || info.size > 64 * 1024 * 1024) return null;
+    const parsed = JSON.parse(await readFile(file, "utf8"));
+    if (!parsed || typeof parsed !== "object" || !Object.keys(parsed).length) return null;
+    return { file, size: info.size, mtimeMs: info.mtimeMs };
+  } catch { return null; }
+}
+
+export async function migrateEngineConfig(runtimeRoot, runtimeDir) {
+  const target = path.join(runtimeDir, "db.json");
+  const backupDir = path.join(runtimeRoot, CONFIG_BACKUP_DIR);
+  const current = await validConfigDB(target);
+  if (current) {
+    await mkdir(backupDir, { recursive: true, mode: 0o700 }).catch(() => {});
+    const backup = path.join(backupDir, "db.json");
+    const existing = await validConfigDB(backup);
+    if (!existing || existing.mtimeMs < current.mtimeMs) {
+      await copyFile(target, backup).catch(() => {});
+    }
+    return { migrated: false, backedUp: true };
+  }
+  const candidates = [];
+  const entries = await readdir(runtimeRoot, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(runtimeRoot, entry.name);
+    if (dir === runtimeDir) continue;
+    const candidate = await validConfigDB(path.join(dir, "db.json"));
+    if (candidate) candidates.push(candidate);
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const source = candidates[0];
+  if (!source) return { migrated: false, backedUp: false };
+  const tmp = `${target}.migrate-${process.pid}`;
+  await copyFile(source.file, tmp);
+  await rename(tmp, target);
+  console.error(`CatVod config migrated from ${path.basename(path.dirname(source.file))} (${source.size} bytes)`);
+  return { migrated: true, from: source.file, size: source.size };
+}
 
 export function safeProxyEnvironment(environment = process.env) {
   const result = {};
@@ -377,9 +428,15 @@ export class CatVodManager {
       : await mkdtemp(path.join(runtimeRoot, `${artifact.digest}-`));
     if (persistent) {
       await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+      // Interface update = new digest = new dir: carry the netdisk
+      // logins (db.json) over instead of starting with an empty
+      // config center.
+      await migrateEngineConfig(runtimeRoot, runtimeDir).catch(error =>
+        console.error("CatVod config migration failed:", error?.message || error));
     }
     if (this.closed) {
-      await rm(runtimeDir, { recursive: true, force: true });
+      // Never delete a persistent runtime dir: it holds db.json.
+      if (!persistent) await rm(runtimeDir, { recursive: true, force: true });
       throw new GatewayError("CATVOD_STOPPED", "CatVod manager is stopped", 503);
     }
     // Node 26 also gates network access. CatVod providers inherently need
