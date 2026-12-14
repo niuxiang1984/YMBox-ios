@@ -49,14 +49,16 @@ struct HawkConfig {
     /// M3U8 净化去广告（临时默认关：2026-12-12 真机全资源
     /// 起播失败，恢复直连可播后再逐项恢复默认开）。
     static let M3U8_PURIFY = "m3u8_purify"
-    /// 预缓冲到本地文件 Beta（临时默认关，见 M3U8_PURIFY）：HLS 分片经
-    /// 本地缓存代理落盘，两引擎向前缓冲时长按上限换算。
+    /// 预缓冲到本地文件 Beta（临时默认关，见 M3U8_PURIFY）：
+    /// 所有资源经本地代理落盘缓存（HLS 分片/直链稀疏块），
+    /// 暂停继续预拉到上限。
     static let PREBUFFER_FILE = "prebuffer_to_file"
-    /// Wi-Fi 缓冲上限 MB（256/512/1024/2048/4096/8192，默认 2048）。
+    /// Wi-Fi 落盘缓存上限 MB（256/512/1024/2048/4096/8192，默认 2048）。
     static let PREBUFFER_WIFI_LIMIT_MB = "prebuffer_wifi_limit_mb"
-    /// 蜂窝网络缓冲上限 MB（同档，默认 1024）。
+    /// 蜂窝落盘缓存上限 MB（同档，默认 1024）。
     static let PREBUFFER_CELLULAR_LIMIT_MB = "prebuffer_cellular_limit_mb"
-    /// 关闭播放器时清空视频缓存（默认开，对齐 Rex）。
+    /// 关闭播放器时清空视频缓存（默认开）：返回退出删本集，
+    /// 彻底关闭 App 下次启动清，切后台不删。
     static let PREBUFFER_CLEAR_ON_CLOSE = "prebuffer_clear_on_close"
     /// 预载下一集（临时默认关，见 M3U8_PURIFY）。
     static let PRELOAD_NEXT_EPISODE = "preload_next_episode"

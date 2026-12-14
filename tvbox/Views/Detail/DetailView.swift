@@ -675,11 +675,11 @@ struct DetailView: View {
                 sharedMPVController.stop()
                 sharedAetherController.stop()
                 viewModel.stopPlayback()
-                // 关闭播放器时清空视频缓存（对齐 Rex，默认开）：
-                // 只清预缓冲目录，下载/净化文件不受影响。
-                if AppSettings.prebufferClearOnClose {
-                    PrebufferCacheService.shared.clearCache()
-                }
+                // 退出播放器删除本集缓存（开关默认开）：返回
+                // 退出才删，播放界面切后台不算退出不删；
+                // 彻底关闭 App 由下次启动清理。下载/净化
+                // 文件不受影响。
+                viewModel.deleteCurrentEpisodeCacheOnExit()
             }
         }
         #if os(macOS)

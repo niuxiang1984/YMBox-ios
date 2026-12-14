@@ -1087,13 +1087,13 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "internaldrive",
                         title: "预缓冲到本地文件（Beta）",
-                        subtitle: "HLS 分片落盘缓存，回看与切回同集更快",
+                        subtitle: "所有资源落盘缓存（采集/网盘/直链），暂停继续预拉",
                         isOn: $prebufferToFile
                     )
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsRow(
                         icon: "wifi",
-                        title: "Wi-Fi 缓冲上限",
+                        title: "Wi-Fi 落盘缓存上限",
                         value: AppSettings.prebufferLimitTitle(
                             AppSettings.prebufferLimitOptionsMB.contains(prebufferWifiLimitMB)
                                 ? prebufferWifiLimitMB : 2048)
@@ -1103,7 +1103,7 @@ struct SettingsView: View {
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsRow(
                         icon: "antenna.radiowaves.left.and.right",
-                        title: "蜂窝网络缓冲上限",
+                        title: "蜂窝落盘缓存上限",
                         value: AppSettings.prebufferLimitTitle(
                             AppSettings.prebufferLimitOptionsMB.contains(prebufferCellularLimitMB)
                                 ? prebufferCellularLimitMB : 1024)
@@ -1114,12 +1114,12 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "trash",
                         title: "关闭播放器时清空视频缓存",
-                        subtitle: "退出播放后删除预缓冲文件",
+                        subtitle: "返回退出或彻底关闭 App 时删除本集缓存，切后台不删",
                         isOn: $prebufferClearOnClose
                     )
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsHelpRow(
-                        text: "上限是播放时预先缓冲的数据量，不是视频缓存的总大小。已播放的内容会保留，便于回看，存储空间不足时自动清理；也可开启「关闭播放器时清空视频缓存」。高码率影片频繁卡顿时，可适当提高上限。"
+                        text: "上限是落盘缓存的总大小：采集、网盘、直链所有资源都缓存，暂停后继续预拉到上限，进度条缓存条按实际落盘比例显示。超上限按最旧清理，当前播放集不删。关闭「关闭播放器时清空视频缓存」则保留缓存跨次复用。"
                     )
                 }
 

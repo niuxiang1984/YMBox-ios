@@ -356,6 +356,39 @@ class DetailViewModel: ObservableObject {
     }
     
     /// 退出全屏播放：停在详情页不再小窗续播（用户 2026-12-12
+    /// 本集落盘缓存身份：源+片+线路+集+集地址+清晰度，
+    /// 地址过期重解析后同集复用已缓存块（校验总长/ETag
+    /// 防串片，见 SparseMediaCache.validate）。
+    var currentCacheIdentity: String {
+        "\(vodInfo?.sourceKey ?? "")|\(vodInfo?.id ?? "")"
+            + "|\(selectedFlag)|\(selectedEpisodeIndex)"
+            + "|\(vodInfo?.currentEpisode?.url ?? "")"
+            + "|\(selectedQualityId)"
+    }
+
+    private func cacheIdentity(flag: String, index: Int,
+                               episodeID: String) -> String {
+        "\(vodInfo?.sourceKey ?? "")|\(vodInfo?.id ?? "")"
+            + "|\(flag)|\(index)|\(episodeID)"
+            + "|\(PlaybackQualityOption.autoIdentifier)"
+    }
+
+    /// 退出播放器删除本集缓存（开关开时返回退出调用；
+    /// 播放界面切后台不算退出、不调用）。
+    func deleteCurrentEpisodeCacheOnExit() {
+        guard AppSettings.prebufferClearOnClose else { return }
+        SparseMediaCache.shared.deleteEpisode(
+            identity: currentCacheIdentity, reason: "返回退出播放器")
+        // 预载/自动档身份一并删，防换清晰度后旧档残留。
+        let autoIdentity = cacheIdentity(
+            flag: selectedFlag, index: selectedEpisodeIndex,
+            episodeID: vodInfo?.currentEpisode?.url ?? "")
+        if autoIdentity != currentCacheIdentity {
+            SparseMediaCache.shared.deleteEpisode(
+                identity: autoIdentity, reason: "返回退出播放器")
+        }
+    }
+
     /// 发布播放地址：m3u8 且去广告开时先净化（短超时，
     /// 失败回退原地址），其余直连零开销。净化期间 playUrl
     /// 保持 nil 全屏占位，净化每跳 1.5 秒封顶不阻塞更久。
@@ -383,7 +416,16 @@ class DetailViewModel: ObservableObject {
         // 直连已被探活+真机双证被拒，跳过等于必失败。
         let needsDirectProxy = localProxy
             && !PrebufferCacheService.isHLS(url)
-        guard needsPurify || needsProxy || needsDirectProxy else {
+        // 全资源落盘：预缓冲开时直链/网盘/远程直链统一走
+        // 本机代理稀疏落盘缓存（fail-open bypass 时直连
+        // 重试不经代理，保一次性地址退路）。
+        let needsDirectCache = !bypass && AppSettings.prebufferToFile
+            && !PrebufferCacheService.isHLS(url)
+            && PrebufferCacheService.validatedHTTPURL(url) != nil
+            && !PrebufferCacheService.isOwnProxyURL(url)
+        let cacheIdentity = currentCacheIdentity
+        guard needsPurify || needsProxy || needsDirectProxy
+            || needsDirectCache else {
             playbackDiagnostic = Self.diagnostic(
                 stage: bypass ? "直连重试" : "直连", urlString: url)
             AppDiagnosticStore.shared.startupTimingNote =
@@ -415,19 +457,24 @@ class DetailViewModel: ObservableObject {
             // 落盘，净化与预缓冲同时生效。代理起不来回退原地址。
             if needsProxy, PrebufferCacheService.isHLS(finalURL),
                let proxied = await PrebufferCacheService.shared
-                   .proxiedPlaylistURL(for: finalURL, headers: headers) {
+                   .proxiedPlaylistURL(for: finalURL, headers: headers,
+                                       cacheIdentity: cacheIdentity) {
                 finalURL = proxied
             } else if needsProxy, finalURL.hasPrefix("file://"),
                       let proxied = await PrebufferCacheService.shared
-                          .proxiedLocalPlaylistURL(fileURLString: finalURL,
-                                                   headers: headers) {
+                          .proxiedLocalPlaylistURL(
+                            fileURLString: finalURL, headers: headers,
+                            cacheIdentity: cacheIdentity) {
                 finalURL = proxied
             }
             var directProxied = false
-            if needsDirectProxy,
+            if needsDirectProxy || needsDirectCache,
                !PrebufferCacheService.isHLS(finalURL) {
                 if let proxied = await PrebufferCacheService.shared
-                    .proxiedDirectURL(for: finalURL, headers: headers) {
+                    .proxiedDirectURL(
+                        for: finalURL, headers: headers,
+                        cacheIdentity: needsDirectCache
+                            ? cacheIdentity : nil) {
                     finalURL = proxied
                     directProxied = true
                 }
@@ -442,7 +489,7 @@ class DetailViewModel: ObservableObject {
             guard let self, !Task.isCancelled,
                   self.purifyToken == token else { return }
             let stage = directProxied
-                ? "本地直链代理"
+                ? (needsDirectCache ? "落盘缓存代理" : "本地直链代理")
                 : (finalURL.contains("127.0.0.1")
                 ? "预缓冲代理"
                 : (finalURL.contains("://localhost") ? "引擎代理"
@@ -787,14 +834,20 @@ class DetailViewModel: ObservableObject {
             finalURL = result.url
         }
         guard !Task.isCancelled else { return false }
+        let preparedIdentity = AppSettings.prebufferToFile
+            ? cacheIdentity(flag: flag, index: index,
+                            episodeID: episodeID) : nil
         if PrebufferCacheService.isHLS(finalURL),
            let proxied = await PrebufferCacheService.shared
-               .proxiedPlaylistURL(for: finalURL, headers: headers, force: true) {
+               .proxiedPlaylistURL(for: finalURL, headers: headers,
+                                   force: true,
+                                   cacheIdentity: preparedIdentity) {
             finalURL = proxied
         } else if finalURL.hasPrefix("file://"),
                   let proxied = await PrebufferCacheService.shared
-                      .proxiedLocalPlaylistURL(fileURLString: finalURL,
-                                               headers: headers) {
+                      .proxiedLocalPlaylistURL(
+                        fileURLString: finalURL, headers: headers,
+                        cacheIdentity: preparedIdentity) {
             finalURL = proxied
         }
         // 直链预载也走本机 direct 代理：片头/片尾缓存由
@@ -804,7 +857,8 @@ class DetailViewModel: ObservableObject {
            PrebufferCacheService.validatedHTTPURL(finalURL) != nil,
            !PrebufferCacheService.isOwnProxyURL(finalURL) {
             if let proxied = await PrebufferCacheService.shared
-                .proxiedDirectURL(for: finalURL, headers: headers) {
+                .proxiedDirectURL(for: finalURL, headers: headers,
+                                  cacheIdentity: preparedIdentity) {
                 finalURL = proxied
             } else {
                 AppDiagnosticStore.shared.appendPreloadNote(

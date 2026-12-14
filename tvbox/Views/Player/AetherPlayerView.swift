@@ -33,6 +33,9 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published var currentTimeSeconds: Double = 0
     @Published var durationSeconds: Double = 0
     @Published var bufferedSeconds: Double?
+    /// 实际落盘缓存区间（0...1 分数段，进度条如实绘制：
+    /// 2G 缓存 5GB 文件约 40% 长）。
+    @Published var cachedFractions: [ClosedRange<Double>] = []
     @Published var playbackRate: Float = 1.0
     /// 长按临时倍速（弹幕恒速换算要用实际倍速，只传设定档
     /// 长按时弹幕仍按设定档换算、跟随视频变速）。
@@ -282,6 +285,8 @@ final class AetherPlayerSessionController: ObservableObject {
         self.onPlaybackEnded = onPlaybackEnded
         self.onPlaybackFailed = onPlaybackFailed
         wantsPlay = true
+        // 播放让路：暂停预拉停，引擎拉取经代理同样落盘。
+        SparseMediaCache.shared.cancelPrefetch(reason: "开始播放")
         guard let engine else {
             playbackError = "AetherEngine 初始化失败：\(engineCreateError ?? "未知错误")"
             isPreparing = false
@@ -518,6 +523,8 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     func stop() {
+        SparseMediaCache.shared.cancelPrefetch(reason: "退出播放器")
+        cachedFractions = []
         loadTask?.cancel(); loadTask = nil
         firstFrameWatchdogTask?.cancel(); firstFrameWatchdogTask = nil
         seekTask?.cancel(); seekTask = nil
@@ -655,7 +662,32 @@ final class AetherPlayerSessionController: ObservableObject {
     func noteBackgrounded() {
         if isOwner, currentURLString != nil {
             backgroundedAt = Date()
+            // 暂停切后台不算退出：不删缓存，继续预拉
+            // （有限后台时间，系统回收停、回前台续拉）。
+            if !wantsPlay {
+                startCachePrefetch()
+            }
         }
+    }
+
+    /// 暂停预拉：从当前进度向前落盘到上限/集尾。
+    private func startCachePrefetch() {
+        let fraction = durationSeconds > 0
+            ? currentTimeSeconds / durationSeconds : 0
+        SparseMediaCache.shared.startPrefetch(
+            proxyURL: currentURLString, positionFraction: fraction)
+        refreshCachedFractions()
+    }
+
+    private var lastCacheFractionPollAt = Date.distantPast
+    func refreshCachedFractions(force: Bool = false) {
+        let now = Date()
+        guard force
+            || now.timeIntervalSince(lastCacheFractionPollAt) >= 2
+        else { return }
+        lastCacheFractionPollAt = now
+        cachedFractions = SparseMediaCache.shared.cachedFractions(
+            proxyURL: currentURLString)
     }
 
     /// 暂停后台回前台续播：管线已释放/引擎已死直接
@@ -675,6 +707,7 @@ final class AetherPlayerSessionController: ObservableObject {
         pendingForegroundRecoveryPosition = nil
         pendingForegroundEngineDead = false
         wantsPlay = true
+        SparseMediaCache.shared.cancelPrefetch(reason: "回前台续播")
         PlayerAudioSession.activate()
         foregroundRecoveryStartedAt = Date()
         if dead {
@@ -760,10 +793,13 @@ final class AetherPlayerSessionController: ObservableObject {
             foregroundRecoveryTask = nil
             foregroundRecoveryStartedAt = nil
             engine.pause()
+            // 暂停继续预拉落盘（开关开时），切回来秒播。
+            startCachePrefetch()
         } else if pendingForegroundRecoveryPosition != nil {
             beginForegroundRecovery()
         } else {
             wantsPlay = true
+            SparseMediaCache.shared.cancelPrefetch(reason: "恢复播放")
             if case .ended = engine.state {
                 reloadAt(0)
             } else {
@@ -896,6 +932,25 @@ final class AetherPlayerSessionController: ObservableObject {
                 }
             }
         }
+        // 已落盘段优先本地抽帧：物化稀疏文件 AVAsset 抽
+        // （MP4/MOV），无第二连接不抢带宽；MKV 本地
+        // AVAsset 解不了，落到下方抽帧器——其请求经自家
+        // 代理命中落盘块直喂，同样不走上游。
+        if cgImage == nil, durationSeconds > 0 {
+            let fraction = seconds / durationSeconds
+            let proxyURL = currentURLString
+            if SparseMediaCache.shared.isCached(
+                proxyURL: proxyURL, fraction: fraction),
+               let fileURL = await Task.detached(priority: .utility) {
+                   SparseMediaCache.shared.materializedPreviewFile(
+                       proxyURL: proxyURL, fraction: fraction)
+               }.value,
+               let local = await Self.localFileThumbnail(
+                fileURL: fileURL, seconds: seconds) {
+                cgImage = local
+                hitSource = "落盘缓存本地抽帧"
+            }
+        }
         // 缓存帧未覆盖（未播远段/阶梯未爬到）：FrameExtractor
         // 第二 demuxer 任意时间点抽关键帧。spider 回环地址
         // 多连接可复用（预拉/备机/正式播放已证）；远程直链
@@ -925,6 +980,22 @@ final class AetherPlayerSessionController: ObservableObject {
         }
         scrubPreviewCache[bucket] = image
         return image
+    }
+
+    /// 本地物化文件抽帧（AVAsset，MP4/MOV；MKV 返回 nil
+    /// 走抽帧器经代理吃落盘块）。
+    private static func localFileThumbnail(
+        fileURL: URL, seconds: Double) async -> CGImage? {
+        let asset = AVURLAsset(url: fileURL)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 320, height: 180)
+        generator.requestedTimeToleranceBefore =
+            CMTime(seconds: 5, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter =
+            CMTime(seconds: 5, preferredTimescale: 600)
+        let time = CMTime(seconds: seconds, preferredTimescale: 600)
+        return try? await generator.image(at: time).image
     }
 
     private func logScrubState(_ state: String, _ line: String) {
@@ -1224,6 +1295,7 @@ final class AetherPlayerSessionController: ObservableObject {
             .sink { [weak self] buffered in
                 guard let self, self.isOwner else { return }
                 self.bufferedSeconds = buffered > 0 ? buffered : nil
+                self.refreshCachedFractions()
             }
             .store(in: &cancellables)
         engine.$duration
@@ -1641,6 +1713,7 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published var currentTimeSeconds: Double = 0
     @Published var durationSeconds: Double = 0
     @Published var bufferedSeconds: Double?
+    @Published var cachedFractions: [ClosedRange<Double>] = []
     @Published var playbackRate: Float = 1.0
     var effectivePlaybackRate: Float { playbackRate }
     @Published var playbackError: String? = "当前构建不含 AetherEngine 内核"
@@ -2151,6 +2224,7 @@ struct AetherPlayerContentView: View {
         model.currentTime = scrubPreviewSeconds ?? controller.currentTimeSeconds
         model.duration = controller.durationSeconds
         model.bufferedSeconds = controller.bufferedSeconds
+        model.cachedFractions = controller.cachedFractions
         model.rate = controller.playbackRate
         model.rates = AetherPlayerSessionController.supportedPlaybackRates
         model.isPreparing = controller.isPreparing

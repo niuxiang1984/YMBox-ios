@@ -6,9 +6,10 @@ import CryptoKit
 /// KSPlayer 2.3.4 的 options.cache 是死开关（源码注释
 /// 「这个开关不能用」且无消费方），落盘缓存自研——HLS 经
 /// 本地 HTTP 缓存代理播放，分片落盘 Caches/PrebufferCache，
-/// 回看/切回同集直接命中文件；两引擎向前缓冲时长按
-/// Wi-Fi/蜂窝上限换算。直链文件（mp4/mkv 等）不走代理，
-/// 只有缓冲时长生效（Range 稀疏缓存未做，口径明说）。
+/// 回看/切回同集直接命中文件；直链/网盘/远程直链经
+/// SparseMediaCache Range 稀疏落盘（4MB 块），所有资源
+/// 都可缓存，暂停继续预拉到上限。AE 向前缓冲段数保持
+/// 起播口径（钳 60s），落盘预拉独立不受此限。
 /// 缓存只清本目录，去广告净化文件与下载文件不在此目录。
 @MainActor
 final class PrebufferCacheService {
@@ -63,17 +64,15 @@ final class PrebufferCacheService {
 
     /// 清空预缓冲缓存（只删本目录；净化/下载文件不在此）。
     func clearCache() {
-        let dir = Self.cacheDirectory
-        Task.detached(priority: .utility) {
-            try? FileManager.default.removeItem(at: dir)
-        }
+        SparseMediaCache.shared.clearAll(reason: "手动清空")
     }
 
     /// 超上限或磁盘紧张时按最旧优先清理到上限以内。
     func evictIfNeeded() {
         let limit = currentLimitBytes
         Task.detached(priority: .utility) {
-            Self.evict(limitBytes: limit)
+            SparseMediaCache.shared.evict(limitBytes: limit,
+                                          protecting: nil)
         }
     }
 
@@ -209,7 +208,8 @@ final class PrebufferCacheService {
     /// 起不来返回 nil，调用方回退原地址（绝不阻塞起播）。
     func proxiedPlaylistURL(for urlString: String,
                             headers: [String: String],
-                            force: Bool = false) async -> String? {
+                            force: Bool = false,
+                            cacheIdentity: String? = nil) async -> String? {
         // force：详情预载/预载下一集单独开启时也走缓存代理
         // 拉片头分片落盘，正式起播命中；不依赖预缓冲开关。
         guard force || AppSettings.prebufferToFile,
@@ -217,11 +217,23 @@ final class PrebufferCacheService {
               Self.isHLS(urlString) else {
             return nil
         }
+        let cacheKey = cacheIdentity.map {
+            SparseMediaCache.shared.register(
+                identity: $0, upstream: urlString, headers: headers,
+                isHLS: true, playlistProxyURL: nil,
+                limitBytes: currentLimitBytes)
+        }
         guard let proxied = await proxy.playlistURL(
-            upstream: urlString, headers: headers),
+            upstream: urlString, headers: headers, cacheKey: cacheKey),
               Self.isValidProxyURL(proxied) else {
             // 改写结果不合格（host/port 异常）回退原地址直连。
             return nil
+        }
+        if let cacheIdentity {
+            _ = SparseMediaCache.shared.register(
+                identity: cacheIdentity, upstream: urlString,
+                headers: headers, isHLS: true,
+                playlistProxyURL: proxied, limitBytes: currentLimitBytes)
         }
         return proxied
     }
@@ -229,14 +241,27 @@ final class PrebufferCacheService {
     /// 本地 playlist 文件（去广告净化产物）改写为缓存代理
     /// 地址：分片仍落盘缓存，净化与预缓冲可同时生效。
     func proxiedLocalPlaylistURL(fileURLString: String,
-                                 headers: [String: String]) async -> String? {
+                                 headers: [String: String],
+                                 cacheIdentity: String? = nil) async -> String? {
         guard AppSettings.prebufferToFile,
               let fileURL = URL(string: fileURLString), fileURL.isFileURL,
               let text = try? String(contentsOf: fileURL, encoding: .utf8),
               text.hasPrefix("#EXTM3U") else { return nil }
+        let cacheKey = cacheIdentity.map {
+            SparseMediaCache.shared.register(
+                identity: $0, upstream: fileURLString, headers: headers,
+                isHLS: true, playlistProxyURL: nil,
+                limitBytes: currentLimitBytes)
+        }
         guard let proxied = await proxy.localPlaylistURL(
-            content: text, headers: headers),
+            content: text, headers: headers, cacheKey: cacheKey),
               Self.isValidProxyURL(proxied) else { return nil }
+        if let cacheIdentity {
+            _ = SparseMediaCache.shared.register(
+                identity: cacheIdentity, upstream: fileURLString,
+                headers: headers, isHLS: true,
+                playlistProxyURL: proxied, limitBytes: currentLimitBytes)
+        }
         return proxied
     }
 
@@ -245,12 +270,21 @@ final class PrebufferCacheService {
     /// （重定向保留头）流式转发，不落盘、不受预缓冲开关限制
     /// （这是可播性修复不是缓存）。代理起不来返回 nil 回退直连。
     func proxiedDirectURL(for urlString: String,
-                          headers: [String: String]) async -> String? {
+                          headers: [String: String],
+                          cacheIdentity: String? = nil) async -> String? {
         guard Self.validatedHTTPURL(urlString) != nil,
               !Self.isOwnProxyURL(urlString),
               !Self.isHLS(urlString) else { return nil }
+        // cacheIdentity 非空 = 预缓冲开：走稀疏落盘缓存应答；
+        // 空 = 纯转发（百度探活/证书兜底等可播性修复）。
+        let cacheKey = cacheIdentity.map {
+            SparseMediaCache.shared.register(
+                identity: $0, upstream: urlString, headers: headers,
+                isHLS: false, playlistProxyURL: nil,
+                limitBytes: currentLimitBytes)
+        }
         guard let proxied = await proxy.directURL(
-            upstream: urlString, headers: headers),
+            upstream: urlString, headers: headers, cacheKey: cacheKey),
               Self.isValidProxyURL(proxied) else { return nil }
         return proxied
     }
@@ -471,7 +505,7 @@ private final class PreloadRangeFetcher: NSObject,
 
 /// 续体一次性回值盒：超时与迟到回调竞速时只许首个 claim
 /// 者 resume，防 withCheckedContinuation 重复 resume 崩溃。
-private final class OnceResumeBox: @unchecked Sendable {
+final class OnceResumeBox: @unchecked Sendable {
     private let lock = NSLock()
     private var claimed = false
     func claim() -> Bool {
@@ -496,12 +530,16 @@ final class PrebufferProxyServer: @unchecked Sendable {
     private var sessionOrder: [String] = []
     private var localPlaylists: [String: String] = [:]
     private var directStreams: [UUID: DirectProxyStream] = [:]
+    private var cachedStreams: [UUID: CachedDirectStream] = [:]
+    private var sessionCacheKeys: [String: String] = [:]
 
     private func registerSession(headers: [String: String],
-                                 localContent: String? = nil) -> String {
+                                 localContent: String? = nil,
+                                 cacheKey: String? = nil) -> String {
         let token = UUID().uuidString
         queue.sync {
             sessions[token] = headers
+            if let cacheKey { sessionCacheKeys[token] = cacheKey }
             sessionOrder.append(token)
             if let localContent {
                 localPlaylists[token] = localContent
@@ -510,46 +548,54 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 let old = sessionOrder.removeFirst()
                 sessions.removeValue(forKey: old)
                 localPlaylists.removeValue(forKey: old)
+                sessionCacheKeys.removeValue(forKey: old)
             }
         }
         return token
     }
 
     func localPlaylistURL(content: String,
-                          headers: [String: String]) async -> String? {
+                          headers: [String: String],
+                          cacheKey: String? = nil) async -> String? {
         guard let port = await ensureStarted() else { return nil }
-        let token = registerSession(headers: headers, localContent: content)
+        let token = registerSession(headers: headers, localContent: content,
+                                    cacheKey: cacheKey)
         let result = "http://127.0.0.1:\(port)/localplaylist.m3u8?t=\(token)"
+            + (cacheKey.map { "&k=\($0)" } ?? "")
         return PrebufferCacheService.isValidProxyURL(
             result, expectedPort: port) ? result : nil
     }
 
-    func playlistURL(upstream: String, headers: [String: String]) async -> String? {
+    func playlistURL(upstream: String, headers: [String: String],
+                     cacheKey: String? = nil) async -> String? {
         guard PrebufferCacheService.validatedHTTPURL(upstream) != nil,
               !PrebufferCacheService.isLoopbackHost(
                 URL(string: upstream)?.host),
               let port = await ensureStarted() else { return nil }
-        let token = registerSession(headers: headers)
+        let token = registerSession(headers: headers, cacheKey: cacheKey)
         let encoded = Self.base64URL(Data(upstream.utf8))
         let result = "http://127.0.0.1:\(port)/playlist.m3u8?u=\(encoded)&t=\(token)"
+            + (cacheKey.map { "&k=\($0)" } ?? "")
         return PrebufferCacheService.isValidProxyURL(
             result, expectedPort: port) ? result : nil
     }
 
     /// 直链转发地址：保留上游扩展名（.mkv/.mp4 等）供引擎
     /// 判容器；扩展名只留字母数字防路径注入。
-    func directURL(upstream: String, headers: [String: String]) async -> String? {
+    func directURL(upstream: String, headers: [String: String],
+                   cacheKey: String? = nil) async -> String? {
         guard let upstreamURL = PrebufferCacheService
                 .validatedHTTPURL(upstream),
               !PrebufferCacheService.isOwnProxyURL(upstream),
               let port = await ensureStarted() else { return nil }
-        let token = registerSession(headers: headers)
+        let token = registerSession(headers: headers, cacheKey: cacheKey)
         let ext = upstreamURL.pathExtension.lowercased()
             .filter { $0.isLetter || $0.isNumber }
         let route = ext.isEmpty || ext.count > 5
             ? "direct" : "direct.\(ext)"
         let encoded = Self.base64URL(Data(upstream.utf8))
         let result = "http://127.0.0.1:\(port)/\(route)?u=\(encoded)&t=\(token)"
+            + (cacheKey.map { "&k=\($0)" } ?? "")
         return PrebufferCacheService.isValidProxyURL(
             result, expectedPort: port) ? result : nil
     }
@@ -696,6 +742,23 @@ final class PrebufferProxyServer: @unchecked Sendable {
         }
         // streamDirect 在连接队列（即 queue）回调里执行，禁止 queue.sync 回本串行队列（自死锁）。
         let headers = sessions[request.query["t"] ?? ""] ?? [:]
+        // 预缓冲开且带集键：稀疏落盘缓存应答（命中读盘、
+        // 未命中边拉边存）；关/无集键走原转发。
+        if AppSettings.prebufferToFile, let key = request.query["k"] {
+            let id = UUID()
+            let stream = CachedDirectStream(
+                connection: connection, upstream: upstreamURL,
+                headers: headers, range: request.range,
+                headOnly: request.method == "HEAD", key: key) {
+                [weak self] in
+                self?.queue.async {
+                    self?.cachedStreams.removeValue(forKey: id)
+                }
+            }
+            cachedStreams[id] = stream
+            stream.start()
+            return
+        }
         let id = UUID()
         let stream = DirectProxyStream(
             connection: connection, upstream: upstreamURL,
@@ -715,6 +778,14 @@ final class PrebufferProxyServer: @unchecked Sendable {
                   let base = URL(string: "http://127.0.0.1/") else {
                 return Self.httpResponse(status: 404, body: Data(),
                                          contentType: "text/plain")
+            }
+            if let key = queue.sync(execute: {
+                sessionCacheKeys[token]
+            }) {
+                let parsed = Self.playlistSegments(content, base: base)
+                SparseMediaCache.shared.noteHLSPlaylist(
+                    key: key, segmentUpstreams: parsed.upstreams,
+                    durations: parsed.durations)
             }
             let rewritten = Self.rewritePlaylist(
                 content, base: base, port: port, token: token)
@@ -741,6 +812,14 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     ?? String(data: data, encoding: .isoLatin1) else {
                 return Self.httpResponse(status: 502, body: Data(),
                                          contentType: "text/plain")
+            }
+            if let key = queue.sync(execute: {
+                sessionCacheKeys[request.query["t"] ?? ""]
+            }) {
+                let parsed = Self.playlistSegments(text, base: upstreamURL)
+                SparseMediaCache.shared.noteHLSPlaylist(
+                    key: key, segmentUpstreams: parsed.upstreams,
+                    durations: parsed.durations)
             }
             let rewritten = Self.rewritePlaylist(
                 text, base: upstreamURL, port: port,
@@ -774,7 +853,13 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 try? FileManager.default.createDirectory(
                     at: PrebufferCacheService.segmentsDirectory,
                     withIntermediateDirectories: true)
+                let existed = FileManager.default.fileExists(
+                    atPath: cacheFile.path)
                 try? data.write(to: cacheFile)
+                if !existed {
+                    SparseMediaCache.shared.noteExternalWrite(
+                        bytes: Int64(data.count))
+                }
             }
             return Self.httpResponse(
                 status: 200, body: data,
@@ -784,6 +869,36 @@ final class PrebufferProxyServer: @unchecked Sendable {
         }
         return Self.httpResponse(status: 404, body: Data(),
                                  contentType: "text/plain")
+    }
+
+    /// playlist 分片清单（绝对上游地址 + EXTINF 时长）：
+    /// 供缓存条按分片时长映射区间、退出删除定位分片文件。
+    static func playlistSegments(_ text: String, base: URL)
+        -> (upstreams: [String], durations: [Double]) {
+        var upstreams: [String] = []
+        var durations: [Double] = []
+        var pendingDuration = 0.0
+        for rawLine in text.split(separator: "\n") {
+            let line = String(rawLine)
+                .trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#EXTINF:") {
+                pendingDuration = Double(
+                    line.dropFirst(8).split(separator: ",").first
+                        ?? "") ?? 0
+            } else if !line.isEmpty, !line.hasPrefix("#"),
+                      let absolute = URL(string: line, relativeTo: base)?
+                        .absoluteURL.absoluteString,
+                      PrebufferCacheService.validatedHTTPURL(absolute)
+                        != nil,
+                      !PrebufferCacheService.isLoopbackHost(
+                        URL(string: absolute)?.host),
+                      !PrebufferCacheService.isHLS(absolute) {
+                upstreams.append(absolute)
+                durations.append(pendingDuration)
+                pendingDuration = 0
+            }
+        }
+        return (upstreams, durations)
     }
 
     /// playlist 改写：URI 行与 URI="..." 属性补全绝对地址后

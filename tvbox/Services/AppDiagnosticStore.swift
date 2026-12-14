@@ -60,6 +60,15 @@ final class AppDiagnosticStore: ObservableObject {
             foregroundNote = String(foregroundNote.suffix(4000))
         }
     }
+    /// 缓存独立段：落盘量/命中率/预拉状态/退出删除动作。
+    @Published var cacheNote = ""
+    func appendCacheNote(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        cacheNote += "\n[\(stamp)] \(line)"
+        if cacheNote.count > 4000 {
+            cacheNote = String(cacheNote.suffix(4000))
+        }
+    }
     @Published var badgeSection = "（未匹配：徽章匹配未被调用，播放页未挂载或未进全屏）"
 
     private init() {}
@@ -164,6 +173,9 @@ final class AppDiagnosticStore: ObservableObject {
         [回前台恢复]\(foregroundNote.isEmpty ? "\n（无记录）" : foregroundNote)
 
         [画中画]\(pipNote.isEmpty ? "\n（无记录）" : pipNote)
+
+        [缓存]
+        \(SparseMediaCache.shared.diagnosticSummary())\(cacheNote)
 
         [预载]\(preloadNote.isEmpty ? "\n（无记录：未触发预载或开关关）" : preloadNote)
 
