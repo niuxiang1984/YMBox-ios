@@ -526,6 +526,39 @@ struct DetailDiscTransitionOverlay: View {
         finishAfter ?? (isExit ? Self.exitDuration : Self.enterDuration)
     }
 
+    /// 出场反向旋转补偿角（度）：点返回同帧请求恢复竖屏，
+    /// 系统约 0.4s 旋转动画把整窗从横屏转角插值到 0；
+    /// 逐帧读 presentation transform 的转角并反向施加到
+    /// 覆盖层，净转角恒 0，碟机不跟着横转竖。转角载体
+    /// 可能是 window 也可能是 root VC view（随系统版本），
+    /// 两处都读、取转角大者，不叠加防双倍补偿。仅 iPhone
+    /// 出场生效：竖屏/iPad/进场转角恒 0。取不到时回 0，
+    /// 机身/光碟淡入（0.08/0.15s）盖住最初几帧。
+    private var counterRotationDegrees: Double {
+        #if os(iOS)
+        guard isExit,
+              UIDevice.current.userInterfaceIdiom == .phone,
+              let scene = UIApplication.shared.connectedScenes
+                  .compactMap({ $0 as? UIWindowScene }).first,
+              let window = scene.keyWindow else { return 0 }
+        func angle(of layer: CALayer?) -> Double {
+            guard let transform = layer?.presentation()?.transform
+            else { return 0 }
+            return atan2(Double(transform.m12),
+                         Double(transform.m11)) * 180 / .pi
+        }
+        let windowAngle = angle(of: window.layer)
+        let rootAngle = angle(of: window.rootViewController?.view.layer)
+        let systemAngle = abs(windowAngle) >= abs(rootAngle)
+            ? windowAngle : rootAngle
+        // 只补偿旋转动画量级（≤90°）；异常大角不跟。
+        guard abs(systemAngle) <= 90.5 else { return 0 }
+        return -systemAngle
+        #else
+        return 0
+        #endif
+    }
+
     var body: some View {
         GeometryReader { geometry in
             // suspended 期间暂停时钟：旧版仍逐帧重建黑底，
@@ -537,9 +570,22 @@ struct DetailDiscTransitionOverlay: View {
                 if suspended {
                     Color.black
                 } else {
-                    scene(size: geometry.size,
-                          time: max(context.date
-                              .timeIntervalSince(effectiveStartDate), 0))
+                    ZStack {
+                        // 不旋转的黑底垫层：反向补偿旋转时
+                        // scene 黑底四角扫动不露下层。
+                        if isExit {
+                            Color.black
+                        }
+                        scene(size: geometry.size,
+                              time: max(context.date
+                                  .timeIntervalSince(effectiveStartDate), 0))
+                            // 出场反向旋转补偿：系统横转竖动画
+                            // 期间整窗 presentation transform 带
+                            // 转角，覆盖层反向转回，碟机视觉上
+                            // 静止竖屏顶部（对齐 Rex），零黑屏
+                            // 等待。稳态转角 0，无副作用。
+                            .rotationEffect(.degrees(counterRotationDegrees))
+                    }
                 }
             }
         }
