@@ -168,6 +168,7 @@ class SettingsViewModel: ObservableObject {
         }
         
         isLoadingConfig = true
+        CrashLogStore.breadcrumb("接口加载开始")
         configError = nil
         configSuccess = false
         pendingMultiRepoSelection = nil
@@ -188,7 +189,9 @@ class SettingsViewModel: ObservableObject {
                 return
             }
             
+            CrashLogStore.breadcrumb("接口配置拉取")
             try await ApiConfig.shared.loadConfigs(vodApiUrl: trimmedVod, liveApiUrl: resolvedLive)
+            CrashLogStore.breadcrumb("接口配置拉取完成")
             // URL 可能含 Basic Auth 或签名参数，只写入当前用户私有文件。
             try PrivateSettingsStore.save(
                 trimmedVod,
@@ -223,6 +226,7 @@ class SettingsViewModel: ObservableObject {
             }
             configSuccess = true
         } catch {
+            CrashLogStore.breadcrumb("接口加载失败 \(error.localizedDescription.prefix(80))")
             configError = error.localizedDescription
         }
         

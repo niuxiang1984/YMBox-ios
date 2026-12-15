@@ -158,7 +158,30 @@ class ApiConfig: ObservableObject {
         }
         
         let jsonStr = try await fetchConfigText(from: normalizedUrl)
-        
+
+        // 直播源直链（m3u/txt）：UI 声称支持但旧版只认
+        // JSON/猫源，添加直播源报配置格式不受支持
+        // （用户 2026-12-15）。识别为 lives 单条，
+        // 后续 parseConfig 按直播文本解析频道。
+        let trimmedText = jsonStr.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let lowerText = trimmedText.lowercased()
+        let isLiveText = lowerText.hasPrefix("#extm3u")
+            || trimmedText.contains(",#genre#")
+            || trimmedText.contains("，#genre#")
+            || (!trimmedText.hasPrefix("{")
+                && !trimmedText.hasPrefix("[")
+                && (trimmedText.contains(",http://")
+                    || trimmedText.contains(",https://")))
+        if isLiveText {
+            var config = AppConfigData()
+            config.lives = [AppConfigData.LiveConfig(
+                name: "直播",
+                url: normalizedUrl,
+                type: FlexibleInt(0))]
+            return (config, normalizedUrl)
+        }
+
         // 清理非标准 JSON（Android 端 Gson 默认支持注释，Swift 需要手动处理）
         let cleanedJson = Self.stripJsonComments(jsonStr)
         
