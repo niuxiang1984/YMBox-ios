@@ -1095,20 +1095,31 @@ struct DetailView: View {
                                 .foregroundStyle(.white.opacity(0.85))
                         }
                     }
-                    VStack {
-                        HStack {
-                            Button {
-                                closeFullScreenCoverAfterPortraitRestore()
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.title2)
-                                    .foregroundStyle(.white.opacity(0.8))
+                    // 关闭与播放页返回同位置（横屏 edge 48
+                    // + 安全区、top 12，48 触控框），不再
+                    // 贴角落（用户 2026-12-15）。
+                    GeometryReader { proxy in
+                        VStack {
+                            HStack {
+                                Button {
+                                    closeFullScreenCoverAfterPortraitRestore()
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.title2)
+                                        .foregroundStyle(.white.opacity(0.8))
+                                        .frame(width: 48, height: 48)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
                             }
+                            .padding(.leading, (proxy.size.width >= 600 ? 48 : 16)
+                                     + proxy.safeAreaInsets.leading)
+                            .padding(.top, 12 + proxy.safeAreaInsets.top)
                             Spacer()
                         }
-                        .padding()
-                        Spacer()
                     }
+                    .ignoresSafeArea()
                 }
             }
             preloadReadyToastLayer
