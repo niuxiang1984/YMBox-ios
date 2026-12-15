@@ -24,7 +24,13 @@ async function validConfigDB(file) {
     if (!info.isFile() || info.size <= 2 || info.size > 64 * 1024 * 1024) return null;
     const parsed = JSON.parse(await readFile(file, "utf8"));
     if (!parsed || typeof parsed !== "object" || !Object.keys(parsed).length) return null;
-    return { file, size: info.size, mtimeMs: info.mtimeMs };
+    // 内容分：凭据/WebDAV 都在 db.json 里，空壳 db
+    // （新包崩溃会话刚建、只有默认键）分数低，不能
+    // 覆盖好备份、也不能挡住迁移（用户 2026-12-16
+    // 网盘 cookie+WebDAV 全没）。
+    const text = JSON.stringify(parsed);
+    const score = text.length;
+    return { file, size: info.size, mtimeMs: info.mtimeMs, score };
   } catch { return null; }
 }
 
@@ -32,15 +38,6 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir) {
   const target = path.join(runtimeDir, "db.json");
   const backupDir = path.join(runtimeRoot, CONFIG_BACKUP_DIR);
   const current = await validConfigDB(target);
-  if (current) {
-    await mkdir(backupDir, { recursive: true, mode: 0o700 }).catch(() => {});
-    const backup = path.join(backupDir, "db.json");
-    const existing = await validConfigDB(backup);
-    if (!existing || existing.mtimeMs < current.mtimeMs) {
-      await copyFile(target, backup).catch(() => {});
-    }
-    return { migrated: false, backedUp: true };
-  }
   const candidates = [];
   const entries = await readdir(runtimeRoot, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
@@ -50,8 +47,20 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir) {
     const candidate = await validConfigDB(path.join(dir, "db.json"));
     if (candidate) candidates.push(candidate);
   }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  // 候选按内容分优先、时间次之：空壳新 db 不能赢
+  // 过有凭据的旧 db。
+  candidates.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
   const source = candidates[0];
+  if (current && (!source || current.score >= source.score * 0.5)) {
+    await mkdir(backupDir, { recursive: true, mode: 0o700 }).catch(() => {});
+    const backup = path.join(backupDir, "db.json");
+    const existing = await validConfigDB(backup);
+    // 备份只被内容更丰富的 db 覆盖，空壳不许冲掉。
+    if (!existing || current.score >= existing.score) {
+      await copyFile(target, backup).catch(() => {});
+    }
+    return { migrated: false, backedUp: true };
+  }
   if (!source) return { migrated: false, backedUp: false };
   const tmp = `${target}.migrate-${process.pid}`;
   await copyFile(source.file, tmp);

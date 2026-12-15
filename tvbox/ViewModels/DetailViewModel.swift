@@ -1335,6 +1335,8 @@ class DetailViewModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled, playbackResolveToken == token else { return }
                 playbackHeaders = [:]
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "解析失败原因 \(String(error.localizedDescription.prefix(140)))")
                 endResolveTracking(outcome: "解析失败")
                 isPlaying = false
                 errorMessage = error.localizedDescription
