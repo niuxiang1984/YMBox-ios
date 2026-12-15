@@ -95,8 +95,63 @@ enum PlayerOrientation {
     /// 别的页面被横屏掩码永久锁住。
     @MainActor private static var overlayMounts: Set<UUID> = []
 
+    /// 首次进播放的横屏落定期：从 allowLandscape 首次
+    /// 强制横屏起，到首帧出画（markEntrySettled）止。
+    /// 期间解析占位↔播放器换挂载、内核重建的卸载
+    /// 延迟恢复一律拦截，不许把横屏缓冲打回竖屏再
+    /// 转横屏（用户 2026-12-15 报告偶发横→竖→横
+    /// 缓冲）。用户手动旋转/进音频/真退出立即解除；
+    /// 30 秒未首帧自动过期，异常卸载仍能恢复竖屏，
+    /// 不把其它页面永久锁横屏。
+    @MainActor private static var entryLandscapePending = false
+    @MainActor private static var entryGeneration = 0
+
     @MainActor static var isPlaybackSessionActive: Bool {
         sessionActive || !overlayMounts.isEmpty
+    }
+
+    /// 方向事件诊断：掩码/几何每次变化与延迟恢复的
+    /// 拦截/放行都记，偶发横→竖→横再出现时能定位
+    /// 是哪条路径把掩码打回竖屏。
+    @MainActor
+    private static func logOrientation(_ event: String) {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first
+        let interface = scene?.interfaceOrientation
+        let interfaceText: String
+        switch interface {
+        case .portrait: interfaceText = "竖屏"
+        case .landscapeLeft: interfaceText = "横屏左"
+        case .landscapeRight: interfaceText = "横屏右"
+        case .portraitUpsideDown: interfaceText = "倒竖屏"
+        default: interfaceText = "未知"
+        }
+        AppDiagnosticStore.shared.appendOrientationNote(
+            "\(event) 掩码=\(maskText(mask)) 界面=\(interfaceText) "
+            + "会话=\(sessionActive) 挂载=\(overlayMounts.count) "
+            + "进场落定期=\(entryLandscapePending)")
+    }
+
+    @MainActor
+    private static func maskText(
+        _ value: UIInterfaceOrientationMask
+    ) -> String {
+        switch value {
+        case .portrait: return "竖屏"
+        case .landscape: return "横屏"
+        case .allButUpsideDown: return "全方向"
+        case .all: return "全部"
+        default: return "掩码\(value.rawValue)"
+        }
+    }
+
+    /// 首帧出画：进场横屏已落定，解除落定期拦截，
+    /// 之后卸载恢复走正常口径。
+    @MainActor
+    static func markEntrySettled() {
+        guard entryLandscapePending else { return }
+        entryLandscapePending = false
+        logOrientation("首帧落定解除进场拦截")
     }
 
     @MainActor
@@ -118,14 +173,26 @@ enum PlayerOrientation {
     static func unregisterPlaybackOverlay(_ id: UUID) {
         overlayMounts.remove(id)
         guard overlayMounts.isEmpty, sessionActive else { return }
+        // 进场落定期内占位↔播放器换挂载的空窗不恢复：
+        // 旧版此处排的 1.2 秒延迟恢复若赶上解析/起播
+        // 慢，会在横屏缓冲中途把界面打回竖屏，播放器
+        // 重挂载再转横屏（横→竖→横缓冲）。落定期过期
+        // 任务兜底异常卸载，不永久锁横屏。
+        if entryLandscapePending {
+            logOrientation("进场落定期拦截卸载恢复")
+            return
+        }
         // 切集时占位/新播放器会先挂载再卸载旧层，集合不空；
         // 真串页/异常卸载集合归零，宽限后恢复方向。正常退出
         // 已 force restore 清 sessionActive，不会走到这里。
+        logOrientation("播放层卸载归零排延迟恢复")
         pendingRestore?.cancel()
         pendingRestore = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard !Task.isCancelled, overlayMounts.isEmpty else { return }
+            guard !Task.isCancelled, overlayMounts.isEmpty,
+                  !entryLandscapePending else { return }
             pendingRestore = nil
+            logOrientation("卸载延迟恢复放行")
             performRestore()
         }
     }
@@ -145,13 +212,37 @@ enum PlayerOrientation {
             return
         }
         if sessionActive {
+            // 进场落定期内掩码若已被打回竖屏（延迟恢复
+            // 漏网），重挂载时自愈回横屏，不等首帧。
+            if entryLandscapePending, mask != .landscape {
+                logOrientation("进场落定期自愈横屏")
+                apply(.landscape)
+                return
+            }
             // 切集重挂载：保持上一集方向，只重申当前掩码
             // 几何，不强制横屏（上一集竖屏就竖屏加载）。
             apply(mask)
             return
         }
         sessionActive = true
+        entryLandscapePending = true
+        entryGeneration += 1
+        let generation = entryGeneration
+        logOrientation("首次进播放强制横屏")
         apply(.landscape)
+        // 落定期过期兜底：30 秒未首帧（起播失败/异常
+        // 卸载）解除拦截；若播放层已不在且会话仍在，
+        // 恢复竖屏不锁死其它页面。
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard generation == entryGeneration,
+                  entryLandscapePending else { return }
+            entryLandscapePending = false
+            logOrientation("进场落定期过期")
+            if sessionActive, overlayMounts.isEmpty {
+                performRestore()
+            }
+        }
     }
 
     /// 切集解析占位：取消延迟恢复并保持当前方向加载，
@@ -164,7 +255,14 @@ enum PlayerOrientation {
         guard UIDevice.current.userInterfaceIdiom == .phone else { return }
         if savedVideoMask != nil { return }
         if sessionActive {
-            apply(mask)
+            // 进场落定期占位挂载同样自愈横屏（见
+            // allowLandscape 同口径）。
+            if entryLandscapePending, mask != .landscape {
+                logOrientation("进场落定期占位自愈横屏")
+                apply(.landscape)
+            } else {
+                apply(mask)
+            }
         } else {
             allowLandscape()
         }
@@ -179,7 +277,10 @@ enum PlayerOrientation {
     static func enterAudioMode() {
         pendingRestore?.cancel()
         pendingRestore = nil
+        // 音频默认竖屏是用户意图，解除进场横屏拦截。
+        entryLandscapePending = false
         sessionActive = true
+        logOrientation("进入音频模式")
         guard UIDevice.current.userInterfaceIdiom == .phone else {
             mask = .allButUpsideDown
             return
@@ -205,9 +306,13 @@ enum PlayerOrientation {
 
     @MainActor
     static func rotate() {
+        // 用户手动旋转是明确意图，解除进场横屏拦截，
+        // 缓冲期转竖屏也不被自愈打回。
+        entryLandscapePending = false
         let scene = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }.first
         let isLandscape = scene?.interfaceOrientation.isLandscape ?? false
+        logOrientation("用户手动旋转")
         apply(isLandscape ? .portrait : .landscape)
     }
 
@@ -264,6 +369,7 @@ enum PlayerOrientation {
         pendingRestore?.cancel()
         pendingRestore = nil
         if force {
+            logOrientation("真退出强制恢复竖屏")
             performRestore()
             return
         }
@@ -271,11 +377,26 @@ enum PlayerOrientation {
         // 占位可能已先出现取消过一次，卸载后排的延迟恢复
         // 会在解析超 0.6 秒时把横屏打回竖屏。真退出路径
         // 全部 force，此处直接忽略，方向保持到下一集。
-        if sessionActive { return }
+        // 进场落定期同口径拦截并记诊断。
+        if sessionActive || entryLandscapePending {
+            logOrientation("拦截非强制恢复")
+            return
+        }
+        logOrientation("排延迟恢复")
         pendingRestore = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 600_000_000)
-            guard !Task.isCancelled else { return }
+            // 放行前复查：排队期间新会话已开始/播放层
+            // 已挂载/进场落定期内，一律不恢复。旧版只查
+            // 取消标记，新会话若走不取消的路径进来会被
+            // 这条旧任务在缓冲中途打回竖屏。
+            guard !Task.isCancelled, !sessionActive,
+                  overlayMounts.isEmpty,
+                  !entryLandscapePending else {
+                logOrientation("延迟恢复复查拦截")
+                return
+            }
             pendingRestore = nil
+            logOrientation("延迟恢复放行")
             performRestore()
         }
     }
@@ -283,6 +404,7 @@ enum PlayerOrientation {
     @MainActor
     private static func performRestore() {
         sessionActive = false
+        entryLandscapePending = false
         savedVideoMask = nil
         if UIDevice.current.userInterfaceIdiom == .phone {
             apply(.portrait)

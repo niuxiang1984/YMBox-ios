@@ -2144,6 +2144,10 @@ final class AetherPlayerSessionController: ObservableObject {
         """
         // 首帧已出，补算被起播期推迟的徽章运行时事实。
         refreshBadgeFacts(telemetry: engine?.liveTelemetry)
+        #if os(iOS)
+        // 首帧出画即进场横屏落定，解除方向拦截。
+        PlayerOrientation.markEntrySettled()
+        #endif
         // 首帧后立即全速连续预缓存（用户 2026-12-15：
         // 网速拉满、缓存完即停更省电；缓冲不足自动
         // 让路降速）。时长未到时由 duration sink 补启动。
@@ -2717,11 +2721,11 @@ struct AetherPlayerContentView: View {
                 urlString: urlString, headers: headers)
             startPlayback()
             scheduleDanmaku()
-            chrome.wake()
+            // 切集/换线不 wake：保持切集前显隐，自动切集
+            // 后不弹控制栏，点击屏幕才出（toggleControls）。
         }
         .onChange(of: headers) { _, _ in
             startPlayback()
-            chrome.wake()
         }
         .onChange(of: controller.isPlaying) { _, playing in
             if playing, danmakuPending {

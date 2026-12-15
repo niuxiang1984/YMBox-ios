@@ -90,6 +90,11 @@ struct DetailView: View {
     @State private var restoredState: VodPlaybackState?
     @State private var toastMessage: String?
     @State private var toastGeneration = 0
+    /// 预载下一集就绪提示（对齐 YMBox「下一集已就绪」
+    /// toast）：播放层之上底部居中白字投影，1.8 秒消失；
+    /// 详情 toast 在播放 overlay 之下看不见，故单独一层。
+    @State private var preloadReadyToastVisible = false
+    @State private var preloadReadyToastGeneration = 0
     /// 收藏/追剧加入时的票根动画（Android FollowTicket 同口径）。
     @State private var ticketData: FollowTicketData?
     @State private var ticketToken = 0
@@ -105,6 +110,13 @@ struct DetailView: View {
     /// 方向落定后才播/挂载，碟机全程竖屏几何。
     @State private var discEnterBlackWait = false
     @State private var discExitBlackWait = false
+    /// 出场黑屏段起点与起始方向：横屏出场必须等系统
+    /// 转屏动画真正落定（且黑屏至少盖满动画时长）才
+    /// 显碟机，只看 interfaceOrientation 会在动画中段
+    /// 提前露出，碟机 45 度角转竖屏（用户 2026-12-15
+    /// 慢放录屏）；竖屏出场无旋转，不加黑屏等待。
+    @State private var discExitBlackWaitStart = Date()
+    @State private var discExitWasLandscape = false
     /// 进出场时序（用户 2026-12-15 纠正）：进场竖屏播完
     /// （光碟进碟机、碟机消失）后黑屏 0.7 秒，黑屏内
     /// 竖转横看不到旋转，然后挂播放器出缓冲花瓣；出场
@@ -331,6 +343,12 @@ struct DetailView: View {
 
     var body: some View {
         detailLifecycle(detailSheets(detailRoot))
+        #if os(iOS)
+        // 光碟进出场全程隐藏状态栏：独立窗口根 VC 隐藏
+        // 之外，主层级 SwiftUI 偏好同步隐藏，防 hosting
+        // 子层接管后状态栏露出并随转屏旋转。
+        .statusBarHidden(discEntering || discExiting)
+        #endif
     }
 
     private var detailRoot: some View {
@@ -743,6 +761,25 @@ struct DetailView: View {
             if !presented {
                 isFullScreenDismissing = false
                 discExiting = false
+                preloadReadyToastVisible = false
+            }
+        }
+        // 预载下一集真就绪才弹（ViewModel 已按片头落盘/
+        // 备机待命判定）；不在播放层时不弹，1.8 秒消失
+        // 对齐 YMBox YimiToast SHORT。
+        .onChange(of: viewModel.preloadReadyToastToken) { _, token in
+            guard token > 0, showFullScreen, !discExiting else { return }
+            preloadReadyToastGeneration += 1
+            let generation = preloadReadyToastGeneration
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                preloadReadyToastVisible = true
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                guard preloadReadyToastGeneration == generation else { return }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                    preloadReadyToastVisible = false
+                }
             }
         }
         #endif
@@ -998,6 +1035,25 @@ struct DetailView: View {
                         Spacer()
                     }
                 }
+            }
+            // 预载下一集就绪提示：对齐 YMBox YimiToast
+            // （底部居中、距底 120、白字 15 投影无胶囊、
+            // 1.8 秒消失），压在播放层之上不吃触摸。
+            if preloadReadyToastVisible {
+                VStack {
+                    Spacer()
+                    Text("下一集已就绪")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.7),
+                                radius: 6, y: 2)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 7)
+                        .padding(.bottom, 120)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
             // 解析宽限计时：1.2 秒内出画不显花瓣/文案；
             // 越宽限才叠加并记诊断，结束记显示时长。
@@ -2317,13 +2373,12 @@ struct DetailView: View {
     /// 详情海报头（1.16s）。reveal 覆盖层在出场开始时就以
     /// 同一 startDate 预置在详情页 cover 之下，0.82s 无动画
     /// 关 cover 时它已在同一几何继续放大，无重启空帧。
-    /// 方向时序（对齐 Rex，用户 2026-12-14 指出）：点返回
-    /// 瞬间播放器层隐藏（discExiting 置位即 opacity 0）、
-    /// 覆盖层立即插入并恢复竖屏；系统横转竖动画期间覆盖
-    /// 层逐帧反向旋转补偿（presentation transform 取角），
-    /// 碟机视觉上静止以竖屏几何从顶部出现，全程无横转竖
-    /// 动作、无黑屏等待。完成计时归所有者（DispatchQueue），
-    /// 覆盖层 .task 被取消不提前关 cover。
+    /// 方向时序（用户 2026-12-15 纠正）：点返回先独立
+    /// 窗口黑屏盖满、黑屏内恢复竖屏，转屏动画真正
+    /// 落定后碟机才从竖屏顶（灵动岛一侧）零旋转出现。
+    /// 反向旋转补偿与系统动画不同步已弃用为显碟依据
+    /// （慢放可见 45 度角）。完成计时归所有者
+    /// （DispatchQueue），覆盖层 .task 被取消不提前关 cover。
     private func startDiscExit() {
         #if os(iOS)
         guard !discExiting else { return }
@@ -2341,9 +2396,13 @@ struct DetailView: View {
         // 内完成，黑停顿为零。
         discExitStartDate = Date()
         discExiting = true
-        // 黑底先盖满再恢复竖屏：旋转藏在黑屏里，落定后
-        // 重置时钟播出碟，碟机竖屏顶部直接出现。
+        // 黑底先盖满再恢复竖屏：旋转藏在黑屏里，动画
+        // 真正落定后重置时钟播出碟，碟机竖屏顶部零
+        // 旋转直接出现（等待判定见
+        // waitForPortraitThenStartDiscExit）。
         discExitBlackWait = true
+        discExitBlackWaitStart = Date()
+        discExitWasLandscape = PlayerOrientation.isPhoneLandscape
         // 先盖独立窗口黑屏再恢复竖屏：窗口钉死竖屏几何、
         // 隐藏状态栏，横转竖全程藏在黑屏下。
         syncDiscTransitionWindow()
@@ -2382,6 +2441,9 @@ struct DetailView: View {
         // 终帧即真详情钉死，无 dismiss 转场下移、无下层露出。
         var transaction = Transaction()
         transaction.disablesAnimations = true
+        // 同步撤独立窗口再同帧接管：旧版靠 onChange
+        // 异步撤窗，快照层多停一帧与真详情叠显闪一下。
+        DiscTransitionWindowController.shared.dismiss()
         withTransaction(transaction) {
             discExiting = false
             discRevealing = false
@@ -2662,9 +2724,31 @@ struct DetailView: View {
         var playerTitle = tmdbTitle.isEmpty
             ? TmdbService.cleanTitle(displayName) : tmdbTitle
         if viewModel.currentEpisodes.count > 1 {
-            playerTitle += " 第\(viewModel.selectedEpisodeIndex + 1)集"
-            let plotTitle = tmdbEpisodeByIndex[viewModel.selectedEpisodeIndex]?
-                .name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            // 集号按资源集名解析（用户 2026-12-15：E03/S01E08/
+            // 第3集/03），解析不到或明显不合理（综艺日期名等
+            // >集数+50，同选集弹窗 metaAt 口径）回退列表顺序；
+            // TMDB 集简介标题按解析集号对齐，不再按列表下标。
+            // 弹幕季/集号仍走序位映射，口径不变。
+            let extracted = DetailEpisodeSheet
+                .extractEpisodeNumber(from: episodeName)
+            let parsed = (extracted ?? 0) > 0
+                && (extracted ?? 0) <= viewModel.currentEpisodes.count + 50
+                ? extracted : nil
+            let episodeNumber = parsed
+                ?? viewModel.selectedEpisodeIndex + 1
+            playerTitle += " 第\(episodeNumber)集"
+            let byIndex = tmdbEpisodeByIndex[viewModel.selectedEpisodeIndex]
+            let meta: TmdbEpisodeInfo?
+            if let byIndex,
+               parsed == nil || parsed == byIndex.episodeNumber {
+                meta = byIndex
+            } else if let parsed {
+                meta = episodeMetaByNumber[parsed]
+            } else {
+                meta = episodeMetaByNumber[episodeNumber]
+            }
+            let plotTitle = meta?.name
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !plotTitle.isEmpty {
                 playerTitle += " - \(plotTitle)"
             }
@@ -2997,6 +3081,7 @@ struct DetailView: View {
         discEnterBlackWait = false
         var transaction = Transaction()
         transaction.disablesAnimations = true
+        DiscTransitionWindowController.shared.dismiss()
         withTransaction(transaction) {
             discEntering = false
             showFullScreen = true
@@ -3009,13 +3094,28 @@ struct DetailView: View {
 
     #if os(iOS)
     private func waitForPortraitThenStartDiscExit(attempt: Int) {
-        if !PlayerOrientation.isPhoneLandscape || attempt >= 20 {
+        // 落定判定三件套，缺一不可：①黑屏已盖满系统
+        // 转屏动画时长（约 0.5 秒下限，coordinator 未
+        // 触发时兜底）；②界面方向已竖屏；③独立窗口
+        // 转屏动画结束且容器 transform 回恒等。旧版只
+        // 看②，而 interfaceOrientation 动画一开始就翻
+        // 成竖屏，碟机在旋转中段露出、45 度角转竖屏
+        // （用户 2026-12-15 慢放录屏）。竖屏出场无
+        // 旋转直接过；iPad 不钉竖屏走封顶；iPhone
+        // 封顶 40×0.05=2 秒防方向请求被拒卡死黑屏。
+        let blackElapsed = Date().timeIntervalSince(discExitBlackWaitStart)
+        let settled = !discExitWasLandscape
+            || (blackElapsed >= 0.5
+                && !PlayerOrientation.isPhoneLandscape
+                && DiscTransitionWindowController.shared
+                    .isRotationSettledPortrait)
+        if settled || attempt >= 40 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 guard discExiting, discExitBlackWait else { return }
                 discExitBlackWait = false
                 discExitStartDate = Date()
-                // 黑屏换碟机段：窗口仍钉竖屏顶部，碟机
-                // 从灵动岛一侧屏顶直接出现。
+                // 黑屏换碟机段：方向已落定、容器零旋转，
+                // 碟机从灵动岛一侧屏顶直接出现。
                 syncDiscTransitionWindow()
                 beginDiscExitClock()
             }

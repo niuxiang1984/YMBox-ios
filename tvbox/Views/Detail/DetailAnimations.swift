@@ -728,7 +728,7 @@ struct DetailDiscTransitionOverlay: View {
             // 本体快照末段淡入（只改 opacity、几何钉死），
             // 黑底同步退场，终帧快照=真详情同位。
             revealBodyAlpha = detailSnapshot == nil
-                ? 0 : clamp01((r - 0.55) / 0.45)
+                ? 0 : clamp01((r - 0.55) / 0.30)
             baseAlpha = 1 - revealBodyAlpha
             dimAlpha = 0
         }

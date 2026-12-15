@@ -677,7 +677,8 @@ struct AVPlayerContentView: View {
             setupPlayer()
             seekPreview.configure(urlString: urlString, headers: headers)
             loadDanmaku()
-            chrome.wake()
+            // 切集/换线不 wake：保持切集前显隐，自动切集
+            // 后不弹控制栏，点击屏幕才出（toggleControls）。
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -692,12 +693,17 @@ struct AVPlayerContentView: View {
         .onChange(of: headers) { _, _ in
             syncRateFromSettings()
             setupPlayer()
-            chrome.wake()
         }
         .onChange(of: isPlaying) { _, playing in
             chrome.setPlaying(playing)
             PlayerIdleTimer.shared.setActive(playing, owner: sleepPreventionOwner)
             updateNowPlaying()
+            #if os(iOS)
+            // 系统内核起播即进场横屏落定，解除方向拦截。
+            if playing, isFullScreen {
+                PlayerOrientation.markEntrySettled()
+            }
+            #endif
             #if os(macOS)
             PlaybackSleepPreventer.shared.setPlaybackActive(playing, owner: sleepPreventionOwner)
             #endif

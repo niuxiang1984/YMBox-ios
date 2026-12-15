@@ -96,6 +96,18 @@ final class AppDiagnosticStore: ObservableObject {
         heroNote += "\n[\(stamp)] \(line)"
         if heroNote.count > 4000 { heroNote = String(heroNote.suffix(4000)) }
     }
+    /// 方向独立段：每次方向掩码/几何请求与延迟恢复的
+    /// 拦截/放行逐条记录，定位「横屏缓冲突然转竖屏
+    /// 缓冲再转横屏」是谁把掩码打回竖屏（用户
+    /// 2026-12-15 报告，偶发）。
+    @Published var orientationNote = ""
+    func appendOrientationNote(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        orientationNote += "\n[\(stamp)] \(line)"
+        if orientationNote.count > 4000 {
+            orientationNote = String(orientationNote.suffix(4000))
+        }
+    }
     @Published var badgeSection = "（未匹配：徽章匹配未被调用，播放页未挂载或未进全屏）"
 
     private init() {}
@@ -213,6 +225,8 @@ final class AppDiagnosticStore: ObservableObject {
         [耗电]\(powerNote.isEmpty ? "\n（无记录：未播放）" : powerNote)
 
         [预载]\(preloadNote.isEmpty ? "\n（无记录：未触发预载或开关关）" : preloadNote)
+
+        [方向]\(orientationNote.isEmpty ? "\n（无记录）" : orientationNote)
 
         [拖动预览]\(seekPreviewNote.isEmpty ? "\n（无记录：未拖动或开关关）" : seekPreviewNote)
 

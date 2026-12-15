@@ -197,6 +197,11 @@ final class PlayerChromeState: ObservableObject {
     @Published var lockButtonVisible = false
     @Published var osdIcon: String?
     @Published var osdText: String?
+    /// 双击/控制栏暂停后常驻的中间播放圆钮（用户
+    /// 2026-12-15）：不随 OSD 计时消失，点圆钮续播；
+    /// 续播（play OSD 或 setPlaying(true)）后按原逻辑淡出。
+    /// 自动切集/缓冲停顿不走暂停 OSD，不会误弹圆钮。
+    @Published var centerPlayButtonVisible = false
 
     private var hideTimer: Timer?
     private var lockTimer: Timer?
@@ -213,10 +218,20 @@ final class PlayerChromeState: ObservableObject {
     func setPlaying(_ playing: Bool) {
         autoHideEnabled = playing
         if playing {
+            // 任意路径续播（圆钮/双击/遥控/切集自动播）
+            // 都收起常驻圆钮，避免播放中残留。
+            if centerPlayButtonVisible {
+                withAnimation(.easeOut(duration: 0.3)) {
+                    centerPlayButtonVisible = false
+                }
+            }
             restartHideTimer()
         } else {
+            // 暂停只停自动隐藏、不主动弹出：自动切集的
+            // pauseForEpisodeSwitch 与缓冲停顿都会走这里，
+            // 旧版强制 showControls=true 使切集后控制栏
+            // 自己弹出来。保持切集前显隐，点按才出。
             hideTimer?.invalidate()
-            if !locked { showControls = true }
         }
     }
 
@@ -287,6 +302,24 @@ final class PlayerChromeState: ObservableObject {
 
     /// 顶部提示 OSD；persistent 为长按倍速等持续状态，松开时 clearOSD。
     func showOSD(icon: String? = nil, text: String? = nil, persistent: Bool = false) {
+        // 暂停不再是 1 秒即逝的 pause 图标：转成常驻
+        // 中间播放圆钮，点圆钮续播（双击暂停与底栏
+        // 暂停都走这里）。续播的 play 图标仍按原逻辑
+        // 闪现 1 秒淡出，并收起常驻圆钮。
+        if icon == "pause.fill", text == nil {
+            osdTimer?.invalidate()
+            osdIcon = nil
+            osdText = nil
+            withAnimation(.easeInOut(duration: 0.25)) {
+                centerPlayButtonVisible = true
+            }
+            return
+        }
+        if icon == "play.fill", text == nil, centerPlayButtonVisible {
+            withAnimation(.easeOut(duration: 0.3)) {
+                centerPlayButtonVisible = false
+            }
+        }
         osdIcon = icon
         osdText = text
         osdTimer?.invalidate()
@@ -1448,40 +1481,64 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
 
     @ViewBuilder
     private func osdLayer(topInset: CGFloat) -> some View {
-        // 双击播放/暂停：系统液态玻璃圆钮居中（用户 2026-12-14）。
-        if state.osdText == nil,
-           let icon = state.osdIcon,
-           icon == "play.fill" || icon == "pause.fill" {
-            Image(systemName: icon)
-                .font(.system(size: 30, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 76, height: 76)
-                .glassCircle(interactive: false, clear: true)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ZStack {
+            // 暂停常驻播放圆钮（用户 2026-12-15）：双击
+            // 暂停后不消失，点圆钮续播；续播后淡出。
+            // 锁定/报错时不抢画面（解锁/重试走各自入口），
+            // 圆钮外区域不吞点，单击显隐/双击手势照常。
+            if state.centerPlayButtonVisible, !model.isPlaying,
+               !state.locked, model.errorMessage == nil {
+                Button {
+                    actions.onTogglePlayPause()
+                } label: {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 30, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .offset(x: 2)
+                        .frame(width: 76, height: 76)
+                        .glassCircle(interactive: true, clear: true)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("播放")
+                .transition(.opacity)
+            }
+            // 双击续播闪现：系统液态玻璃圆钮居中
+            // （用户 2026-12-14），1 秒后按原逻辑淡出。
+            if state.osdText == nil,
+               let icon = state.osdIcon,
+               icon == "play.fill" || icon == "pause.fill" {
+                Image(systemName: icon)
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 76, height: 76)
+                    .glassCircle(interactive: false, clear: true)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            } else if state.osdIcon != nil || state.osdText != nil {
+                VStack {
+                    HStack(spacing: 10) {
+                        if let icon = state.osdIcon {
+                            Image(systemName: icon)
+                                .font(.system(size: 20, weight: .semibold))
+                        }
+                        if let text = state.osdText {
+                            Text(text)
+                                .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.55), in: Capsule())
+                    .padding(.top, isFullScreen ? 64 + topInset : 12)
+                    Spacer()
+                }
                 .allowsHitTesting(false)
                 .transition(.opacity)
-        } else if state.osdIcon != nil || state.osdText != nil {
-            VStack {
-                HStack(spacing: 10) {
-                    if let icon = state.osdIcon {
-                        Image(systemName: icon)
-                            .font(.system(size: 20, weight: .semibold))
-                    }
-                    if let text = state.osdText {
-                        Text(text)
-                            .font(.system(size: 16, weight: .semibold, design: .monospaced))
-                    }
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 8)
-                .background(Color.black.opacity(0.55), in: Capsule())
-                .padding(.top, isFullScreen ? 64 + topInset : 12)
-                Spacer()
             }
-            .allowsHitTesting(false)
-            .transition(.opacity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     @ViewBuilder

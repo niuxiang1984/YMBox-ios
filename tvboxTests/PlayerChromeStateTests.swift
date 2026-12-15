@@ -35,12 +35,36 @@ final class PlayerChromeStateTests: XCTestCase {
         XCTAssertTrue(state.showControls)
     }
 
-    func testPausedKeepsControlsVisible() {
+    func testPausedDoesNotPopControls() {
+        // 自动切集/缓冲停顿走 setPlaying(false)，不主动
+        // 弹出控制栏（用户 2026-12-15）；点按才出。
         let state = PlayerChromeState()
         state.hide()
         XCTAssertFalse(state.showControls)
         state.setPlaying(false)
-        XCTAssertTrue(state.showControls)
+        XCTAssertFalse(state.showControls)
+    }
+
+    func testPauseOSDKeepsCenterPlayButtonUntilResume() {
+        // 双击暂停：中间播放圆钮常驻，不走 OSD 计时消失。
+        let state = PlayerChromeState()
+        state.showOSD(icon: "pause.fill")
+        XCTAssertTrue(state.centerPlayButtonVisible)
+        XCTAssertNil(state.osdIcon)
+        state.clearOSD()
+        XCTAssertTrue(state.centerPlayButtonVisible)
+        // 点圆钮/双击续播：play OSD 闪现并收起圆钮。
+        state.showOSD(icon: "play.fill")
+        XCTAssertFalse(state.centerPlayButtonVisible)
+        XCTAssertEqual(state.osdIcon, "play.fill")
+    }
+
+    func testResumeViaSetPlayingClearsCenterPlayButton() {
+        let state = PlayerChromeState()
+        state.showOSD(icon: "pause.fill")
+        XCTAssertTrue(state.centerPlayButtonVisible)
+        state.setPlaying(true)
+        XCTAssertFalse(state.centerPlayButtonVisible)
     }
 
     func testRateLabel() {

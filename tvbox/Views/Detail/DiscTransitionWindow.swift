@@ -53,8 +53,11 @@ final class DiscTransitionWindowController {
             // 黑屏段不露返回/收藏按钮，旋转藏在黑屏里。
             created.windowLevel = UIWindow.Level(
                 rawValue: UIWindow.Level.alert.rawValue + 1)
-            created.backgroundColor = .clear
-            created.isOpaque = false
+            // 窗口本身不透明黑：黑屏段容器反向旋转时
+            // 四角扫动，透明窗会露出底下白色主窗形成
+            // 黑白两屏交叉旋转（用户 2026-12-15 录屏）。
+            created.backgroundColor = .black
+            created.isOpaque = true
             root = DiscTransitionViewController()
             created.rootViewController = root
             window = created
@@ -71,6 +74,19 @@ final class DiscTransitionWindowController {
         window?.makeKeyAndVisible()
         root.setNeedsStatusBarAppearanceUpdate()
         root.view.layoutIfNeeded()
+    }
+
+    /// 转屏动画是否已真正落定竖屏：coordinator 动画结束、
+    /// 窗口几何竖屏、容器 transform 回到恒等，三者齐了
+    /// 才算。出场黑屏段据此决定何时显碟机——只看界面
+    /// 方向不够，interfaceOrientation 在转屏动画一开始
+    /// 就翻成目标方向，碟机提前露出正赶上旋转中段，
+    /// 慢放可见碟机/光碟 45 度角转竖屏（用户
+    /// 2026-12-15 慢放录屏）。无窗口时视为已落定。
+    var isRotationSettledPortrait: Bool {
+        guard let root = window?.rootViewController
+            as? DiscTransitionViewController else { return true }
+        return root.isSettledPortrait
     }
 
     func dismiss() {
@@ -98,7 +114,22 @@ private final class DiscTransitionViewController: UIViewController {
     private var hosting: UIHostingController<AnyView>?
     private var isTransitioning = false
 
+    /// 见控制器 isRotationSettledPortrait：动画在途、
+    /// 几何未竖、容器仍带反向旋转角，任一成立都不算
+    /// 落定，碟机不许在此期间露出。
+    var isSettledPortrait: Bool {
+        !isTransitioning
+            && view.bounds.width <= view.bounds.height
+            && abs(container.transform.b) < 0.001
+            && abs(container.transform.c) < 0.001
+    }
+
     override var prefersStatusBarHidden: Bool { true }
+    // 不让 UIHostingController 子层接管状态栏：SwiftUI
+    // hosting 默认偏好会盖掉根 VC 的隐藏，进场状态栏
+    // 仍显示并随竖转横旋转（用户 2026-12-15 录屏）。
+    override var childForStatusBarHidden: UIViewController? { nil }
+    override var childForStatusBarStyle: UIViewController? { nil }
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
         .none
     }
@@ -110,10 +141,10 @@ private final class DiscTransitionViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .clear
-        view.isOpaque = false
-        container.backgroundColor = .clear
-        container.isOpaque = false
+        view.backgroundColor = .black
+        view.isOpaque = true
+        container.backgroundColor = .black
+        container.isOpaque = true
         view.addSubview(container)
     }
 
@@ -125,8 +156,8 @@ private final class DiscTransitionViewController: UIViewController {
             // 固定几何不吃安全区：转屏后安全区方向变化
             // 不许把碟机顶边推离灵动岛屏顶。
             hosting.safeAreaRegions = []
-            hosting.view.backgroundColor = .clear
-            hosting.view.isOpaque = false
+            hosting.view.backgroundColor = .black
+            hosting.view.isOpaque = true
             addChild(hosting)
             container.addSubview(hosting.view)
             hosting.didMove(toParent: self)
