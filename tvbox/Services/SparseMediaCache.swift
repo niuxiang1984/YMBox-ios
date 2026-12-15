@@ -1079,7 +1079,19 @@ final class SparseMediaCache: @unchecked Sendable {
                        forceRestart: Bool = false) {
         guard AppSettings.prebufferToFile,
               let key = Self.cacheKey(fromProxyURL: proxyURL),
-              let ctx = context(forKey: key) else { return }
+              let ctx = context(forKey: key) else {
+            // 缓存条一直不动定位：记守卫失败原因
+            // （用户 2026-12-16 百度原画无缓存条）。
+            let reason = "连续预缓存未启动 开关\(AppSettings.prebufferToFile) "
+                + "k\(Self.cacheKey(fromProxyURL: proxyURL) != nil) "
+                + "ctx\(Self.cacheKey(fromProxyURL: proxyURL).flatMap { context(forKey: $0) } != nil)"
+            lock.lock()
+            let changed = prefetchState != reason
+            prefetchState = reason
+            lock.unlock()
+            if changed { log(reason) }
+            return
+        }
         let fraction = min(max(positionFraction, 0), 1)
         lock.lock()
         lastPrefetchRequest = (proxyURL, fraction, playing)
