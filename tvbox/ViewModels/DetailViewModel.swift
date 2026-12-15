@@ -37,9 +37,10 @@ class DetailViewModel: ObservableObject {
     /// 播放地址解析失败计数（自动换线触发信号）。
     @Published var playbackResolveFailedCount = 0
     /// 预载下一集真就绪信号（对齐 YMBox「下一集已就绪」
-    /// toast）：预备完成且片头已落盘或备机已待命才递增，
-    /// 详情页据此在播放层上弹提示；只备好地址/预拉 0KB
-    /// 且备机未就绪不报，防误报就绪切集仍缓冲。
+    /// toast）：备机已待命可接管才递增，详情页据此在
+    /// 播放层上弹提示。只预拉落盘不算（2026-12-15
+    /// 诊断：采集 HLS 预拉 20MB 备机仍未就绪，切集
+    /// 正式 load 仍缓冲约 8 秒，报就绪是误报）。
     @Published var preloadReadyToastToken = 0
     /// 本集自动换线已试线路（每线只试一次防循环；
     /// 切集/手动换线/重新起播时重置）。
@@ -887,10 +888,11 @@ class DetailViewModel: ObservableObject {
 
     /// 预载下一集就绪提示（对齐 YMBox：预载真正完成才
     /// 弹「下一集已就绪」，入队/解析成功不算）。真就绪
-    /// 口径与命中消费一致：片头预拉落盘（fetched>0）或
-    /// 备机已待命该地址；两者皆无时等备机至多 20 秒
-    /// （备机 load 封顶同口径），等不到不弹。等待期间
-    /// 已切集/停播/预备被消费则放弃，不串集误报。
+    /// 口径是备机已待命该地址、切集可直接接管；只预拉
+    /// 落盘备机未就绪时切集仍走正式 load 缓冲（采集
+    /// HLS 2026-12-15 诊断实证约 8 秒），不报。等备机
+    /// 至多 20 秒（备机 load 封顶同口径），等不到不弹。
+    /// 等待期间已切集/停播/预备被消费则放弃，不串集误报。
     private func notifyNextPreloadReady(key: String,
                                         nextIndex: Int) async {
         let deadline = Date().addingTimeInterval(20)
@@ -898,8 +900,7 @@ class DetailViewModel: ObservableObject {
             guard isPlaying,
                   selectedEpisodeIndex == nextIndex - 1,
                   let prepared = preparedPlaybacks[key] else { return }
-            if prepared.fetchedBytes > 0
-                || AetherPlayerSessionController.standbyReady(
+            if AetherPlayerSessionController.standbyReady(
                     for: prepared.playURL) {
                 preloadReadyToastToken += 1
                 AppDiagnosticStore.shared.appendPreloadNote(
@@ -911,7 +912,7 @@ class DetailViewModel: ObservableObject {
             guard Date() < deadline else {
                 AppDiagnosticStore.shared.appendPreloadNote(
                     "预载下一集未报就绪 第\(nextIndex + 1)集 "
-                    + "预拉0KB备机20秒未就绪")
+                    + "预拉\(prepared.fetchedBytes / 1024)KB备机20秒未就绪")
                 return
             }
             try? await Task.sleep(nanoseconds: 500_000_000)

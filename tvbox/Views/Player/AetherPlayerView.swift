@@ -316,6 +316,11 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyInFlight = true
         standbyStartPosition = startPosition.isFinite ? max(startPosition, 0) : 0
         standbyURLString = url.absoluteString
+        // 起始也记一条：只有完成/失败记录时，备机 load
+        // 挂住与没启动在诊断里分不开（采集 HLS 备机
+        // 17 秒未就绪无任何记录，2026-12-15 诊断）。
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "备机预load开始 \(source) 起播点\(safeSeconds(standbyStartPosition))s")
         // 备机 load 期间缓存预拉让路（闸门租约，load 结束
         // 释放并恢复被挂起的预拉），防抢连接拖慢备机。
         let gate = SparseMediaCache.shared.beginPreloadPriority()
