@@ -935,19 +935,20 @@ struct DiscRevealModifier: AnimatableModifier {
             let disc = unit * 0.56
             let handOverY = h * 0.022 + unit * 0.025
                 + unit * 0.17 + unit * 0.45
-            let cy = handOverY * (1 - t) + h * 0.5 * t
+            // 纯 transform reveal：整页等比缩放+位移+
+            // 圆角裁剪，全 GPU 合成不重排版。旧版自定义
+            // 窗口 shape 与缩放坐标系不一致，放大到最大
+            // 时下移一截再弹回顶部对齐，且逐帧裁剪整页
+            // 掉帧、三次录屏帧数不一（用户 2026-12-15
+            // 三段视频）。终点 scale=1/offset=0/圆角=0，
+            // 四角天然对齐。
             let winW = disc + (w - disc) * t
-            let winH = disc + (h - disc) * pow(t, 0.62)
-            let k1 = min(max(t / 0.35, 0), 1)
-            let k2 = min(max((t - 0.35) / 0.65, 0), 1)
-            let corner = (50 - 30 * k1) * (1 - k2)
-            let radius = corner / 100 * min(winW, winH)
             content
+                .clipShape(RoundedRectangle(
+                    cornerRadius: (1 - t) * w * 0.5,
+                    style: .continuous))
                 .scaleEffect(winW / w, anchor: .center)
                 .offset(y: (handOverY - h * 0.5) * (1 - t))
-                .clipShape(DiscRevealWindowShape(
-                    width: winW, height: winH,
-                    centerY: cy, radius: radius))
                 .opacity(min(max(t / 0.12, 0), 1))
         }
     }
@@ -1002,9 +1003,8 @@ private struct DiscCard: View, Equatable {
                     Color.clear
                 }
             }
-            // 封面恒定压暗：与光泽层同亮度起步，morph
-            // 全程一层感，不先亮后暗（用户逐帧）。
-            Color.black.opacity(0.08)
+            // 不再压暗封面：碟上海报偏暗会衬出外圈亮圈
+            // （用户 2026-12-15），亮度与详情海报一致。
             DiscGloss().opacity(gloss)
         }
     }
@@ -1018,7 +1018,7 @@ private struct DiscGloss: View, Equatable {
             context.fill(
                 Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)),
                 with: .radialGradient(
-                    Gradient(colors: [.clear, .black.opacity(0.45)]),
+                    Gradient(colors: [.clear, .black.opacity(0.18)]),
                     center: center, startRadius: 0, endRadius: r * 1.05
                 )
             )

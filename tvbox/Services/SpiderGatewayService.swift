@@ -123,6 +123,7 @@ final class SpiderGatewayService {
     }
 
     func catalog(bundleURL: String) async throws -> AppConfigData {
+        CrashLogStore.breadcrumb("猫源目录开始")
         try await prepareGatewayIfNeeded(
             bundleURL: bundleURL,
             replacingBundleAllowlist: true
@@ -133,6 +134,7 @@ final class SpiderGatewayService {
         let headers = connection.token.isEmpty
             ? nil
             : ["Authorization": "Bearer \(connection.token)"]
+        CrashLogStore.breadcrumb("猫源目录请求引擎")
         let response: String
         do {
             response = try await network.postJSON(
