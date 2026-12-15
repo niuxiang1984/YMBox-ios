@@ -35,6 +35,13 @@ final class DiscTransitionWindowController {
         phase: String,
         @ViewBuilder content: () -> Content
     ) {
+        // 淡出在途不许复活窗口：交棒 beginDiscReveal 先
+        // sync(exit-reveal 黑层) 再 fadeOut 40ms，紧接着
+        // 状态 onChange 又 sync 一次，旧版 show 把
+        // isFadingOut 清掉、alpha 拉回 1，黑窗盖住真页
+        // reveal 全程，出场变成封面放大→黑屏→详情页
+        // （用户 2026-12-15 录屏逐帧）。
+        guard !isFadingOut else { return }
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive })
@@ -157,6 +164,11 @@ private final class DiscTransitionViewController: UIViewController {
     /// 固定竖屏几何的容器：bounds 恒为竖屏尺寸，横屏时
     /// 反向旋转后正好铺满横屏，碟机顶边恒贴灵动岛一侧。
     private let container = UIView()
+    /// 超尺寸黑幕：横转竖动画中窗口四角扫动，原尺寸
+    /// 黑底盖不住，露出底下主界面一条白边（用户
+    /// 2026-12-15）。黑幕边长取屏长边、居中溢出
+    /// bounds，旋转全程盖满。
+    private let backdrop = UIView()
     private var hosting: UIHostingController<AnyView>?
     private var isTransitioning = false
 
@@ -189,6 +201,10 @@ private final class DiscTransitionViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .black
         view.isOpaque = true
+        view.clipsToBounds = false
+        backdrop.backgroundColor = .black
+        backdrop.isOpaque = true
+        view.addSubview(backdrop)
         container.backgroundColor = .black
         container.isOpaque = true
         view.addSubview(container)
@@ -241,6 +257,11 @@ private final class DiscTransitionViewController: UIViewController {
     }
 
     private func layoutPinned(size: CGSize) {
+        let side = max(size.width, size.height) * 1.5
+        backdrop.frame = CGRect(
+            x: (size.width - side) * 0.5,
+            y: (size.height - side) * 0.5,
+            width: side, height: side)
         let pinned = pinnedSize(fallback: size)
         container.bounds = CGRect(origin: .zero, size: pinned)
         container.center = CGPoint(

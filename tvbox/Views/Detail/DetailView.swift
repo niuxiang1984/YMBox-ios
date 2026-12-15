@@ -2534,6 +2534,9 @@ struct DetailView: View {
         discRevealing = false
         showFullScreen = false
         #endif
+        // 回详情即恢复预备地址+重触发详情预载：短时
+        // 再点播免重新解析（用户 2026-12-15）。
+        viewModel.restorePreparedAfterExit()
     }
 
     /// 无光碟动画的关 cover（减动效退出、解析占位关闭）：

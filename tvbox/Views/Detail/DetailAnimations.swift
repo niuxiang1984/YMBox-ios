@@ -1012,7 +1012,7 @@ private struct DiscGloss: View, Equatable {
             context.fill(
                 Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)),
                 with: .radialGradient(
-                    Gradient(colors: [.clear, .black.opacity(0.58)]),
+                    Gradient(colors: [.clear, .black.opacity(0.78)]),
                     center: center, startRadius: 0, endRadius: r * 1.05
                 )
             )
@@ -1021,7 +1021,7 @@ private struct DiscGloss: View, Equatable {
                 context.stroke(
                     Path(ellipseIn: CGRect(x: center.x - ringR, y: center.y - ringR,
                                            width: ringR * 2, height: ringR * 2)),
-                    with: .color(.white.opacity(0.06)), lineWidth: 1.2
+                    with: .color(.white.opacity(0.03)), lineWidth: 1.2
                 )
             }
             var arc = Path()
@@ -1030,7 +1030,7 @@ private struct DiscGloss: View, Equatable {
             context.stroke(
                 arc,
                 with: .conicGradient(
-                    Gradient(colors: [.white.opacity(0), .white.opacity(0.24), .white.opacity(0)]),
+                    Gradient(colors: [.white.opacity(0), .white.opacity(0.10), .white.opacity(0)]),
                     center: center, angle: .degrees(0)
                 ),
                 style: StrokeStyle(lineWidth: r * 0.16)

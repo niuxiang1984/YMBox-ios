@@ -1433,20 +1433,38 @@ final class AetherPlayerSessionController: ObservableObject {
                     guard target >= 0,
                           durationSeconds <= 0
                             || target < durationSeconds else { continue }
-                    let frame: CGImage? = await withTaskGroup(
-                        of: CGImage?.self) { group in
-                        group.addTask {
-                            await extractor.thumbnail(
-                                at: target, maxWidth: 320)
+                    // 竞速不用 withTaskGroup：抽帧器不响应
+                    // 取消时任务组会等它跑完，真机报未命中
+                    // 拖到 8-9.4 秒（2026-12-15）。超时直接
+                    // 放弃并 shutdown 抽帧器，下次重建。
+                    let extractTask = Task {
+                        await extractor.thumbnail(
+                            at: target, maxWidth: 320)
+                    }
+                    let frame: CGImage? = await withCheckedContinuation {
+                        (continuation: CheckedContinuation<CGImage?, Never>) in
+                        let once = OnceResumeBox()
+                        Task {
+                            let result = await extractTask.value
+                            if once.claim() {
+                                continuation.resume(returning: result)
+                            }
                         }
-                        group.addTask {
+                        Task {
                             try? await Task.sleep(
                                 nanoseconds: 4_000_000_000)
-                            return nil
+                            if once.claim() {
+                                continuation.resume(returning: nil)
+                            }
                         }
-                        let first = await group.next() ?? nil
-                        group.cancelAll()
-                        return first
+                    }
+                    if frame == nil,
+                       Date().timeIntervalSince(startedAt) > 4 {
+                        extractTask.cancel()
+                        frameExtractor = nil
+                        frameExtractorURLString = nil
+                        Task { await extractor.shutdown() }
+                        break
                     }
                     if let frame {
                         cgImage = frame
@@ -1480,10 +1498,10 @@ final class AetherPlayerSessionController: ObservableObject {
                             size: NSSize(width: cgImage.width,
                                          height: cgImage.height))
         #endif
-        // 上限 360 桶（5 秒桶约 30 分钟、长剧预抽步长
-        // 10 秒约 60 分钟）；预览图 320 宽解码后每张
-        // 约 0.2MB，满额约 70MB 封顶。
-        if scrubPreviewCache.count >= 360 {
+        // 上限 240 桶（长剧预抽步长 10 秒约 40 分钟）；
+        // 真机内存峰值 920MB（2026-12-15），预览桶
+        // 不再放宽，满额淘汰最旧桶。
+        if scrubPreviewCache.count >= 240 {
             scrubPreviewCache.removeValue(
                 forKey: scrubPreviewCache.keys.min() ?? bucket)
         }

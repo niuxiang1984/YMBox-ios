@@ -176,6 +176,13 @@ class DetailViewModel: ObservableObject {
     /// 触发 fail-open 重解析时诊断明说二次触发来源。
     private var lastPreloadHitKey: String?
     private var lastPreloadHitAt: Date?
+    /// 最近消费的预备结果：退出播放后短时再点播复用
+    /// 已解析地址，不重新走网盘解析（用户 2026-12-15：
+    /// 退出不到 20 秒再点播放起播 10 多秒——预备结果
+    /// 消费即删、退出删缓存、详情预载不重触发，三重
+    /// 从零）。地址失效由 fail-open 重解析兜底。
+    private var lastConsumedPrepared: (key: String,
+                                       prepared: PreparedPlayback)?
     /// 解析令牌，防止异步结果回写到过期状态。
     private var qualityResolveToken = UUID()
     
@@ -1142,6 +1149,20 @@ class DetailViewModel: ObservableObject {
         }
     }
 
+    /// 退出播放回详情：恢复最近消费的预备地址供短时
+    /// 再点播复用，并重触发详情预载（备机重新待命）。
+    /// 30 分钟外不恢复（用户 2026-12-15 定），走正常预载/解析。
+    func restorePreparedAfterExit() {
+        if let last = lastConsumedPrepared,
+           Date().timeIntervalSince(last.prepared.preparedAt) < 1800,
+           preparedPlaybacks[last.key] == nil {
+            preparedPlaybacks[last.key] = last.prepared
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "退出恢复预备地址 备好\(Int(Date().timeIntervalSince(last.prepared.preparedAt)))s前 短时再点播免解析")
+        }
+        scheduleDetailPreload()
+    }
+
     func cancelPreloads(clearPrepared: Bool = false) {
         // 备机一并取消：预载任务被取消时备机 load 还在跑，
         // 与正式 load 双引擎抢同一上游（AE 单引擎口径，
@@ -1214,11 +1235,11 @@ class DetailViewModel: ObservableObject {
     }
 
     /// 预载命中消费：地址已解析/净化/代理改写、片头已落盘，
-    /// 直接起播不重复解析。过期（>10 分钟）不消费返回 false。
+    /// 直接起播不重复解析。过期（>30 分钟）不消费返回 false。
     private func consumePreparedIfFresh(key: String,
                                         reason: String) -> Bool {
         if let prepared = preparedPlaybacks[key],
-           Date().timeIntervalSince(prepared.preparedAt) >= 600 {
+           Date().timeIntervalSince(prepared.preparedAt) >= 1800 {
             AppDiagnosticStore.shared.appendPreloadNote(
                 "预载过期未消费 第\(selectedEpisodeIndex + 1)集 备好\(Int(Date().timeIntervalSince(prepared.preparedAt)))s前 来源\(reason) 重新解析")
             preparedPlaybacks.removeValue(forKey: key)
@@ -1239,6 +1260,7 @@ class DetailViewModel: ObservableObject {
         AppDiagnosticStore.shared.appendPreloadNote(
             "预载命中消费 第\(selectedEpisodeIndex + 1)集 备好\(Int(Date().timeIntervalSince(prepared.preparedAt)))s前 解析0ms 来源\(reason)")
         preparedPlaybacks.removeValue(forKey: key)
+        lastConsumedPrepared = (key, prepared)
         lastPreloadHitKey = key
         lastPreloadHitAt = Date()
         playbackHeaders = prepared.headers
