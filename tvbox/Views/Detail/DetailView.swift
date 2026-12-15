@@ -165,6 +165,9 @@ struct DetailView: View {
     @State private var similarKeyword: String?
     @State private var stillViewerIndex: Int?
     @State private var episodeRangeStart = 0
+    /// 选集行已停靠的集：看哪集停哪集，退出回来不
+    /// 重新找一遍（用户 2026-12-15）。
+    @State private var episodeRowParkedIndex: Int?
     /// 跨源兜底搜索进行中（豆瓣推荐等无详情 id 的条目点开时）。
     @State private var isResolvingFallback = false
     /// 已尝试过跨源兜底的入参影片，避免失败后反复搜索；手动重试时清除。
@@ -1850,6 +1853,7 @@ struct DetailView: View {
                         scrollToCurrentEpisode(proxy)
                     }
                     .onChange(of: episodeDescending) { _, _ in
+                        episodeRowParkedIndex = nil
                         scrollToCurrentEpisode(proxy)
                     }
 
@@ -1939,10 +1943,30 @@ struct DetailView: View {
     private func scrollToCurrentEpisode(_ proxy: ScrollViewProxy) {
         let target = viewModel.selectedEpisodeIndex
         guard viewModel.currentEpisodes.indices.contains(target) else { return }
+        // 已停在这集就不再滚：退出回来原地不动。出场
+        // 时补一次瞬时定位（播放中切集时详情在 cover
+        // 下，scrollTo 可能没真正落位），无动画不抢帧。
+        guard episodeRowParkedIndex != target || discExiting
+        else { return }
+        episodeRowParkedIndex = target
         episodeRangeStart = (target / 20) * 20
+        // 播放/出场期间瞬时定位不带动画：退出时详情页
+        // 从第一集滑到当前集与封面变详情抢帧，看上去
+        // 很不流畅（用户 2026-12-15）。reveal 开始前
+        // 已聚焦好，放大过程静止。
+        let instant = discExiting || discRevealing
+            || showFullScreen || discEntering
         DispatchQueue.main.async {
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
-                proxy.scrollTo(target, anchor: .center)
+            if instant || reduceMotion {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    proxy.scrollTo(target, anchor: .center)
+                }
+            } else {
+                withAnimation(.easeInOut(duration: 0.3)) {
+                    proxy.scrollTo(target, anchor: .center)
+                }
             }
         }
     }
