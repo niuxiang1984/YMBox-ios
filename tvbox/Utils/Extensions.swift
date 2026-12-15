@@ -1007,57 +1007,26 @@ final class ImageLoader {
     /// 预取队列：最多 3 路并发，余下排队；可见图 load 不走
     /// 此队列直接抢连接。旧版预取无上限，同 host 连接（6）
     /// 被邻页预取占满，当前大海报反而等。
-    private var prefetchQueue: [(url: URL, maxPixelSize: CGFloat,
-                                 priority: Int, group: String?)] = []
+    private var prefetchQueue: [(url: URL, maxPixelSize: CGFloat)] = []
     private var activePrefetches = 0
 
     /// 预取到内存+磁盘缓存（Hero 前后页/详情头图），失败静默。
-    /// priority 高者先出队（TmdbPriority 原始值：Hero/邻页 >
-    /// 卡片 > 后台）；group 供窗口滑动时取消已滑走页的排队项。
-    func prefetch(urls: [URL], maxPixelSize: CGFloat,
-                  priority: Int = 0, group: String? = nil) {
+    func prefetch(urls: [URL], maxPixelSize: CGFloat) {
         for url in urls {
             let key = url.absoluteString + "|" + String(Int(maxPixelSize))
             guard ImageCache.shared.get(forKey: key) == nil,
-                  inFlight[key] == nil else { continue }
-            if let index = prefetchQueue.firstIndex(where: {
-                $0.url == url && $0.maxPixelSize == maxPixelSize
-            }) {
-                // 已排队：只升优先级/补组，不重复入队。
-                if priority > prefetchQueue[index].priority {
-                    prefetchQueue[index].priority = priority
-                }
-                if prefetchQueue[index].group == nil {
-                    prefetchQueue[index].group = group
-                }
-                continue
-            }
-            prefetchQueue.append((url, maxPixelSize, priority, group))
+                  inFlight[key] == nil,
+                  !prefetchQueue.contains(where: {
+                      $0.url == url && $0.maxPixelSize == maxPixelSize
+                  }) else { continue }
+            prefetchQueue.append((url, maxPixelSize))
         }
         pumpPrefetchQueue()
     }
 
-    /// 取消某组排队中（未开跑）且不在 keeping 内的预取，
-    /// 已在飞的不动。keeping 键口径 url|档位。
-    func cancelQueuedPrefetches(group: String, keeping: Set<String>) {
-        prefetchQueue.removeAll { item in
-            guard item.group == group else { return false }
-            let key = item.url.absoluteString + "|"
-                + String(Int(item.maxPixelSize))
-            return !keeping.contains(key)
-        }
-    }
-
     private func pumpPrefetchQueue() {
         while activePrefetches < 3, !prefetchQueue.isEmpty {
-            // 高优先级先出队，同优先级保持入队顺序。
-            var best = 0
-            for index in prefetchQueue.indices
-            where prefetchQueue[index].priority
-                    > prefetchQueue[best].priority {
-                best = index
-            }
-            let item = prefetchQueue.remove(at: best)
+            let item = prefetchQueue.removeFirst()
             activePrefetches += 1
             Task(priority: .utility) { [weak self] in
                 _ = try? await self?.load(url: item.url,

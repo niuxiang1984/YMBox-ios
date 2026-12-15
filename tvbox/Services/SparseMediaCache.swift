@@ -213,22 +213,54 @@ final class SparseMediaCache: @unchecked Sendable {
         let uncacheable = uncacheableUpstream[key] == upstream.absoluteString
         lock.unlock()
         if uncacheable { return nil }
-        if already, let meta = loadMeta(key), meta.total > 0 {
+        // 集键已含源+剧+线+集+集地址+清晰度，meta 总长可
+        // 跨上游地址复用：spider 地址每次解析 uuid/pst 都变，
+        // 旧版按地址判已校验恒不命中、每集必探活，探活与
+        // 正式播放/备机抢 spider 单连接超时 20 秒，预缓存
+        // 恒 0MB、备机 load 被堵。块拉取仍逐块验 206/字节数，
+        // 串片风险由集键+块校验兜底。
+        if let meta = loadMeta(key), meta.total > 0 {
+            lock.lock()
+            validatedUpstream[key] = upstream.absoluteString
+            lock.unlock()
             return (meta.total, meta.contentType)
         }
+        _ = already
         var request = URLRequest(url: upstream)
-        request.timeoutInterval = 20
+        // 探活封顶 8 秒：旧版 20 秒与片头预拉再叠 20 秒，
+        // 预载下一集 41 秒预拉 0KB 即此。
+        request.timeoutInterval = 8
         request.cachePolicy = .reloadIgnoringLocalCacheData
         for (name, value) in headers {
             request.setValue(value, forHTTPHeaderField: name)
         }
-        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        let probe = await RangeBlockFetcher.fetch(
-            request: request, cap: 64 * 1024, onChunk: nil)
-        guard let (http, _) = probe else {
+        // 探活不用 bytes=0-0：部分网盘代理对 1 字节 Range
+        // 挂起/拒答；拉首 1MB 顺带暖连接，Content-Range
+        // 总长口径不变。
+        request.setValue("bytes=0-1048575", forHTTPHeaderField: "Range")
+        let probeStartedAt = Date()
+        let probeResult = await RangeBlockFetcher.fetchDetailed(
+            request: request, cap: 1024 * 1024, onChunk: nil)
+        guard let http = probeResult.http else {
+            // 探活失败先查片头预拉留下的 headmeta 总长：
+            // 有总长即可按块拉取验 206，不因一次探活超时
+            // 整集放弃缓存。
+            if let total = headMetaTotal(upstream: upstream), total > 0 {
+                let identity = context(forKey: key)?.identity ?? key
+                saveMeta(key, Meta(
+                    total: total, etag: nil,
+                    contentType: "application/octet-stream",
+                    lastAccess: Date().timeIntervalSince1970,
+                    identity: identity))
+                lock.lock()
+                validatedUpstream[key] = upstream.absoluteString
+                lock.unlock()
+                log("缓存探活失败 用片头总长继续缓存 total=\(total / 1024 / 1024)MB")
+                return (total, "application/octet-stream")
+            }
             // 探活失败不判死刑（可能瞬时断网）：本次不缓存，
             // 下次请求再探；正式转发由调用方 fail-open。
-            log("缓存探活失败 本次直转不缓存")
+            log("缓存探活失败 本次直转不缓存 error=\(probeResult.errorCode.map(String.init) ?? "无") 耗时\(Int(Date().timeIntervalSince(probeStartedAt) * 1000))ms")
             return nil
         }
         var total: Int64 = 0
@@ -266,6 +298,20 @@ final class SparseMediaCache: @unchecked Sendable {
         validatedUpstream[key] = upstream.absoluteString
         lock.unlock()
         return (total, contentType)
+    }
+
+    /// 片头预拉 headmeta 总长（探活失败兜底）。
+    private func headMetaTotal(upstream: URL) -> Int64? {
+        let headKey = PrebufferCacheService.cacheKey(
+            for: upstream.absoluteString)
+        let url = PrebufferCacheService.headsDirectory
+            .appendingPathComponent(headKey + ".headmeta")
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any],
+              let total = (object["total"] as? NSNumber)?.int64Value,
+              total > 0 else { return nil }
+        return total
     }
 
     /// 预载片头（heads/*.head）按块切入稀疏缓存：详情预载/

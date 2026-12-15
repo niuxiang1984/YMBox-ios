@@ -233,6 +233,12 @@ final class AetherPlayerSessionController: ObservableObject {
             "备机取消 \(reason)")
     }
 
+    /// 备机是否已就绪待命该地址（预载命中消费判定：
+    /// 预拉 0KB 且备机未就绪的命中是死地址，不消费）。
+    static func standbyReady(for urlString: String) -> Bool {
+        standbyReady && standbyURLString == urlString
+    }
+
     /// 释放备机引擎：退出播放后备机（含已 load 的缓冲段与
     /// 保活管线）不释放会与主引擎双份常驻，后台内存压力
     /// 下易被系统杀进程。退出播放即释放，下次预载重建。
@@ -1323,13 +1329,33 @@ final class AetherPlayerSessionController: ObservableObject {
             if let extractor = extractorIfEligible() {
                 let startedAt = Date()
                 for offset in [0.0, -5, 5, -15, 15, -30, 30] {
-                    if Task.isCancelled { break }
+                    // 抽帧总预算 4 秒封顶：旧版逐偏移串行等，
+                    // spider 连接慢时单次拖动等 20 秒才报未
+                    // 命中，期间还抢播放带宽。超时只显时间。
+                    if Task.isCancelled
+                        || Date().timeIntervalSince(startedAt) > 4 {
+                        break
+                    }
                     let target = Double(bucket) * 5 + 2.5 + offset
                     guard target >= 0,
                           durationSeconds <= 0
                             || target < durationSeconds else { continue }
-                    if let frame = await extractor.thumbnail(
-                        at: target, maxWidth: 320) {
+                    let frame: CGImage? = await withTaskGroup(
+                        of: CGImage?.self) { group in
+                        group.addTask {
+                            await extractor.thumbnail(
+                                at: target, maxWidth: 320)
+                        }
+                        group.addTask {
+                            try? await Task.sleep(
+                                nanoseconds: 4_000_000_000)
+                            return nil
+                        }
+                        let first = await group.next() ?? nil
+                        group.cancelAll()
+                        return first
+                    }
+                    if let frame {
                         cgImage = frame
                         hitSource = offset == 0
                             ? "FrameExtractor抽帧"

@@ -46,9 +46,6 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
             ) { note in
                 if note.name == UIApplication.didEnterBackgroundNotification {
                     CrashLogStore.markCleanExit()
-                    // TMDB 匹配表合并落盘立即刷盘：杀进程重进
-                    // Hero 仍同步命中落盘匹配，不重新拉大海报。
-                    Task { await TmdbService.shared.flushDiskPersist() }
                 }
                 ImageCache.shared.clear()
                 Task { @MainActor in
@@ -64,12 +61,7 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
             forName: UIApplication.willEnterForegroundNotification,
             object: nil, queue: .main
         ) { _ in
-            CrashLogStore.markForeground()
-            Task {
-                CrashLogStore.breadcrumb("引擎心跳开始")
-                await SpiderGatewayService.shared.heartbeatOrHeal()
-                CrashLogStore.breadcrumb("引擎心跳完成")
-            }
+            Task { await SpiderGatewayService.shared.heartbeatOrHeal() }
         }
         return true
     }

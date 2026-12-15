@@ -135,19 +135,35 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
         let target = Double(bucket) * Self.bucketSeconds
             + Self.bucketSeconds / 2
         let time = CMTime(seconds: target, preferredTimescale: 600)
-        let cgImage: CGImage? = await withCheckedContinuation { continuation in
-            generator.generateCGImagesAsynchronously(
-                forTimes: [NSValue(time: time)]
-            ) { _, cgImage, _, result, error in
-                if result != .succeeded, let error {
-                    Task { @MainActor [weak self] in
-                        self?.logOnce("错误",
-                            "AVAsset抽帧错误 \(error.localizedDescription)")
+        // 抽帧 4 秒封顶：连接慢时不无限等（曾拖动等 20 秒
+        // 才报未命中），超时取消生成只显时间气泡。
+        let cgImage: CGImage? = await withTaskGroup(
+            of: CGImage?.self) { group in
+            group.addTask {
+                await withCheckedContinuation { continuation in
+                    generator.generateCGImagesAsynchronously(
+                        forTimes: [NSValue(time: time)]
+                    ) { _, cgImage, _, result, error in
+                        if result != .succeeded, let error {
+                            Task { @MainActor [weak self] in
+                                self?.logOnce("错误",
+                                    "AVAsset抽帧错误 \(error.localizedDescription)")
+                            }
+                        }
+                        continuation.resume(
+                            returning: result == .succeeded
+                                ? cgImage : nil)
                     }
                 }
-                continuation.resume(
-                    returning: result == .succeeded ? cgImage : nil)
             }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                generator.cancelAllCGImageGeneration()
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
         }
         guard generation == requestGeneration else { return }
         currentGenerator = nil

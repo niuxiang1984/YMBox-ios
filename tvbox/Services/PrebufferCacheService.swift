@@ -322,8 +322,12 @@ final class PrebufferCacheService {
         guard let url = Self.validatedHTTPURL(urlString),
               !Self.isOwnProxyURL(urlString) else { return 0 }
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 60
+        // spider 回环片头预拉封顶 8 秒：与探活 8 秒叠加也
+        // 不再拖成 41 秒预拉 0KB；远程直链保留 20 秒。
+        let headTimeout: TimeInterval =
+            Self.isLoopbackHost(url.host) ? 8 : 20
+        config.timeoutIntervalForRequest = headTimeout
+        config.timeoutIntervalForResource = headTimeout + 40
         let session = URLSession(configuration: config,
                                  delegate: ProxyTrustDelegate.shared,
                                  delegateQueue: nil)
@@ -333,7 +337,7 @@ final class PrebufferCacheService {
         // delegate 逐块收满上限即取消，200 也只截片头。
         func fetchRange(_ range: String, cap: Int) async -> (Data, HTTPURLResponse)? {
             var request = URLRequest(url: url)
-            request.timeoutInterval = 20
+            request.timeoutInterval = headTimeout
             request.setValue(range, forHTTPHeaderField: "Range")
             for (key, value) in headers {
                 request.setValue(value, forHTTPHeaderField: key)

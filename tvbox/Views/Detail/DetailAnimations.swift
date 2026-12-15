@@ -500,8 +500,8 @@ struct DetailDiscTransitionOverlay: View {
     /// 本身就是详情页，黑底上窗口放大成详情页本体，
     /// 不是露出底下预置的详情页（用户 2026-12-13 澄清）。
     var detailSnapshot: PlatformImage?
-    /// 调用方兼容保留：reveal 已按 Android 长到整屏，
-    /// 不再以海报头高为放大终点，本参数不再参与几何。
+    /// 海报头高：出场交棒 morph 的终点矩形高（封面
+    /// 原地长成详情大海报，不向下长满整屏飞走）。
     var posterHeight: CGFloat?
     /// 共享时钟起点：出场 cover 内覆盖层与详情页 reveal
     /// 覆盖层传同一 startDate，两处几何逐帧一致。入场传
@@ -696,17 +696,21 @@ struct DetailDiscTransitionOverlay: View {
         var cornerRadius = min(discW, discH) * CGFloat(cornerPercent) / 100
         var gloss = CGFloat(cornerPercent) / 50
         var revealWindowTop: CGFloat = 0
+        var revealBodyAlpha: CGFloat = 0
         let revealing = isExit && t > Self.handOverTime
         if revealing {
-            // 交棒后 reveal（Android DetailScreen 同式）：
-            // 200ms CubicBezier(0.18,0.92,0.22,1) 起手带速度、
-            // 尾巴极短；窗口长到整屏，圆角 50→20→0 两段。
+            // 交棒点原地 morph（用户 2026-12-15 提醒）：
+            // 光碟封面不下移飞走——窗口只长到详情大海报
+            // 矩形（宽=屏宽、高=海报头高、顶边单调上移
+            // 至 0 钉死），不再向下长满整屏把封面带走；
+            // 详情页本体快照整屏钉死在下层、末段只淡入
+            // 不位移，终帧与真详情同位瞬时接管。
             let raw = min(max((t - Self.handOverTime) / (Self.exitTotalDuration - Self.handOverTime), 0), 1)
             let r = cubicBezierY(raw, 0.18, 0.92, 0.22, 1)
+            let targetPosterH = min(
+                max(posterHeight ?? min(700, max(460, h * 0.71)), 1), h)
             discW = discInCard + (w - discInCard) * r
-            discH = discInCard + (h - discInCard) * r
-            // 窗口顶边单调上移至 0、铺满停住：旧版中心与高
-            // 不同步插值，快照内容随窗口下移飞出屏幕。
+            discH = discInCard + (targetPosterH - discInCard) * r
             let windowTop = (handOverY - discInCard * 0.5) * (1 - r)
             revealWindowTop = windowTop
             discCenterY = windowTop + discH * 0.5
@@ -714,18 +718,24 @@ struct DetailDiscTransitionOverlay: View {
             let k2 = clamp01((r - 0.35) / 0.65)
             let corner = (50 - 30 * k1) * (1 - k2)
             cornerRadius = corner / 100 * min(discW, discH)
-            // 窗口本身就是详情页本体（快照等比放大，见下）：
-            // 光碟 40ms 淡出与详情窗口交叉，窗口外纯黑，
-            // 不是露出底下预置的详情页（用户 2026-12-13）。
-            // 无快照时才保留海报窗口兜底。
+            // 光泽先退，封面本体留到 morph 末段才与快照
+            // 海报交叉淡出：交棒全程看得见封面原地变成
+            // 大海报，不在交棒瞬间消失/下飞。无快照时
+            // 封面留到终帧兜底。
             gloss = 1 - clamp01(CGFloat((t - Self.handOverTime) / 0.04))
-            discAlpha = detailSnapshot == nil ? 1 : gloss
-            baseAlpha = 1
+            discAlpha = detailSnapshot == nil
+                ? 1 : 1 - clamp01((r - 0.70) / 0.30)
+            // 本体快照末段淡入（只改 opacity、几何钉死），
+            // 黑底同步退场，终帧快照=真详情同位。
+            revealBodyAlpha = detailSnapshot == nil
+                ? 0 : clamp01((r - 0.55) / 0.45)
+            baseAlpha = 1 - revealBodyAlpha
             dimAlpha = 0
         }
 
         // 两层黑合并为一层等效 alpha，少一层全屏合成。
-        let blackAlpha = isExit ? 1
+        // reveal 末段黑底随本体快照淡入退场（baseAlpha 已含）。
+        let blackAlpha = isExit ? baseAlpha
             : 1 - (1 - baseAlpha) * (1 - dimAlpha)
         return ZStack(alignment: .topLeading) {
             // 黑底铺满实际屏幕（横屏 cover 内竖屏参考几何
@@ -734,6 +744,22 @@ struct DetailDiscTransitionOverlay: View {
                 .frame(width: size.width, height: size.height)
                 .offset(x: -(size.width - w) * 0.5,
                         y: -(size.height - h) * 0.5)
+
+            // 详情页本体快照整屏钉死（几何永不位移）：
+            // reveal 末段只淡入，封面在它上层原地 morph
+            // 成大海报，终帧与真详情同位接管，不下移飞走。
+            if revealing, revealBodyAlpha > 0.001,
+               let detailSnapshot {
+                Group {
+                    #if os(macOS)
+                    Image(nsImage: detailSnapshot).resizable().interpolation(.medium)
+                    #else
+                    Image(uiImage: detailSnapshot).resizable().interpolation(.medium)
+                    #endif
+                }
+                .frame(width: w, height: h)
+                .opacity(revealBodyAlpha)
+            }
 
             // 机身画在最底层：托盘压在它上面，像从机身中间
             // 的胶囊口进出（Android 图层序）。
@@ -794,10 +820,10 @@ struct DetailDiscTransitionOverlay: View {
                     .opacity(discAlpha)
                 }
 
-                // reveal 窗口本身 = 详情页本体：整屏快照
-                // 等比缩放（scale=窗口宽/屏宽，顶部对齐，
-                // 不非等比拉伸变形），窗口圆角裁剪，黑底上
-                // 放大到整屏即详情页，终帧真页同位接管。
+                // reveal 窗口 = 大海报矩形：快照等比缩放
+                // （scale=窗口宽/屏宽，顶部对齐），只露海报
+                // 区与光碟封面同窗口交叉；本体整屏快照在
+                // 下层钉死淡入，终帧真页同位接管。
                 if revealing, let detailSnapshot {
                     // 快照固定 w×h 尺寸、逐帧只改 transform：
                     // 旧版外框 frame(discW×discH)+clip 每帧变
@@ -820,8 +846,10 @@ struct DetailDiscTransitionOverlay: View {
                     .scaleEffect(s, anchor: .topLeading)
                     .offset(x: (w - discW) * 0.5,
                             y: revealWindowTop)
-                    .opacity(clamp01(CGFloat(
-                        (t - Self.handOverTime) / 0.04)))
+                    // 与光碟封面同窗口交叉：封面 morph 末段
+                    // 淡出、快照海报同步淡入，几何完全重合，
+                    // 交棒不跳位不下飞。
+                    .opacity(1 - discAlpha)
                 }
             }
             // 裁剪改 clipped 容器（旧版全屏 mask 逐帧合成）：

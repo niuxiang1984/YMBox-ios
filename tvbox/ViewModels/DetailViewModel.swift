@@ -154,6 +154,7 @@ class DetailViewModel: ObservableObject {
         var spiderQualityOptions: [SpiderPlaybackQualityOption]
         var qualityBaseURL: String
         var diagnostic: String?
+        var fetchedBytes: Int = 0
         var preparedAt = Date()
     }
     private var preparedPlaybacks: [String: PreparedPlayback] = [:]
@@ -971,35 +972,14 @@ class DetailViewModel: ObservableObject {
             }
         }
         guard !Task.isCancelled else { return false }
-        // 引擎预热提前：备机预 load 与片头预拉并行，不再
-        // 串行等预拉完才启动（真机多次切集时备机差 0.5
-        // 秒未就绪、只能正式 load 缓冲约 3 秒）。备机按
-        // 片头跳过点 load，切集接管零 seek。片名键试资源
-        // 名与清洗名两口径（标记按播放页 showName 存）。
-        if let url = URL(string: finalURL) {
-            let rawName = vodInfo?.name ?? ""
-            // 片头标记保存键口径不一（播放页 showName 可能是
-            // TMDB 名/资源名）：资源名、清洗名、TMDB 名全试，
-            // 备机按片头点预 load，片尾触发切集接管零 seek。
-            let intro = [rawName,
-                         TmdbService.cleanTitle(rawName),
-                         tmdbTitleForSkipMarks]
-                .map { AppSettings.skipMarks(show: $0).intro }
-                .max() ?? 0
-            AetherPlayerSessionController.preloadStandby(
-                url: url, headers: headers, subtitles: subtitles,
-                source: source, startPosition: Double(intro),
-                showKeys: [rawName, TmdbService.cleanTitle(rawName),
-                           tmdbTitleForSkipMarks])
-        }
-        // 片头预拉：HLS 分片落盘；直链按原始地址拉片头+
-        // 片尾（代理按原始地址 key 喂缓存），finalURL 已
-        // 是代理地址时不能拿它拉（回环守卫/串 key）。
+        // 片头预拉先行、备机随后：旧版备机 load 与片头预拉
+        // 并行抢同一 spider 上游（加当前集播放共三路），
+        // spider 代理串行化致探活/预拉双超时、预拉 0KB、
+        // 备机 No response，切集命中死地址黑屏缓冲。
+        // 串行后备机 load 经代理命中已落盘片头块，不再
+        // 与预拉抢上游；HLS 分片同理。
         let prefetchTarget = PrebufferCacheService.isHLS(finalURL)
             ? finalURL : resolvedURL
-        // 直链片头走稀疏缓存块：已落盘复用、缺块单飞拉取，
-        // 与正式播放/缓存预拉同块合并，不重复拉；不可缓存
-        // （不支持 Range）回退原片头预拉。HLS 维持分片预拉。
         var fetched = 0
         if let preparedIdentity,
            !PrebufferCacheService.isHLS(resolvedURL) {
@@ -1013,15 +993,40 @@ class DetailViewModel: ObservableObject {
                 byteLimit: byteLimit)
         }
         guard !Task.isCancelled else { return false }
+        // 预拉 0KB 且已套自家代理：代理上游探活/Range 不通，
+        // 备机与正式 load 走代理必堵。回退 spider/直链原
+        // 地址备机（正式直连已证可播），切集备机接管不黑屏；
+        // 本集不走落盘缓存，下一集重新判定。
+        if fetched == 0,
+           PrebufferCacheService.isOwnProxyURL(finalURL),
+           !PrebufferCacheService.isHLS(resolvedURL) {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "\(source)预拉0KB回退直连备机 第\(index + 1)集 不经落盘代理")
+            finalURL = resolvedURL
+        }
+        if let url = URL(string: finalURL) {
+            let rawName = vodInfo?.name ?? ""
+            let intro = [rawName,
+                         TmdbService.cleanTitle(rawName),
+                         tmdbTitleForSkipMarks]
+                .map { AppSettings.skipMarks(show: $0).intro }
+                .max() ?? 0
+            AetherPlayerSessionController.preloadStandby(
+                url: url, headers: headers, subtitles: subtitles,
+                source: source, startPosition: Double(intro),
+                showKeys: [rawName, TmdbService.cleanTitle(rawName),
+                           tmdbTitleForSkipMarks])
+        }
         let kind = PrebufferCacheService.isHLS(resolvedURL)
             ? "HLS" : "直链"
         AppDiagnosticStore.shared.appendPreloadNote(
-            "\(source)完成 第\(index + 1)集 \(kind) 预拉\(fetched / 1024)KB 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms\(fetched == 0 ? "（未拉到数据，切集仍等引擎load）" : "")")
+            "\(source)完成 第\(index + 1)集 \(kind) 预拉\(fetched / 1024)KB 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms\(fetched == 0 ? "（未拉到数据，备机直连待命）" : "")")
         preparedPlaybacks[key] = PreparedPlayback(
             flag: flag, index: index, episodeID: episodeID,
             playURL: finalURL, headers: headers, subtitles: subtitles,
             notice: notice, spiderQualityOptions: spiderQuality,
-            qualityBaseURL: resolvedURL, diagnostic: diagnostic)
+            qualityBaseURL: resolvedURL, diagnostic: diagnostic,
+            fetchedBytes: fetched)
         if preparedPlaybacks.count > 4 {
             preparedPlaybacks.removeValue(
                 forKey: preparedPlaybacks.keys.sorted().first ?? key)
@@ -1130,6 +1135,17 @@ class DetailViewModel: ObservableObject {
             return false
         }
         guard let prepared = preparedPlaybacks[key] else { return false }
+        // 预拉 0KB 且备机未就绪：命中地址多半已死/被消费，
+        // 消费必 load 失败 fail-open 黑屏缓冲。判未命中
+        // 重新解析新鲜地址，尾帧保留不挂黑屏占位。
+        if prepared.fetchedBytes == 0,
+           !AetherPlayerSessionController.standbyReady(
+               for: prepared.playURL) {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "预载未备成不消费 第\(selectedEpisodeIndex + 1)集 预拉0KB备机未就绪 来源\(reason) 重新解析")
+            preparedPlaybacks.removeValue(forKey: key)
+            return false
+        }
         AppDiagnosticStore.shared.appendPreloadNote(
             "预载命中消费 第\(selectedEpisodeIndex + 1)集 备好\(Int(Date().timeIntervalSince(prepared.preparedAt)))s前 解析0ms 来源\(reason)")
         preparedPlaybacks.removeValue(forKey: key)
