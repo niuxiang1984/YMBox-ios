@@ -78,6 +78,13 @@ final class SparseMediaCache: @unchecked Sendable {
     private var playbackBufferAheadSeconds: Double?
     private var playbackStruggling = false
     private var lastThrottleMode = "全速"
+    /// seek/重启后全速宽限截止：seek 瞬间 bufferedPosition
+    /// 还是旧位置、phase 必经 seeking/rebuffering，健康度
+    /// 必然报「缓冲领先 0 + 卡顿」，旧版据此把新锚点预
+    /// 缓存压到 0.5~2MB/s 让路档，滑到新位置缓存很慢
+    /// 很慢（用户 2026-12-15）。宽限内忽略让路判定全速
+    /// 拉，缓冲真跟不上宽限过后自然回到让路档。
+    private var seekGraceUntil = Date.distantPast
     private var prefetchGeneration = 0
     private var continuousAnchor: [String: Double] = [:]
     private var continuousFrontier: Double = 0
@@ -1107,9 +1114,33 @@ final class SparseMediaCache: @unchecked Sendable {
         prefetchCompletedKey = nil
         prefetchStartedAt = Date()
         prefetchState = "连续预缓存中"
+        // (重)启动即全速宽限 15 秒：seek 后立即全速，不被
+        // seek 瞬间的假卡顿/零缓冲健康度压到让路档；5 秒
+        // 自愈轮询在跑时不重启，宽限不会被无限续命。
+        seekGraceUntil = Date().addingTimeInterval(15)
+        // 旧锚点在途块取消：fetchBlock 是非结构化 Task，
+        // 取消 prefetchTask 停不掉已在拉的旧块，旧块与
+        // 引擎 seek 新流、新锚点预缓存三路抢 spider 单
+        // 连接。只取消远离新锚点的块（引擎已离开旧位置，
+        // 等待者吃 cancelled 静默收尾）；锚点附近 ±3 块
+        // 可能是引擎新位置正在等的，保留单飞共享。
+        var staleFlights: [Task<BlockFetchOutcome, Never>] = []
+        if let total = loadMeta(key)?.total, total > 0 {
+            let anchorBlock = Int64(fraction * Double(total))
+                / Self.blockSize
+            for (flightKey, flight) in inflightBlocks {
+                let parts = flightKey.split(separator: "|")
+                guard parts.count == 2, String(parts[0]) == key,
+                      let index = Int64(parts[1]),
+                      abs(index - anchorBlock) > 3 else { continue }
+                staleFlights.append(flight.task)
+                inflightBlocks.removeValue(forKey: flightKey)
+            }
+        }
         lock.unlock()
+        staleFlights.forEach { $0.cancel() }
         beginBackgroundTaskIfNeeded()
-        log("连续预缓存启动 \(ctx.isHLS ? "HLS" : "直链") 起点\(Int(fraction * 100))% \(playing ? "播放全速" : "暂停全速") 上限\(ctx.limitBytes / 1024 / 1024)MB")
+        log("连续预缓存启动 \(ctx.isHLS ? "HLS" : "直链") 起点\(Int(fraction * 100))% \(playing ? "播放全速" : "暂停全速")\(forceRestart ? " seek宽限全速15s" : "") 上限\(ctx.limitBytes / 1024 / 1024)MB")
         prefetchTask = Task { [weak self] in
             guard let self else { return }
             if ctx.isHLS {
@@ -1198,6 +1229,9 @@ final class SparseMediaCache: @unchecked Sendable {
         if ProcessInfo.processInfo.isLowPowerModeEnabled {
             return "低电量限速"
         }
+        // seek 全速宽限：seek 瞬间健康度必假报卡顿/零
+        // 缓冲，宽限内不让路，滑到新位置立即全速缓存。
+        if Date() < seekGraceUntil { return "全速" }
         if playbackStruggling { return "卡顿让路降速" }
         if let ahead = playbackBufferAheadSeconds, ahead < 10 {
             return "缓冲不足让路降速"
@@ -1222,15 +1256,22 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 字节/档位速率，拉取本身慢则不额外睡。
     private func throttleIfPlaying(fetchedBytes: Int64,
                                    startedAt: Date) async {
-        lock.lock()
-        let rate = throttleRateLocked()
-        lock.unlock()
-        guard let rate, fetchedBytes > 0 else { return }
-        let target = Double(fetchedBytes) / rate
-        let elapsed = Date().timeIntervalSince(startedAt)
-        if target > elapsed {
+        guard fetchedBytes > 0 else { return }
+        // 分片补睡并复查档位：旧版整段睡满（卡顿档一块
+        // 睡 8 秒），期间 seek 全速宽限/缓冲恢复也醒不
+        // 过来，缓存条长时间不动。档位变全速立即结束
+        // 补睡；变档按新速率重算剩余。
+        while !Task.isCancelled {
+            lock.lock()
+            let rate = throttleRateLocked()
+            lock.unlock()
+            guard let rate else { return }
+            let target = Double(fetchedBytes) / rate
+            let elapsed = Date().timeIntervalSince(startedAt)
+            guard target > elapsed else { return }
+            let slice = min(target - elapsed, 0.25)
             try? await Task.sleep(
-                nanoseconds: UInt64((target - elapsed) * 1_000_000_000))
+                nanoseconds: UInt64(slice * 1_000_000_000))
         }
     }
 

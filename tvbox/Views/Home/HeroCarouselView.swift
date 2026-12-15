@@ -94,6 +94,19 @@ struct HeroCarouselView: View {
     @AppStorage(TmdbSettings.posterLanguageKey) private var posterLanguage = ""
     /// TMDB 匹配缓存（resourceID → 结果），背景/Logo/评分增强，失败回退站点数据。
     @State private var tmdbCache: [String: TmdbMatch] = [:]
+    /// 匹配无结果已记录集：loadTmdb 每滑一页全量重排，
+    /// 无结果的片反复记诊断刷屏（真机同条记两遍）。
+    @State private var noMatchNoted: Set<String> = []
+
+    /// 当前±1 页才下高清大图：TabView 分页会实例化多页，
+    /// 20 页全下 w1280 抢连接且解码内存峰值（滑到末页
+    /// 前台异常退出嫌疑）；远页只显低清预览，滑近再下。
+    static func isNearCurrent(index: Int, current: Int,
+                              count: Int) -> Bool {
+        guard count > 0 else { return false }
+        let raw = abs(index - current)
+        return min(raw, count - raw) <= 1
+    }
 
     /// 海报盒高（不含底部信息块）。
     private var heroHeight: CGFloat { min(560, max(360, containerHeight * 0.58)) }
@@ -232,6 +245,9 @@ struct HeroCarouselView: View {
                         clipExtra: clipExtra,
                         reduceMotion: reduceMotion,
                         dragGate: dragGate,
+                        loadHD: Self.isNearCurrent(
+                            index: index, current: currentIndex,
+                            count: videos.count),
                         onTap: onTap
                     )
                     .equatable()
@@ -737,8 +753,10 @@ struct HeroCarouselView: View {
                 guard let match = await TmdbService.shared.matchPoster(
                     name: video.name, year: video.year,
                     priority: priority) else {
-                    AppDiagnosticStore.shared.appendHeroNote(
-                        "匹配无结果 第\(index + 1)张 \(video.name)")
+                    if noMatchNoted.insert(video.resourceID).inserted {
+                        AppDiagnosticStore.shared.appendHeroNote(
+                            "匹配无结果 第\(index + 1)张 \(video.name)")
+                    }
                     return
                 }
                 // 滑动/吸附途中到达的结果先挂起：应用会触发
@@ -777,6 +795,20 @@ struct HeroCarouselView: View {
         }
         AppDiagnosticStore.shared.heroSection =
             "\(currentNote) · 已匹配 \(matched)/\(videos.count)"
+        // 当前页匹配有但高清未缓存：立即补预取当前页，
+        // 不等下轮 loadTmdb（诊断时当前第1张未缓存即此）。
+        if let video = currentVideo,
+           tmdbCache[video.resourceID] != nil {
+            let data = pageData(for: video)
+            if let url = data.url,
+               CachedAsyncImage<EmptyView, EmptyView>.cachedImage(
+                   url: url, maxPixelSize: 1280) == nil {
+                ImageLoader.shared.prefetch(
+                    urls: [url], maxPixelSize: 1280,
+                    priority: TmdbPriority.hero.rawValue,
+                    group: "hero-neighbor")
+            }
+        }
     }
 
     /// 落位后应用滑动期间挂起的 TMDB 结果（一次性合并，
@@ -1076,6 +1108,8 @@ private struct HeroPageView: View, Equatable {
     let clipExtra: CGFloat
     let reduceMotion: Bool
     let dragGate: HeroDragGate
+    /// 当前±1 才下高清，远页只用低清预览垫底。
+    let loadHD: Bool
     let onTap: (Movie.Video) -> Void
 
     static func == (lhs: HeroPageView, rhs: HeroPageView) -> Bool {
@@ -1095,6 +1129,7 @@ private struct HeroPageView: View, Equatable {
             && lhs.pullSafety == rhs.pullSafety
             && lhs.clipExtra == rhs.clipExtra
             && lhs.reduceMotion == rhs.reduceMotion
+            && lhs.loadHD == rhs.loadHD
     }
 
     var body: some View {
@@ -1196,7 +1231,8 @@ private struct HeroPageView: View, Equatable {
     }
 
     private var posterImage: some View {
-        HeroPosterImageView(url: data.url,
+        HeroPosterImageView(url: loadHD ? data.url
+                                : data.previewURLs.first,
                             previewURLs: data.previewURLs,
                             width: width, height: height)
         .equatable()

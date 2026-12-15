@@ -162,6 +162,17 @@ final class DanmakuLoader: ObservableObject {
         return nil
     }
 
+    /// 主接口来源标注（诊断用）：手填 > 配置接口 > 内置多源。
+    static func primaryAPISource() -> String {
+        let custom = (UserDefaults.standard.string(forKey: HawkConfig.DANMAKU_API) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if DanmakuService.isValidAPIURL(custom) { return "手填API" }
+        let config = ApiConfig.shared.danmakuApi
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if DanmakuService.isValidAPIURL(config) { return "配置接口API" }
+        return "内置多源"
+    }
+
     /// 按片名/集名加载；同 key 重复调用不重拉，切集自动重拉。
     /// correctedTitle/season/episodeNumber 为 TMDB 校正标题与
     /// 季集映射（详情页传入，TMDB 迟到时 key 变化自动以校正
@@ -278,6 +289,7 @@ final class DanmakuLoader: ObservableObject {
         manualOverride = true
         items = loaded.sorted { $0.time < $1.time }
         status = loaded.isEmpty ? .parseZero : .loaded(loaded.count)
+        AppDiagnosticStore.shared.danmakuSection += " · 手动选中覆盖本集"
     }
 
     var isManualOverride: Bool { manualOverride }

@@ -224,6 +224,9 @@ final class DanmakuEngine {
     private var alpha: Float = 1
     private var diagnosedFingerprint = ""
     private var lastDiagnosticAt: Date?
+    /// 最近一次 seek 重建结果（拼进渲染诊断行，不被
+    /// 2 秒渲染快照冲掉）。
+    private var lastSeekNote = "seek重建 未发生"
 
     // 轨道分配（增量游标 + 当前轮次起点）
     private var lanes: [Int: Int] = [:]
@@ -567,17 +570,11 @@ final class DanmakuEngine {
     private func noteSeekDiagnostic(target: Double) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self else { return }
-            let note = " · seek重建 落点\(Int(target))s"
+            self.lastSeekNote = "seek重建 落点\(Int(target))s"
                 + " 活跃\(self.active.count) 待渲染\(self.pending.count)"
                 + " 本地时\(String(format: "%.1f", self.localTime()))"
                 + " 播放中\(self.playing)"
-            Task { @MainActor in
-                var section = AppDiagnosticStore.shared.danmakuSection
-                if let range = section.range(of: " · seek重建") {
-                    section = String(section[..<range.lowerBound])
-                }
-                AppDiagnosticStore.shared.danmakuSection = section + note
-            }
+            self.lastDiagnosticAt = nil
         }
     }
 
@@ -695,17 +692,20 @@ final class DanmakuEngine {
                     $0 + 1 + ($1.sublayers?.count ?? 0)
                 }
             }
-            let note = " · 渲染 活跃\(active.count) 待渲染\(pending.count)"
+            let note = "渲染 活跃\(active.count) 待渲染\(pending.count)"
                 + " 图层\(layerCount) 容器\(Int(config.width))x\(Int(config.height))"
                 + " 本地时\(String(format: "%.1f", now)) 条数\(items.count)"
+                + " 播放中\(playing) 容器层\(container.sublayers?.count ?? 0)"
+                + " 播放倍速\(String(format: "%.2f", playbackRate))x"
+                + " 弹幕速度独立\(Int(config.speedPx))px/s(设定\(String(format: "%.1f", config.speed)))"
+                + " 暂停冻结\(playing ? "否" : "是(冻结层\(frozenSpeeds.count))")"
+                + " 花式\(config.fancy ? "开" : "关") 比例\(Int(config.fancyRatio))%"
+                + " 图标\(config.icon ? "开" : "关") 行数\(config.lineCount)"
+                + " 透明\(String(format: "%.2f", config.alpha))"
+                + " 字号\(Int(config.fontSize)) 随机色\(config.randomColor ? "开" : "关")"
+                + " · " + lastSeekNote
             Task { @MainActor in
-                // 替换旧渲染段，不无限追加。
-                var section = AppDiagnosticStore.shared.danmakuSection
-                if let range = section.range(of: " · 渲染 活跃") {
-                    section = String(section[..<range.lowerBound])
-                }
-                AppDiagnosticStore.shared.danmakuSection = section + note
-                    + " 播放中\(self.playing) 容器层\(self.container.sublayers?.count ?? 0)"
+                AppDiagnosticStore.shared.danmakuRenderSection = note
             }
         }
         if dropped.count > 4000 { dropped.removeAll() }

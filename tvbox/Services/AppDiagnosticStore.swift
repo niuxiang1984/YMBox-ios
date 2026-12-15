@@ -21,6 +21,14 @@ final class AppDiagnosticStore: ObservableObject {
     @Published var startupTimingNote = ""
     @Published var configSection = "（未查询）"
     @Published var danmakuSection = "（未请求）"
+    /// 弹幕开关/渲染独立行：loader 状态段会被状态变化覆写，
+    /// 开关与渲染快照单独存，导出时拼进 [弹幕] 段。
+    @Published var danmakuSwitchSection = "开关 未进播放页"
+    @Published var danmakuRenderSection = "渲染 未挂载"
+    /// 字幕独立段：按剧记忆/当前轨/来源/语言/偏移/第二
+    /// 字幕/自动选轨触发（用户 2026-12-15 要求加诊断）。
+    @Published var subtitleSection = "（未进播放页）"
+    @Published var subtitleSecondarySection = "第二字幕 未加载"
     @Published var audioInsetNote = ""
     /// 画中画独立段：PiP 每步（点按/possible/start 结果/
     /// delegate 回调）追加记录，首帧/失败覆写 playbackSection
@@ -188,6 +196,12 @@ final class AppDiagnosticStore: ObservableObject {
 
         [弹幕]
         \(danmakuSection)
+        \(danmakuSwitchSection)
+        \(danmakuRenderSection)
+
+        [字幕]
+        \(subtitleSection)
+        \(subtitleSecondarySection)
 
         [回前台恢复]\(foregroundNote.isEmpty ? "\n（无记录）" : foregroundNote)
 

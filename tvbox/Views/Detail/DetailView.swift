@@ -670,6 +670,14 @@ struct DetailView: View {
             // 仅在真正离开详情页（无任何呈现）时才清理。
             guard !showFullScreen, !showEpisodeSheet,
                   !showDownloadSelection, !showSourceSwitch else { return }
+            // 真离开详情页：独立转场窗口不许残留盖住别页。
+            #if os(iOS)
+            discEntering = false
+            discExiting = false
+            discEnterBlackWait = false
+            discExitBlackWait = false
+            DiscTransitionWindowController.shared.dismiss()
+            #endif
             sharedSystemController.stop()
             sharedMPVController.stop()
             sharedAetherController.stop()
@@ -749,11 +757,17 @@ struct DetailView: View {
                     .transition(.identity)
             }
         }
-        // 光碟进出场独立 overlay 层：叠在详情层与播放层
-        // 之上、自成一层（用户 2026-12-15：自始至终单独
-        // 一层，不是跟播放画面同一层）。手机碟机几何永远
-        // 竖屏灵动岛屏顶，旋转只发生在黑屏段。
-        .overlay { discTransitionLayer }
+        // 光碟进出场独立 UIWindow 层（见
+        // DiscTransitionWindow）：同窗口 overlay 跟主界面
+        // 一起旋转且压不住原生 toolbar/状态栏，黑屏时
+        // 返回/收藏按钮与状态栏露出竖转横（用户录屏
+        // 2026-12-15）。独立窗口固定竖屏几何钉灵动岛
+        // 屏顶、隐藏状态栏，状态变化同步呈现/更新/撤除。
+        .onChange(of: discEntering) { _, _ in syncDiscTransitionWindow() }
+        .onChange(of: discExiting) { _, _ in syncDiscTransitionWindow() }
+        .onChange(of: discEnterBlackWait) { _, _ in syncDiscTransitionWindow() }
+        .onChange(of: discExitBlackWait) { _, _ in syncDiscTransitionWindow() }
+        .onChange(of: discExitStartDate) { _, _ in syncDiscTransitionWindow() }
         .onChange(of: showFullScreen) { _, presented in
             if !presented {
                 isFullScreenDismissing = false
@@ -807,6 +821,32 @@ struct DetailView: View {
                     finishDiscExit()
                 }
             }
+        }
+    }
+
+    /// 进出场阶段键：独立窗口据此决定是否换内容，
+    /// 同阶段重复同步不重建（进场时钟不重置）。
+    private var discWindowPhase: String? {
+        if discEntering {
+            return discEnterBlackWait ? "enter-black" : "enter-disc"
+        }
+        if discExiting {
+            return discExitBlackWait
+                ? "exit-black"
+                : "exit-disc-\(discExitStartDate.timeIntervalSince1970)"
+        }
+        return nil
+    }
+
+    /// 同步独立窗口层：进出场开始与黑屏段在请求转屏前
+    /// 同步调用先盖窗，状态 onChange 兜底更新/撤窗。
+    private func syncDiscTransitionWindow() {
+        if let phase = discWindowPhase {
+            DiscTransitionWindowController.shared.show(phase: phase) {
+                discTransitionLayer
+            }
+        } else {
+            DiscTransitionWindowController.shared.dismiss()
         }
     }
 
@@ -2301,6 +2341,9 @@ struct DetailView: View {
         // 黑底先盖满再恢复竖屏：旋转藏在黑屏里，落定后
         // 重置时钟播出碟，碟机竖屏顶部直接出现。
         discExitBlackWait = true
+        // 先盖独立窗口黑屏再恢复竖屏：窗口钉死竖屏几何、
+        // 隐藏状态栏，横转竖全程藏在黑屏下。
+        syncDiscTransitionWindow()
         PlayerOrientation.restore(force: true)
         waitForPortraitThenStartDiscExit(attempt: 0)
         #else
@@ -2911,6 +2954,11 @@ struct DetailView: View {
         guard !discEntering, !showFullScreen else { return }
         captureDiscDetailSnapshot()
         discEntering = true
+        // 独立窗口先盖上（隐藏状态栏、压住返回/收藏），
+        // 碟机段在钉死的竖屏几何里播。
+        #if os(iOS)
+        syncDiscTransitionWindow()
+        #endif
         DispatchQueue.main.asyncAfter(
             deadline: .now() + DetailDiscTransitionOverlay.enterDuration
         ) {
@@ -2931,6 +2979,9 @@ struct DetailView: View {
         if UIDevice.current.userInterfaceIdiom == .phone,
            !PlayerOrientation.isPhoneLandscape {
             discEnterBlackWait = true
+            // 黑屏先盖满独立窗口再请求横屏：按钮/状态栏
+            // 已被窗口压住，竖转横看不见。
+            syncDiscTransitionWindow()
             PlayerOrientation.allowLandscape()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
                 guard discEntering, discEnterBlackWait else { return }
@@ -2960,6 +3011,9 @@ struct DetailView: View {
                 guard discExiting, discExitBlackWait else { return }
                 discExitBlackWait = false
                 discExitStartDate = Date()
+                // 黑屏换碟机段：窗口仍钉竖屏顶部，碟机
+                // 从灵动岛一侧屏顶直接出现。
+                syncDiscTransitionWindow()
                 beginDiscExitClock()
             }
             return

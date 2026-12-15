@@ -411,12 +411,29 @@ final class PrebufferCacheService {
             return await prefetchSegments(playlistURL: segmentURLs[0],
                                    byteLimit: byteLimit)
         }
+        // 并行分片预取（4 路）：旧版串行逐片拉，采集源
+        // 单片 2-4 秒、片头 8-16MB 叠成预载下一集
+        // 28-38 秒，切集等备机花瓣。分片经代理落盘，
+        // 备机/正式播放命中；窗口推进到 byteLimit 即停，
+        // 在途窗口拉完为止（最多多拉 3 片）。
         var fetched = 0
-        for url in segmentURLs {
-            if Task.isCancelled || fetched >= byteLimit { break }
-            if let (data, _) = try? await session.data(from: url) {
-                fetched += data.count
+        var index = 0
+        while index < segmentURLs.count, fetched < byteLimit,
+              !Task.isCancelled {
+            let window = Array(segmentURLs[index..<min(index + 4, segmentURLs.count)])
+            index += window.count
+            let bytes = await withTaskGroup(of: Int.self) { group in
+                for url in window {
+                    group.addTask {
+                        (try? await session.data(from: url))?.0.count ?? 0
+                    }
+                }
+                var sum = 0
+                for await count in group { sum += count }
+                return sum
             }
+            fetched += bytes
+            if bytes == 0 { break }
         }
         evictIfNeeded()
         return fetched
@@ -536,6 +553,9 @@ final class PrebufferProxyServer: @unchecked Sendable {
     private var directStreams: [UUID: DirectProxyStream] = [:]
     private var cachedStreams: [UUID: CachedDirectStream] = [:]
     private var sessionCacheKeys: [String: String] = [:]
+    /// /seg 在途单飞：备机先行与并行分片预取同片只拉
+    /// 一次上游，后到者等同一结果（防双路抢采集源）。
+    private var segInFlight: [String: Task<Data?, Never>] = [:]
 
     private func registerSession(headers: [String: String],
                                  localContent: String? = nil,
@@ -847,9 +867,25 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     range: request.range,
                     headOnly: request.method == "HEAD")
             }
-            guard let (data, _) = await Self.fetch(url: upstreamURL,
-                                                   headers: headers),
-                  !data.isEmpty else {
+            let fetchTask: Task<Data?, Never> = queue.sync {
+                if let existing = segInFlight[upstream] {
+                    return existing
+                }
+                let task = Task<Data?, Never> {
+                    let result = await Self.fetch(url: upstreamURL,
+                                                  headers: headers)
+                    return (result?.0.isEmpty == false) ? result?.0 : nil
+                }
+                segInFlight[upstream] = task
+                return task
+            }
+            let fetchedData = await fetchTask.value
+            queue.sync {
+                if segInFlight[upstream] == fetchTask {
+                    segInFlight.removeValue(forKey: upstream)
+                }
+            }
+            guard let data = fetchedData else {
                 return Self.httpResponse(status: 502, body: Data(),
                                          contentType: "text/plain")
             }

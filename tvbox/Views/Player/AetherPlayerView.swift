@@ -86,6 +86,52 @@ final class AetherPlayerSessionController: ObservableObject {
     private var subtitleWanted: Bool {
         AppSettings.subtitleEnabled(show: subtitleShowKey) == true
     }
+    /// 自动选轨触发记录（字幕诊断）：偏好语言是否下发、
+    /// 容器默认选轨是否被拦截、手动选择。
+    private var subtitleAutoNote = "自动选轨 未起播"
+
+    /// 字幕诊断段汇总：按剧记忆/当前轨/来源/语言/偏移/
+    /// 自动选轨。轨名来自引擎（语言多在轨名内），外挂
+    /// 声明带来源与语言；当前轨名与外挂标题对上判外挂，
+    /// 否则内嵌/容器轨。
+    func updateSubtitleDiagnostic() {
+        let memory = AppSettings.subtitleEnabled(show: subtitleShowKey)
+        let memoryText = memory == nil ? "未选过(默认关)"
+            : (memory == true ? "手动开" : "手动关")
+        let current = subtitleTracks.first {
+            $0.id == selectedSubtitleTrackID
+        }
+        let externalText = currentSubtitles.isEmpty ? "无"
+            : currentSubtitles.map {
+                "\($0.origin)[\($0.title.isEmpty ? "无题" : $0.title)"
+                + "/\($0.language ?? "语言未知")]"
+            }.joined(separator: ",")
+        let originText: String
+        if let current {
+            if let hit = currentSubtitles.first(where: {
+                !$0.title.isEmpty && current.name.contains($0.title)
+            }) {
+                originText = hit.origin
+            } else {
+                originText = "内嵌/容器"
+            }
+        } else {
+            originText = "无当前轨"
+        }
+        let tracksText = subtitleTracks.isEmpty ? "无"
+            : subtitleTracks.map { "#\($0.id) \($0.name)" }
+                .joined(separator: " | ")
+        AppDiagnosticStore.shared.subtitleSection =
+            "开关按剧记忆 \(memoryText) 剧键[\(subtitleShowKey.isEmpty ? "空" : subtitleShowKey)]"
+            + " 当前轨 \(current.map { "#\($0.id) \($0.name)" } ?? "关闭")"
+            + " 来源 \(originText)"
+            + " 引擎轨\(subtitleTracks.count)条 [\(tracksText)]"
+            + " 外挂声明 \(externalText)"
+            + " 偏好语言 zh-Hans>zh>chi>en"
+            + " 主字幕偏移 0s(无偏移UI,提前量已关)"
+            + " 当前cue \(subtitleCues.count)条"
+            + " \(subtitleAutoNote)"
+    }
     private var currentIsLive = false
     private var wantsPlay = false
     /// 拖动预览 5 秒桶缓存（AE 缓存帧命中后复用，拖回秒出）。
@@ -214,6 +260,14 @@ final class AetherPlayerSessionController: ObservableObject {
     private static var standbyGeneration = 0
     private static var standbyWatchdog: Task<Void, Never>?
 
+    /// 诊断秒数安全转换：bufferedPosition/起播点为 NaN
+    /// 或无穷时 Int() 直接 SIGTRAP（切集闪退嫌疑），
+    /// 钳到有限非负再转。
+    static func safeSeconds(_ value: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        return Int(min(max(value, 0), 86_400))
+    }
+
     /// 取消备机（等备机超时转正式 load / 备机 load 超时）：
     /// 停引擎断流量，不与正式 load 双拉耗电耗流量。
     static func cancelStandby(reason: String) {
@@ -260,7 +314,7 @@ final class AetherPlayerSessionController: ObservableObject {
         let generation = standbyGeneration
         standbyReady = false
         standbyInFlight = true
-        standbyStartPosition = max(startPosition, 0)
+        standbyStartPosition = startPosition.isFinite ? max(startPosition, 0) : 0
         standbyURLString = url.absoluteString
         // 备机 load 期间缓存预拉让路（闸门租约，load 结束
         // 释放并恢复被挂起的预拉），防抢连接拖慢备机。
@@ -353,7 +407,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 standbyWatchdog?.cancel()
                 standbyWatchdog = nil
                 AppDiagnosticStore.shared.appendPreloadNote(
-                    "备机预load完成 \(source) 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms 起播点\(Int(standbyStartPosition))s 缓冲到\(Int(engine.clock.bufferedPosition))s 切集只切换")
+                    "备机预load完成 \(source) 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms 起播点\(Self.safeSeconds(standbyStartPosition))s 缓冲到\(Self.safeSeconds(engine.clock.bufferedPosition))s 切集只切换")
             } catch {
                 guard standbyGeneration == generation else { return }
                 standbyReady = false
@@ -376,7 +430,12 @@ final class AetherPlayerSessionController: ObservableObject {
               Self.standbyURLString == url.absoluteString,
               let standby = Self.standbyEngine else { return false }
         let standbyStart = Self.standbyStartPosition
+        CrashLogStore.breadcrumb("备机接管开始 停旧引擎")
+        // 先断旧引擎订阅再 stop：stop 期间的 state/clock
+        // 回调写已切集状态是竞态闪退嫌疑。
+        cancellables.removeAll()
         engine?.stop()
+        CrashLogStore.breadcrumb("备机接管 旧引擎已停")
         Self.standbyGeneration += 1
         Self.standbyWatchdog?.cancel()
         Self.standbyWatchdog = nil
@@ -388,10 +447,10 @@ final class AetherPlayerSessionController: ObservableObject {
         Self.standbyStartPosition = 0
         engine = standby
         Self.sharedEngine = standby
-        cancellables.removeAll()
         subscribe(standby)
+        CrashLogStore.breadcrumb("备机接管完成 已订阅备机")
         AppDiagnosticStore.shared.appendPreloadNote(
-            "备机接管切集 只切换播放 起播点\(Int(startPosition))s 备机点\(Int(standbyStart))s 缓冲到\(Int(standby.clock.bufferedPosition))s")
+            "备机接管切集 只切换播放 起播点\(Self.safeSeconds(startPosition))s 备机点\(Self.safeSeconds(standbyStart))s 缓冲到\(Self.safeSeconds(standby.clock.bufferedPosition))s")
         if abs(startPosition - standbyStart) > 2 {
             seek(to: startPosition)
         }
@@ -420,6 +479,10 @@ final class AetherPlayerSessionController: ObservableObject {
         self.onPlaybackEnded = onPlaybackEnded
         self.onPlaybackFailed = onPlaybackFailed
         wantsPlay = true
+        let startPosition = startPosition.isFinite
+            ? max(startPosition, 0) : 0
+        CrashLogStore.breadcrumb(
+            "播放器play 起播点\(Self.safeSeconds(startPosition))s 直播\(isLive)")
         // 耗电诊断会话（切集同会话不重开，stop 时结算）。
         PowerDiagnosticMonitor.shared.contextProvider = { [weak self] in
             var ctx = PowerDiagnosticMonitor.Context()
@@ -645,7 +708,11 @@ final class AetherPlayerSessionController: ObservableObject {
         if subtitleWanted {
             options.preferredSubtitleLanguages =
                 ["zh-Hans", "zh", "chi", "en"]
+            subtitleAutoNote = "自动选轨 已触发(按剧记忆开,下发偏好语言)"
+        } else {
+            subtitleAutoNote = "自动选轨 未触发(默认关/记忆关,不下发偏好语言)"
         }
+        updateSubtitleDiagnostic()
         // 秒播口径（对照 ReelFlow 桥接显式传参形态，数值按
         // AE 7.82 文档默认值收紧，非 ReelFlow 数值）：
         // AE 默认探针预算 VOD 50MiB/60s、直播 50MiB/15s，
@@ -1161,6 +1228,13 @@ final class AetherPlayerSessionController: ObservableObject {
         guard seconds.isFinite else { return }
         let target = durationSeconds > 0 ? min(max(seconds, 0), durationSeconds) : max(seconds, 0)
         currentTimeSeconds = target
+        // seek 健康度清零：bufferedSeconds 还是旧位置，
+        // 不清则上报缓冲领先 0、预缓存被误判让路降速，
+        // 滑到新位置缓存很慢。清零后 ahead=未知不让路，
+        // 叠加缓存侧 seek 全速宽限，新锚点立即全速；
+        // 引擎 bufferedPosition 更新后恢复真实上报。
+        bufferedSeconds = nil
+        cachePlaybackStruggling = false
         // seek 后从新位置重新连续缓存（已缓存段跳过）。
         startCachePrefetch(forceRestart: true)
         if case .ended = engine.state {
@@ -1239,20 +1313,26 @@ final class AetherPlayerSessionController: ObservableObject {
         selectedSubtitleTrackID = id
         AppSettings.setSubtitleEnabled(
             show: subtitleShowKey, enabled: id != nil)
+        subtitleAutoNote = id == nil ? "手动关闭" : "手动选轨#\(id!)"
+        updateSubtitleDiagnostic()
     }
 
     /// 导入/在线下载的外挂字幕：追加外挂轨并同地址同进度
     /// 重载（AE 外挂字幕在 LoadOptions 声明，无中途添加 API
     /// 线索）；重载后自动优先中文选中新轨。
-    func addExternalSubtitle(url: URL, title: String) {
+    func addExternalSubtitle(url: URL, title: String,
+                             origin: String = "外挂导入") {
         guard isOwner, let currentURLString,
               let mediaURL = URL(string: currentURLString) else { return }
         currentSubtitles.removeAll { $0.url == url }
         currentSubtitles.append(SourceSubtitle(
-            title: title, url: url, language: "zh", headers: [:]))
+            title: title, url: url, language: "zh", headers: [:],
+            origin: origin))
         // 用户主动导入/下载字幕即手动开，本剧记住。
         AppSettings.setSubtitleEnabled(
             show: subtitleShowKey, enabled: true)
+        subtitleAutoNote = "手动\(origin)后自动选轨"
+        updateSubtitleDiagnostic()
         startLoad(url: mediaURL,
                   startPosition: max(currentTimeSeconds, 0))
     }
@@ -1778,9 +1858,13 @@ final class AetherPlayerSessionController: ObservableObject {
                     self.engine?.clearSubtitle()
                     self.selectedSubtitleTrackID = nil
                     self.subtitleCues = []
+                    self.subtitleAutoNote =
+                        "自动选轨 容器默认选轨#\(index!)已被拦截清除"
+                    self.updateSubtitleDiagnostic()
                     return
                 }
                 self.selectedSubtitleTrackID = index
+                self.updateSubtitleDiagnostic()
             }
             .store(in: &cancellables)
         engine.$subtitleCues
@@ -1893,6 +1977,7 @@ final class AetherPlayerSessionController: ObservableObject {
         } else if engine.sourceVideoWidth > 0 {
             isAudioOnly = false
         }
+        updateSubtitleDiagnostic()
         refreshBadgeFacts(telemetry: engine.liveTelemetry)
     }
 
@@ -2571,13 +2656,21 @@ struct AetherPlayerContentView: View {
                     ? danmakuTitle : danmakuCorrectedTitle)
                     + (danmakuEpisode.isEmpty ? "" : " " + danmakuEpisode)
             ) { fileURL, title in
-                controller.addExternalSubtitle(url: fileURL, title: title)
+                controller.addExternalSubtitle(url: fileURL, title: title,
+                                               origin: "在线字幕")
                 chrome.showOSD(icon: "captions.bubble",
                                text: "字幕已加载：\(title)")
             }
         }
         .onChange(of: danmakuOn) { _, on in
-            if on { loadDanmaku() }
+            loadDanmaku()
+        }
+        .onChange(of: subtitleDelay) { _, delay in
+            AppDiagnosticStore.shared.subtitleSecondarySection =
+                secondaryCues.isEmpty
+                ? "第二字幕 未加载 延迟\(String(format: "%+.1f", delay))s"
+                : "第二字幕 外挂导入 \(secondaryCues.count)条"
+                    + " 延迟\(String(format: "%+.1f", delay))s"
         }
         #if os(iOS)
         .onChange(of: audioMode?.wrappedValue) { _, audio in
@@ -2832,6 +2925,9 @@ struct AetherPlayerContentView: View {
         }
         if importAsSecondary {
             secondaryCues = cues
+            AppDiagnosticStore.shared.subtitleSecondarySection =
+                "第二字幕 外挂导入 \(cues.count)条"
+                + " 延迟\(String(format: "%+.1f", subtitleDelay))s"
             chrome.showOSD(icon: "captions.bubble",
                            text: "第二字幕已加载 \(cues.count) 条")
             return
@@ -2858,6 +2954,13 @@ struct AetherPlayerContentView: View {
     }
 
     private func loadDanmaku() {
+        AppDiagnosticStore.shared.danmakuSwitchSection =
+            "开关 用户\(danmakuOn ? "开" : "关")"
+            + " 站点\(danmakuSiteEnabled ? "允许" : "禁用(danmaku=0)")"
+            + " 交互\(interactive ? "是" : "否")"
+            + " 来源接口 \(DanmakuLoader.primaryAPISource())"
+            + " \(DanmakuLoader.primaryAPIURL().map(AppDiagnosticStore.maskedURL) ?? "内置多源竞速")"
+            + " 手动覆盖\(danmakuLoader.isManualOverride ? "是" : "否")"
         danmakuLoader.load(title: danmakuTitle, episode: danmakuEpisode,
                            correctedTitle: danmakuCorrectedTitle,
                            season: danmakuSeason,

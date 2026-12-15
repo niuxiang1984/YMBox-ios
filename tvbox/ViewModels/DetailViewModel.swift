@@ -330,7 +330,16 @@ class DetailViewModel: ObservableObject {
     /// 共用）：切走后自动删上一集影视缓存，预载下一集的
     /// 缓存保留；切回上一集重新解析、重新缓存。
     func selectEpisode(index: Int) {
+        // 选集抽屉/自动切集下标可能过期（换线集数变少）：
+        // 越界直接忽略并记面包屑，不带病切集闪退。
+        guard currentEpisodes.indices.contains(index) else {
+            CrashLogStore.breadcrumb(
+                "切集忽略 越界下标\(index) 集数\(currentEpisodes.count)")
+            return
+        }
         guard selectedEpisodeIndex != index || !isPlaying else { return }
+        CrashLogStore.breadcrumb(
+            "切集开始 \(selectedEpisodeIndex + 1)->\(index + 1) 线路\(selectedFlag) 播放中\(isPlaying)")
         // 切集前捕获上一集身份（当前清晰度档+自动档），
         // 起播新集后再删，避免引擎仍在读旧集缓存。
         let previousIndex = selectedEpisodeIndex
@@ -356,6 +365,8 @@ class DetailViewModel: ObservableObject {
             isPlaying = true
             beginPlayback(episodeID: episode.url, flag: selectedFlag,
                           reason: "选集/切集")
+            CrashLogStore.breadcrumb(
+                "切集起播已发起 第\(index + 1)集")
         }
         if !previousIdentities.isEmpty {
             // 上一集预备结果一并失效：切回时重新解析缓存，
@@ -603,6 +614,13 @@ class DetailViewModel: ObservableObject {
         // 该地址已被详情预加载的净化拉取+片头预拉提前消费，
         // 一次性 token/时效签名源站上回退必然再失败。
         if !rawRetryTried, let episode = info.currentEpisode {
+            // fail-open 同集重载必须保当前进度：宿主起播点
+            // 只读 resumeSeconds，实时进度在 realtime 里，
+            // 不回写就会从旧续播点（多为 0/片头）重播
+            // （真机播一段跳回开头）。与换线/切清晰度同口径。
+            let progress = max(currentPlaybackSeconds(), 0)
+            resumeSeconds = progress
+            realtimeProgressSeconds = progress
             rawRetryTried = true
             failOpenRetryInFlight = true
             bypassRewriteOnce = true
@@ -628,7 +646,8 @@ class DetailViewModel: ObservableObject {
             AppDiagnosticStore.shared.appendPreloadNote(
                 "fail-open重解析 第\(selectedEpisodeIndex + 1)集 "
                 + (sinceHit.map { "预载命中\($0)s后load失败触发" }
-                   ?? "非预载命中失败触发"))
+                   ?? "非预载命中失败触发")
+                + " 保进度\(Int(progress))s")
             beginPlayback(episodeID: episode.url, flag: selectedFlag,
                           reason: "fail-open重解析")
             return true
@@ -972,14 +991,32 @@ class DetailViewModel: ObservableObject {
             }
         }
         guard !Task.isCancelled else { return false }
-        // 片头预拉先行、备机随后：旧版备机 load 与片头预拉
-        // 并行抢同一 spider 上游（加当前集播放共三路），
-        // spider 代理串行化致探活/预拉双超时、预拉 0KB、
-        // 备机 No response，切集命中死地址黑屏缓冲。
-        // 串行后备机 load 经代理命中已落盘片头块，不再
-        // 与预拉抢上游；HLS 分片同理。
-        let prefetchTarget = PrebufferCacheService.isHLS(finalURL)
-            ? finalURL : resolvedURL
+        // 直链片头预拉先行、备机随后：旧版备机 load 与
+        // 片头预拉并行抢同一 spider 上游（加当前集播放
+        // 共三路），spider 代理串行化致探活/预拉双超时、
+        // 预拉 0KB、备机 No response，切集命中死地址
+        // 黑屏缓冲。串行后备机 load 经代理命中已落盘
+        // 片头块，不再与预拉抢上游。
+        // HLS 相反备机先行：采集源分片可并行、代理
+        // /seg 单飞去重，备机 load 与并行分片预取同片
+        // 只拉一次；旧版串行预拉 28-38 秒后才起备机，
+        // 切集等备机花瓣。备机先 load 探 playlist/首片，
+        // 预取随后补齐片头落盘。
+        let isHLS = PrebufferCacheService.isHLS(finalURL)
+        let prefetchTarget = isHLS ? finalURL : resolvedURL
+        if isHLS, let url = URL(string: finalURL) {
+            let rawName = vodInfo?.name ?? ""
+            let intro = [rawName,
+                         TmdbService.cleanTitle(rawName),
+                         tmdbTitleForSkipMarks]
+                .map { AppSettings.skipMarks(show: $0).intro }
+                .max() ?? 0
+            AetherPlayerSessionController.preloadStandby(
+                url: url, headers: headers, subtitles: subtitles,
+                source: source, startPosition: Double(intro),
+                showKeys: [rawName, TmdbService.cleanTitle(rawName),
+                           tmdbTitleForSkipMarks])
+        }
         var fetched = 0
         if let preparedIdentity,
            !PrebufferCacheService.isHLS(resolvedURL) {
@@ -1060,6 +1097,11 @@ class DetailViewModel: ObservableObject {
     }
 
     func cancelPreloads(clearPrepared: Bool = false) {
+        // 备机一并取消：预载任务被取消时备机 load 还在跑，
+        // 与正式 load 双引擎抢同一上游（AE 单引擎口径，
+        // 切集直接闪退嫌疑）。已就绪备机同理，目标已变。
+        AetherPlayerSessionController.cancelStandby(
+            reason: "取消预载")
         for task in prepareTasks.values { task.cancel() }
         prepareTasks = [:]
         detailPreloadTask?.cancel()
@@ -1086,6 +1128,8 @@ class DetailViewModel: ObservableObject {
         AppDiagnosticStore.shared.startupTimingNote = ""
         resolveElapsedMs = nil
 
+        CrashLogStore.breadcrumb(
+            "起播解析 第\(selectedEpisodeIndex + 1)集 来源\(reason)")
         beginResolveTracking(reason: reason)
         let key = preparedKey(flag: flag, index: selectedEpisodeIndex,
                               episodeID: episodeID)

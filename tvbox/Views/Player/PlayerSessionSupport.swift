@@ -236,15 +236,19 @@ enum PlayerOrientation {
         mask = target
         let scene = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }.first
-        // root 与呈现链逐级通知：全屏 cover 呈现时系统查的
-        // 是最上层呈现 VC 的方向，只通知 root 可能不触发
-        // 重查，旋转要等 cover 关闭后才开始（退出闪横屏
-        // 详情页的成因之一）。退出恢复必须在 cover 还盖着
-        // 时就真正转回竖屏。
-        var controller = scene?.keyWindow?.rootViewController
-        while let current = controller {
-            current.setNeedsUpdateOfSupportedInterfaceOrientations()
-            controller = current.presentedViewController
+        // 全部窗口 root 与呈现链逐级通知：全屏 cover 呈现
+        // 时系统查的是最上层呈现 VC 的方向，只通知 root
+        // 可能不触发重查，旋转要等 cover 关闭后才开始
+        // （退出闪横屏详情页的成因之一）。光碟转场独立
+        // 窗口成为 key window 后，只通知 key 窗口会漏掉
+        // 主窗口，掩码变化必须两窗都收到。退出恢复必须
+        // 在 cover 还盖着时就真正转回竖屏。
+        for window in scene?.windows ?? [] {
+            var controller = window.rootViewController
+            while let current = controller {
+                current.setNeedsUpdateOfSupportedInterfaceOrientations()
+                controller = current.presentedViewController
+            }
         }
     }
 
