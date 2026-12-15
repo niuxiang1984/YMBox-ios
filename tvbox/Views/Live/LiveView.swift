@@ -30,6 +30,9 @@ struct LiveView: View {
     @State private var passwordError = false
     @State private var allSourcesFailed = false
     @State private var reloadToken = 0
+    /// 换台防抖：连续滑动 350ms 内只认一次，旧 load
+    /// 没取消完不叠新 load。
+    @State private var lastChannelSwitchAt = Date.distantPast
     @State private var failedSourceIndices: Set<Int> = []
     @State private var trackedChannelId: String = ""
     @State private var itemStatusObserver: NSKeyValueObservation?
@@ -244,6 +247,9 @@ struct LiveView: View {
                             let dx = value.translation.width
                             guard abs(dy) > 60,
                                   abs(dy) > abs(dx) * 1.5 else { return }
+                            guard Date().timeIntervalSince(
+                                lastChannelSwitchAt) > 0.35 else { return }
+                            lastChannelSwitchAt = Date()
                             HapticManager.shared.lightImpact()
                             let goNext = dy < 0
                             if goNext != reverseChannel {
@@ -353,7 +359,11 @@ struct LiveView: View {
                     onPlaybackFailed: { handlePlaybackFailure() },
                     interactive: false
                 )
-                .id("ae-live-\(url)-\(viewModel.currentChannel?.id ?? "")-\(reloadToken)")
+                // 不按频道重建播放面：连续快速换台时旧
+                // 引擎 teardown 与新 load 竞态会崩/被杀
+                // （用户 2026-12-16 连换 9 台后异常退出）。
+                // 同一会话 onChange(url) 换 load 即可。
+                .id("ae-live-\(reloadToken)")
             }
         } else if let player = avPlayer {
             PlatformVideoPlayer(player: player)
