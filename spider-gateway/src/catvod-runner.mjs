@@ -18,7 +18,17 @@ export function patchBundle(source, options = {}) {
   const modernLifecycle = legacyLifecycle ? null : source.match(
     /var ([A-Za-z_$][\w$]*)=null;async function ([A-Za-z_$][\w$]*)\([^)]*\)\{\1&&await ([A-Za-z_$][\w$]*)\(\);/
   );
-  if (!legacyLifecycle && !modernLifecycle) {
+  // CatPaw 新版（douer.me，2026-12-15 用户接口）：
+  // var vs=null,...;async function Tps(t){...vs=fastify();
+  // ...let o=(c,u=!0)=>{...vs.listen({port:l,host:"0.0.0.0"},cb)};
+  // o(2333)}async function Rps(){...vs.close()...vs=null}
+  // 导出 0&&(module.exports={...,start,stop});
+  const catpawListen = (!legacyLifecycle && !modernLifecycle)
+    ? source.match(
+        /let ([A-Za-z_$][\w$]*)=\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)=!0\)=>\{let ([A-Za-z_$][\w$]*)=\3&&process\.env\.DEV_HTTP_PORT\?process\.env\.DEV_HTTP_PORT:\2;([A-Za-z_$][\w$]*)\.listen\(\{port:\4,host:"0\.0\.0\.0"\},[\s\S]{0,400}?\};\1\(\d+\)/
+      )
+    : null;
+  if (!legacyLifecycle && !modernLifecycle && !catpawListen) {
     throw new Error("Unsupported CatVod bundle lifecycle");
   }
 
@@ -27,7 +37,28 @@ export function patchBundle(source, options = {}) {
   let stopName;
   let startExport;
   let patched = source;
-  if (legacyLifecycle) {
+  if (catpawListen) {
+    serverName = catpawListen[5];
+    const before = source.slice(0, catpawListen.index);
+    const startMatches = [...before.matchAll(
+      /async function ([A-Za-z_$][\w$]*)\(/g)];
+    startName = startMatches[startMatches.length - 1]?.[1];
+    const after = source.slice(catpawListen.index);
+    const stopMatch = after.match(
+      new RegExp(
+        `async function ([A-Za-z_$][\\w$]*)\\(\\)\\{[\\s\\S]{0,300}?${escapeRegex(serverName)}&&[\\s\\S]{0,200}?${escapeRegex(serverName)}\\.close\\(\\)`));
+    if (!startName || !stopMatch) {
+      throw new Error("Unsupported CatVod bundle lifecycle");
+    }
+    stopName = stopMatch[1];
+    patched = source.replace(
+      catpawListen[0],
+      listen
+        ? `await globalThis.__catvodListen(${serverName},Number(process.env.DEV_HTTP_PORT||9988),["0.0.0.0","127.0.0.1"]),globalThis.__catvodServer=${serverName}`
+        : `await ${serverName}.ready(),globalThis.__catvodServer=${serverName}`
+    );
+    startExport = startName;
+  } else if (legacyLifecycle) {
     [, serverName, startName] = legacyLifecycle;
     const stopMatch = source.match(
       new RegExp(`async function ([A-Za-z_$][\\w$]*)\\(\\)\\{${escapeRegex(serverName)}&&`)
@@ -91,10 +122,11 @@ export function patchBundle(source, options = {}) {
       `${serverName}.address=function(){let ${addressMatch[1]}=this.server.address()||{address:"127.0.0.1",port:9988};`
     );
   }
-  const exportMarker = "0&&(module.exports={start,stop});";
-  if (!patched.includes(exportMarker)) throw new Error("Unsupported CatVod bundle exports");
+  const exportMarker = patched.match(
+    /0&&\(module\.exports=\{[^}]*\bstart\b[^}]*\bstop\b[^}]*\}\);/);
+  if (!exportMarker) throw new Error("Unsupported CatVod bundle exports");
   patched = patched.replace(
-    exportMarker,
+    exportMarker[0],
     `globalThis.__catvodExports={start:${startExport},stop:${stopName}};`
   );
   return patched;

@@ -116,8 +116,25 @@ struct LiveView: View {
                 cleanupPlayer()
             }
         }
+        .onChange(of: isFullScreen) { _, full in
+            // 直播全屏强制横屏、退出恢复竖屏：旧版只改
+            // 布局不转屏，直播不能横屏（用户 2026-12-15）。
+            #if os(iOS)
+            if full {
+                PlayerOrientation.allowLandscape()
+                PlayerOrientation.markEntrySettled()
+            } else {
+                PlayerOrientation.restore(force: true)
+            }
+            #endif
+        }
         .onDisappear {
             cleanupPlayer()
+            #if os(iOS)
+            if isFullScreen {
+                PlayerOrientation.restore(force: true)
+            }
+            #endif
             #if os(macOS)
             appState.exitPlayerFullScreen()
             #endif
