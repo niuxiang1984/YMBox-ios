@@ -588,8 +588,14 @@ struct DetailView: View {
         #endif
     }
 
-    /// 生命周期修饰链抽出独立函数（同上）。
+    /// 生命周期修饰链抽出独立函数（同上）。再拆两段：
+    /// 基础生命周期 + 播放 overlay，单链过长会触发编译器
+    /// type-check 超时（2026-12-15 攒批三连失败）。
     private func detailLifecycle<V: View>(_ content: V) -> some View {
+        detailPlayerOverlay(detailLifecycleBase(content))
+    }
+
+    private func detailLifecycleBase<V: View>(_ content: V) -> some View {
         content
         .task(id: effectiveVideo.resourceID) {
             CrashLogStore.breadcrumb("详情加载开始")
@@ -703,6 +709,11 @@ struct DetailView: View {
                 viewModel.deleteAllMediaCacheOnExit()
             }
         }
+    }
+
+    /// 播放层 overlay 段（与基础生命周期分开 type-check）。
+    private func detailPlayerOverlay<V: View>(_ content: V) -> some View {
+        content
         #if os(macOS)
         .overlay {
             if showFullScreen, let url = viewModel.playUrl {
@@ -783,9 +794,32 @@ struct DetailView: View {
         }
     }
 
-    /// 预载下一集真就绪才弹（ViewModel 已按片头落盘/
-    /// 备机待命判定）；不在播放层时不弹，1.8 秒消失
-    /// 对齐 YMBox YimiToast SHORT。
+    /// 预载下一集就绪提示层：对齐 YMBox YimiToast
+    /// （底部居中、距底 120、白字 15 投影无胶囊、
+    /// 1.8 秒消失），压在播放层之上不吃触摸。独立
+    /// 计算属性防 fullScreenCoverContent 表达式过长。
+    @ViewBuilder
+    private var preloadReadyToastLayer: some View {
+        if preloadReadyToastVisible {
+            VStack {
+                Spacer()
+                Text("下一集已就绪")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.7),
+                            radius: 6, y: 2)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 7)
+                    .padding(.bottom, 120)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
+
+    /// 预载下一集真就绪才弹（备机待命判定）；不在播放
+    /// 层时不弹，1.8 秒消失对齐 YMBox YimiToast SHORT。
     private func handlePreloadReadyToast(token: Int) {
         guard token > 0, showFullScreen, !discExiting else { return }
         preloadReadyToastGeneration += 1
@@ -1054,25 +1088,7 @@ struct DetailView: View {
                     }
                 }
             }
-            // 预载下一集就绪提示：对齐 YMBox YimiToast
-            // （底部居中、距底 120、白字 15 投影无胶囊、
-            // 1.8 秒消失），压在播放层之上不吃触摸。
-            if preloadReadyToastVisible {
-                VStack {
-                    Spacer()
-                    Text("下一集已就绪")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.7),
-                                radius: 6, y: 2)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 7)
-                        .padding(.bottom, 120)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            }
+            preloadReadyToastLayer
             // 解析宽限计时：1.2 秒内出画不显花瓣/文案；
             // 越宽限才叠加并记诊断，结束记显示时长。
             Color.clear
