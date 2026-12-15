@@ -2552,9 +2552,13 @@ struct DetailView: View {
         let start = Date()
         func step() {
             guard discRevealing else { return }
-            let t = min(Date().timeIntervalSince(start) / 0.28, 1)
-            // easeOutCubic 近似 (0.18,0.92,0.22,1)
-            discRevealProgress = CGFloat(1 - pow(1 - t, 3))
+            // 0.45s + easeInOut：0.28s easeOut 起步
+            // 太猛，详情页像跳上来（用户 2026-12-16
+            // 录屏）。两端慢、中间匀。
+            let t = min(Date().timeIntervalSince(start) / 0.45, 1)
+            discRevealProgress = CGFloat(
+                t < 0.5 ? 4 * t * t * t
+                        : 1 - pow(-2 * t + 2, 3) / 2)
             if t < 1 {
                 DispatchQueue.main.asyncAfter(
                     deadline: .now() + 1.0 / 120.0) { step() }
