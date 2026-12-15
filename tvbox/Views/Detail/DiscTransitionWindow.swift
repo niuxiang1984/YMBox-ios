@@ -28,6 +28,49 @@ final class DiscTransitionWindowController {
 
     private init() {}
 
+    /// 入场前捕获的详情页快照：出场 reveal 用快照 +
+    /// Core Animation transform（系统合成器逐帧，
+    /// 不重排版真页），终帧与真页交叉淡出。真页
+    /// SwiftUI 逐帧缩放掉帧/跳上来（用户
+    /// 2026-12-16 选此方案试）。
+    private var detailSnapshot: UIImage?
+    private(set) var snapshotRevealActive = false
+
+    func captureDetailSnapshot() {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first,
+              let main = scene.windows.first(where: {
+                  $0.windowLevel == .normal && !$0.isHidden
+              }) else { return }
+        let renderer = UIGraphicsImageRenderer(
+            size: main.bounds.size)
+        detailSnapshot = renderer.image { _ in
+            main.drawHierarchy(in: main.bounds,
+                               afterScreenUpdates: false)
+        }
+    }
+
+    /// 快照从光碟交棒点放大铺满。返回 false = 无
+    /// 快照，调用方走真页 reveal 兜底。
+    func revealSnapshot(duration: TimeInterval) -> Bool {
+        guard let image = detailSnapshot,
+              let root = window?.rootViewController
+                as? DiscTransitionViewController else {
+            return false
+        }
+        snapshotRevealActive = true
+        isFadingOut = false
+        window?.alpha = 1
+        root.showSnapshotReveal(
+            image: image, duration: duration)
+        return true
+    }
+
+    func clearSnapshotReveal() {
+        snapshotRevealActive = false
+        detailSnapshot = nil
+    }
+
     /// 呈现/更新转场层。phase 相同不重建内容（进场覆盖层
     /// 自身时钟不被父视图重渲染重置）；phase 变化只换
     /// SwiftUI 内容，窗口与钉住几何不变。
@@ -230,6 +273,52 @@ private final class DiscTransitionViewController: UIViewController {
         container.backgroundColor = .black
         container.isOpaque = true
         view.addSubview(container)
+    }
+
+    private var snapshotView: UIImageView?
+
+    func showSnapshotReveal(image: UIImage,
+                            duration: TimeInterval) {
+        snapshotView?.removeFromSuperview()
+        let pinned = pinnedSize(fallback: view.bounds.size)
+        let w = pinned.width
+        let h = pinned.height
+        let unit = min(w, h)
+        let disc = unit * 0.56
+        let handOverY = h * 0.022 + unit * 0.025
+            + unit * 0.17 + unit * 0.45
+        let iv = UIImageView(image: image)
+        iv.contentMode = .scaleToFill
+        iv.clipsToBounds = true
+        iv.frame = CGRect(origin: .zero, size: pinned)
+        iv.center = CGPoint(x: w * 0.5, y: h * 0.5)
+        container.addSubview(iv)
+        snapshotView = iv
+        let scale = disc / w
+        let startTransform = CATransform3DConcat(
+            CATransform3DMakeScale(scale, scale, 1),
+            CATransform3DMakeTranslation(
+                0, handOverY - h * 0.5, 0))
+        iv.layer.transform = CATransform3DIdentity
+        iv.layer.cornerRadius = 0
+        let timing = CAMediaTimingFunction(
+            controlPoints: 0.42, 0, 0.58, 1)
+        let transformAnim = CABasicAnimation(
+            keyPath: "transform")
+        transformAnim.fromValue = NSValue(
+            caTransform3D: startTransform)
+        transformAnim.toValue = NSValue(
+            caTransform3D: CATransform3DIdentity)
+        transformAnim.duration = duration
+        transformAnim.timingFunction = timing
+        let radiusAnim = CABasicAnimation(
+            keyPath: "cornerRadius")
+        radiusAnim.fromValue = w * 0.5
+        radiusAnim.toValue = 0
+        radiusAnim.duration = duration
+        radiusAnim.timingFunction = timing
+        iv.layer.add(transformAnim, forKey: "revealT")
+        iv.layer.add(radiusAnim, forKey: "revealR")
     }
 
     func setContent(_ content: AnyView) {

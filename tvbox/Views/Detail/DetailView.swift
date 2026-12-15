@@ -2543,6 +2543,15 @@ struct DetailView: View {
         // 主窗口黑底保持到出场收尾，淡出撤窗不露白屏。
         DiscTransitionWindowController.shared
             .keepMainWindowBlack = true
+        // 快照 + Core Animation reveal（用户
+        // 2026-12-16 选试）：合成器逐帧放大快照，
+        // 真页在底下静止，收尾交叉淡出。无快照
+        // 走下面真页逐帧兜底。
+        if DiscTransitionWindowController.shared
+            .revealSnapshot(duration: 0.45) {
+            discRevealProgress = 1
+            return
+        }
         DiscTransitionWindowController.shared
             .fadeOutAndDismiss(duration: 0.08)
         // 手动逐帧驱动 reveal（0.28 秒，Rex 同量级）：
@@ -2582,7 +2591,15 @@ struct DetailView: View {
             discRevealProgress = 0
             showFullScreen = false
         }
-        DiscTransitionWindowController.shared.dismiss()
+        if DiscTransitionWindowController.shared
+            .snapshotRevealActive {
+            DiscTransitionWindowController.shared
+                .clearSnapshotReveal()
+            DiscTransitionWindowController.shared
+                .fadeOutAndDismiss(duration: 0.12)
+        } else {
+            DiscTransitionWindowController.shared.dismiss()
+        }
         DiscTransitionWindowController.shared
             .restoreMainWindowBackgrounds()
         #else
@@ -3157,6 +3174,10 @@ struct DetailView: View {
     /// 计时不随覆盖层身份取消，时长必满入场总时长。
     private func startDiscEnter() {
         guard !discEntering, !showFullScreen else { return }
+        #if os(iOS)
+        DiscTransitionWindowController.shared
+            .captureDetailSnapshot()
+        #endif
         discEntering = true
         // 独立窗口先盖上（隐藏状态栏、压住返回/收藏），
         // 碟机段在钉死的竖屏几何里播。
