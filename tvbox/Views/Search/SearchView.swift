@@ -831,6 +831,7 @@ struct SearchView: View {
             .contextMenu { videoMenu(video, isFavorite: isFavorite) }
         }
         .simultaneousGesture(TapGesture().onEnded {
+            CrashLogStore.breadcrumb("搜索点卡进详情")
             resourceChecks.startChecking([video])
         })
         .buttonStyle(.plain)

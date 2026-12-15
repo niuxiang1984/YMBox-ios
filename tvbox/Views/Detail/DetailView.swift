@@ -592,7 +592,10 @@ struct DetailView: View {
     private func detailLifecycle<V: View>(_ content: V) -> some View {
         content
         .task(id: effectiveVideo.resourceID) {
+            CrashLogStore.breadcrumb("详情加载开始")
             await loadCurrentVideo()
+            CrashLogStore.breadcrumb(
+                "详情加载完成 集数\(viewModel.currentEpisodes.count)")
         }
         .task(id: detailHeroPosterURL(width: 0)?.absoluteString ?? displayPic) {
             await extractPosterColor()
@@ -634,7 +637,10 @@ struct DetailView: View {
         .task(id: danmakuPreloadKey) {
             await preloadDanmaku()
         }
-        .onAppear { DockVisibilityStore.shared.hide(dockToken) }
+        .onAppear {
+            CrashLogStore.breadcrumb("进详情页")
+            DockVisibilityStore.shared.hide(dockToken)
+        }
         .onChange(of: viewModel.errorMessage) { _, message in
             // 有详情时的播放类错误走 Toast；无详情时由空状态文案承载。
             if let message, !message.isEmpty, viewModel.vodInfo != nil {
@@ -1907,7 +1913,17 @@ struct DetailView: View {
 
     /// 选集卡（Rex）：16:9 剧照 + 日期 / 第X集·时长 / 集名 / 简介标题
     /// 一行；无 TMDB 单集数据回退海报图 + 站源集名。
+    @ViewBuilder
     private func episodeCard(index: Int, width: CGFloat) -> some View {
+        // 后台刷新换详情集数变少时 LazyHStack 可能残留旧
+        // index 一帧，越界直接空视图不闪退（同选集弹窗
+        // 换线越界口径）。
+        if viewModel.currentEpisodes.indices.contains(index) {
+            episodeCardContent(index: index, width: width)
+        }
+    }
+
+    private func episodeCardContent(index: Int, width: CGFloat) -> some View {
         let episode = viewModel.currentEpisodes[index]
         let meta = tmdbEpisodeByIndex[index]
         let isCurrent = index == viewModel.selectedEpisodeIndex

@@ -120,8 +120,9 @@ enum CrashLogStore {
         breadcrumb("进后台")
     }
 
-    /// 面包屑：关键阶段环形落盘（最近 12 条），只写阶段名
-    /// 不含地址凭据。
+    /// 面包屑：关键阶段环形落盘（最近 24 条，Hero 滑动
+    /// 等高频阶段会冲掉关键阶段，12 条不够定位搜索点卡
+    /// 进详情闪退），只写阶段名不含地址凭据。
     static func breadcrumb(_ stage: String) {
         guard let breadcrumbURL else { return }
         breadcrumbLock.lock()
@@ -131,7 +132,7 @@ enum CrashLogStore {
                                    encoding: .utf8)) ?? "")
             .split(separator: "\n").map(String.init)
         lines.append(line)
-        let text = lines.suffix(12).joined(separator: "\n") + "\n"
+        let text = lines.suffix(24).joined(separator: "\n") + "\n"
         try? Data(text.utf8).write(to: breadcrumbURL, options: .atomic)
     }
 
