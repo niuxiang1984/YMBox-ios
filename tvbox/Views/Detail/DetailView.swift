@@ -168,6 +168,11 @@ struct DetailView: View {
     /// 选集行已停靠的集：看哪集停哪集，退出回来不
     /// 重新找一遍（用户 2026-12-15）。
     @State private var episodeRowParkedIndex: Int?
+    /// 选集行滚动位置绑定：LazyHStack scrollTo
+    /// 未物化目标不落位，退出后要手动划过去
+    /// （用户 2026-12-16）。scrollPosition(id:)
+    /// 直接钉到当前集。
+    @State private var episodeScrollID: Int?
     /// 跨源兜底搜索进行中（豆瓣推荐等无详情 id 的条目点开时）。
     @State private var isResolvingFallback = false
     /// 已尝试过跨源兜底的入参影片，避免失败后反复搜索；手动重试时清除。
@@ -1859,6 +1864,8 @@ struct DetailView: View {
                         .scrollTargetLayout()
                     }
                     .scrollTargetBehavior(.viewAligned)
+                    .scrollPosition(id: $episodeScrollID,
+                                    anchor: .center)
                     .onAppear { scrollToCurrentEpisode(proxy) }
                     .onChange(of: viewModel.selectedEpisodeIndex) { _, _ in
                         scrollToCurrentEpisode(proxy)
@@ -1960,6 +1967,7 @@ struct DetailView: View {
         guard episodeRowParkedIndex != target || discExiting
         else { return }
         episodeRowParkedIndex = target
+        episodeScrollID = target
         episodeRangeStart = (target / 20) * 20
         // 播放/出场期间瞬时定位不带动画：退出时详情页
         // 从第一集滑到当前集与封面变详情抢帧，看上去
@@ -2607,6 +2615,9 @@ struct DetailView: View {
         discRevealing = false
         showFullScreen = false
         #endif
+        // 退出落定再钉一次选集行到在播集，详情一
+        // 出来就看到（用户 2026-12-16）。
+        episodeScrollID = viewModel.selectedEpisodeIndex
         // 回详情即恢复预备地址+重触发详情预载：短时
         // 再点播免重新解析（用户 2026-12-15）。
         viewModel.restorePreparedAfterExit()
