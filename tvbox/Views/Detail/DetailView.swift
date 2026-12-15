@@ -758,32 +758,44 @@ struct DetailView: View {
         // 屏顶、隐藏状态栏，状态变化同步呈现/更新/撤除。
         .onChange(of: discTransitionSyncKey) { _, _ in syncDiscTransitionWindow() }
         .onChange(of: showFullScreen) { _, presented in
-            if !presented {
-                isFullScreenDismissing = false
-                discExiting = false
-                preloadReadyToastVisible = false
-            }
+            handleFullScreenPresentedChange(presented)
         }
-        // 预载下一集真就绪才弹（ViewModel 已按片头落盘/
-        // 备机待命判定）；不在播放层时不弹，1.8 秒消失
-        // 对齐 YMBox YimiToast SHORT。
         .onChange(of: viewModel.preloadReadyToastToken) { _, token in
-            guard token > 0, showFullScreen, !discExiting else { return }
-            preloadReadyToastGeneration += 1
-            let generation = preloadReadyToastGeneration
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                preloadReadyToastVisible = true
-            }
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 1_800_000_000)
-                guard preloadReadyToastGeneration == generation else { return }
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                    preloadReadyToastVisible = false
-                }
-            }
+            handlePreloadReadyToast(token: token)
         }
         #endif
     }
+
+    #if os(iOS)
+    /// 修饰链 onChange 闭包抽出独立方法，避免 DetailView
+    /// body 表达式 type-check 超时（同 708559c 口径）。
+    private func handleFullScreenPresentedChange(_ presented: Bool) {
+        if !presented {
+            isFullScreenDismissing = false
+            discExiting = false
+            preloadReadyToastVisible = false
+        }
+    }
+
+    /// 预载下一集真就绪才弹（ViewModel 已按片头落盘/
+    /// 备机待命判定）；不在播放层时不弹，1.8 秒消失
+    /// 对齐 YMBox YimiToast SHORT。
+    private func handlePreloadReadyToast(token: Int) {
+        guard token > 0, showFullScreen, !discExiting else { return }
+        preloadReadyToastGeneration += 1
+        let generation = preloadReadyToastGeneration
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+            preloadReadyToastVisible = true
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard preloadReadyToastGeneration == generation else { return }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                preloadReadyToastVisible = false
+            }
+        }
+    }
+    #endif
 
     private var topScrimAlpha: Double {
         // 详情顶遮罩只有状态栏+24 高、羽化峰值 .32 贴屏顶，
