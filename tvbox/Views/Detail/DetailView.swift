@@ -2506,10 +2506,16 @@ struct DetailView: View {
         discRevealing = true
         syncDiscTransitionWindow()
         DiscTransitionWindowController.shared
-            .fadeOutAndDismiss(duration: 0.04)
-        withAnimation(.timingCurve(0.18, 0.92, 0.22, 1,
-                                   duration: 0.2)) {
-            discRevealProgress = 1
+            .fadeOutAndDismiss(duration: 0.12)
+        // 下一帧再起动画：同事务改 revealing+progress
+        // 时 modifier 旧值是未激活的 1，动画从 1 到 1，
+        // 详情页直接最大无过渡（用户 2026-12-15 逐帧）。
+        // 时长 0.45 秒看清封面长成详情页。
+        DispatchQueue.main.async {
+            withAnimation(.timingCurve(0.18, 0.92, 0.22, 1,
+                                       duration: 0.45)) {
+                discRevealProgress = 1
+            }
         }
     }
     #endif

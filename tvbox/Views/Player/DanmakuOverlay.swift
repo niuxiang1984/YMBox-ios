@@ -399,6 +399,17 @@ final class DanmakuEngine {
             tick(force: true)
         }
         if !isPlaying {
+            // 容器本身每帧显式钉死：syncTime 暂停分支只在
+            // 漂移 >0.01 时 setLocalTime，倍速重锚/装饰层
+            // 改过容器 timing 后暂停弹幕仍跑（用户
+            // 2026-12-15）。speed=0 + timeOffset=播放时间
+            // 无条件重申，子层逐层冻结兜底。
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            container.speed = 0
+            container.timeOffset = currentTime
+            container.beginTime = 0
+            CATransaction.commit()
             freezeAnimatedLayers()
         }
     }

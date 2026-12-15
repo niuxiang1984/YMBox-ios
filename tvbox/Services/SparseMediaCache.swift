@@ -1388,6 +1388,7 @@ final class SparseMediaCache: @unchecked Sendable {
         config.timeoutIntervalForResource = 120
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
+        var consecutiveFailures = 0
         for (offset, urlString) in segmentURLs[start...].enumerated() {
             if Task.isCancelled || isPreloadPriorityActive { return }
             if ctx.limitBytes > 0,
@@ -1412,8 +1413,21 @@ final class SparseMediaCache: @unchecked Sendable {
             } ?? false
             var fetched: Int64 = 0
             let fetchStartedAt = Date()
-            if let (data, _) = try? await session.data(from: url),
-               !alreadyCached {
+            let result = try? await session.data(from: url)
+            if result == nil, !alreadyCached {
+                // 拉取失败不许推进前沿报完成：连续失败
+                // 3 次停本轮并标不可用，5 秒自愈轮询重试。
+                consecutiveFailures += 1
+                if consecutiveFailures >= 3 {
+                    lock.lock()
+                    prefetchState = "连续预缓存不可用（分片拉取失败）"
+                    lock.unlock()
+                    return
+                }
+                continue
+            }
+            consecutiveFailures = 0
+            if let (data, _) = result, !alreadyCached {
                 fetched = Int64(data.count)
                 noteExternalWrite(bytes: fetched)
             }
@@ -1438,10 +1452,16 @@ final class SparseMediaCache: @unchecked Sendable {
               let text = String(data: data, encoding: .utf8) else {
             return []
         }
+        // 分片行可能是相对地址：必须按 playlist 地址
+        // 解析成绝对 URL。旧版原样返回，URLSession 拉
+        // 相对地址全失败，连续预缓存拉 0MB 就报到
+        // 100%，缓存条只动一点就停（用户 2026-12-15）。
         return text.split(separator: "\n").compactMap { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            return trimmed.isEmpty || trimmed.hasPrefix("#")
-                ? nil : trimmed
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#")
+            else { return nil }
+            return URL(string: trimmed, relativeTo: url)?
+                .absoluteString ?? trimmed
         }
     }
 

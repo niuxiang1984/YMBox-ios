@@ -489,7 +489,7 @@ struct DetailDiscTransitionOverlay: View {
     /// 出场全程：出碟 820ms + 交棒后真详情页放大
     /// 200ms（YMBox exitReveal 同式，真页缩放+裁切，
     /// 不再快照 morph 650ms，用户 2026-12-15 纠正）。
-    static let exitTotalDuration: Double = 1.02
+    static let exitTotalDuration: Double = 1.27
     /// 交棒时刻：光碟落到交棒点、reveal 开始。
     static let handOverTime: Double = 0.82
 
@@ -708,10 +708,13 @@ struct DetailDiscTransitionOverlay: View {
         var dimAlpha = 0.94 * morph
         // Android 圆角百分比取整（RoundedCornerShape percent
         // 传 Int）：进场 0→50 整数步进，出场恒 50。
-        let cornerPercent = isExit
-            ? 50 : Int(50 * clamp01((introT - 0.28) / 0.30))
-        var cornerRadius = min(discW, discH) * CGFloat(cornerPercent) / 100
-        var gloss = CGFloat(cornerPercent) / 50
+        // 圆角平滑 morph（旧版整数步进+光泽随圆角淡入，
+        // 进场封面先亮矩形再变暗碟，两层感+白边，
+        // 用户 2026-12-15 逐帧）。光泽恒定，不随 morph 变。
+        let cornerPercent: CGFloat = isExit
+            ? 50 : 50 * clamp01((introT - 0.28) / 0.30)
+        var cornerRadius = min(discW, discH) * cornerPercent / 100
+        var gloss: CGFloat = 1
         var revealWindowTop: CGFloat = 0
         var revealBodyAlpha: CGFloat = 0
         let revealing = isExit && t > Self.handOverTime
@@ -999,6 +1002,9 @@ private struct DiscCard: View, Equatable {
                     Color.clear
                 }
             }
+            // 封面恒定压暗：与光泽层同亮度起步，morph
+            // 全程一层感，不先亮后暗（用户逐帧）。
+            Color.black.opacity(0.28)
             DiscGloss().opacity(gloss)
         }
     }
