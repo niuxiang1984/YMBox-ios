@@ -51,7 +51,7 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir) {
   // 过有凭据的旧 db。
   candidates.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
   const source = candidates[0];
-  if (current && (!source || current.score >= source.score * 0.5)) {
+  if (current && (!source || current.score >= source.score)) {
     await mkdir(backupDir, { recursive: true, mode: 0o700 }).catch(() => {});
     const backup = path.join(backupDir, "db.json");
     const existing = await validConfigDB(backup);
@@ -63,7 +63,28 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir) {
   }
   if (!source) return { migrated: false, backedUp: false };
   const tmp = `${target}.migrate-${process.pid}`;
-  await copyFile(source.file, tmp);
+  if (current) {
+    // 合并而非覆盖：当前 db 缺的键（凭据/WebDAV）
+    // 从最丰富候选补，当前已有键保留。诊断扫描
+    // 有凭据但配置中心空，就是凭据在兄弟目录、
+    // 当前 db 是空壳（用户 2026-12-16）。
+    try {
+      const cur = JSON.parse(await readFile(target, "utf8"));
+      const src = JSON.parse(await readFile(source.file, "utf8"));
+      const merged = { ...src, ...cur };
+      for (const [k, v] of Object.entries(src)) {
+        if (v && typeof v === "object" && !Array.isArray(v)
+            && cur[k] && typeof cur[k] === "object") {
+          merged[k] = { ...v, ...cur[k] };
+        }
+      }
+      await writeFile(tmp, JSON.stringify(merged));
+    } catch {
+      await copyFile(source.file, tmp);
+    }
+  } else {
+    await copyFile(source.file, tmp);
+  }
   await rename(tmp, target);
   console.error(`CatVod config migrated from ${path.basename(path.dirname(source.file))} (${source.size} bytes)`);
   return { migrated: true, from: source.file, size: source.size };

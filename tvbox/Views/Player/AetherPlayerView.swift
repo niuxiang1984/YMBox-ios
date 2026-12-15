@@ -709,7 +709,10 @@ final class AetherPlayerSessionController: ObservableObject {
         var options = LoadOptions()
         options.httpHeaders = Self.effectiveHeaders(currentHeaders)
         options.isLive = currentIsLive
-        if currentIsLive { options.dvrWindowSeconds = 3600 }
+        // 直播不设 DVR 窗口：3600s 回看缓存吃内存，
+        // 进直播 3 秒异常退出疑似被杀（用户
+        // 2026-12-16）；换台/看直播不需要回看。
+        if currentIsLive { options.dvrWindowSeconds = 0 }
         options.externalSubtitles = currentSubtitles.map { subtitle in
             ExternalSubtitleTrack(
                 url: subtitle.url,
