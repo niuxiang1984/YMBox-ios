@@ -660,32 +660,7 @@ struct DetailView: View {
                 maybeAutoOpenAudioMode(url: viewModel.playUrl)
             }
         }
-        .onDisappear {
-            DockVisibilityStore.shared.show(dockToken)
-            viewModel.commitPlaybackProgressSnapshot()
-            persistHistoryIfNeeded(force: true)
-            // 全屏播放/弹窗呈现时底层视图也会收到 onDisappear：
-            // 此时重置 showFullScreen 或停共享控制器会让刚点开的
-            // 播放器被立刻关掉/停掉，表现为「点播放没用」。
-            // 仅在真正离开详情页（无任何呈现）时才清理。
-            guard !showFullScreen, !showEpisodeSheet,
-                  !showDownloadSelection, !showSourceSwitch else { return }
-            // 真离开详情页：独立转场窗口不许残留盖住别页。
-            #if os(iOS)
-            discEntering = false
-            discExiting = false
-            discEnterBlackWait = false
-            discExitBlackWait = false
-            DiscTransitionWindowController.shared.dismiss()
-            #endif
-            sharedSystemController.stop()
-            sharedMPVController.stop()
-            sharedAetherController.stop()
-            #if os(macOS)
-            pendingMacWindowFullScreen = false
-            appState.exitPlayerFullScreen()
-            #endif
-        }
+        .onDisappear { handleDetailDisappear() }
         .onChange(of: showFullScreen) { _, presented in
             // 返回退出全屏即停播：共享会话不留后台续播，详情页
             // 无小窗。进度先落历史再停（persist 依赖 isPlaying）。
@@ -763,11 +738,7 @@ struct DetailView: View {
         // 返回/收藏按钮与状态栏露出竖转横（用户录屏
         // 2026-12-15）。独立窗口固定竖屏几何钉灵动岛
         // 屏顶、隐藏状态栏，状态变化同步呈现/更新/撤除。
-        .onChange(of: discEntering) { _, _ in syncDiscTransitionWindow() }
-        .onChange(of: discExiting) { _, _ in syncDiscTransitionWindow() }
-        .onChange(of: discEnterBlackWait) { _, _ in syncDiscTransitionWindow() }
-        .onChange(of: discExitBlackWait) { _, _ in syncDiscTransitionWindow() }
-        .onChange(of: discExitStartDate) { _, _ in syncDiscTransitionWindow() }
+        .onChange(of: discTransitionSyncKey) { _, _ in syncDiscTransitionWindow() }
         .onChange(of: showFullScreen) { _, presented in
             if !presented {
                 isFullScreenDismissing = false
@@ -836,6 +807,38 @@ struct DetailView: View {
                 : "exit-disc-\(discExitStartDate.timeIntervalSince1970)"
         }
         return nil
+    }
+
+    /// onDisappear 抽出独立函数，避免 body 修饰链过长
+    /// 触发编译器 type-check 超时。
+    private func handleDetailDisappear() {
+        DockVisibilityStore.shared.show(dockToken)
+        viewModel.commitPlaybackProgressSnapshot()
+        persistHistoryIfNeeded(force: true)
+        // 全屏播放/弹窗呈现时底层视图也会收到 onDisappear：
+        // 仅在真正离开详情页（无任何呈现）时才清理。
+        guard !showFullScreen, !showEpisodeSheet,
+              !showDownloadSelection, !showSourceSwitch else { return }
+        #if os(iOS)
+        discEntering = false
+        discExiting = false
+        discEnterBlackWait = false
+        discExitBlackWait = false
+        DiscTransitionWindowController.shared.dismiss()
+        #endif
+        sharedSystemController.stop()
+        sharedMPVController.stop()
+        sharedAetherController.stop()
+        #if os(macOS)
+        pendingMacWindowFullScreen = false
+        appState.exitPlayerFullScreen()
+        #endif
+    }
+
+    /// 合并键：单个 onChange 监听全部进出场状态，避免
+    /// body 修饰链过长触发编译器 type-check 超时。
+    private var discTransitionSyncKey: String {
+        "\(discEntering)-\(discExiting)-\(discEnterBlackWait)-\(discExitBlackWait)-\(discExitStartDate.timeIntervalSince1970)"
     }
 
     /// 同步独立窗口层：进出场开始与黑屏段在请求转屏前
