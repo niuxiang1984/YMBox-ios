@@ -17,10 +17,14 @@ export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, 
     // 只放 runtimeDir 会报 allow-fs-read 受限起不来
     // （用户 2026-12-15 smdl 接口）。
     `--allow-fs-read=${path.dirname(runtimeDir)}`,
+    `--allow-fs-read=${path.dirname(path.dirname(runtimeDir))}`,
     `--allow-fs-read=${runtimeDir}`,
     '--allow-fs-read=/tmp',
+    '--allow-fs-read=/private/tmp',
+    `--allow-fs-write=${path.dirname(runtimeDir)}`,
     `--allow-fs-write=${runtimeDir}`,
-    '--allow-fs-write=/tmp'
+    '--allow-fs-write=/tmp',
+    '--allow-fs-write=/private/tmp'
   ];
   // Workers do not inherit the parent's permission model. Explicitly start
   // them with their own file allowlist and no addons, subprocesses or workers.

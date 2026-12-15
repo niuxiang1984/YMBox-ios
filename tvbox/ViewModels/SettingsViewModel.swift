@@ -226,7 +226,7 @@ class SettingsViewModel: ObservableObject {
             }
             configSuccess = true
         } catch {
-            CrashLogStore.breadcrumb("接口加载失败 \(error.localizedDescription.prefix(80))")
+            CrashLogStore.breadcrumb("接口加载失败 \(error.localizedDescription.prefix(220))")
             configError = error.localizedDescription
         }
         
