@@ -130,13 +130,14 @@ struct DetailView: View {
     /// 碟机视觉上静止竖屏顶部出现，无横转竖动作、也无
     /// 黑屏等待（旧版等竖屏落定 0.45s 纯黑停顿已去掉）。
     @State private var discRevealing = false
+    /// 出场交棒后真详情页放大进度（对齐 YMBox
+    /// exitReveal：真页等比缩放+窗口裁切长开，不是
+    /// 快照图片，用户 2026-12-15 纠正）。
+    @State private var discRevealProgress: CGFloat = 0
     /// 出场共享时钟起点：cover 内覆盖层与详情页 reveal
     /// 覆盖层同传此值，关 cover 交棒逐帧同几何（见
     /// DetailDiscTransitionOverlay）。
     @State private var discExitStartDate = Date()
-    /// 进场前捕获的详情页本体快照：出场 reveal 窗口
-    /// 本身就是详情页（黑底上放大成详情页本体）。
-    @State private var discDetailSnapshot: PlatformImage?
     /// 光碟转场海报头高：与详情海报头同口径（容器高
     /// 0.71 钳 460~700），容器未量到时传 nil 走估算。
     private var discPosterHeight: CGFloat? {
@@ -368,23 +369,29 @@ struct DetailView: View {
                 // （Yimi Music 原色）；文字/图标在播放/四键行过
                 // 屏幕中线时直接切换，不随底色插值（见
                 // pageTextColor）。
-                // 出场窗口本身就是详情页本体快照在黑底上
-                // 放大到整屏（用户 2026-12-13），不是露出
-                // 底下预置的详情页：真页隐藏至终帧同位接管，
-                // 同时省掉雾背景逐帧合成抢帧。
+                // 出场交棒后放大的是真详情页本体（对齐
+                // YMBox exitReveal，用户 2026-12-15 纠正：
+                // 光碟封面用海报图，交棒点封面变真详情页
+                // 放大铺满，一直是真页不是快照）：黑底垫
+                // 在真页下，窗口还没长满时外面纯黑。
                 AnimatedMistBackground(heroColor: backdropTintColor,
                                        heroProgress: (scrollProgress(size: containerSize) * 48).rounded() / 48,
                                        // 上滑后终点背景上加 YMMusic 两团雾随进度淡入（同首页，用户 2026-12-12）。
                                        scrollMists: true,
                                        mistPaused: discRevealing || discEntering || showFullScreen)
                     .ignoresSafeArea()
-                    .opacity(discRevealing || discExiting ? 0 : 1)
+                    .opacity((discExiting || showFullScreen)
+                             && !discRevealing ? 0 : 1)
 
                 // 入场不再整页放大（旧 1.25 倍与光碟收碟曲线
                 // 不一致、整页重绘掉帧）：内容静止，光碟覆盖层
-                // 从海报头几何收碟、黑底同步压下。
+                // 从海报头几何收碟、黑底同步压下。播放层挂载
+                // 期间真页隐藏：进场结束撤窗与播放器首帧之间
+                // 露一帧横屏海报图（用户 2026-12-15），隐藏后
+                // 只剩黑底+缓冲花瓣。
                 content(size: containerSize, topInset: geometry.safeAreaInsets.top)
-                    .opacity(discRevealing || discExiting ? 0 : 1)
+                    .opacity((discExiting || showFullScreen)
+                             && !discRevealing ? 0 : 1)
 
                 // 顶部返回/收藏：首页同款真玻璃，固定不随上滑滑出（Rex 口径）。
                 // 位置与首页站点行对齐：GeometryReader 已在安全区内，
@@ -425,6 +432,17 @@ struct DetailView: View {
                         self.removedToastText = nil
                     }
                     .zIndex(4)
+                }
+            }
+            // 交棒后真页等比缩放+圆角窗口裁切长开
+            // （DiscRevealModifier，YMBox 同式）。
+            .modifier(DiscRevealModifier(
+                progress: discRevealing ? discRevealProgress : 1,
+                active: discRevealing,
+                size: containerSize))
+            .background {
+                if discRevealing || showFullScreen || discEntering {
+                    Color.black.ignoresSafeArea()
                 }
             }
             .onChange(of: [containerSize.height, screenHeight],
@@ -865,20 +883,21 @@ struct DetailView: View {
                 }
             }
         } else if discExiting {
-            if discExitBlackWait {
+            if discExitBlackWait || discRevealing {
                 // 点返回先黑屏：横转竖藏在黑屏里，落定后
-                // 碟机从竖屏顶（灵动岛一侧）出现。
+                // 碟机从竖屏顶（灵动岛一侧）出现。交棒后
+                // 窗口只剩黑底并快速淡出，真详情页在主层
+                // 放大长开（YMBox 同式）。
                 Color.black.ignoresSafeArea()
             } else {
                 DetailDiscTransitionOverlay(
                     posterURL: URL.posterURL(from: displayPic),
                     mode: .exit,
-                    detailSnapshot: discDetailSnapshot,
                     posterHeight: discPosterHeight,
                     startDate: discExitStartDate,
-                    finishAfter: DetailDiscTransitionOverlay.exitTotalDuration
+                    finishAfter: DetailDiscTransitionOverlay.exitDuration
                 ) {
-                    finishDiscExit()
+                    beginDiscReveal()
                 }
             }
         }
@@ -891,6 +910,7 @@ struct DetailView: View {
             return discEnterBlackWait ? "enter-black" : "enter-disc"
         }
         if discExiting {
+            if discRevealing { return "exit-reveal" }
             return discExitBlackWait
                 ? "exit-black"
                 : "exit-disc-\(discExitStartDate.timeIntervalSince1970)"
@@ -927,7 +947,7 @@ struct DetailView: View {
     /// 合并键：单个 onChange 监听全部进出场状态，避免
     /// body 修饰链过长触发编译器 type-check 超时。
     private var discTransitionSyncKey: String {
-        "\(discEntering)-\(discExiting)-\(discEnterBlackWait)-\(discExitBlackWait)-\(discExitStartDate.timeIntervalSince1970)"
+        "\(discEntering)-\(discExiting)-\(discEnterBlackWait)-\(discExitBlackWait)-\(discRevealing)-\(discExitStartDate.timeIntervalSince1970)"
     }
 
     /// 同步独立窗口层：进出场开始与黑屏段在请求转屏前
@@ -2435,6 +2455,7 @@ struct DetailView: View {
         // 关 cover+插入 reveal 层，cover 关闭动画把上层整页
         // 下移飞出、与下层 reveal 同显=两层详情。
         discRevealing = false
+        discRevealProgress = 0
         // 时钟与覆盖层同帧起步：首帧机身/光碟 alpha≈0
         // （淡入 0.08/0.15s），几何切换与反向补偿在淡入
         // 内完成，黑停顿为零。
@@ -2459,40 +2480,55 @@ struct DetailView: View {
     }
 
     #if os(iOS)
-    /// 出场完成计时：与覆盖层同钟（discExitStartDate 已在
-    /// 插入同帧置位）。
+    /// 出场计时：出碟段到交棒点触发真页 reveal，
+    /// reveal 播完收尾（与覆盖层同钟兜底）。
     private func beginDiscExitClock() {
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + DetailDiscTransitionOverlay.exitDuration
+        ) {
+            beginDiscReveal()
+        }
         DispatchQueue.main.asyncAfter(
             deadline: .now() + DetailDiscTransitionOverlay.exitTotalDuration
         ) {
             finishDiscExit()
         }
     }
+
+    /// 交棒：光碟封面（海报图）落到交棒点，真详情页
+    /// 从同一点同尺寸长开铺满（YMBox exitReveal：
+    /// 200ms CubicBezier(0.18,0.92,0.22,1)，真页
+    /// alpha 前 12% 淡入，光碟层 40ms 淡出交叉）。
+    private func beginDiscReveal() {
+        guard discExiting, !discExitBlackWait,
+              !discRevealing else { return }
+        discRevealProgress = 0
+        discRevealing = true
+        syncDiscTransitionWindow()
+        DiscTransitionWindowController.shared
+            .fadeOutAndDismiss(duration: 0.04)
+        withAnimation(.timingCurve(0.18, 0.92, 0.22, 1,
+                                   duration: 0.2)) {
+            discRevealProgress = 1
+        }
+    }
     #endif
 
-    /// 出场 cover 段播完（覆盖层兜底与所有者计时谁先到谁
-    /// 执行，状态位防双发）：无动画关 cover。此时黑底仍
-    /// 不透明（0.84s 才退）、光碟在屏中放大途中，详情页
-    /// 的同钟 reveal 覆盖层无缝接管同一帧。
+    /// 出场播完收尾：真页已放大铺满，无动画关播放层，
+    /// 终帧即真详情本身，无快照交换、无闪。
     private func finishDiscExit() {
         guard discExiting, showFullScreen, !discExitBlackWait else { return }
         isFullScreenDismissing = true
-        // 放大终帧=详情页本体快照铺满，与底下真详情同位；
-        // 无动画瞬间关 cover 接管，不滑出、不双层。
         #if os(iOS)
-        // 播放层已改同窗口 overlay（不再 fullScreenCover）：
-        // disablesAnimations 事务同帧撤 overlay+真详情显形，
-        // 终帧即真详情钉死，无 dismiss 转场下移、无下层露出。
         var transaction = Transaction()
         transaction.disablesAnimations = true
-        // 同步撤独立窗口再同帧接管：旧版靠 onChange
-        // 异步撤窗，快照层多停一帧与真详情叠显闪一下。
-        DiscTransitionWindowController.shared.dismiss()
         withTransaction(transaction) {
             discExiting = false
             discRevealing = false
+            discRevealProgress = 0
             showFullScreen = false
         }
+        DiscTransitionWindowController.shared.dismiss()
         #else
         discExiting = false
         discRevealing = false
@@ -3041,7 +3077,6 @@ struct DetailView: View {
     /// 与转场末帧黑底衔接不跳帧。
     private func presentFullScreenPlayer(afterSheetDismiss: Bool = false) {
         #if os(iOS)
-        captureDiscDetailSnapshot()
         let present = {
             var transaction = Transaction()
             transaction.disablesAnimations = true
@@ -3061,29 +3096,8 @@ struct DetailView: View {
     /// 只靠覆盖层 .task sleep，任务被取消即瞬间 onFinished
     /// 直达播放器（真机光碟出场动画整个没了）；DispatchQueue
     /// 计时不随覆盖层身份取消，时长必满入场总时长。
-    /// 捕获详情页本体快照（覆盖层出现前、详情可见时）：
-    /// 出场窗口放大显示的就是这张详情页本体。
-    private func captureDiscDetailSnapshot() {
-        #if os(iOS)
-        guard let window = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow) else { return }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = min(window.screen.scale, 2)
-        format.opaque = true
-        discDetailSnapshot = UIGraphicsImageRenderer(
-            bounds: window.bounds, format: format
-        ).image { _ in
-            window.drawHierarchy(in: window.bounds,
-                                 afterScreenUpdates: false)
-        }
-        #endif
-    }
-
     private func startDiscEnter() {
         guard !discEntering, !showFullScreen else { return }
-        captureDiscDetailSnapshot()
         discEntering = true
         // 独立窗口先盖上（隐藏状态栏、压住返回/收藏），
         // 碟机段在钉死的竖屏几何里播。
@@ -3125,11 +3139,15 @@ struct DetailView: View {
         discEnterBlackWait = false
         var transaction = Transaction()
         transaction.disablesAnimations = true
-        DiscTransitionWindowController.shared.dismiss()
         withTransaction(transaction) {
             discEntering = false
             showFullScreen = true
         }
+        // 黑窗快速淡出而非硬撤：硬撤与播放器首帧之间
+        // 露一帧横屏详情海报图（用户 2026-12-15）；
+        // 淡出期间底下已是黑底+缓冲花瓣，直接缓冲。
+        DiscTransitionWindowController.shared
+            .fadeOutAndDismiss(duration: 0.05)
         #else
         discEntering = false
         presentFullScreenPlayer()

@@ -549,9 +549,10 @@ final class AetherPlayerSessionController: ObservableObject {
             finishAdoptedStandby()
             return
         }
-        // 备机在途未就绪（真机多次切集后 0.5 秒备机才
-        // 完成）：短等至多 2.5 秒接管，花瓣有 1.2 秒
-        // 宽限不闪；等不到再正式 load，不无限等。
+        // 备机在途未就绪：等至多 5 秒接管。采集 HLS
+        // 备机 load 慢、正式 load 重开要 8 秒以上
+        // （2026-12-15 诊断），等备机完成通常比重启
+        // 正式 load 先出画；等不到再正式 load。
         if !isLive, Self.standbyInFlight,
            Self.standbyURLString == url.absoluteString {
             switchPath = "等备机接管"
@@ -560,7 +561,7 @@ final class AetherPlayerSessionController: ObservableObject {
             let generation = loadGeneration
             loadTask?.cancel()
             loadTask = Task { @MainActor [weak self] in
-                let deadline = Date().addingTimeInterval(2.5)
+                let deadline = Date().addingTimeInterval(5)
                 while Date() < deadline, !Task.isCancelled {
                     if Self.standbyReady { break }
                     if !Self.standbyInFlight { break }

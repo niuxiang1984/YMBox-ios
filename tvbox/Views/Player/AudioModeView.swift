@@ -166,12 +166,17 @@ struct AudioModeView: View {
             if let artwork {
                 Color.clear
                     .overlay {
+                        // 模糊 72→40、罩层 0.2→0.32、饱和
+                        // 1.15（用户 2026-12-15）：海报是竖图
+                        // fill 裁切放大倍率比专辑方图大、本身
+                        // 又多亮色，同参数下轮廓被糊没且发白。
                         platformImage(artwork)
                             .resizable()
                             .aspectRatio(contentMode: .fill)
-                            .blur(radius: 72)
+                            .saturation(1.15)
+                            .blur(radius: 40)
                     }
-                    .overlay { Color.black.opacity(0.2) }
+                    .overlay { Color.black.opacity(0.32) }
                     .overlay { AudioWhiteFlowingLight() }
                     .clipped()
             } else {
@@ -703,11 +708,14 @@ struct VinylArtworkView: View {
             let center = CGPoint(x: geometry.size.width / 2,
                                  y: geometry.size.height / 2 + size * 0.06)
             ZStack {
+                // 阴影加深（用户 2026-12-15）：不透明度
+                // 0.8→0.95、模糊收窄让暗部更集中、略放大
+                // 下移，唱片浮起感更强。
                 Ellipse()
-                    .fill(Color.black.opacity(0.8))
-                    .frame(width: discSize * 0.94, height: discSize * 0.94)
-                    .blur(radius: discSize * 0.045)
-                    .position(x: center.x, y: center.y + discSize * 0.04)
+                    .fill(Color.black.opacity(0.95))
+                    .frame(width: discSize * 0.96, height: discSize * 0.96)
+                    .blur(radius: discSize * 0.035)
+                    .position(x: center.x, y: center.y + discSize * 0.05)
                 Image("VinylDisc")
                     .resizable()
                     .scaledToFit()

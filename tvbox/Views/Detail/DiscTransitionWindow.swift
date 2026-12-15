@@ -20,6 +20,11 @@ final class DiscTransitionWindowController {
     private var window: UIWindow?
     private var phaseKey: String?
     private weak var previousKeyWindow: UIWindow?
+    /// 转场期间被刷黑的主窗口原背景色，撤窗时恢复。
+    private var savedWindowBackgrounds: [(UIWindow, UIColor?)] = []
+    /// 终帧交叉淡出在途：状态 onChange 的 dismiss 不许
+    /// 抢先硬撤窗（闪一下根源之一）。
+    private var isFadingOut = false
 
     private init() {}
 
@@ -64,6 +69,20 @@ final class DiscTransitionWindowController {
             phaseKey = nil
         }
 
+        // 主窗口背景刷黑：转屏动画期间主窗口根视图旋转，
+        // 转场窗黑底盖不住的四角露出主窗口默认白底，
+        // 形成白底圆角矩形交叉旋转（用户 2026-12-15
+        // 逐帧录屏 13.80–14.05s）。刷黑后露出也是黑，
+        // 与黑屏段无缝；撤窗恢复原色。
+        if savedWindowBackgrounds.isEmpty {
+            for other in scene.windows where other !== window {
+                savedWindowBackgrounds.append(
+                    (other, other.backgroundColor))
+                other.backgroundColor = .black
+            }
+        }
+        isFadingOut = false
+        window?.alpha = 1
         if phaseKey != phase {
             phaseKey = phase
             root.setContent(AnyView(content()))
@@ -89,8 +108,35 @@ final class DiscTransitionWindowController {
         return root.isSettledPortrait
     }
 
+    /// 出场终帧交叉淡出：快照是入场前捕获的（继续播放
+    /// 进度等文字已过期），硬撤窗与真详情瞬时交换会
+    /// 闪一下；整窗 0.18 秒淡出盖在真详情上交叉，
+    /// 过期文字与布局差都被淡出吞掉。
+    func fadeOutAndDismiss(duration: TimeInterval = 0.18) {
+        guard let window, !isFadingOut else {
+            dismiss()
+            return
+        }
+        isFadingOut = true
+        UIView.animate(withDuration: duration, animations: {
+            window.alpha = 0
+        }, completion: { [weak self] _ in
+            guard let self, self.isFadingOut else { return }
+            self.isFadingOut = false
+            self.dismiss()
+        })
+    }
+
     func dismiss() {
+        // 淡出在途时状态 onChange 的撤窗请求让路，
+        // 淡出完成回调再真撤。
+        guard !isFadingOut else { return }
+        for (other, color) in savedWindowBackgrounds {
+            other.backgroundColor = color
+        }
+        savedWindowBackgrounds = []
         guard let window else { return }
+        window.alpha = 1
         window.isHidden = true
         window.rootViewController = nil
         self.window = nil

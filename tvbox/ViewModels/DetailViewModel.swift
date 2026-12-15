@@ -1050,14 +1050,14 @@ class DetailViewModel: ObservableObject {
         let prefetchTarget = isHLS ? finalURL : resolvedURL
         if isHLS, let url = URL(string: finalURL) {
             let rawName = vodInfo?.name ?? ""
-            let intro = [rawName,
-                         TmdbService.cleanTitle(rawName),
-                         tmdbTitleForSkipMarks]
-                .map { AppSettings.skipMarks(show: $0).intro }
-                .max() ?? 0
+            // HLS 备机从 0 load：片头点（真机 104s）分片
+            // 未预拉、采集源单片 2-4 秒，备机 load 永远
+            // 超等备机窗口（2026-12-15 诊断两次超时转
+            // 正式 load 8.2 秒）；从头 load 吃预拉片头
+            // 快速就绪，接管后 seek 到片头点补齐。
             AetherPlayerSessionController.preloadStandby(
                 url: url, headers: headers, subtitles: subtitles,
-                source: source, startPosition: Double(intro),
+                source: source, startPosition: 0,
                 showKeys: [rawName, TmdbService.cleanTitle(rawName),
                            tmdbTitleForSkipMarks])
         }
@@ -1094,7 +1094,9 @@ class DetailViewModel: ObservableObject {
                 .max() ?? 0
             AetherPlayerSessionController.preloadStandby(
                 url: url, headers: headers, subtitles: subtitles,
-                source: source, startPosition: Double(intro),
+                source: source,
+                startPosition: PrebufferCacheService.isHLS(resolvedURL)
+                    ? 0 : Double(intro),
                 showKeys: [rawName, TmdbService.cleanTitle(rawName),
                            tmdbTitleForSkipMarks])
         }

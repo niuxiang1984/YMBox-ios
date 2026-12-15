@@ -486,11 +486,10 @@ struct DetailDiscTransitionOverlay: View {
     /// 出场在全屏 cover 内的时长 DiscExitOutMs+DiscExitTailMs：
     /// 到点关 cover，reveal 覆盖层凭同一时钟继续后段。
     static let exitDuration: Double = 0.82
-    /// 出场全程：出碟 820ms + 交棒后放大 650ms。已是
-    /// 120fps 上限、加不了帧，拉长放大段等于每帧位移
-    /// 更小（550→650 约降 15% 速度），卡帧感减轻；
-    /// 治本仍是减每帧重活（见 scene 内 reveal/不可见层）。
-    static let exitTotalDuration: Double = 1.47
+    /// 出场全程：出碟 820ms + 交棒后真详情页放大
+    /// 200ms（YMBox exitReveal 同式，真页缩放+裁切，
+    /// 不再快照 morph 650ms，用户 2026-12-15 纠正）。
+    static let exitTotalDuration: Double = 1.02
     /// 交棒时刻：光碟落到交棒点、reveal 开始。
     static let handOverTime: Double = 0.82
 
@@ -655,20 +654,29 @@ struct DetailDiscTransitionOverlay: View {
         // 出场编舞（用户 2026-12-13）：碟机顶部出现→托盘
         // 光碟出来→光碟下飞交棒点（托盘退回碟机消失）→
         // 光碟放大成详情页；全程黑屏只有动画。
+        // 时序（2026-12-15 逐帧录屏修正回弹+用户编舞）：
+        // 托盘弹出 0.05–0.25 带碟出来；光碟 0.30 起离开
+        // 托盘下移到交棒点并放大（0.30–0.68），这段时间
+        // 托盘同时回收进碟机（0.30–0.68 同步），碟机
+        // 随托盘回收消失（0.45–0.68 淡出，托盘收完时
+        // 碟机正好不见）。旧版托盘退回时光碟 fly 仍为
+        // 1、中心绑托盘中心，光碟被吸回碟机缩小再放大，
+        // 逐帧可见先回弹再放大；现光碟锚点脱离后固定，
+        // 托盘同步回收拽不回去。
         let exitMachineAlpha = isExit
             ? clamp01(CGFloat(t / 0.08))
-                * (1 - clamp01(CGFloat((t - 0.45) / 0.15)))
+                * (1 - clamp01(CGFloat((t - 0.45) / 0.23)))
             : machineAlpha
         let exitTrayOut = isExit
             ? clamp01(CGFloat((t - 0.05) / 0.20))
-                * (1 - clamp01(CGFloat((t - 0.40) / 0.18)))
+                * (1 - clamp01(CGFloat((t - 0.30) / 0.38)))
             : trayOut
         let trayCenterY = lerp(trayInsideY, trayOutY, exitTrayOut)
 
         let discInCard = unit * 0.56
         let discInTray = unit * 0.36
         let fly = isExit
-            ? clamp01((q - 0.20) / 0.44)
+            ? 1 - clamp01(CGFloat((t - 0.30) / 0.38))
             : clamp01((q - 0.25) / 0.25)
         // 进场飞入中心二次加速；出场线性落交棒点（到位带速度）。
         let flyEase = isExit ? fly : fly * fly
@@ -681,7 +689,16 @@ struct DetailDiscTransitionOverlay: View {
 
         var discW = lerp(baseSize, discInTray, fly)
         var discH = discW
-        var discCenterY = lerp(baseCenterY, trayCenterY, flyEase)
+        // 出场光碟锚点：弹出段（t<0.25）绑托盘实时中心
+        // 随托盘钻出，脱离前（0.25–0.30）锚点切到托盘
+        // 弹出位固定，之后托盘退回不许把已脱离的光碟
+        // 往回拽（回弹根源）。
+        let exitAnchorY = lerp(
+            trayOutY, trayCenterY,
+            clamp01(CGFloat((0.30 - t) / 0.05)))
+        var discCenterY = isExit
+            ? lerp(baseCenterY, exitAnchorY, flyEase)
+            : lerp(baseCenterY, trayCenterY, flyEase)
         var discAlpha = isExit
             ? clamp01(CGFloat(t / 0.15))
             : clamp01((introT - 0.28) / 0.30)
@@ -886,6 +903,68 @@ struct DetailDiscTransitionOverlay: View {
         }
         let v = 1 - u
         return CGFloat(3 * v * v * u * y1 + 3 * v * u * u * y2 + u * u * u)
+    }
+}
+
+/// 出场交棒后真详情页放大（对齐 YMBox DetailScreen
+/// exitReveal）：整页等比缩放（scaleX==scaleY，锚点
+/// 屏中、纵向偏移交棒点→屏中），外面圆角窗口从光碟
+/// 圆长到整屏裁切，alpha 前 12% 淡入与光碟封面交叉。
+/// 放大的是真页本体，不是快照（用户 2026-12-15）。
+struct DiscRevealModifier: AnimatableModifier {
+    var progress: CGFloat
+    var active: Bool
+    var size: CGSize
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        if !active {
+            content
+        } else {
+            let t = min(max(progress, 0), 1)
+            let w = max(size.width, 1)
+            let h = max(size.height, 1)
+            let unit = min(w, h)
+            let disc = unit * 0.56
+            let handOverY = h * 0.022 + unit * 0.025
+                + unit * 0.17 + unit * 0.45
+            let cy = handOverY * (1 - t) + h * 0.5 * t
+            let winW = disc + (w - disc) * t
+            let winH = disc + (h - disc) * pow(t, 0.62)
+            let k1 = min(max(t / 0.35, 0), 1)
+            let k2 = min(max((t - 0.35) / 0.65, 0), 1)
+            let corner = (50 - 30 * k1) * (1 - k2)
+            let radius = corner / 100 * min(winW, winH)
+            content
+                .scaleEffect(winW / w, anchor: .center)
+                .offset(y: (handOverY - h * 0.5) * (1 - t))
+                .clipShape(DiscRevealWindowShape(
+                    width: winW, height: winH,
+                    centerY: cy, radius: radius))
+                .opacity(min(max(t / 0.12, 0), 1))
+        }
+    }
+}
+
+/// reveal 窗口裁剪（视觉坐标）：圆角矩形居中横向、
+/// 纵向中心随交棒点滑到屏中。
+private struct DiscRevealWindowShape: Shape {
+    var width: CGFloat
+    var height: CGFloat
+    var centerY: CGFloat
+    var radius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        Path(roundedRect: CGRect(
+            x: rect.midX - width * 0.5,
+            y: centerY - height * 0.5,
+            width: width, height: height),
+            cornerRadius: min(max(radius, 0),
+                              min(width, height) * 0.5))
     }
 }
 

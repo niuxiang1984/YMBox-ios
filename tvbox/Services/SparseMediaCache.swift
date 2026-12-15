@@ -78,6 +78,11 @@ final class SparseMediaCache: @unchecked Sendable {
     private var playbackBufferAheadSeconds: Double?
     private var playbackStruggling = false
     private var lastThrottleMode = "全速"
+    /// 让路滞回：领先 <12 秒进让路、>20 秒才回全速。
+    /// 旧版单阈值 10 秒，领先在 9.7↔11.7 间每 2 秒
+    /// 全速/让路横跳（2026-12-15 诊断），全速突发抢
+    /// spider 上游致播放卡帧几下再恢复。
+    private var throttleYielding = false
     /// seek/重启后全速宽限截止：seek 瞬间 bufferedPosition
     /// 还是旧位置、phase 必经 seeking/rebuffering，健康度
     /// 必然报「缓冲领先 0 + 卡顿」，旧版据此把新锚点预
@@ -464,10 +469,19 @@ final class SparseMediaCache: @unchecked Sendable {
         }
         lock.unlock()
         if let resume {
-            log("预载结束 恢复连续预缓存 起点\(Int(resume.fraction * 100))%")
-            startPrefetch(proxyURL: resume.proxyURL,
-                          positionFraction: resume.fraction,
-                          playing: resume.playing)
+            // 延迟 3 秒恢复：预载就绪提示弹出的同一刻
+            // 连续预缓存全速恢复，与备机生产者/正式播放
+            // 三路抢上游，画面卡帧两三下（用户
+            // 2026-12-15）。期间新预载起闸则放弃恢复。
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard let self, !Task.isCancelled,
+                      !self.isPreloadPriorityActive else { return }
+                self.log("预载结束 恢复连续预缓存 起点\(Int(resume.fraction * 100))%")
+                self.startPrefetch(proxyURL: resume.proxyURL,
+                                   positionFraction: resume.fraction,
+                                   playing: resume.playing)
+            }
         }
     }
 
@@ -1229,12 +1243,19 @@ final class SparseMediaCache: @unchecked Sendable {
         if ProcessInfo.processInfo.isLowPowerModeEnabled {
             return "低电量限速"
         }
-        // seek 全速宽限：seek 瞬间健康度必假报卡顿/零
-        // 缓冲，宽限内不让路，滑到新位置立即全速缓存。
-        if Date() < seekGraceUntil { return "全速" }
+        // seek 宽限：seek 瞬间健康度必假报卡顿/零缓冲，
+        // 宽限内不进让路档，但封顶 4MB/s——旧版宽限
+        // 全速突发与播放抢同一 spider 上游，seek 后
+        // 先流畅、播一会卡帧几下（用户 2026-12-15）。
+        if Date() < seekGraceUntil { return "seek宽限限速" }
         if playbackStruggling { return "卡顿让路降速" }
-        if let ahead = playbackBufferAheadSeconds, ahead < 10 {
-            return "缓冲不足让路降速"
+        if let ahead = playbackBufferAheadSeconds {
+            if throttleYielding {
+                if ahead > 20 { throttleYielding = false }
+            } else if ahead < 12 {
+                throttleYielding = true
+            }
+            if throttleYielding { return "缓冲不足让路降速" }
         }
         return "全速"
     }
@@ -1242,9 +1263,13 @@ final class SparseMediaCache: @unchecked Sendable {
     private func throttleRateLocked() -> Double? {
         switch throttleModeLocked() {
         case "低电量限速", "卡顿让路降速":
-            return 512.0 * 1024
+            return 256.0 * 1024
         case "缓冲不足让路降速":
-            return 2.0 * 1024 * 1024
+            // 4K 高码率 2 倍速播放本身吃约 3.75MB/s，
+            // 让路档旧值 2MB/s 仍抢上游，降到 1MB/s。
+            return 1.0 * 1024 * 1024
+        case "seek宽限限速":
+            return 4.0 * 1024 * 1024
         default:
             return nil
         }
