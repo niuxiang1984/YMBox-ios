@@ -136,6 +136,10 @@ final class AetherPlayerSessionController: ObservableObject {
     private var wantsPlay = false
     /// 拖动预览 5 秒桶缓存（AE 缓存帧命中后复用，拖回秒出）。
     private var scrubPreviewCache: [Int: PlatformImage] = [:]
+    /// 已缓存段预览帧预抽任务（用户 2026-12-15 选定：
+    /// 只从已落盘段预抽、不抢网速，对齐 Rex 随便拖
+    /// 都有画面；未缓存远段仍拖动时现抽）。
+    private var scrubPreExtractTask: Task<Void, Never>?
     /// AE FrameExtractor（任意时间点关键帧抽帧，第二 demuxer）：
     /// 缓存帧未覆盖的未播段兜底。只对回环 spider/自家代理/
     /// 本地文件启用——这类地址可复用多连接；远程直链可能
@@ -611,6 +615,7 @@ final class AetherPlayerSessionController: ObservableObject {
         playbackError = nil
         isPreparing = false
         bufferedSeconds = nil
+        scrubPreExtractTask?.cancel()
         scrubPreviewCache.removeAll()
         // 首帧计时/徽章代次对齐本集：旧版 loadStartedAt
         // 还是上一集的，load→首帧记出 244698ms；备机
@@ -697,6 +702,7 @@ final class AetherPlayerSessionController: ObservableObject {
         videoSize = .zero
         netSpeedText = "0B/s"
         badgeRuntimeSources = []
+        scrubPreExtractTask?.cancel()
         scrubPreviewCache.removeAll()
         surfaceRevision += 1
 
@@ -899,6 +905,7 @@ final class AetherPlayerSessionController: ObservableObject {
         firstFrameWatchdogTask?.cancel(); firstFrameWatchdogTask = nil
         switchPlayWatchdogTask?.cancel(); switchPlayWatchdogTask = nil
         seekTask?.cancel(); seekTask = nil
+        scrubPreExtractTask?.cancel(); scrubPreExtractTask = nil
         foregroundRecoveryTask?.cancel(); foregroundRecoveryTask = nil
         backgroundedAt = nil
         pendingForegroundRecoveryPosition = nil
@@ -1473,12 +1480,73 @@ final class AetherPlayerSessionController: ObservableObject {
                             size: NSSize(width: cgImage.width,
                                          height: cgImage.height))
         #endif
-        if scrubPreviewCache.count >= 60 {
+        // 上限 360 桶（5 秒桶约 30 分钟、长剧预抽步长
+        // 10 秒约 60 分钟）；预览图 320 宽解码后每张
+        // 约 0.2MB，满额约 70MB 封顶。
+        if scrubPreviewCache.count >= 360 {
             scrubPreviewCache.removeValue(
                 forKey: scrubPreviewCache.keys.min() ?? bucket)
         }
         scrubPreviewCache[bucket] = image
         return image
+    }
+
+    /// 已缓存段预览帧预抽：首帧后低优先级扫描时间轴，
+    /// 只抽 SparseMediaCache 已落盘位置的桶（抽帧经
+    /// 本地物化/代理缓存命中，不走上游抢播放网速）；
+    /// 预载优先闸门开、播放卡顿时让路暂停。长剧步长
+    /// 10 秒、短剧 5 秒，拖到已缓存段直接有画面。
+    private func startScrubPreExtract() {
+        scrubPreExtractTask?.cancel()
+        guard !currentIsLive, AppSettings.seekPreviewThumbnail
+        else { return }
+        let generation = loadGeneration
+        let urlString = currentURLString
+        scrubPreExtractTask = Task { @MainActor [weak self] in
+            var failedBuckets: Set<Int> = []
+            while !Task.isCancelled {
+                guard let self, self.isOwner,
+                      self.loadGeneration == generation,
+                      self.currentURLString == urlString else { return }
+                let duration = self.durationSeconds
+                guard duration > 0 else {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    continue
+                }
+                if SparseMediaCache.shared.isPreloadPriorityActive {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    continue
+                }
+                let step = duration > 1800 ? 2 : 1
+                var extracted = false
+                var bucket = 0
+                while bucket * 5 < Int(duration) {
+                    if Task.isCancelled { return }
+                    let seconds = Double(bucket) * 5 + 2.5
+                    if self.scrubPreviewCache[bucket] == nil,
+                       !failedBuckets.contains(bucket),
+                       SparseMediaCache.shared.isCached(
+                           proxyURL: urlString,
+                           fraction: seconds / duration) {
+                        let image = await self.scrubPreviewImage(
+                            seconds: seconds)
+                        if image == nil {
+                            failedBuckets.insert(bucket)
+                        }
+                        extracted = true
+                        // 一桶一歇，抽帧解码不连抢 CPU。
+                        try? await Task.sleep(
+                            nanoseconds: 400_000_000)
+                        break
+                    }
+                    bucket += step
+                }
+                if !extracted {
+                    // 已缓存段抽完，等连续预缓存再推进。
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                }
+            }
+        }
     }
 
     /// 本地物化文件抽帧（AVAsset，MP4/MOV；MKV 返回 nil
@@ -2158,6 +2226,7 @@ final class AetherPlayerSessionController: ObservableObject {
         // 网速拉满、缓存完即停更省电；缓冲不足自动
         // 让路降速）。时长未到时由 duration sink 补启动。
         startCachePrefetch()
+        startScrubPreExtract()
     }
 
     private func reportFailure(message: String) {

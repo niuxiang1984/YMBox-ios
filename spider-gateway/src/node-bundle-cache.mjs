@@ -137,13 +137,23 @@ export class NodeBundleCache {
     let bundleURL = requestedURL;
     let expectedMD5 = null;
     if (requestedURL.pathname.endsWith(".js.md5")) {
-      const manifest = await this.#fetchText(requestedURL, 1024, parsed.authorization);
-      const match = manifest.trim().match(/^[a-fA-F0-9]{32}$/);
-      if (!match) throw new GatewayError("INVALID_BUNDLE_MANIFEST", "CatVod MD5 manifest is invalid", 422);
-      expectedMD5 = match[0].toLowerCase();
       bundleURL = new URL(requestedURL);
       bundleURL.pathname = bundleURL.pathname.slice(0, -4);
       assertAllowedURL(bundleURL, this.allowedURLs, this.allowHTTP);
+      try {
+        const manifest = await this.#fetchText(requestedURL, 1024, parsed.authorization);
+        const match = manifest.trim().match(/^[a-fA-F0-9]{32}$/);
+        if (!match) throw new GatewayError("INVALID_BUNDLE_MANIFEST", "CatVod MD5 manifest is invalid", 422);
+        expectedMD5 = match[0].toLowerCase();
+      } catch (error) {
+        // 清单拉取失败（接口主机抖动/断网）时回退本地
+        // 已缓存 bundle：旧版清单先行、失败整接口加载
+        // 失败，明明本地有可用副本（2026-12-15 真机）。
+        // 无缓存才抛原错误。
+        const cached = await this.#cachedArtifact(cacheKey, bundleURL);
+        if (cached) return cached;
+        throw error;
+      }
     }
     if (!bundleURL.pathname.endsWith(".js")) {
       throw new GatewayError("INVALID_BUNDLE_URL", "CatVod bundle URL must end with .js or .js.md5", 400);
@@ -151,17 +161,8 @@ export class NodeBundleCache {
 
     await mkdir(this.cacheDir, { recursive: true, mode: 0o700 });
     const filePath = path.join(this.cacheDir, `${cacheKey}.js`);
-    try {
-      const info = await stat(filePath);
-      if (info.isFile() && info.size > 0 && info.size <= this.maxBytes) {
-        const digests = await fileDigests(filePath);
-        if (!expectedMD5 || digests.md5 === expectedMD5) {
-          return { path: filePath, digest: digests.sha256, sourceURL: bundleURL.toString() };
-        }
-      }
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
+    const cached = await this.#cachedArtifact(cacheKey, bundleURL, expectedMD5);
+    if (cached) return cached;
 
     const temporaryPath = path.join(this.cacheDir, `.${cacheKey}.${randomUUID()}.part`);
     try {
@@ -176,6 +177,26 @@ export class NodeBundleCache {
       return { path: filePath, digest: result.sha256, sourceURL: bundleURL.toString() };
     } catch (error) {
       await unlink(temporaryPath).catch(() => {});
+      // 新版下载失败但本地有旧副本：先用旧的，接口
+      // 不至于整页打不开；下次加载再重试更新。
+      const stale = await this.#cachedArtifact(cacheKey, bundleURL);
+      if (stale) return stale;
+      throw error;
+    }
+  }
+
+  async #cachedArtifact(cacheKey, bundleURL, expectedMD5 = null) {
+    const filePath = path.join(this.cacheDir, `${cacheKey}.js`);
+    try {
+      const info = await stat(filePath);
+      if (!info.isFile() || info.size === 0 || info.size > this.maxBytes) {
+        return null;
+      }
+      const digests = await fileDigests(filePath);
+      if (expectedMD5 && digests.md5 !== expectedMD5) return null;
+      return { path: filePath, digest: digests.sha256, sourceURL: bundleURL.toString() };
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
       throw error;
     }
   }
@@ -219,17 +240,30 @@ export class NodeBundleCache {
     for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
       await validateBundleDestination(currentURL, this.allowPrivateNetwork);
       const requestAuthorization = currentURL.origin === credentialOrigin ? authorization : "";
-      const response = await this.fetchValue(currentURL, {
-        redirect: "manual",
-        signal: AbortSignal.timeout(this.timeoutMs),
-        headers: {
-          "user-agent": "tvbox-spider-gateway/0.2",
-          ...(requestAuthorization ? { authorization: requestAuthorization } : {})
+      // 网络错误重试 3 次（0.8s/1.6s 退避）：接口主机
+      // 抖动时单次 fetch failed 就整页打不开（真机
+      // 2026-12-15 两次），清单/脚本都走这里。
+      let response;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          response = await this.fetchValue(currentURL, {
+            redirect: "manual",
+            signal: AbortSignal.timeout(this.timeoutMs),
+            headers: {
+              "user-agent": "tvbox-spider-gateway/0.2",
+              ...(requestAuthorization ? { authorization: requestAuthorization } : {})
+            }
+          });
+          break;
+        } catch (error) {
+          if (attempt >= 2) {
+            if (error.name === "TimeoutError") throw new GatewayError("BUNDLE_DOWNLOAD_TIMEOUT", "CatVod download timed out", 504);
+            throw new GatewayError("BUNDLE_DOWNLOAD_FAILED", "Unable to download the CatVod bundle", 502, { cause: error });
+          }
+          await new Promise((resolve) =>
+            setTimeout(resolve, 800 * (attempt + 1)));
         }
-      }).catch((error) => {
-        if (error.name === "TimeoutError") throw new GatewayError("BUNDLE_DOWNLOAD_TIMEOUT", "CatVod download timed out", 504);
-        throw new GatewayError("BUNDLE_DOWNLOAD_FAILED", "Unable to download the CatVod bundle", 502, { cause: error });
-      });
+      }
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = response.headers.get("location");
         if (!location || redirects === MAX_REDIRECTS) throw new GatewayError("BUNDLE_REDIRECT_FAILED", "Invalid CatVod redirect", 502);

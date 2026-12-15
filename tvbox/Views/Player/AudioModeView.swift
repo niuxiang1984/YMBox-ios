@@ -708,14 +708,14 @@ struct VinylArtworkView: View {
             let center = CGPoint(x: geometry.size.width / 2,
                                  y: geometry.size.height / 2 + size * 0.06)
             ZStack {
-                // 阴影加深（用户 2026-12-15）：不透明度
-                // 0.8→0.95、模糊收窄让暗部更集中、略放大
-                // 下移，唱片浮起感更强。
+                // 阴影（用户 2026-12-15 两轮）：原 0.8 太浅、
+                // 0.95 太重，取中间 0.88，模糊/大小/下移
+                // 同步回调一半。
                 Ellipse()
-                    .fill(Color.black.opacity(0.95))
-                    .frame(width: discSize * 0.96, height: discSize * 0.96)
-                    .blur(radius: discSize * 0.035)
-                    .position(x: center.x, y: center.y + discSize * 0.05)
+                    .fill(Color.black.opacity(0.88))
+                    .frame(width: discSize * 0.95, height: discSize * 0.95)
+                    .blur(radius: discSize * 0.04)
+                    .position(x: center.x, y: center.y + discSize * 0.045)
                 Image("VinylDisc")
                     .resizable()
                     .scaledToFit()

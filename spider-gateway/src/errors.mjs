@@ -8,7 +8,17 @@ export class GatewayError extends Error {
 }
 
 export function describeError(error) {
-  const raw = error?.cause?.message || error?.message || String(error || "unknown error");
+  // fetch failed 本身无信息量，带上底层 cause 链的
+  // code（ENOTFOUND/ECONNRESET/UND_ERR_CONNECT_TIMEOUT
+  // 等），诊断才能分清 DNS/连接/TLS 问题。
+  const codes = [];
+  let cursor = error;
+  while (cursor && codes.length < 4) {
+    if (cursor.code && !codes.includes(cursor.code)) codes.push(cursor.code);
+    cursor = cursor.cause;
+  }
+  const base = error?.cause?.message || error?.message || String(error || "unknown error");
+  const raw = codes.length ? `${base} [${codes.join("/")}]` : base;
   // Keep diagnostics useful without leaking credential-bearing URLs.
   return raw
     .replace(/https?:\/\/[^\s"']+/gi, (value) => {
