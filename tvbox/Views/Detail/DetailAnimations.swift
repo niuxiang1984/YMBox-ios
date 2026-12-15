@@ -489,7 +489,7 @@ struct DetailDiscTransitionOverlay: View {
     /// 出场全程：出碟 820ms + 交棒后真详情页放大
     /// 200ms（YMBox exitReveal 同式，真页缩放+裁切，
     /// 不再快照 morph 650ms，用户 2026-12-15 纠正）。
-    static let exitTotalDuration: Double = 1.27
+    static let exitTotalDuration: Double = 1.10
     /// 交棒时刻：光碟落到交棒点、reveal 开始。
     static let handOverTime: Double = 0.82
 
@@ -1004,7 +1004,7 @@ private struct DiscCard: View, Equatable {
             }
             // 封面恒定压暗：与光泽层同亮度起步，morph
             // 全程一层感，不先亮后暗（用户逐帧）。
-            Color.black.opacity(0.28)
+            Color.black.opacity(0.08)
             DiscGloss().opacity(gloss)
         }
     }
@@ -1018,7 +1018,7 @@ private struct DiscGloss: View, Equatable {
             context.fill(
                 Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)),
                 with: .radialGradient(
-                    Gradient(colors: [.clear, .black.opacity(0.78)]),
+                    Gradient(colors: [.clear, .black.opacity(0.45)]),
                     center: center, startRadius: 0, endRadius: r * 1.05
                 )
             )

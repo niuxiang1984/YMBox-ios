@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import UniformTypeIdentifiers
 
 /// 设置页 - 对齐 Android 壳子「我的」主页结构：信息卡 + 配置管理/主题设置/
 /// 播放设置/偏好设置四跳转 + 默认启动页/历史上限/清除缓存 + 关于弹层。
@@ -35,6 +36,7 @@ struct SettingsView: View {
     /// 历史记录上限：30 / 50 / 100（CacheStore 写入时读同一键裁剪）。
     @AppStorage(HawkConfig.HISTORY_NUM) private var historyLimit = 30
     @State private var showApiInput = false
+    @State private var showLocalBundleImporter = false
     private enum ApiInputHost { case config, savedConfigs }
     @State private var apiInputHost: ApiInputHost = .config
     @State private var editingApiType: ApiInputType = .vod
@@ -590,6 +592,31 @@ struct SettingsView: View {
                 vodConfigCard(config)
             }
 
+            // 本地猫源包导入（参考 ReelFlow，用户
+            // 2026-12-15）：选 .js 文件拷进 App 目录直接读。
+            Button {
+                showLocalBundleImporter = true
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: "folder.badge.plus")
+                        .foregroundColor(AppTheme.primary)
+                        .frame(width: 22)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("本地导入")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Text("选择本地 .js 文件，直接读取运行")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(16)
+                .glassCard(cornerRadius: 16)
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.isLoadingConfig)
+
             let unusedPresets = viewModel.configPresets.filter {
                 SettingsViewModel.matchingSavedConfig(for: $0.url, in: viewModel.savedVodConfigs) == nil
             }
@@ -670,6 +697,48 @@ struct SettingsView: View {
         .onDisappear { if verificationProbe.checkingConfigID != nil { verificationProbe.stop() } }
         .onChange(of: apiConfig.configUrl) { _, _ in
             if verificationProbe.checkingConfigID != nil { verificationProbe.stop() }
+        }
+        .fileImporter(
+            isPresented: $showLocalBundleImporter,
+            allowedContentTypes: [.javaScript, .plainText, .data]
+        ) { result in
+            if case .success(let url) = result {
+                importLocalBundle(url)
+            }
+        }
+    }
+
+    private func importLocalBundle(_ picked: URL) {
+        let scoped = picked.startAccessingSecurityScopedResource()
+        defer { if scoped { picked.stopAccessingSecurityScopedResource() } }
+        do {
+            let support = try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask, appropriateFor: nil, create: true)
+            let dir = support.appendingPathComponent(
+                "LocalBundles", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+            var name = picked.lastPathComponent
+            if !name.lowercased().hasSuffix(".js") {
+                name += ".js"
+            }
+            let destination = dir.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.copyItem(at: picked, to: destination)
+            viewModel.vodApiUrl = destination.absoluteString
+            viewModel.configNameInput =
+                picked.deletingPathExtension().lastPathComponent
+            Task {
+                await viewModel.loadConfig(presentInspection: true)
+                if viewModel.configSuccess {
+                    appState.applyLoadedConfigState()
+                }
+            }
+        } catch {
+            configSwitchMessage = "本地导入失败：\(error.localizedDescription)"
         }
     }
 

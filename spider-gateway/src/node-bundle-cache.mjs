@@ -79,9 +79,9 @@ async function validateBundleDestination(url, allowPrivateNetwork) {
 export class NodeBundleCache {
   constructor(options) {
     this.cacheDir = options.nodeBundleCacheDir;
-    this.allowedURLs = options.nodeBundleAllowedURLs.map(
-      (value) => parseBundleURL(value, true).url.toString()
-    );
+    this.allowedURLs = options.nodeBundleAllowedURLs
+      .filter((value) => !value.trim().startsWith("file://"))
+      .map((value) => parseBundleURL(value, true).url.toString());
     this.allowHTTP = options.nodeBundleAllowHTTP === true;
     this.allowChecksumRedirects = options.nodeBundleAllowChecksumRedirects === true;
     this.allowPrivateNetwork = options.nodeBundleAllowPrivateNetwork === true;
@@ -95,7 +95,29 @@ export class NodeBundleCache {
   }
 
   async resolve(reference) {
-    const parsed = parseBundleURL(reference.trim(), true);
+    // 本地猫源包（用户 2026-12-15，参考 ReelFlow）：
+    // file:// 路径直接读，摘要照算，会话按 digest 隔离。
+    const trimmed = reference.trim();
+    if (trimmed.startsWith("file://")) {
+      const filePath = decodeURIComponent(
+        new URL(trimmed).pathname);
+      if (!filePath.endsWith(".js")) {
+        throw new GatewayError("INVALID_BUNDLE_URL",
+          "Local CatVod bundle must end with .js", 400);
+      }
+      const info = await stat(filePath);
+      if (!info.isFile() || info.size === 0
+          || info.size > this.maxBytes) {
+        throw new GatewayError("INVALID_BUNDLE_URL",
+          "Local CatVod bundle is empty or too large", 400);
+      }
+      const digests = await fileDigests(filePath);
+      return {
+        path: filePath, digest: digests.sha256,
+        sourceURL: trimmed
+      };
+    }
+    const parsed = parseBundleURL(trimmed, true);
     assertAllowedURL(parsed.url, this.allowedURLs, this.allowHTTP);
     const key = createHash("sha256")
       .update(parsed.url.toString())

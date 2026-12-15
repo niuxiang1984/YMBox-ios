@@ -28,7 +28,30 @@ export function patchBundle(source, options = {}) {
         /let ([A-Za-z_$][\w$]*)=\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)=!0\)=>\{let ([A-Za-z_$][\w$]*)=\3&&process\.env\.DEV_HTTP_PORT\?process\.env\.DEV_HTTP_PORT:\2;([A-Za-z_$][\w$]*)\.listen\(\{port:\4,host:"0\.0\.0\.0"\},[\s\S]{0,400}?\};\1\(\d+\)/
       )
     : null;
-  if (!legacyLifecycle && !modernLifecycle && !catpawListen) {
+  // mini 混淆版（xiaosage 接口，2026-12-15）：明文
+  // async function start/stop + let server=null，自监听
+  // （DEV_HTTP_PORT 优先），module.exports={start,stop}。
+  const miniLifecycle = (!legacyLifecycle && !modernLifecycle
+    && !catpawListen
+    && /async function start\(/.test(source)
+    && /async function stop\(/.test(source)
+    && /let server=null/.test(source)
+    && /server=[A-Za-z_$][\w$]*;let /.test(source));
+  // CatPaw 变体（lmentor 接口，2026-12-15）：自监听
+  // p(9988)，server 变量 Tn=r,Tn.isReady=!1，导出标记
+  // 0&&(module.exports={...,start,stop})，start/stop
+  // 标识符在作用域内。
+  const catpawSelfListen = (!legacyLifecycle && !modernLifecycle
+    && !catpawListen && !miniLifecycle
+    && /serverFactory:catServerFactory/.test(source)
+    && (/([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*),\1\.isReady=!1/
+      .test(source)
+      || /[A-Za-z_$][\w$]*=\(0,[A-Za-z_$][\w$]*\.default\)\(\{serverFactory:catServerFactory/
+        .test(source))
+    && /0&&\(module\.exports=\{[^}]*\bstart\b[^}]*\bstop\b/
+      .test(source));
+  if (!legacyLifecycle && !modernLifecycle && !catpawListen
+      && !miniLifecycle && !catpawSelfListen) {
     throw new Error("Unsupported CatVod bundle lifecycle");
   }
 
@@ -37,7 +60,43 @@ export function patchBundle(source, options = {}) {
   let stopName;
   let startExport;
   let patched = source;
-  if (catpawListen) {
+  if (catpawSelfListen) {
+    const m = source.match(
+      /([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*),\1\.isReady=!1/);
+    if (m) {
+      serverName = m[1];
+      patched = source.replace(
+        m[0],
+        `${m[1]}=globalThis.__catvodServer=${m[2]},${m[1]}.isReady=!1`);
+    } else {
+      // smdl 变体：Ct=(0,Bxr.default)({serverFactory:...})
+      const m2 = source.match(
+        /([A-Za-z_$][\w$]*)=(\(0,[A-Za-z_$][\w$]*\.default\)\(\{serverFactory:catServerFactory)/);
+      serverName = m2[1];
+      patched = source.replace(
+        m2[0],
+        `${m2[1]}=globalThis.__catvodServer=${m2[2]}`);
+    }
+    startName = "start";
+    stopName = "stop";
+    // 真导出在 esbuild St() 表里：start:()=>Gti,stop:()=>Wti
+    const table = source.match(
+      /\bstart:\(\)=>([A-Za-z_$][\w$]*),stop:\(\)=>([A-Za-z_$][\w$]*)\}/);
+    if (!table) {
+      throw new Error("Unsupported CatVod bundle exports");
+    }
+    startName = table[1];
+    stopName = table[2];
+    startExport = table[1];
+  } else if (miniLifecycle) {
+    serverName = "server";
+    startName = "start";
+    stopName = "stop";
+    patched = source.replace(
+      /server=([A-Za-z_$][\w$]*);let /,
+      "server=globalThis.__catvodServer=$1;let ");
+    startExport = "start";
+  } else if (catpawListen) {
     serverName = catpawListen[5];
     const before = source.slice(0, catpawListen.index);
     const startMatches = [...before.matchAll(
@@ -124,6 +183,10 @@ export function patchBundle(source, options = {}) {
   }
   const exportMarker = patched.match(
     /0&&\(module\.exports=\{[^}]*\bstart\b[^}]*\bstop\b[^}]*\}\);/);
+  if (!exportMarker && miniLifecycle) {
+    return patched
+      + "\nglobalThis.__catvodExports={start,stop};\n";
+  }
   if (!exportMarker) throw new Error("Unsupported CatVod bundle exports");
   patched = patched.replace(
     exportMarker[0],
@@ -315,25 +378,121 @@ export async function runCatVod(bundlePath, options = {}) {
   globalThis.__catvodListenStatus = options.disableListen
     ? { listening: false, host: "", port: 9988, error: "listener disabled (degraded session)" }
     : { listening: false, host: "", port: 9988, error: "listener not started yet" };
-  globalThis.catServerFactory = undefined;
+  // CatPaw 新版 bundle 把宿主注入的 catServerFactory 当
+  // Fastify serverFactory 用（douer.me 接口，2026-12-15
+  // 添加闪退）：给它真 http.createServer。旧版 bundle
+  // 不引用，无副作用。
+  const { createServer } = await import("node:http");
+  globalThis.catServerFactory = (handler) => createServer(handler);
   globalThis.catDartServerPort = () => 0;
+  globalThis.messageToDart = async () => null;
 
   const source = await readFile(bundlePath, "utf8");
-  const patched = patchBundle(source, { listen: !options.disableListen });
   const baseRequire = createRequire(pathToFileURL(bundlePath));
   const localRequire = options.wrapRequire ? options.wrapRequire(baseRequire) : baseRequire;
-  new Function("require", "module", "exports", patched)(localRequire, { exports: {} }, {});
+  const bundleDir = bundlePath.replace(/\/[^/]*$/, "");
+  const evaluate = (code, moduleObject) => new Function(
+    "require", "module", "exports", "__filename", "__dirname", code
+  )(localRequire, moduleObject, moduleObject.exports,
+    bundlePath, bundleDir);
+  try {
+    const patched = patchBundle(source, { listen: !options.disableListen });
+    evaluate(patched, { exports: {} });
+  } catch (error) {
+    // 通用兜底（参考 ReelFlow 跑法，用户 2026-12-15）：
+    // 不 patch 结构，原样 eval，拿 module.exports.start
+    // 自监听，之后用 HTTP 调它。catServerFactory 已注入。
+    if (!String(error?.message || "").startsWith("Unsupported CatVod")) {
+      throw error;
+    }
+    const moduleObject = { exports: {} };
+    evaluate(source, moduleObject);
+    const exportsObject = moduleObject.exports;
+    if (typeof exportsObject?.start !== "function") throw error;
+    globalThis.__catvodExports = {
+      start: exportsObject.start,
+      stop: exportsObject.stop
+    };
+    globalThis.__catvodGenericHTTP = true;
+  }
   if (!globalThis.__catvodExports?.start) throw new Error("CatVod start export is unavailable");
   // Account credentials remain in the trusted Gateway parent process. Remote
   // CatVod bundles receive only an empty compatibility configuration.
-  await globalThis.__catvodExports.start({
+  const startPromise = globalThis.__catvodExports.start({
     biliCookie: "",
     pans: { list: [] },
     cms: { list: [] },
     sites: { list: [] }
   });
-  const server = globalThis.__catvodServer;
+  // 有些 bundle start() 里等网络自检永不 resolve，但服务
+  // 已监听（smdl 接口本地实测）。监听就绪即继续，不等
+  // start 返回（参考 ReelFlow 不阻塞目录加载）。
+  const startPort = Number(process.env.DEV_HTTP_PORT || 9988);
+  await Promise.race([
+    startPromise,
+    (async () => {
+      for (let i = 0; i < 90; i += 1) {
+        await new Promise((r) => setTimeout(r, 500));
+        if (globalThis.__catvodServer?.server?.listening) return;
+        try {
+          await fetch(`http://127.0.0.1:${startPort}/website/`,
+            { signal: AbortSignal.timeout(1000) });
+          return;
+        } catch {}
+      }
+      await startPromise;
+    })()
+  ]);
+  startPromise.catch(() => {});
+  let server = globalThis.__catvodServer;
+  if (!server?.inject && globalThis.__catvodGenericHTTP) {
+    // 通用兜底：bundle 自监听，用 HTTP 冒充 inject。
+    const port = Number(process.env.DEV_HTTP_PORT || 9988);
+    server = {
+      inject: () => {
+        let method = "GET";
+        let route = "/";
+        let payload;
+        const chain = {
+          get: (r) => { method = "GET"; route = r; return chain; },
+          post: (r) => { method = "POST"; route = r; return chain; },
+          payload: (p) => { payload = p; return chain; },
+          then: (resolve, reject) => (async () => {
+            const response = await fetch(
+              `http://127.0.0.1:${port}${route}`, {
+                method,
+                headers: payload !== undefined
+                  ? { "content-type": "application/json" } : undefined,
+                body: payload !== undefined
+                  ? JSON.stringify(payload) : undefined
+              });
+            const body = await response.text();
+            return {
+              statusCode: response.status,
+              body,
+              json: () => JSON.parse(body)
+            };
+          })().then(resolve, reject)
+        };
+        return chain;
+      }
+    };
+    globalThis.__catvodListenStatus = {
+      listening: true, host: "127.0.0.1", port, error: ""
+    };
+  }
   if (!server?.inject) throw new Error("CatVod injection server is unavailable");
+  // 自监听 bundle（mini 版）不走 __catvodListen：按实际
+  // 绑定地址回填状态，配置页/代理地址归一才有数。
+  if (!globalThis.__catvodListenStatus?.listening) {
+    const address = server.server?.address?.();
+    if (address && typeof address === "object") {
+      globalThis.__catvodListenStatus = {
+        listening: true, host: address.address,
+        port: address.port, error: ""
+      };
+    }
+  }
   const initialized = new Map();
 
   async function inject(method, route, payload) {

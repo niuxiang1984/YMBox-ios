@@ -232,33 +232,29 @@ struct LiveView: View {
             playerSurface
                 .modifier(LiveScaleModifier(scale: liveScale))
             #if os(iOS)
-            // 原生分页滚动换台（用户 2026-12-13 原生化 6）：
-            // 三页透明 TabView .page 盖在画面上、控件之下，
-            // 跟手滑动/惯性/吸附全系统；右滑到左页=下一台、
-            // 左滑到右页=上一台（保持 Android fling 方向口径），
-            // 触发后无动画复位中间页，播放面不参与分页不重建。
-            TabView(selection: $livePage) {
-                Color.clear.tag(0)
-                Color.clear.tag(1)
-                Color.clear.tag(2)
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .onChange(of: livePage) { _, page in
-                guard page != 1, !livePageResetting else { return }
-                HapticManager.shared.lightImpact()
-                if page == 0 {
-                    viewModel.nextChannel(crossGroup: crossGroup)
-                } else {
-                    viewModel.previousChannel(crossGroup: crossGroup)
-                }
-                livePageResetting = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) { livePage = 1 }
-                    livePageResetting = false
-                }
-            }
+            // 上下滑动换频道（用户 2026-12-15）：上滑下一台、
+            // 下滑上一台，换台反转设置取反。透明层接手势，
+            // 播放面不重建；单击全屏/OSD 走外层 onTapGesture。
+            Color.clear
+                .contentShape(Rectangle())
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 40)
+                        .onEnded { value in
+                            let dy = value.translation.height
+                            let dx = value.translation.width
+                            guard abs(dy) > 60,
+                                  abs(dy) > abs(dx) * 1.5 else { return }
+                            HapticManager.shared.lightImpact()
+                            let goNext = dy < 0
+                            if goNext != reverseChannel {
+                                viewModel.nextChannel(
+                                    crossGroup: crossGroup)
+                            } else {
+                                viewModel.previousChannel(
+                                    crossGroup: crossGroup)
+                            }
+                        }
+                )
             #endif
             if allSourcesFailed {
                 VStack(spacing: 12) {

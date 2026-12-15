@@ -2505,18 +2505,27 @@ struct DetailView: View {
         discRevealProgress = 0
         discRevealing = true
         syncDiscTransitionWindow()
+        // 主窗口黑底保持到出场收尾，淡出撤窗不露白屏。
         DiscTransitionWindowController.shared
-            .fadeOutAndDismiss(duration: 0.12)
-        // 下一帧再起动画：同事务改 revealing+progress
-        // 时 modifier 旧值是未激活的 1，动画从 1 到 1，
-        // 详情页直接最大无过渡（用户 2026-12-15 逐帧）。
-        // 时长 0.45 秒看清封面长成详情页。
-        DispatchQueue.main.async {
-            withAnimation(.timingCurve(0.18, 0.92, 0.22, 1,
-                                       duration: 0.45)) {
-                discRevealProgress = 1
+            .keepMainWindowBlack = true
+        DiscTransitionWindowController.shared
+            .fadeOutAndDismiss(duration: 0.08)
+        // 手动逐帧驱动 reveal（0.28 秒，Rex 同量级）：
+        // withAnimation 驱动 AnimatableModifier 真机
+        // 根本没插值、详情直接最大（用户 2026-12-15
+        // 两次录屏）。逐帧改 progress 必动。
+        let start = Date()
+        func step() {
+            guard discRevealing else { return }
+            let t = min(Date().timeIntervalSince(start) / 0.28, 1)
+            // easeOutCubic 近似 (0.18,0.92,0.22,1)
+            discRevealProgress = CGFloat(1 - pow(1 - t, 3))
+            if t < 1 {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 1.0 / 120.0) { step() }
             }
         }
+        step()
     }
     #endif
 
@@ -2535,6 +2544,8 @@ struct DetailView: View {
             showFullScreen = false
         }
         DiscTransitionWindowController.shared.dismiss()
+        DiscTransitionWindowController.shared
+            .restoreMainWindowBackgrounds()
         #else
         discExiting = false
         discRevealing = false
@@ -3137,12 +3148,11 @@ struct DetailView: View {
             // 已被窗口压住，竖转横看不见。
             syncDiscTransitionWindow()
             PlayerOrientation.allowLandscape()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-                guard discEntering, discEnterBlackWait else { return }
-                discEnterBlackWait = false
-                discEnterPetalImmediate = true
-                finishDiscEnter()
-            }
+            // 黑屏按转屏落定走（用户 2026-12-15）：横屏
+            // 稳定就结束，下限 0.35 秒盖住系统动画，
+            // 上限 1.5 秒兜底，不再固定 0.7 秒。
+            waitForLandscapeThenFinishDiscEnter(
+                started: Date(), attempt: 0)
             return
         }
         discEnterBlackWait = false
@@ -3164,6 +3174,26 @@ struct DetailView: View {
     }
 
     #if os(iOS)
+    private func waitForLandscapeThenFinishDiscEnter(
+        started: Date, attempt: Int
+    ) {
+        guard discEntering, discEnterBlackWait else { return }
+        let elapsed = Date().timeIntervalSince(started)
+        let settled = PlayerOrientation.isPhoneLandscape
+            && DiscTransitionWindowController.shared
+                .isRotationSettled
+        if (settled && elapsed >= 0.35) || elapsed >= 1.5 {
+            discEnterBlackWait = false
+            discEnterPetalImmediate = true
+            finishDiscEnter()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            waitForLandscapeThenFinishDiscEnter(
+                started: started, attempt: attempt + 1)
+        }
+    }
+
     private func waitForPortraitThenStartDiscExit(attempt: Int) {
         // 落定判定三件套，缺一不可：①黑屏已盖满系统
         // 转屏动画时长（约 0.5 秒下限，coordinator 未

@@ -111,10 +111,14 @@ final class SpiderGatewayService {
     }
 
     static func isCatVodBundleURL(_ value: String) -> Bool {
-        guard let url = URL(string: value), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+        guard let url = URL(string: value) else { return false }
+        let scheme = url.scheme?.lowercased() ?? ""
+        let path = url.path.lowercased()
+        // 本地猫源包 file://...js（参考 ReelFlow）。
+        if scheme == "file" { return path.hasSuffix(".js") }
+        guard ["http", "https"].contains(scheme) else {
             return false
         }
-        let path = url.path.lowercased()
         return path.hasSuffix(".js") || path.hasSuffix(".js.md5")
     }
 

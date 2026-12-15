@@ -115,6 +115,14 @@ final class DiscTransitionWindowController {
         return root.isSettledPortrait
     }
 
+    /// 转屏动画是否结束（不论方向）：进场黑屏等横屏
+    /// 落定用。
+    var isRotationSettled: Bool {
+        guard let root = window?.rootViewController
+            as? DiscTransitionViewController else { return true }
+        return root.isSettled
+    }
+
     /// 出场终帧交叉淡出：快照是入场前捕获的（继续播放
     /// 进度等文字已过期），硬撤窗与真详情瞬时交换会
     /// 闪一下；整窗 0.18 秒淡出盖在真详情上交叉，
@@ -134,14 +142,26 @@ final class DiscTransitionWindowController {
         })
     }
 
-    func dismiss() {
-        // 淡出在途时状态 onChange 的撤窗请求让路，
-        // 淡出完成回调再真撤。
-        guard !isFadingOut else { return }
+    /// reveal 期间主窗口保持黑底：淡出撤窗时恢复原
+    /// 背景色会露白屏（用户 2026-12-15），等出场
+    /// 收尾再恢复。
+    var keepMainWindowBlack = false
+
+    func restoreMainWindowBackgrounds() {
         for (other, color) in savedWindowBackgrounds {
             other.backgroundColor = color
         }
         savedWindowBackgrounds = []
+        keepMainWindowBlack = false
+    }
+
+    func dismiss() {
+        // 淡出在途时状态 onChange 的撤窗请求让路，
+        // 淡出完成回调再真撤。
+        guard !isFadingOut else { return }
+        if !keepMainWindowBlack {
+            restoreMainWindowBackgrounds()
+        }
         guard let window else { return }
         window.alpha = 1
         window.isHidden = true
@@ -175,6 +195,8 @@ private final class DiscTransitionViewController: UIViewController {
     /// 见控制器 isRotationSettledPortrait：动画在途、
     /// 几何未竖、容器仍带反向旋转角，任一成立都不算
     /// 落定，碟机不许在此期间露出。
+    var isSettled: Bool { !isTransitioning }
+
     var isSettledPortrait: Bool {
         !isTransitioning
             && view.bounds.width <= view.bounds.height
