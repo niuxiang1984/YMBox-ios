@@ -974,7 +974,7 @@ final class AetherPlayerSessionController: ObservableObject {
     private func reportCachePlaybackHealth() {
         let ahead = bufferedSeconds.map {
             max(0, ($0 - currentTimeSeconds)
-                / max(effectivePlaybackRate, 0.5))
+                / max(Double(effectivePlaybackRate), 0.5))
         }
         SparseMediaCache.shared.updatePlaybackHealth(
             bufferAheadSeconds: ahead,

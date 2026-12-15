@@ -128,6 +128,10 @@ var originalLanguage: String?
 /// 无字海报组（iso_639_1 为空，vote/宽度降序）；nil=旧缓存未重选，
 /// 空数组=确认无无字海报。详情轮播/随机只在此组内取（对齐安卓）。
 var textlessPosterPaths: [String]?
+/// 快速路径（search+images）结果标记：已落盘供冷启动同步出图，
+/// 但缺 detail 元数据，match() 命中时只补 detail 不直接当全量返回。
+/// nil=旧缓存/全量结果。
+var isPosterOnly: Bool?
 
 struct TmdbSeasonInfo: Codable, Equatable, Identifiable {
 var seasonNumber: Int
@@ -190,15 +194,96 @@ var logoURL: URL? { TmdbSettings.imageURL(path: logoPath, size: "w780")}
 var ratingText: String? { rating > 0 ? String(format: "%.1f", rating) : nil}
 }
 
+/// TMDB API 请求优先级（借鉴 261124 焦点优先）：限流排队时
+/// Hero 当前页 > 邻页 > 卡片 > 后台补全，后到高优先级插队到
+/// 低优先级等待者之前（已在飞的不抢占）。
+enum TmdbPriority: Int, Comparable, Sendable {
+case background = 0
+case card = 1
+case neighbor = 2
+case hero = 3
+static func < (lhs: TmdbPriority, rhs: TmdbPriority) -> Bool {
+lhs.rawValue < rhs.rawValue
+}
+}
+
+/// 落盘匹配表同步快照：冷启动 Hero 首帧同步命中落盘匹配
+/// （借鉴 261124 匹配缓存落盘同步命中），不先闪站点图再等
+/// actor 异步返回。整表只解码一次，actor 写入时同步更新，
+/// 清缓存时置空防复活。图片本体仍走 URLCache 磁盘本地读。
+final class TmdbDiskSnapshot: @unchecked Sendable {
+static let shared = TmdbDiskSnapshot()
+static let key = "tmdb_match_cache_v1"
+private let lock = NSLock()
+private var table: [String: TmdbMatch]?
+private init() {}
+func loadedTable() -> [String: TmdbMatch] {
+lock.lock()
+defer { lock.unlock() }
+if let table { return table }
+var decoded: [String: TmdbMatch] = [:]
+if let data = UserDefaults.standard.data(forKey: Self.key),
+let value = try? JSONDecoder().decode(
+[String: TmdbMatch].self, from: data) {
+decoded = value
+}
+table = decoded
+return decoded
+}
+func match(forKey key: String) -> TmdbMatch? {
+loadedTable()[key]
+}
+func set(_ match: TmdbMatch, forKey key: String) {
+lock.lock()
+defer { lock.unlock() }
+if table == nil { table = [:] }
+table?[key] = match
+}
+func invalidate() {
+lock.lock()
+defer { lock.unlock() }
+table = [:]
+}
+}
+
 actor TmdbService {
 static let shared = TmdbService()
+
+/// 冷启动同步命中落盘匹配（全量或快速结果均可先出图，
+/// 快速结果的 detail 补全仍由 matchPoster 后台触发）。
+nonisolated static func synchronousDiskMatch(name: String,
+year: String) -> TmdbMatch? {
+guard TmdbSettings.isActive else { return nil }
+let query = cleanTitle(name)
+guard !query.isEmpty else { return nil }
+let yearInt = Int(year.prefix(4)) ?? 0
+let cacheKey = normalize(query) + "|" + String(yearInt)
++ "|" + TmdbSettings.selectionSignature
+return TmdbDiskSnapshot.shared.match(forKey: cacheKey)
+}
+
+/// 进后台立即落盘待写表，杀进程重进不丢快速结果。
+func flushDiskPersist() {
+diskPersistGeneration += 1
+persistDisk(generation: diskPersistGeneration)
+}
 
 private var memoryCache: [String: TmdbMatch?] = [:]
 private var inFlight: [String: Task<TmdbMatch?, Never>] = [:]
 /// 海报快速路径缓存（search+images，不含详情元数据）：Hero/卡片先出图，
 /// 完整匹配后台补齐落盘，详情页仍走 match() 全量。
-private var posterCache: [String: TmdbMatch?] = [:]
+private var posterCache: [String: TmdbMatch] = [:]
 private var posterInFlight: [String: Task<TmdbMatch?, Never>] = [:]
+/// 快速路径 images 是否已成功应用选图：后台补全据此决定
+/// detail 是否还要 append images / 重拉 /images。
+private var posterImagesApplied: Set<String> = []
+/// 负缓存（确认无匹配）时间戳，TTL 30 分钟后可重试；
+/// 请求失败不进负缓存。旧版 nil 钉死整个会话。
+private var negativeCache: [String: Date] = [:]
+/// 后台补 detail 失败时间：5 分钟内不因卡片反复出现重试
+/// （前台 match() 不受此限，详情页打开仍立即补）。
+private var fullMatchFailedAt: [String: Date] = [:]
+private static let negativeTTL: TimeInterval = 30 * 60
 /// 本会话已补拉过 Logo 的缓存键（成功/确认无 Logo 才记，失败不记待重试）。
 private var logoRevalidated: Set<String> = []
 /// 本会话已后台重选过图片的缓存键（旧缓存无字组自愈，失败不记待重试）。
@@ -208,11 +293,19 @@ private var personCache: [Int: TmdbPersonInfo?] = [:]
 private var similarCache: [String: [TmdbSimilarItem]] = [:]
 /// 并发限流：同时最多 4 路 TMDB 请求，避免塞满网络。
 private var running = 0
-private var waiters: [CheckedContinuation<Void, Never>] = []
+private struct Waiter {
+var priority: TmdbPriority
+var seq: Int
+var continuation: CheckedContinuation<Void, Never>
+}
+private var waiters: [Waiter] = []
+private var waiterSeq = 0
 private let session: URLSession = {
 let config = URLSessionConfiguration.default
-config.timeoutIntervalForRequest = 12
-config.timeoutIntervalForResource = 20
+// API 主链 6s（借鉴 261124）：旧版 12s 时慢线路把限流
+// 名额占满，Hero 当前页排在卡片/后台后面干等。
+config.timeoutIntervalForRequest = 6
+config.timeoutIntervalForResource = 12
 return URLSession(configuration: config)
 }()
 
@@ -221,34 +314,48 @@ private init() {}
 // MARK: 对外
 
 /// 按片名+年份匹配；未启用/无结果/失败返回 nil（调用方回退站点数据）。
-func match(name: String, year: String) async -> TmdbMatch? {
+func match(name: String, year: String,
+priority: TmdbPriority = .card) async -> TmdbMatch? {
 guard TmdbSettings.isActive else { return nil}
 let query = Self.cleanTitle(name)
 guard !query.isEmpty else { return nil}
 let yearInt = Int(year.prefix(4)) ?? 0
 let cacheKey = Self.normalize(query) + "|" + String(yearInt) + "|" + TmdbSettings.selectionSignature
-if let cached = memoryCache[cacheKey] {
-guard let cached else { return nil}
-// 缓存命中立即返回：旧版先 await revalidate 补拉 Logo/详情
-// 才返回，命中也要等一轮网络，Hero 换图/详情 Logo 全被拖慢。
-// 补拉改后台进行，结果回写缓存供下次使用。
+if let cached = memoryCache[cacheKey], let cached {
 revalidateInBackground(cached, cacheKey: cacheKey)
 return cached
 }
-if let disk = Self.diskCache()[cacheKey] {
+// 快速路径已有好结果时作 seed：只补 detail，不再重复
+// search/images；后台补全失败也不遮蔽这份好结果。
+var seed = posterCache[cacheKey]
+var seedImagesApplied = posterImagesApplied.contains(cacheKey)
+if seed == nil, let disk = diskEntry(cacheKey) {
+if disk.isPosterOnly == true {
+seed = disk
+seedImagesApplied = disk.textlessPosterPaths != nil
+posterCache[cacheKey] = disk
+if seedImagesApplied { posterImagesApplied.insert(cacheKey) }
+} else {
 memoryCache[cacheKey] = disk
 revalidateInBackground(disk, cacheKey: cacheKey)
 return disk
 }
-if let task = inFlight[cacheKey] { return await task.value}
+}
+if seed == nil, isNegativeFresh(cacheKey) { return nil }
+if let task = inFlight[cacheKey] {
+let result = await task.value
+return result ?? posterCache[cacheKey]
+}
 let task = Task<TmdbMatch?, Never> { [weak self] in
-guard let self else { return nil}
-return await self.fetchMatch(query: query, year: yearInt, cacheKey: cacheKey)
+guard let self else { return nil }
+return await self.fetchMatch(query: query, year: yearInt, cacheKey: cacheKey,
+priority: priority, seed: seed,
+seedImagesApplied: seedImagesApplied)
 }
 inFlight[cacheKey] = task
 let result = await task.value
 inFlight[cacheKey] = nil
-return result
+return result ?? posterCache[cacheKey]
 }
 
 /// 海报快速匹配（Hero/卡片）：只走 search+images 两请求，
@@ -256,26 +363,42 @@ return result
 /// 只 resolveTextlessPoster(search+images)，详情元数据另拉；
 /// iOS 旧版 Hero 等全量 match 三请求齐了才出图，是大海报
 /// 慢的主因。完整匹配后台补齐供详情页用。
-func matchPoster(name: String, year: String) async -> TmdbMatch? {
+func matchPoster(name: String, year: String,
+priority: TmdbPriority = .card) async -> TmdbMatch? {
 guard TmdbSettings.isActive else { return nil}
 let query = Self.cleanTitle(name)
 guard !query.isEmpty else { return nil}
 let yearInt = Int(year.prefix(4)) ?? 0
 let cacheKey = Self.normalize(query) + "|" + String(yearInt) + "|" + TmdbSettings.selectionSignature
-if let cached = memoryCache[cacheKey] {
-if let cached { revalidateInBackground(cached, cacheKey: cacheKey) }
+if let cached = memoryCache[cacheKey], let cached {
+revalidateInBackground(cached, cacheKey: cacheKey)
 return cached
 }
-if let disk = Self.diskCache()[cacheKey] {
+// 已有快速好结果先返回，后台补全失败/负缓存都不遮蔽它。
+if let cached = posterCache[cacheKey] {
+startFullMatchInBackground(query: query, year: yearInt, cacheKey: cacheKey)
+return cached
+}
+if let disk = diskEntry(cacheKey) {
+if disk.isPosterOnly == true {
+// 冷启动同步命中快速结果出图，后台只补 detail。
+posterCache[cacheKey] = disk
+if disk.textlessPosterPaths != nil {
+posterImagesApplied.insert(cacheKey)
+}
+startFullMatchInBackground(query: query, year: yearInt, cacheKey: cacheKey)
+return disk
+}
 memoryCache[cacheKey] = disk
 revalidateInBackground(disk, cacheKey: cacheKey)
 return disk
 }
-if let cached = posterCache[cacheKey] { return cached }
+if isNegativeFresh(cacheKey) { return nil }
 if let task = posterInFlight[cacheKey] { return await task.value }
 let task = Task<TmdbMatch?, Never> { [weak self] in
 guard let self else { return nil }
-return await self.fetchPosterMatch(query: query, year: yearInt, cacheKey: cacheKey)
+return await self.fetchPosterMatch(query: query, year: yearInt,
+cacheKey: cacheKey, priority: priority)
 }
 posterInFlight[cacheKey] = task
 let result = await task.value
@@ -284,7 +407,8 @@ if result != nil { startFullMatchInBackground(query: query, year: yearInt, cache
 return result
 }
 
-private func fetchPosterMatch(query: String, year: Int, cacheKey: String) async -> TmdbMatch? {
+private func fetchPosterMatch(query: String, year: Int, cacheKey: String,
+priority: TmdbPriority) async -> TmdbMatch? {
 var components = URLComponents(string: TmdbSettings.apiBase + "/3/search/multi")
 components?.queryItems = [
 URLQueryItem(name: "query", value: query),
@@ -292,25 +416,73 @@ URLQueryItem(name: "language", value: "zh-CN"),
 URLQueryItem(name: "include_adult", value: "false"),
 ]
 guard let searchURL = components?.url,
-let searchData = await request(searchURL),
-let hit = Self.pickBest(searchData, name: query, year: year) else {
-posterCache[cacheKey] = .some(nil)
+let searchData = await request(searchURL, priority: priority) else {
+// 请求失败不负缓存，下次可重试。
 return nil
 }
+guard let hit = Self.pickBest(searchData, name: query, year: year) else {
+negativeCache[cacheKey] = Date()
+return nil
+}
+// 借鉴 261124：search 结果的 backdrop/poster 立刻预热下载，
+// 与 /images 请求并行；images 选图若选中同一张直接命中
+// 图片缓存，不等选图回来才开始下大图。Hero 保持 w1280。
+prewarmSearchImages(hit, priority: priority)
 var match = hit
-if let images = await fetchImages(mediaType: hit.mediaType, id: hit.id) {
+match.isPosterOnly = true
+if let images = await fetchImages(mediaType: hit.mediaType, id: hit.id,
+priority: priority) {
 match = Self.applyImageSelection(match, images)
+match.isPosterOnly = true
+posterImagesApplied.insert(cacheKey)
 }
 posterCache[cacheKey] = match
+negativeCache[cacheKey] = nil
+// 快速结果落盘：下次冷启动同步命中出图（不覆盖已有全量）。
+storeDisk(cacheKey, match)
 return match
 }
 
-/// 后台补齐完整匹配（详情元数据/演职员），与 match() 共用在途合并。
+/// search 图预热：Hero/邻页预热 w1280 大图（backdrop+poster，
+/// 封面样式二选一时另一张作预览垫底），卡片只预热 w500
+/// 海报，避免几十张卡各下两张大图抢连接。
+private func prewarmSearchImages(_ hit: TmdbMatch, priority: TmdbPriority) {
+var urls: [URL] = []
+let maxPixelSize: CGFloat
+if priority >= .neighbor {
+if let backdrop = TmdbSettings.imageURL(path: hit.backdropPath, size: "w1280") {
+urls.append(backdrop)
+}
+if let poster = TmdbSettings.imageURL(path: hit.posterPaths.first, size: "w1280") {
+urls.append(poster)
+}
+maxPixelSize = 1600
+} else {
+if let poster = TmdbSettings.imageURL(path: hit.posterPaths.first, size: "w500") {
+urls.append(poster)
+}
+maxPixelSize = 540
+}
+guard !urls.isEmpty else { return }
+let prefetchPriority = priority.rawValue
+Task { await ImageLoader.shared.prefetch(urls: urls, maxPixelSize: maxPixelSize,
+priority: prefetchPriority)
+}
+}
+
+/// 后台补齐完整匹配（详情元数据/演职员）：复用快速路径的
+/// search 结果与 images 选图，只补 detail 一请求。
 private func startFullMatchInBackground(query: String, year: Int, cacheKey: String) {
 guard memoryCache[cacheKey] == nil, inFlight[cacheKey] == nil else { return }
+if let failedAt = fullMatchFailedAt[cacheKey],
+Date().timeIntervalSince(failedAt) < 5 * 60 { return }
+let seed = posterCache[cacheKey]
+let seedImagesApplied = posterImagesApplied.contains(cacheKey)
 let task = Task<TmdbMatch?, Never> { [weak self] in
 guard let self else { return nil }
-return await self.fetchMatch(query: query, year: year, cacheKey: cacheKey)
+return await self.fetchMatch(query: query, year: year, cacheKey: cacheKey,
+priority: .background, seed: seed,
+seedImagesApplied: seedImagesApplied)
 }
 inFlight[cacheKey] = task
 Task { [weak self] in
@@ -327,14 +499,25 @@ private func clearInFlight(_ cacheKey: String) { inFlight[cacheKey] = nil }
 static func clearImageCache() {
 ImageCache.shared.clear()
 ImageLoader.shared.clearCache()
+// 先清 actor 内内存持有与待落盘，再删落盘键，避免合并
+// 落盘的延后任务把刚清掉的整表写回。
+Task {
+await shared.clearMemoryCaches()
 UserDefaults.standard.removeObject(forKey: diskKey)
-Task { await shared.clearMemoryCaches() }
+}
 }
 
 private func clearMemoryCaches() {
 memoryCache.removeAll()
 posterCache.removeAll()
+posterImagesApplied.removeAll()
+negativeCache.removeAll()
+fullMatchFailedAt.removeAll()
+diskCacheMemory = [:]
+TmdbDiskSnapshot.shared.invalidate()
+diskPersistGeneration += 1
 logoRevalidated.removeAll()
+imageRevalidated.removeAll()
 episodesCache.removeAll()
 personCache.removeAll()
 similarCache.removeAll()
@@ -343,7 +526,7 @@ similarCache.removeAll()
 /// 测试接口（对齐 Android 测试按钮）：configuration 请求 2xx 为通过。
 func testApi() async -> Bool {
 guard let url = URL(string: TmdbSettings.apiBase + "/3/configuration") else { return false}
-return await request(url) != nil
+return await request(url, priority: .hero) != nil
 }
 
 /// 测试图片：固定测试海报 w92 且 content-type 为图片。
@@ -495,7 +678,14 @@ return nil
 
 // MARK: 请求
 
-private func fetchMatch(query: String, year: Int, cacheKey: String) async -> TmdbMatch? {
+private func fetchMatch(query: String, year: Int, cacheKey: String,
+priority: TmdbPriority, seed: TmdbMatch?,
+seedImagesApplied: Bool) async -> TmdbMatch? {
+let hit: TmdbMatch
+if let seed {
+// 复用快速路径 search 结果，不再重复 search。
+hit = seed
+} else {
 var components = URLComponents(string: TmdbSettings.apiBase + "/3/search/multi")
 components?.queryItems = [
 URLQueryItem(name: "query", value: query),
@@ -503,54 +693,78 @@ URLQueryItem(name: "language", value: "zh-CN"),
 URLQueryItem(name: "include_adult", value: "false"),
 ]
 guard let searchURL = components?.url,
-let searchData = await request(searchURL),
-let hit = Self.pickBest(searchData, name: query, year: year) else {
-memoryCache[cacheKey] = .some(nil)
+let searchData = await request(searchURL, priority: priority) else {
 return nil
 }
-// 详情一次带 images+credits：海报组/背景/Logo/演职员头像。
+guard let found = Self.pickBest(searchData, name: query, year: year) else {
+negativeCache[cacheKey] = Date()
+return nil
+}
+hit = found
+prewarmSearchImages(hit, priority: priority)
+}
+// detail 一次带 credits/videos；images 已由快速路径选好时
+// 不再 append images、也不重拉 /images，只补元数据一请求。
+// 快速路径 images 失败时才并行重试 /images（非重复请求）。
 var detailComponents = URLComponents(
 string: TmdbSettings.apiBase + "/3/\(hit.mediaType)/\(hit.id)"
 )
 detailComponents?.queryItems = [
 URLQueryItem(name: "language", value: "zh-CN"),
-URLQueryItem(name: "append_to_response", value: "images,credits,videos"),
+URLQueryItem(name: "append_to_response",
+value: seedImagesApplied ? "credits,videos" : "images,credits,videos"),
 URLQueryItem(name: "include_image_language", value: "zh,en,null"),
 ]
 var match = hit
 var complete = false
-// 详情与 /images 并行：旧版三请求全串行（search→detail→images），
-// 首次匹配多等一轮往返。
 async let detailDataTask: Data? = {
-if let detailURL = detailComponents?.url { return await self.request(detailURL) }
+if let detailURL = detailComponents?.url {
+return await self.request(detailURL, priority: priority)
+}
 return nil
 }()
-async let imagesTask = fetchImages(mediaType: hit.mediaType, id: hit.id)
+async let imagesTask = fetchImagesIfNeeded(
+mediaType: hit.mediaType, id: hit.id,
+priority: priority, skip: seedImagesApplied)
 if let detailData = await detailDataTask {
 match = Self.mergeDetail(hit, detailData)
 complete = true
+if seedImagesApplied {
+// mergeDetail 会用 detail 的 backdrop_path 覆盖选图结果，
+// 恢复快速路径已选好的无字海报/背景/Logo，不退化选图。
+match.posterPaths = hit.posterPaths
+match.textlessPosterPaths = hit.textlessPosterPaths
+match.backdropPath = hit.backdropPath
+match.backdropPaths = hit.backdropPaths
+match.logoPath = hit.logoPath
 }
-// 详情 append 的 images 受 include_image_language 限制，海报/Logo
-// 语言重选（无字/原语言/指定海报语言）需要全语言候选：单独请求
-// /images 不带语言过滤，按当前选图设置重选海报组与 Logo。
+}
 if let images = await imagesTask {
 match = Self.applyImageSelection(match, images)
-} else if match.logoPath == nil {
+posterImagesApplied.insert(cacheKey)
+} else if !seedImagesApplied, match.logoPath == nil {
 complete = false
 }
+match.isPosterOnly = complete ? nil : match.isPosterOnly
 if complete {
 memoryCache[cacheKey] = match
-Self.storeDisk(cacheKey, match)
+posterCache[cacheKey] = match
+negativeCache[cacheKey] = nil
+fullMatchFailedAt[cacheKey] = nil
+storeDisk(cacheKey, match)
+} else if seed != nil {
+fullMatchFailedAt[cacheKey] = Date()
 }
-// 请求失败的结果不落缓存（Android 失败不缓存、空结果才负缓存），
-// 否则一次超时就把无 Logo/无演职员的结果永久钉死，Logo 时有时无。
+// 失败不写 memory/负缓存：已有 posterCache 好结果继续
+// 供 Hero/卡片出图，下次调用再重试补 detail。
 return match
 }
 
 private var revalidating: Set<String> = []
 private func revalidateInBackground(_ match: TmdbMatch, cacheKey: String) {
-let needsDetail = match.releaseDate == nil && match.seasons == nil
-&& match.networks == nil && match.originalLanguage == nil
+let needsDetail = match.isPosterOnly == true
+|| (match.releaseDate == nil && match.seasons == nil
+&& match.networks == nil && match.originalLanguage == nil)
 let needsLogo = match.logoPath == nil && !logoRevalidated.contains(cacheKey)
 // 旧缓存图片排序自愈：无无字海报组字段说明是无字优先口径之前落盘的，
 // backdrop 可能带字排前，后台补拉 /images 重选回写。
@@ -571,7 +785,9 @@ private func finishRevalidate(_ cacheKey: String) { revalidating.remove(cacheKey
 /// 增项批之前落盘的缓存）重拉详情合并回写，装新包不用清缓存。
 private func revalidate(_ match: TmdbMatch, cacheKey: String) async -> TmdbMatch {
 var current = match
-if current.releaseDate == nil, current.seasons == nil, current.networks == nil, current.originalLanguage == nil {
+if current.isPosterOnly == true
+|| (current.releaseDate == nil && current.seasons == nil
+&& current.networks == nil && current.originalLanguage == nil) {
 var components = URLComponents(
 string: TmdbSettings.apiBase + "/3/\(current.mediaType)/\(current.id)")
 components?.queryItems = [
@@ -580,11 +796,23 @@ URLQueryItem(name: "append_to_response", value: "images,credits,videos"),
 URLQueryItem(name: "include_image_language", value: "zh,en,null"),
 ]
 let data: Data?
-if let url = components?.url { data = await request(url) } else { data = nil }
+if let url = components?.url {
+data = await request(url, priority: .background)
+} else { data = nil }
 if let data {
+let selected = current
 current = Self.mergeDetail(current, data)
+if selected.textlessPosterPaths != nil {
+current.posterPaths = selected.posterPaths
+current.textlessPosterPaths = selected.textlessPosterPaths
+current.backdropPath = selected.backdropPath
+current.backdropPaths = selected.backdropPaths
+current.logoPath = selected.logoPath
+}
+current.isPosterOnly = nil
 memoryCache[cacheKey] = current
-Self.storeDisk(cacheKey, current)
+posterCache[cacheKey] = current
+storeDisk(cacheKey, current)
 }
 }
 if current.textlessPosterPaths == nil,
@@ -596,7 +824,7 @@ let oldLogo = current.logoPath
 current = Self.applyImageSelection(current, images)
 if current.logoPath == nil { current.logoPath = oldLogo }
 memoryCache[cacheKey] = current
-Self.storeDisk(cacheKey, current)
+storeDisk(cacheKey, current)
 }
 }
 return await revalidateLogo(current, cacheKey: cacheKey)
@@ -611,7 +839,7 @@ logoRevalidated.insert(cacheKey)
 var updated = match
 updated.logoPath = path
 memoryCache[cacheKey] = updated
-Self.storeDisk(cacheKey, updated)
+storeDisk(cacheKey, updated)
 return updated
 case .some(nil):
 // 请求成功但确实无可用 Logo：本会话不再重复拉。
@@ -631,10 +859,18 @@ let logos = images["logos"] as? [[String: Any]] else { return nil}
 return .some(Self.pickLogoPath(logos, originalLanguage: nil))
 }
 
+private func fetchImagesIfNeeded(mediaType: String, id: Int,
+priority: TmdbPriority,
+skip: Bool) async -> [String: Any]? {
+if skip { return nil }
+return await fetchImages(mediaType: mediaType, id: id, priority: priority)
+}
+
 /// 单独请求 /images 全语言候选（海报/背景/Logo 重选数据源）。
-private func fetchImages(mediaType: String, id: Int) async -> [String: Any]? {
+private func fetchImages(mediaType: String, id: Int,
+priority: TmdbPriority = .background) async -> [String: Any]? {
 guard let url = URL(string: TmdbSettings.apiBase + "/3/\(mediaType)/\(id)/images"),
-let data = await request(url),
+let data = await request(url, priority: priority),
 let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
 else { return nil }
 return json
@@ -723,14 +959,14 @@ return ((a["width"] as? NSNumber)?.intValue ?? 0)
 }
 }
 
-private func request(_ url: URL) async -> Data? {
-// 限流按单请求计（同 Android semaphore.withPermit）：旧版整条
-// 匹配链（search+detail+images）占一个名额，首页几十张卡片
-// 排队把 Hero 匹配堵在后面。
-await acquire()
+private func request(_ url: URL,
+priority: TmdbPriority = .card) async -> Data? {
+// 限流按单请求计（同 Android semaphore.withPermit），
+// 排队按优先级：Hero 当前页 > 邻页 > 卡片 > 后台补全。
+await acquire(priority)
 defer { release() }
 var req = URLRequest(url: url)
-req.timeoutInterval = 12
+req.timeoutInterval = 6
 let key = TmdbSettings.effectiveApiKey
 if key.hasPrefix("eyJ") {
 req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
@@ -742,24 +978,49 @@ if let withKey = components.url { req.url = withKey}
 }
 guard let (data, response) = try? await session.data(for: req),
 let http = response as? HTTPURLResponse,
-(200...299).contains(http.statusCode) else { return nil}
+(200...299).contains(http.statusCode) else { return nil }
 return data
 }
 
-private func acquire() async {
-if running < 4 {
+private func acquire(_ priority: TmdbPriority) async {
+if running < 4, waiters.isEmpty {
 running += 1
 return
 }
-await withCheckedContinuation { waiters.append($0)}
-running += 1
+waiterSeq += 1
+let seq = waiterSeq
+await withCheckedContinuation { continuation in
+waiters.append(Waiter(priority: priority, seq: seq,
+continuation: continuation))
+}
+// 名额由 release 直接转交，running 不变。
 }
 
 private func release() {
+// 唤醒优先级最高、同级最早排队的等待者，名额直接转交；
+// 无等待者才真正释放名额。
+guard !waiters.isEmpty else {
 running -= 1
-if !waiters.isEmpty {
-waiters.removeFirst().resume()
+return
 }
+var best = 0
+for index in waiters.indices.dropFirst() {
+let candidate = waiters[index]
+let current = waiters[best]
+if candidate.priority > current.priority
+|| (candidate.priority == current.priority
+&& candidate.seq < current.seq) {
+best = index
+}
+}
+waiters.remove(at: best).continuation.resume()
+}
+
+private func isNegativeFresh(_ cacheKey: String) -> Bool {
+guard let at = negativeCache[cacheKey] else { return false }
+if Date().timeIntervalSince(at) < Self.negativeTTL { return true }
+negativeCache[cacheKey] = nil
+return false
 }
 
 // MARK: 解析与匹配（口径同 Android TmdbApi.pickBest）
@@ -795,7 +1056,8 @@ backdropPath: item["backdrop_path"] as? String,
 logoPath: nil,
 cast: [],
 overview: item["overview"] as? String ?? "",
-releaseDate: date.isEmpty ? nil : date
+releaseDate: date.isEmpty ? nil : date,
+originalLanguage: (item["original_language"] as? String).flatMap { $0.isEmpty ? nil : $0 }
 ),
 year: Int(date.prefix(4)) ?? 0,
 language: item["original_language"] as? String ?? ""
@@ -965,7 +1227,7 @@ return ((a["vote_average"] as? NSNumber)?.doubleValue ?? 0)
 
 // MARK: 片名清洗/归一化（简化版 Android cleanTitle/normalizeForMatch）
 
-static func cleanTitle(_ raw: String) -> String {
+nonisolated static func cleanTitle(_ raw: String) -> String {
 var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 if let slash = text.firstIndex(of: "/") {
 text = String(text[..<slash]).trimmingCharacters(in: .whitespaces)
@@ -1018,7 +1280,7 @@ options: [.regularExpression,.caseInsensitive]
 return text.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : text
 }
 
-static func normalize(_ raw: String) -> String {
+nonisolated static func normalize(_ raw: String) -> String {
 let cleaned = cleanTitle(raw).replacingOccurrences(of: "剧场版", with: "剧场")
 let punctuation = CharacterSet(charactersIn: " \t！？!?，,。、；;：:·～~…—－“”‘’\"'（）()[]《》〈〉")
 return cleaned.lowercased()
@@ -1028,24 +1290,53 @@ return cleaned.lowercased()
 
 // MARK: 落盘缓存（UserDefaults JSON，上限 300 条）
 
-private static let diskKey = "tmdb_match_cache_v1"
+private static let diskKey = TmdbDiskSnapshot.key
+/// 落盘整表只解码一次并内存持有：旧版每次命中/写入都
+/// 整表重复解码，首页几十张卡片反复解 300 条 JSON。
+private var diskCacheMemory: [String: TmdbMatch]?
+private var diskPersistGeneration = 0
 
-private static func diskCache() -> [String: TmdbMatch] {
-guard let data = UserDefaults.standard.data(forKey: diskKey),
-let decoded = try? JSONDecoder().decode([String: TmdbMatch].self, from: data) else {
-return [:]
+private func diskEntry(_ key: String) -> TmdbMatch? {
+if diskCacheMemory == nil {
+// 与同步快照共用一次解码结果，整表全程只解码一次。
+diskCacheMemory = TmdbDiskSnapshot.shared.loadedTable()
 }
-return decoded
+return diskCacheMemory?[key]
 }
 
-private static func storeDisk(_ key: String, _ match: TmdbMatch) {
-var cache = diskCache()
+private func storeDisk(_ key: String, _ match: TmdbMatch) {
+_ = diskEntry(key)
+guard var cache = diskCacheMemory else { return }
+// 快速结果不覆盖已有全量结果，避免详情元数据被降级。
+if match.isPosterOnly == true,
+let existing = cache[key], existing.isPosterOnly != true {
+return
+}
 cache[key] = match
 if cache.count > 300 {
-for stale in cache.keys.prefix(cache.count - 300) { cache[stale] = nil}
+for stale in cache.keys.prefix(cache.count - 300) { cache[stale] = nil }
 }
+diskCacheMemory = cache
+TmdbDiskSnapshot.shared.set(match, forKey: key)
+scheduleDiskPersist()
+}
+
+/// 合并落盘：快速路径批量出图时不逐条整表编码，1.5s 内
+/// 多次写入只编码一次；代次作废清缓存前的待写任务。
+private func scheduleDiskPersist() {
+diskPersistGeneration += 1
+let generation = diskPersistGeneration
+Task { [weak self] in
+try? await Task.sleep(nanoseconds: 1_500_000_000)
+await self?.persistDisk(generation: generation)
+}
+}
+
+private func persistDisk(generation: Int) {
+guard generation == diskPersistGeneration,
+let cache = diskCacheMemory else { return }
 if let data = try? JSONEncoder().encode(cache) {
-UserDefaults.standard.set(data, forKey: diskKey)
+UserDefaults.standard.set(data, forKey: Self.diskKey)
 }
 }
 }
