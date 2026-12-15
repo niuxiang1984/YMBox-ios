@@ -461,6 +461,11 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     /// 变化时闪现一个窗口后自动退场（.task(id:) 计时，
     /// 文案再变重新计时）。
     @State private var danmakuStatusToastText: String?
+    /// 错误层延迟显示：起播失败先自动换线/fail-open
+    /// 重解析，3 秒内恢复就不弹（采集经常弹播放失败，
+    /// 用户 2026-12-15；过期预备地址重解析 14 秒，
+    /// 期间只显解析花瓣）。
+    @State private var delayedErrorMessage: String?
     /// 片头/片尾标记与音频模式、设置滑杆共用同一键。
     @State private var skipIntroSeconds = 0
     @State private var skipOutroSeconds = 0
@@ -526,7 +531,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 sideButtons(width: width, insets: insets)
                 osdLayer(topInset: insets.top)
                 bufferingLayer
-                if let error = model.errorMessage {
+                if let error = delayedErrorMessage {
                     errorLayer(message: error)
                 }
                 if model.danmakuOn, let danmakuStatus = model.danmakuStatusText,
@@ -579,6 +584,19 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             // 播放失败时徽章行可能未挂载/任务被取消，诊断停在
             // 初始「（未匹配）」；失败即用标题候选强制匹配一次，
             // 诊断写候选/规则/未命中原因（无运行时事实口径）。
+            .task(id: model.errorMessage) {
+                // 错误层延迟 3 秒：自动换线/重解析恢复
+                // 即清，不弹播放失败。
+                if let error = model.errorMessage {
+                    try? await Task.sleep(
+                        nanoseconds: 3_000_000_000)
+                    guard !Task.isCancelled,
+                          model.errorMessage == error else { return }
+                    delayedErrorMessage = error
+                } else {
+                    delayedErrorMessage = nil
+                }
+            }
             .task(id: model.errorMessage) {
                 guard model.errorMessage != nil,
                       let context else { return }
