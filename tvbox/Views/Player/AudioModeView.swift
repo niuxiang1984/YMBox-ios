@@ -85,6 +85,26 @@ struct AudioModeView: View {
         return insets
     }
 
+    /// 全屏尺寸：proxy+insets 与窗口 bounds 取小者（见
+    /// body 注释，防横屏安全区双重计数撑大布局）。
+    private static func fullScreenSize(proxySize: CGSize,
+                                       insets: EdgeInsets) -> CGSize {
+        let expanded = CGSize(
+            width: proxySize.width + insets.leading + insets.trailing,
+            height: proxySize.height + insets.top + insets.bottom)
+        #if os(iOS)
+        if let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap({ $0.windows })
+            .first(where: { $0.isKeyWindow }) {
+            return CGSize(
+                width: min(expanded.width, window.bounds.width),
+                height: min(expanded.height, window.bounds.height))
+        }
+        #endif
+        return expanded
+    }
+
     var body: some View {
         GeometryReader { proxy in
             // 不在外层 ignoresSafeArea：否则 proxy.safeAreaInsets
@@ -94,9 +114,13 @@ struct AudioModeView: View {
             // 取 key window 安全区兜底（同 PlayerChrome），否则
             // 返回钮叠状态栏时间、与首页站点钮不对齐。
             let insets = Self.resolvedInsets(proxy.safeAreaInsets)
-            let size = CGSize(
-                width: proxy.size.width + insets.leading + insets.trailing,
-                height: proxy.size.height + insets.top + insets.bottom)
+            // 全屏尺寸取窗口 bounds 封顶：宿主 ignoresSafeArea
+            // 时 proxy 已是全屏尺寸，再加安全区会把 size 撑大
+            // （横屏左右安全区各一份，整体右移、进度条出屏，
+            // 用户 2026-12-15 截图）；proxy 是安全区尺寸时
+            // proxy+insets 正好等于窗口。两种情况取小者。
+            let size = Self.fullScreenSize(proxySize: proxy.size,
+                                           insets: insets)
             ZStack {
                 background
                 if size.height >= size.width {
