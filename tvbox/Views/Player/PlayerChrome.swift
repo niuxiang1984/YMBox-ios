@@ -794,7 +794,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 actions.onInteract()
                 activePopup = .video
             } label: {
-                Image(systemName: "arrow.down.right.and.arrow.up.left.circle")
+                Image(systemName: "aspectratio")
                     .font(.system(size: 22, weight: .medium))
                     .foregroundStyle(.white)
                     .frame(width: 48, height: 48)
