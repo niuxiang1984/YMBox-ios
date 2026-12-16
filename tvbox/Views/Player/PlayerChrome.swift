@@ -1150,7 +1150,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
 
     private func functionLabel(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 14, weight: .medium))
+            .font(.system(size: 17, weight: .semibold))
             .foregroundStyle(.white)
             .lineLimit(1)
             .padding(.horizontal, 12)
