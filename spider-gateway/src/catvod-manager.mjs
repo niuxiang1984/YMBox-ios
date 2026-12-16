@@ -51,38 +51,40 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir) {
   // 过有凭据的旧 db。
   candidates.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
   const source = candidates[0];
-  if (current && (!source || current.score >= source.score)) {
-    await mkdir(backupDir, { recursive: true, mode: 0o700 }).catch(() => {});
-    const backup = path.join(backupDir, "db.json");
-    const existing = await validConfigDB(backup);
-    // 备份只被内容更丰富的 db 覆盖，空壳不许冲掉。
-    if (!existing || current.score >= existing.score) {
-      await copyFile(target, backup).catch(() => {});
-    }
-    return { migrated: false, backedUp: true };
-  }
   if (!source) return { migrated: false, backedUp: false };
   const tmp = `${target}.migrate-${process.pid}`;
-  if (current) {
-    // 合并而非覆盖：当前 db 缺的键（凭据/WebDAV）
-    // 从最丰富候选补，当前已有键保留。诊断扫描
-    // 有凭据但配置中心空，就是凭据在兄弟目录、
-    // 当前 db 是空壳（用户 2026-12-16）。
-    try {
-      const cur = JSON.parse(await readFile(target, "utf8"));
-      const src = JSON.parse(await readFile(source.file, "utf8"));
-      const merged = { ...src, ...cur };
-      for (const [k, v] of Object.entries(src)) {
-        if (v && typeof v === "object" && !Array.isArray(v)
-            && cur[k] && typeof cur[k] === "object") {
-          merged[k] = { ...v, ...cur[k] };
-        }
+  // 无条件深合并所有候选：当前 db 可能比候选大
+  // （默认键+历史）但缺凭据键，分数门槛挡住
+  // 迁移、配置还是没回来（用户 2026-12-16）。
+  // 当前非空值优先，缺/空从候选递归补。
+  const fillMissing = (dst, src) => {
+    for (const [k, v] of Object.entries(src)) {
+      const cur = dst[k];
+      if (v && typeof v === "object" && !Array.isArray(v)
+          && cur && typeof cur === "object"
+          && !Array.isArray(cur)) {
+        fillMissing(cur, v);
+      } else if (cur === undefined || cur === null
+                 || cur === ""
+                 || (Array.isArray(cur) && !cur.length)) {
+        dst[k] = v;
       }
-      await writeFile(tmp, JSON.stringify(merged));
-    } catch {
-      await copyFile(source.file, tmp);
     }
-  } else {
+    return dst;
+  };
+  try {
+    const merged = current
+      ? JSON.parse(await readFile(target, "utf8")) : {};
+    for (const candidate of candidates) {
+      fillMissing(merged,
+        JSON.parse(await readFile(candidate.file, "utf8")));
+    }
+    await writeFile(tmp, JSON.stringify(merged));
+    await mkdir(backupDir, { recursive: true, mode: 0o700 })
+      .catch(() => {});
+    await copyFile(tmp, path.join(backupDir, "db.json"))
+      .catch(() => {});
+  } catch {
     await copyFile(source.file, tmp);
   }
   await rename(tmp, target);
