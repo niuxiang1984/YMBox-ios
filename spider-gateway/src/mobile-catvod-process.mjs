@@ -45,7 +45,11 @@ export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, 
     workerData: { bundlePath, runtimeDir, maxLineBytes, disableListen: disableListen === true },
     execArgv: permissions,
     env: { NODE_ENV: 'development', UNDICI_NO_WASM_SIMD: '1' },
-    argv: [], stdout: true, stderr: true,
+    // stdout/stderr 管道在 iOS NodeMobile 上偶发
+    // EBADF worker 初始化失败（smdl 真机
+    // 2026-12-16）；不管道，日志走 parentPort
+    // 协议外丢弃。
+    argv: [], stdout: false, stderr: false,
     // 大包（9-10MB CatPaw）求值+Fastify 启动在
     // 160MB 堆下真机 abort 整 app（本地 Node 无此
     // 限额跑通，用户 2026-12-15 douer 接口闪退）。
@@ -54,8 +58,8 @@ export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, 
   });
   let closed = false;
   let stderrTail = '';
-  worker.stdout.resume();
-  worker.stderr.on('data', chunk => {
+  worker.stdout?.resume();
+  worker.stderr?.on('data', chunk => {
     stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2048);
   });
   result.stderrTail = () => stderrTail.trim().split('\n').filter(Boolean).slice(-3).join(' | ');
