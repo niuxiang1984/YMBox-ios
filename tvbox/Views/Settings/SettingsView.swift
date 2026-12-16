@@ -695,13 +695,12 @@ struct SettingsView: View {
         .onChange(of: apiConfig.configUrl) { _, _ in
             if verificationProbe.checkingConfigID != nil { verificationProbe.stop() }
         }
-        .fileImporter(
-            isPresented: $showLocalBundleImporter,
-            allowedContentTypes: [.data, .content, .plainText]
-        ) { result in
-            if case .success(let url) = result {
-                importLocalBundle(url)
+        .sheet(isPresented: $showLocalBundleImporter) {
+            LocalBundleDocumentPicker { url in
+                showLocalBundleImporter = false
+                if let url { importLocalBundle(url) }
             }
+            .ignoresSafeArea()
         }
     }
 
@@ -2251,5 +2250,36 @@ struct SettingsSliderRow: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
+    }
+}
+
+
+/// 本地导入用 UIKit 文档选择器：SwiftUI fileImporter 对 .js 的
+/// UTType 过滤在真机上把文件置灰（.javaScript/.item 均复现），
+/// UIDocumentPicker 以 .data 打开可选任意文件，asCopy 免安全域。
+struct LocalBundleDocumentPicker: UIViewControllerRepresentable {
+    let onPick: (URL?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.data], asCopy: true)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        return picker
+    }
+
+    func updateUIViewController(
+        _ controller: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL?) -> Void
+        init(onPick: @escaping (URL?) -> Void) { self.onPick = onPick }
+        func documentPicker(
+            _ controller: UIDocumentPickerViewController,
+            didPickDocumentsAt urls: [URL]) { onPick(urls.first) }
+        func documentPickerWasCancelled(
+            _ controller: UIDocumentPickerViewController) { onPick(nil) }
     }
 }
