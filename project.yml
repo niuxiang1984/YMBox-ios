@@ -17,10 +17,6 @@ configFiles:
 packages:
   MobileNodeRuntime:
     path: Vendor/MobileNodeRuntime
-  # MPVKit 已移除：其 Libav* 二进制 target 与 KSPlayer 依赖的
-  # FFmpegKit 同名，SwiftPM 包图解析直接报错（CI run 48939909058），
-  # 且 MPV 仅 macOS 用。代码侧 canImport(Libmpv) 守卫，移除后
-  # macOS 自动无 mpv 引擎、回退系统内核，iOS 不受影响。
   # AetherEngine 内核（ae-trial 分支试用，替换 KSPlayer 2.3.4）：
   # 仅 SPM，LGPL-3.0+App Store 例外，FFmpeg 动态 framework。
   # 要求 Xcode 27/Swift 6.4、iOS 17.4+/macOS 14.4+，精确锁定。
@@ -110,10 +106,6 @@ targets:
       - package: AetherEngine
         product: AetherEngine
     sources:
-      - path: Vendor/MPVMoltenVK/video/out/vulkan/context_moltenvk.m
-        compilerFlags: "-fno-objc-arc -fno-modules -ffile-prefix-map=$(SRCROOT)=."
-      - path: Vendor/MPVCoreAudio/audio/out/ao_coreaudio.c
-        compilerFlags: "-ffile-prefix-map=$(SRCROOT)=."
       - path: tvbox
         excludes:
           - Info.plist
@@ -132,7 +124,6 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tvbox.app.macos
-        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Vendor/MPVCoreAudio $(SRCROOT)/Vendor/MPVMoltenVK $(SRCROOT)/Vendor/MPVMoltenVK/include $(SRCROOT)/Vendor/MPVCoreAudio/options"
         INFOPLIST_FILE: tvbox/Info.plist
         GENERATE_INFOPLIST_FILE: YES
         CURRENT_PROJECT_VERSION: "29"

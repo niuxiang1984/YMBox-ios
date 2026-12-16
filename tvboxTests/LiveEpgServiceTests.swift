@@ -58,4 +58,62 @@ final class LiveEpgServiceTests: XCTestCase {
         XCTAssertEqual(ApiConfig.m3uAttribute("group-title", in: line), "央视")
         XCTAssertNil(ApiConfig.m3uAttribute("tvg-name", in: line))
     }
+
+    func testM3uHeaderEpgUrlsThreeSpellings() {
+        XCTAssertEqual(
+            ApiConfig.m3uHeaderEpgUrls(in: #"#EXTM3U tvg-url="https://a/epg.xml.gz""#),
+            ["https://a/epg.xml.gz"]
+        )
+        XCTAssertEqual(
+            ApiConfig.m3uHeaderEpgUrls(in: #"#EXTM3U x-tvg-url="https://b/epg.xml,https://c/epg.xml""#),
+            ["https://b/epg.xml", "https://c/epg.xml"]
+        )
+        XCTAssertEqual(
+            ApiConfig.m3uHeaderEpgUrls(in: #"#EXTM3U url-tvg="https://d/epg.xml""#),
+            ["https://d/epg.xml"]
+        )
+        // tvg-url 不得误吃 x-tvg-url 后半截。
+        XCTAssertNil(ApiConfig.m3uAttribute("tvg-url", in: #"#EXTM3U x-tvg-url="https://b/epg.xml""#))
+    }
+
+    func testBuildUrlKeepsXmlGzGuideAddress() {
+        XCTAssertEqual(
+            LiveEpgService.buildUrl(template: "https://epg.example.com/guide.xml.gz", channelName: "CCTV1"),
+            "https://epg.example.com/guide.xml.gz"
+        )
+        XCTAssertTrue(LiveEpgService.isGuideAddress("https://x/epg.xml?token=1"))
+        XCTAssertFalse(LiveEpgService.isGuideAddress("https://x/api?ch={name}"))
+    }
+
+    func testQueryNamesFallbackOrder() {
+        var channel = LiveChannelItem(channelName: "CCTV-1 综合")
+        channel.tvgId = "cctv1"
+        channel.tvgName = "CCTV1"
+        XCTAssertEqual(LiveEpgService.queryNames(for: channel), ["cctv1", "CCTV1", "CCTV-1", "CCTV-1 综合"])
+    }
+
+    func testXmlMultiKeyMatchViaDisplayName() {
+        let day = DateFormatter()
+        day.dateFormat = "yyyyMMdd"
+        let today = day.string(from: Date())
+        let body = """
+        <?xml version="1.0"?><tv>
+        <channel id="id-001"><display-name>CCTV-1高清</display-name></channel>
+        <channel id="id-002"><display-name>湖南卫视</display-name></channel>
+        <programme start="\(today)190000 +0800" stop="\(today)193000 +0800" channel="id-001"><title>新闻联播</title></programme>
+        <programme start="\(today)200000 +0800" stop="\(today)210000 +0800" channel="id-002"><title>晚会</title></programme>
+        </tv>
+        """
+        var channel = LiveChannelItem(channelName: "CCTV1")
+        channel.tvgName = "CCTV-1"
+        let list = LiveEpgService.parseXml(body: body, channel: channel)
+        XCTAssertEqual(list.map(\.title), ["新闻联播"])
+    }
+
+    func testGunzipGuide() {
+        let base64 = "H4sIAICTImsC/7Oxr8jNUShLLSrOzM+zVTLUM1BSSM1Lzk/JzEu3VQoNcdO1ULK3sykps7NJzkjMy0vNUchMsVVKTi4pM1Sys0nJLC7ISazUzUvMTbVzdg4J0zW00UcRtNGH6gOygKYAAK8F1gRwAAAA"
+        let data = Data(base64Encoded: base64)!
+        let text = LiveEpgService.decodeGuideData(data)
+        XCTAssertTrue(text?.contains("CCTV-1") == true)
+    }
 }

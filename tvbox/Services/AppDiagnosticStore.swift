@@ -187,8 +187,6 @@ final class AppDiagnosticStore: ObservableObject {
     func report() -> String {
         let version = Bundle.main.object(
             forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
-        let build = Bundle.main.object(
-            forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         #if os(iOS)
         let system = "iOS \(UIDevice.current.systemVersion) \(UIDevice.current.model)"
         #else
@@ -196,7 +194,7 @@ final class AppDiagnosticStore: ObservableObject {
         #endif
         return """
         YMBox-ios 诊断
-        App \(version) (\(build)) · \(system)
+        App \(version) · \(system)
         时间 \(ISO8601DateFormatter().string(from: Date()))
 
         [播放]

@@ -1,9 +1,13 @@
-import { createRequire } from "node:module";
+import { builtinModules, createRequire } from "node:module";
 import { writeSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
+import { createConnection } from "node:net";
 import { readBoundedText } from "./bounded-response.mjs";
+import { createResourceContext, forceCloseResources, installResourceTracking, wrapTrackedModule } from "./catvod-resources.mjs";
+import fs from "node:fs";
+import path from "node:path";
 import { startParentWatchdog } from "./process-lifecycle.mjs";
 
 function escapeRegex(value) {
@@ -364,16 +368,18 @@ export function createSiteRequestQueue() {
   };
 }
 
-export async function runCatVod(bundlePath, options = {}) {
+// In-process engine (Arcane-style model, our own implementation): the
+// bundle is evaluated in the gateway's own isolate, no worker. Switching
+// interfaces is then stop-old -> clear require cache -> evaluate new,
+// with no two-engine overlap peak. Resource ownership tracking lets the
+// manager force-close the old bundle's timers/sockets on switch.
+export async function createCatVodEngine(bundlePath, options = {}) {
   if (!bundlePath) throw new Error("Bundle path is required");
-  // fd 3 is a dedicated control channel. Third-party bundles may write logs to
-  // stdout even after console is replaced, so stdout cannot carry protocol data.
-  const writeLine = options.writeLine || ((value) => writeSync(3, value));
-  const log = (...values) => process.stderr.write(`${values.map(String).join(" ").slice(0, 2048)}\n`);
-  console.log = log;
-  console.info = log;
-  console.warn = log;
-  console.error = log;
+  installResourceTracking();
+  const resourceContext = options.resourceContext
+    || createResourceContext(bundlePath);
+  const runtimeDir = options.runtimeDir || process.cwd();
+  return resourceContext.run(async () => {
   globalThis.__catvodListen = listenCatVodServer;
   globalThis.__catvodListenStatus = options.disableListen
     ? { listening: false, host: "", port: 9988, error: "listener disabled (degraded session)" }
@@ -386,10 +392,69 @@ export async function runCatVod(bundlePath, options = {}) {
   globalThis.catServerFactory = (handler) => createServer(handler);
   globalThis.catDartServerPort = () => 0;
   globalThis.messageToDart = async () => null;
+  // CatPawOpen host contract (Arcane host.js injects the same names):
+  // DB_NAME is the bundle's config database. Point it at the session
+  // runtimeDir so netdisk logins keep landing in the credential
+  // runtimeDir/db.json the manager migrates and backs up.
+  globalThis.DB_NAME = path.join(runtimeDir, "db.json");
 
   const source = await readFile(bundlePath, "utf8");
   const baseRequire = createRequire(pathToFileURL(bundlePath));
-  const localRequire = options.wrapRequire ? options.wrapRequire(baseRequire) : baseRequire;
+  const scopedPath = value => typeof value === "string" && !path.isAbsolute(value)
+    ? path.resolve(runtimeDir, value) : value;
+  const twoPaths = new Set(["copyFile", "cp", "link", "rename", "symlink"]);
+  const onePath = new Set(["access", "appendFile", "chmod", "chown", "exists",
+    "lchmod", "lchown", "lstat", "lutimes", "mkdir", "mkdtemp", "open",
+    "openAsBlob", "opendir", "readFile", "readdir", "readlink", "realpath",
+    "rm", "rmdir", "stat", "statfs", "truncate", "unlink", "utimes", "watch",
+    "watchFile", "unwatchFile", "writeFile", "createReadStream",
+    "createWriteStream"]);
+  const scopedFS = target => new Proxy(target, {
+    get(object, property) {
+      if (property === "promises") return scopedFS(fs.promises);
+      const value = object[property];
+      const name = String(property).replace(/Sync$/, "");
+      if (typeof value !== "function"
+          || (!onePath.has(name) && !twoPaths.has(name))) return value;
+      return (...args) => {
+        args[0] = scopedPath(args[0]);
+        if (twoPaths.has(name)) args[1] = scopedPath(args[1]);
+        return Reflect.apply(value, object, args);
+      };
+    }
+  });
+  const engineRequire = name => {
+    if (name === "fs" || name === "node:fs") return scopedFS(fs);
+    if (name === "fs/promises" || name === "node:fs/promises") {
+      return scopedFS(fs.promises);
+    }
+    return wrapTrackedModule(name, baseRequire(name), resourceContext);
+  };
+  const localRequire = options.wrapRequire
+    ? options.wrapRequire(engineRequire) : engineRequire;
+  // MiraPlay-style host environment: every Node builtin is reachable
+  // as a global (bare `fs`/`http`/`crypto`/... in bundle code), routed
+  // through engineRequire so fs relative paths stay scoped to the
+  // credential runtimeDir and net/http/timers stay resource-tracked
+  // for force-close on interface switch. Existing globals (console,
+  // Buffer, URL, process, timers) are never clobbered.
+  for (const name of builtinModules) {
+    const bare = name.replace(/^node:/, "");
+    if (!/^[a-z][a-z0-9_]*$/.test(bare)) continue;
+    // Requiring these has host side effects; bundles can still
+    // require() them explicitly like any other builtin.
+    if (["test", "repl", "cluster", "domain"].includes(bare)) continue;
+    // Existing globals stay, except crypto: the WebCrypto global has
+    // no createHash, and node:crypto is a superset (subtle/randomUUID
+    // included), so bundles expecting the Node module get it.
+    if (bare in globalThis && bare !== "crypto") continue;
+    try {
+      // crypto is a getter-only global; redefine it (configurable).
+      Object.defineProperty(globalThis, bare, {
+        value: engineRequire(bare), writable: true, configurable: true
+      });
+    } catch {}
+  }
   const bundleDir = bundlePath.replace(/\/[^/]*$/, "");
   const evaluate = (code, moduleObject) => new Function(
     "require", "module", "exports", "__filename", "__dirname", code
@@ -509,6 +574,16 @@ export async function runCatVod(bundlePath, options = {}) {
   }
 
   async function handle(message) {
+    if (message.type === "suspendListen") return { listen: await suspendListen() };
+    if (message.type === "resumeListen") return { listen: await resumeListen() };
+    if (message.type === "repairListen") return { listen: await repairListen() };
+    if (suspended && globalThis.__catvodGenericHTTP) {
+      // Generic bundles are reached over real HTTP, so a demand
+      // arriving while suspended must bring the listener back
+      // first. Fastify-style bundles answer via inject with the
+      // listener down and stay suspended until resume/proxy need.
+      await resumeListen();
+    }
     if (message.type === "catalog") {
       const config = await inject("get", "/config");
       const sites = Array.isArray(config?.video?.sites) ? config.video.sites : [];
@@ -527,8 +602,7 @@ export async function runCatVod(bundlePath, options = {}) {
       // leaving a once-failed listener dead for the whole session.
       if (message.ensure === true && !options.disableListen
           && !globalThis.__catvodListenStatus?.listening) {
-        const hosts = globalThis.__catvodListenHosts || ["0.0.0.0", "127.0.0.1"];
-        await listenCatVodServer(server, 9988, hosts);
+        await resumeListen();
       }
       return { listen: globalThis.__catvodListenStatus };
     }
@@ -550,8 +624,9 @@ export async function runCatVod(bundlePath, options = {}) {
     const resolved = await resolvePlayerResult(site, result, message.arguments.id);
     if (!hasLocalProxyURL(resolved)) return resolved;
     if (!options.disableListen && !globalThis.__catvodListenStatus?.listening) {
-      const hosts = globalThis.__catvodListenHosts || ["0.0.0.0", "127.0.0.1"];
-      await listenCatVodServer(server, 9988, hosts);
+      // A local-proxy play URL is real demand for the listener,
+      // even in the background: resume the same server object.
+      await resumeListen();
     }
     const status = globalThis.__catvodListenStatus;
     if (!status?.listening) {
@@ -561,30 +636,239 @@ export async function runCatVod(bundlePath, options = {}) {
     return normalizePlayerLocalProxy(resolved, status);
   }
 
-  const lines = readline.createInterface({ input: options.input || process.stdin, crlfDelay: Infinity });
-  const active = new Set();
   const enqueueSiteRequest = createSiteRequestQueue();
-  const maximumConcurrentRequests = 3;
+  const exportsObject = globalThis.__catvodExports;
+  let stopped = false;
+
+  // Background lifecycle (Arcane-style light suspend + ReelFlow-style
+  // listener repair, our own implementation): suspend closes only
+  // the bundle's HTTP listener socket. The module object, provider
+  // state, initialized routes and config db all stay in memory;
+  // resume re-listens the same server object on the same port
+  // instead of re-evaluating the bundle. inject() keeps working
+  // while suspended, so catalog/invoke never need the socket.
+  let suspended = false;
+  let savedListen = null;
+  const httpServerOf = () => {
+    // Fastify-style: server.server is the http.Server. Generic
+    // self-listen bundles: `server` here is our fetch-inject
+    // shim and the real listener is globalThis.__catvodServer.
+    const candidates = [server.server,
+      globalThis.__catvodServer?.server,
+      globalThis.__catvodServer, server];
+    return candidates.find(candidate => candidate
+      && typeof candidate.listen === "function"
+      && typeof candidate.close === "function"
+      && !candidate.inject) || null;
+  };
+  const syncListenStatus = (status) => {
+    globalThis.__catvodListenStatus = status;
+    return status;
+  };
+  async function closeListener(force) {
+    const httpServer = httpServerOf();
+    if (!httpServer?.listening) return;
+    const address = httpServer.address?.();
+    if (address && typeof address === "object") {
+      savedListen = { host: address.address, port: address.port };
+    }
+    try { httpServer.closeIdleConnections?.(); } catch {}
+    if (force) {
+      try { httpServer.closeAllConnections?.(); } catch {}
+    }
+    await Promise.race([
+      new Promise(resolve => {
+        try { httpServer.close(() => resolve()); }
+        catch { resolve(); }
+      }),
+      new Promise(resolve => setTimeout(resolve, 1_000))
+    ]);
+    if (httpServer.listening) {
+      try { httpServer.closeAllConnections?.(); } catch {}
+      await Promise.race([
+        new Promise(resolve => {
+          try { httpServer.close(() => resolve()); }
+          catch { resolve(); }
+        }),
+        new Promise(resolve => setTimeout(resolve, 500))
+      ]);
+    }
+  }
+  async function suspendListen() {
+    if (stopped) return globalThis.__catvodListenStatus;
+    const status = globalThis.__catvodListenStatus;
+    if (status?.listening && status.port) {
+      savedListen = { host: status.host || "0.0.0.0", port: status.port };
+    }
+    suspended = true;
+    // Never bundle stop()/fastify close(): both are terminal for
+    // the module/server object we want to resume as-is.
+    await closeListener(false);
+    return syncListenStatus({
+      listening: false, host: "",
+      port: savedListen?.port || status?.port || 9988,
+      error: "suspended (background)"
+    });
+  }
+  async function resumeListen() {
+    if (options.disableListen) {
+      suspended = false;
+      return globalThis.__catvodListenStatus;
+    }
+    if (!suspended && globalThis.__catvodListenStatus?.listening) {
+      return globalThis.__catvodListenStatus;
+    }
+    suspended = false;
+    const port = savedListen?.port
+      || globalThis.__catvodListenStatus?.port || 9988;
+    const hosts = [...new Set([
+      savedListen?.host,
+      ...(globalThis.__catvodListenHosts || ["0.0.0.0", "127.0.0.1"])
+    ].filter(Boolean))];
+    const httpServer = httpServerOf();
+    if (httpServer && (httpServer === server
+        || globalThis.__catvodGenericHTTP)) {
+      // Raw http.Server bundle (generic self-listen): re-listen
+      // the same object directly; listenCatVodServer speaks the
+      // Fastify listen({port, host}) shape.
+      let lastError = null;
+      for (let candidate = port; candidate < port + 10; candidate += 1) {
+        for (const host of hosts) {
+          try {
+            await new Promise((resolve, reject) => {
+              const onError = error => reject(error);
+              httpServer.once("error", onError);
+              httpServer.listen(candidate, host, () => {
+                httpServer.off("error", onError);
+                resolve();
+              });
+            });
+            const address = httpServer.address?.();
+            return syncListenStatus({
+              listening: true,
+              host: typeof address === "object" && address
+                ? address.address : host,
+              port: typeof address === "object" && address
+                ? address.port : candidate,
+              error: ""
+            });
+          } catch (error) {
+            lastError = error;
+            if (error?.code === "EADDRINUSE") break;
+          }
+        }
+        if (lastError?.code !== "EADDRINUSE") break;
+      }
+      return syncListenStatus({
+        listening: false, host: "", port,
+        error: String(lastError?.message || lastError || "resume failed")
+          .slice(0, 300)
+      });
+    }
+    return listenCatVodServer(server, port, hosts);
+  }
+  async function repairListen() {
+    if (options.disableListen || stopped) {
+      return globalThis.__catvodListenStatus;
+    }
+    if (suspended || !globalThis.__catvodListenStatus?.listening) {
+      return resumeListen();
+    }
+    // Status claims listening, but iOS suspension can kill the
+    // socket underneath a surviving process (ReelFlow's repair
+    // case): probe with a real loopback connect, and only
+    // rebuild the listener — module/state untouched — if dead.
+    const port = globalThis.__catvodListenStatus.port || 9988;
+    const alive = await new Promise(resolve => {
+      const socket = createConnection({ host: "127.0.0.1", port });
+      const done = value => { socket.destroy(); resolve(value); };
+      socket.setTimeout(800, () => done(false));
+      socket.once("connect", () => done(true));
+      socket.once("error", () => done(false));
+    });
+    if (alive) return globalThis.__catvodListenStatus;
+    savedListen = {
+      host: globalThis.__catvodListenStatus.host || "0.0.0.0", port
+    };
+    await closeListener(true);
+    syncListenStatus({
+      listening: false, host: "", port, error: "listener dead, repairing"
+    });
+    return resumeListen();
+  }
+  return {
+    resourceContext,
+    get listenStatus() { return globalThis.__catvodListenStatus; },
+    get suspended() { return suspended; },
+    suspendListen,
+    resumeListen,
+    repairListen,
+    handle(message) {
+      return resourceContext.run(() => enqueueSiteRequest(
+        message.site?.api || "__catalog__", () => handle(message)));
+    },
+    // Switch path: force-close owned sockets/timers first, then give
+    // bundle stop() a 1s race, then clear require cache entries the
+    // bundle loaded so the next interface evaluates fresh.
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      forceCloseResources(resourceContext);
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => exportsObject?.stop?.()),
+          new Promise(resolve => setTimeout(resolve, 1_000))
+        ]);
+      } catch {}
+      forceCloseResources(resourceContext);
+      const bundleDir = bundlePath.replace(/\/[^/]*$/, "");
+      for (const key of Object.keys(baseRequire.cache || {})) {
+        if (key.startsWith(bundleDir) || key.startsWith(runtimeDir)) {
+          delete baseRequire.cache[key];
+        }
+      }
+      if (globalThis.__catvodExports === exportsObject) {
+        delete globalThis.__catvodExports;
+        delete globalThis.__catvodServer;
+        delete globalThis.__catvodGenericHTTP;
+      }
+    }
+  };
+  });
+}
+
+// Child-process entry (desktop gateway): same engine, JSON-lines protocol.
+export async function runCatVod(bundlePath, options = {}) {
+  const writeLine = options.writeLine || ((value) => writeSync(3, value));
+  const log = (...values) =>
+    process.stderr.write(`${values.map(String).join(" ").slice(0, 2048)}\n`);
+  console.log = log;
+  console.info = log;
+  console.warn = log;
+  console.error = log;
+  const engine = await createCatVodEngine(bundlePath, options);
+  const lines = readline.createInterface({
+    input: options.input || process.stdin, crlfDelay: Infinity });
+  const active = new Set();
   for await (const line of lines) {
     const task = (async () => {
       let message;
       try {
         message = JSON.parse(line);
-        const result = await enqueueSiteRequest(
-          message.site?.api || "__catalog__",
-          () => handle(message)
-        );
+        const result = await engine.handle(message);
         writeLine(`${JSON.stringify({ id: message.id, ok: true, result })}\n`);
       } catch (error) {
-        writeLine(`${JSON.stringify({ id: message?.id, ok: false, code: "CATVOD_ERROR", message: error.message || "CatVod execution failed" })}\n`);
+        writeLine(`${JSON.stringify({ id: message?.id, ok: false,
+          code: "CATVOD_ERROR",
+          message: error.message || "CatVod execution failed" })}\n`);
       }
     })();
     active.add(task);
     task.finally(() => active.delete(task));
-    if (active.size >= maximumConcurrentRequests) await Promise.race(active);
+    if (active.size >= 3) await Promise.race(active);
   }
   await Promise.allSettled(active);
-  await globalThis.__catvodExports.stop?.();
+  await engine.stop();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {

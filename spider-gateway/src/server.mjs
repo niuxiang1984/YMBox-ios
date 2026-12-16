@@ -230,39 +230,102 @@ export function createGateway(config, dependencies = {}) {
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;
 
+  // Background lifecycle state. Suspended = listeners down on
+  // purpose (idle background), sessions/state resident; the
+  // watchdog must not "heal" it back up.
+  let suspended = false;
+  let boundPort = 0;
+  async function closeListener(force) {
+    if (!server.listening) return;
+    try { server.closeIdleConnections?.(); } catch {}
+    if (force) {
+      try { server.closeAllConnections?.(); } catch {}
+    }
+    await Promise.race([
+      new Promise(resolve => server.close(() => resolve())),
+      new Promise(resolve => setTimeout(resolve, 1_000))
+    ]);
+    if (server.listening) {
+      try { server.closeAllConnections?.(); } catch {}
+      await Promise.race([
+        new Promise(resolve => server.close(() => resolve())),
+        new Promise(resolve => setTimeout(resolve, 500))
+      ]);
+    }
+  }
+  async function listenOn(port) {
+    config.port = port;
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(config.port, config.host, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    boundPort = server.address()?.port || port;
+    return server.address();
+  }
+
   return {
     server,
-    async listen() {
-      await new Promise((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(config.port, config.host, () => {
-          server.off("error", reject);
-          resolve();
-        });
-      });
-      return server.address();
+    get suspended() { return suspended; },
+    status() {
+      return {
+        suspended,
+        catVod: typeof catVod.status === "function" ? catVod.status() : null
+      };
     },
-    // Overnight suspension kills the listening socket while the
-    // Node thread/event loop survive: clients get cannotConnect
-    // forever and the restart endpoint is unreachable too. Close
-    // and re-listen (same port when possible) + drop CatVod
-    // sessions whose sockets died with the suspension.
+    async listen() {
+      suspended = false;
+      return listenOn(config.port);
+    },
+    // Idle-background light suspend (Arcane-style): stop taking
+    // new gateway requests and close bundle listeners, but keep
+    // every session/module/state object for same-object resume.
+    // In-flight requests are not force-killed (native only calls
+    // this when no keepalive task is running and not playing).
+    async suspend() {
+      if (suspended) return;
+      suspended = true;
+      await closeListener(false);
+      if (typeof catVod.suspend === "function") await catVod.suspend();
+    },
+    // Foreground resume: same gateway port when possible, same
+    // CatVod sessions; no bundle re-evaluation.
+    async resume() {
+      suspended = false;
+      let address = server.address();
+      if (!server.listening) {
+        try {
+          address = await listenOn(boundPort || config.port || 0);
+        } catch {
+          address = await listenOn(0);
+        }
+      }
+      if (typeof catVod.resume === "function") await catVod.resume();
+      return address;
+    },
+    // Listener repair (ReelFlow-style): iOS suspension can kill
+    // loopback sockets under a surviving process. Rebuild only
+    // the listening sockets — gateway + bundle — on the same
+    // objects. The old relisten() also reset every CatVod
+    // session, forcing a full bundle reload after backgrounding.
     async relisten() {
-      const previousPort = server.address()?.port || config.port || 0;
-      try { server.closeAllConnections?.(); } catch {}
-      if (server.listening) {
-        await new Promise((resolve) => server.close(() => resolve()));
-      }
-      if (typeof catVod.reset === "function") catVod.reset();
+      suspended = false;
+      const previousPort = server.address()?.port || boundPort
+        || config.port || 0;
+      await closeListener(true);
+      let address;
       try {
-        config.port = previousPort;
-        return await this.listen();
+        address = await listenOn(previousPort);
       } catch {
-        config.port = 0;
-        return await this.listen();
+        address = await listenOn(0);
       }
+      if (typeof catVod.repair === "function") await catVod.repair();
+      return address;
     },
     async close() {
+      suspended = false;
       workers.close();
       catVod.close();
       if (!server.listening) return;

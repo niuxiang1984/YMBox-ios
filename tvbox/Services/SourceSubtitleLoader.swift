@@ -1,6 +1,6 @@
 import Foundation
 
-/// Ownership follows the mpv session, so a file outlives native subtitle parsing.
+/// Ownership follows the playback session, so a file outlives native subtitle parsing.
 final class SourceSubtitleFile: @unchecked Sendable {
     let url: URL
     private let directory: URL

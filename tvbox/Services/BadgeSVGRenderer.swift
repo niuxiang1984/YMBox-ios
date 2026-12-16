@@ -37,25 +37,7 @@ final class BadgeSVGRenderer {
     /// 本地/内存缓存/磁盘缓存/远程 + 成败原因。
     private var lastOutcomes: [String: String] = [:]
 
-    /// 本地预渲染 PNG 同步取图（Store 命中即上屏用）。
-    func localImage(for urlString: String) -> PlatformImage? {
-        let key = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let fileName = Self.localIconFileName(from: key),
-              let png = Self.bundledPNGData(fileName: fileName),
-              let image = PlatformImage(data: png),
-              Self.hasVisiblePixels(image) else { return nil }
-        lastOutcomes[key] = "本地预渲染PNG·\(Int(image.size.width))x\(Int(image.size.height))"
-        return image
-    }
 
-    /// 本地预渲染 PNG 文件 URL（Row AsyncImage 直显用）。
-    nonisolated static func localPNGURL(for urlString: String) -> URL? {
-        guard let fileName = localIconFileName(from: urlString) else { return nil }
-        let base = (fileName as NSString).deletingPathExtension
-        return Bundle.main.url(forResource: base, withExtension: "png",
-                               subdirectory: "BadgeIcons")
-            ?? Bundle.main.url(forResource: base, withExtension: "png")
-    }
 
     func outcome(for urlString: String) -> String {
         lastOutcomes[urlString.trimmingCharacters(
@@ -203,7 +185,7 @@ final class BadgeSVGRenderer {
         return decoded
     }
 
-    /// 随包 78 枚通用图标文件名（诊断逐枚验可读，定位打包
+    /// 随包 75 枚通用图标 SVG 文件名（hdr-x/hdr10-c/hdr10p-c 三枚大 SVG 已删，只留预渲染 PNG）（诊断逐枚验可读，定位打包
     /// 方式变化导致整批失效；与 Resources/BadgeIcons 一一对应）。
     nonisolated static let bundledIconNames = [
         "1080p-a.svg", "480p-b.svg", "4Kx-1.svg", "5.1-d.svg",
@@ -215,7 +197,7 @@ final class BadgeSVGRenderer {
         "dolby-digitalplus-x.svg", "dolby-vision-x.svg",
         "dts-hd-ma.svg", "dts-hd.svg", "dts-x.svg", "dts.svg",
         "dual.svg", "dvd.svg", "en.svg", "flac.svg",
-        "guopei.svg", "hdr-x.svg", "hdr10-c.svg", "hdr10p-c.svg",
+        "guopei.svg",
         "hdrvivid.svg", "hdrip.svg", "hdtv.svg", "hevc-1.svg",
         "hfr.svg", "highbit.svg", "hlg.svg", "hot.svg",
         "imax-e.svg", "imax.svg", "iso.svg", "jp.svg",
@@ -235,7 +217,7 @@ final class BadgeSVGRenderer {
     private nonisolated(unsafe) static var bundledCache: [String: Data] = [:]
     private nonisolated(unsafe) static var bundledCountCache: Int?
 
-    /// 78 枚中实际可读数（诊断用，结果缓存）。
+    /// 75 枚中实际可读数（诊断用，结果缓存）。
     nonisolated static var bundledIconCount: Int {
         bundledLock.lock()
         let cached = bundledCountCache

@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import AVFoundation
 #if os(macOS)
 import AppKit
 #endif
@@ -40,6 +41,19 @@ struct LiveView: View {
     @State private var timeoutTask: Task<Void, Never>?
     @State private var playbackStarted = false
     @State private var nowText = ""
+    /// 直播网速文案（系统内核 accessLog / AE 遥测回调）。
+    @State private var liveSpeedText = "0B/s"
+    // 本地 DVR（学 Arcane）：暂停回拖/落后提示/回直播。
+    // AE 控制器由本页持有并传 sharedController，轮询读
+    // 窗口，不订阅其 @Published 防整页逐 tick 重渲染。
+    @State private var aeController = AetherPlayerSessionController()
+    @State private var livePaused = false
+    @State private var dvrWindowStart: Double = 0
+    @State private var dvrEdge: Double = 0
+    @State private var dvrCurrent: Double = 0
+    @State private var dvrScrubValue: Double? = nil
+    private let speedTimer = Timer.publish(
+        every: 1, on: .main, in: .common).autoconnect()
     @State private var overlayVisible = true
     @State private var autoSwitchCount = 0
     /// 原生分页换台当前页（0/1/2，1 为中间页）：滑到边页触发换台后复位。
@@ -97,8 +111,10 @@ struct LiveView: View {
             updateClock()
         }
         .onReceive(clockTimer) { _ in updateClock() }
+        .onReceive(speedTimer) { _ in updateLiveSpeed(); updateDvrState() }
         .onChange(of: viewModel.currentChannel?.currentUrl) { _, newValue in
             playbackStarted = false
+            resetDvrState()
             scheduleTimeoutSwitch()
             if selectedEngine == .system {
                 playChannel(url: newValue)
@@ -110,6 +126,7 @@ struct LiveView: View {
             resetFailureTracking(for: viewModel.currentChannel)
         }
         .onChange(of: selectedEngine) { _, _ in
+            resetDvrState()
             if selectedEngine == .system {
                 playChannel(url: viewModel.currentChannel?.currentUrl)
             } else {
@@ -287,7 +304,18 @@ struct LiveView: View {
                 }
                 .opacity(!isFullScreen || overlayVisible ? 1 : 0)
                 Spacer()
+                dvrBar
+                    .opacity(!isFullScreen || overlayVisible ? 1 : 0)
                 HStack {
+                    if showSpeed {
+                        Text(liveSpeedText)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.4))
+                            .clipShape(Capsule())
+                    }
                     Spacer()
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) { isFullScreen.toggle() }
@@ -332,16 +360,7 @@ struct LiveView: View {
     @ViewBuilder
     private var playerSurface: some View {
         let url = viewModel.currentChannel?.currentUrl ?? ""
-        if selectedEngine == .mpv {
-            #if os(macOS) && canImport(Libmpv)
-            if !url.isEmpty {
-                MPVPlayerView(urlString: url, isLive: true,
-                              onPlaybackFailed: { handlePlaybackFailure() },
-                              onToggleFullScreen: { toggleWindowFullScreen() })
-                    .id("mpv-live-\(url)-\(viewModel.currentChannel?.id ?? "")-\(reloadToken)")
-            }
-            #endif
-        } else if selectedEngine == .aether {
+        if selectedEngine == .aether {
             if !url.isEmpty {
                 AetherPlayerContentView(
                     urlString: url,
@@ -353,7 +372,9 @@ struct LiveView: View {
                             autoSwitchCount = 0
                         }
                     },
+                    sharedController: aeController,
                     onPlaybackFailed: { handlePlaybackFailure() },
+                    onNetSpeedChanged: { liveSpeedText = $0 },
                     interactive: false
                 )
                 // 不按频道重建播放面：连续快速换台时旧
@@ -484,6 +505,183 @@ struct LiveView: View {
     private func epgLine(_ epg: Epginfo?, fallback: String) -> String {
         guard let epg else { return fallback }
         return "\(epg.startTime)-\(epg.endTime)  \(epg.title)"
+    }
+
+    /// 系统内核网速：accessLog observedBitrate（bps）换算；
+    /// AE 内核走 onNetSpeedChanged 遥测回调，这里不覆盖。
+    private func updateLiveSpeed() {
+        guard showSpeed, selectedEngine == .system else { return }
+        if let event = avPlayer?.currentItem?.accessLog()?
+            .events.last, event.observedBitrate > 0 {
+            liveSpeedText = NetSpeedFormat.display(
+                bytesPerSecond: event.observedBitrate / 8)
+        } else {
+            liveSpeedText = "0B/s"
+        }
+    }
+
+
+    // MARK: - 本地 DVR（学 Arcane：回到直播/落后提示/窗内回拖）
+
+    private var dvrLagSeconds: Double {
+        LiveDvrMath.lag(edge: dvrEdge, current: dvrCurrent)
+    }
+
+    /// 窗口够宽才给拖动条；源不支持回看（窗口≈0）
+    /// 只显暂停钮，不放假拖动条。
+    private var dvrSeekable: Bool {
+        LiveDvrMath.isSeekable(
+                start: dvrWindowStart, edge: dvrEdge)
+    }
+
+    private func resetDvrState() {
+        livePaused = false
+        dvrWindowStart = 0
+        dvrEdge = 0
+        dvrCurrent = 0
+        dvrScrubValue = nil
+    }
+
+    /// 1s 轮询窗口：系统核读 seekableTimeRanges，
+    /// AE 读控制器窗口；暂停超窗（窗口滑过当前位置）
+    /// 自动跳直播边缘（Arcane 口径）。
+    private func updateDvrState() {
+        guard playbackStarted, dvrScrubValue == nil else { return }
+        switch selectedEngine {
+        case .system:
+            guard let item = avPlayer?.currentItem,
+                  let range = item.seekableTimeRanges.last?
+                      .timeRangeValue else { return }
+            let start = range.start.seconds
+            let edge = (range.start + range.duration).seconds
+            let current = avPlayer?.currentTime().seconds ?? dvrCurrent
+            guard start.isFinite, edge.isFinite,
+                  current.isFinite else { return }
+            dvrWindowStart = start
+            dvrEdge = edge
+            dvrCurrent = current
+        case .aether:
+            dvrWindowStart = aeController.liveWindowStartSeconds
+            dvrEdge = aeController.liveEdgeSeconds
+            dvrCurrent = aeController.currentTimeSeconds
+        }
+        guard dvrWindowStart.isFinite, dvrEdge.isFinite,
+              dvrCurrent.isFinite else { return }
+        if LiveDvrMath.shouldJumpToEdge(
+            current: dvrCurrent, start: dvrWindowStart) {
+            CrashLogStore.breadcrumb(
+                "直播DVR超窗跳边缘 当前\(Int(dvrCurrent))s 窗口起\(Int(dvrWindowStart))s")
+            jumpToLiveEdge()
+        }
+    }
+
+    private func toggleLivePause() {
+        HapticManager.shared.lightImpact()
+        livePaused.toggle()
+        switch selectedEngine {
+        case .system:
+            if livePaused { avPlayer?.pause() } else { avPlayer?.play() }
+        case .aether:
+            aeController.togglePlayback()
+        }
+    }
+
+    private func dvrSeek(to seconds: Double) {
+        let target = LiveDvrMath.clampSeek(
+            seconds, start: dvrWindowStart, edge: dvrEdge)
+        dvrCurrent = target
+        switch selectedEngine {
+        case .system:
+            avPlayer?.seek(
+                to: CMTime(seconds: target, preferredTimescale: 600),
+                toleranceBefore: CMTime(seconds: 1, preferredTimescale: 600),
+                toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600))
+        case .aether:
+            aeController.liveSeek(to: target)
+        }
+    }
+
+    private func jumpToLiveEdge() {
+        livePaused = false
+        switch selectedEngine {
+        case .system:
+            dvrSeek(to: dvrEdge)
+            avPlayer?.play()
+        case .aether:
+            aeController.jumpToLiveEdge()
+        }
+        dvrCurrent = max(dvrWindowStart, dvrEdge - 2)
+    }
+
+    @ViewBuilder
+    private var dvrBar: some View {
+        if playbackStarted {
+            HStack(spacing: 10) {
+                Button { toggleLivePause() } label: {
+                    Image(systemName: livePaused
+                          ? "play.fill" : "pause.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 32, height: 32)
+                        .background(Color.black.opacity(0.4))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                if dvrSeekable {
+                    Slider(
+                        value: Binding(
+                            get: { dvrScrubValue ?? dvrCurrent },
+                            set: { dvrScrubValue = $0 }),
+                        in: dvrWindowStart...max(dvrWindowStart + 1, dvrEdge)
+                    ) { editing in
+                        if editing {
+                            dvrScrubValue = dvrCurrent
+                        } else if let value = dvrScrubValue {
+                            dvrSeek(to: value)
+                            dvrScrubValue = nil
+                        }
+                    }
+                    .tint(AppTheme.primary)
+                } else {
+                    Spacer()
+                }
+                if dvrLagSeconds > 10 || livePaused {
+                    Text(livePaused && dvrLagSeconds <= 10
+                         ? "已暂停"
+                         : "落后\(LiveDvrMath.lagText(dvrLagSeconds))")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.4))
+                        .clipShape(Capsule())
+                    Button { jumpToLiveEdge() } label: {
+                        Text("回到直播")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(AppTheme.primary)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.red)
+                            .frame(width: 6, height: 6)
+                        Text("直播中")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.4))
+                    .clipShape(Capsule())
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.bottom, 6)
+        }
     }
 
     private func updateClock() {
@@ -670,7 +868,7 @@ struct LiveView: View {
                 }
                 Section("播放内核") {
                     // 直播 iOS 可选系统内核（默认）/AE；
-                    // macOS 系统/mpv。
+                    // macOS 系统内核。
                     ForEach(PlayerEngine.isAetherAvailable
                         ? [PlayerEngine.system, .aether]
                         : PlayerEngine.availableEngines) { engine in
@@ -694,29 +892,6 @@ struct LiveView: View {
                     Toggle("显示网速", isOn: $showSpeed)
                     Toggle("换台反转", isOn: $reverseChannel)
                     Toggle("跨选分类", isOn: $crossGroup)
-                }
-                if ApiConfig.shared.liveSourceNames.count > 1 {
-                    Section("多源切换") {
-                        ForEach(ApiConfig.shared.liveSourceNames, id: \.self) { name in
-                            HStack {
-                                Text(name)
-                                Spacer()
-                                Text("已合并")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                    }
-                }
-                Section("配置切换") {
-                    HStack {
-                        Text(ApiConfig.shared.liveConfigUrl == ApiConfig.shared.configUrl
-                             ? "跟随点播源" : "独立直播源")
-                        Spacer()
-                        Text("在设置中管理")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                    }
                 }
             }
             .navigationTitle("直播设置")
@@ -766,7 +941,7 @@ struct LiveView: View {
         let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let playerItem = AVPlayerItem(asset: asset)
         playerItem.preferredForwardBufferDuration = 3
-        playerItem.canUseNetworkResourcesForLiveStreamingWhilePaused = false
+        playerItem.canUseNetworkResourcesForLiveStreamingWhilePaused = true
         observePlaybackFailure(for: playerItem)
         let newPlayer = AVPlayer(playerItem: playerItem)
         playerTimeControlObserver = newPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { player, _ in
@@ -813,7 +988,12 @@ struct LiveView: View {
         ) { _ in handlePlaybackFailure() }
         playbackStalledObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main
-        ) { _ in handlePlaybackFailure() }
+        ) { _ in
+            // 暂停/回拖 DVR 期间的 stall 不是源失败，
+            // 不触发自动切线。
+            guard !livePaused, dvrLagSeconds <= 10 else { return }
+            handlePlaybackFailure()
+        }
     }
 
     /// 超时换源：切台/切线后超时仍未起播则自动换下一条线路。
@@ -822,7 +1002,7 @@ struct LiveView: View {
         let seconds = timeoutSeconds
         timeoutTask = Task { [weak viewModel] in
             try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
-            guard !Task.isCancelled, !playbackStarted,
+            guard !Task.isCancelled, !playbackStarted, !livePaused,
                   viewModel?.currentChannel != nil else { return }
             handlePlaybackFailure()
         }
@@ -901,5 +1081,38 @@ private struct LiveScaleModifier: ViewModifier {
         default:
             content
         }
+    }
+}
+
+/// 直播 DVR 纯计算（窗口/落后/超窗判定），供单测。
+enum LiveDvrMath {
+    /// 窗口至少 30 秒才算可回拖。
+    static func isSeekable(start: Double, edge: Double) -> Bool {
+        start.isFinite && edge.isFinite && edge - start >= 30
+    }
+
+    static func lag(edge: Double, current: Double) -> Double {
+        guard edge.isFinite, current.isFinite else { return 0 }
+        return max(0, edge - current)
+    }
+
+    /// 当前位置已被窗口滑过（落后超过整个窗口）→ 跳边缘。
+    static func shouldJumpToEdge(current: Double, start: Double) -> Bool {
+        current.isFinite && start.isFinite && start > 0
+            && current < start - 2
+    }
+
+    /// 拖动目标钳进窗口，边缘留 2 秒防 seek 到未生产段卡死。
+    static func clampSeek(
+        _ seconds: Double, start: Double, edge: Double
+    ) -> Double {
+        guard seconds.isFinite else { return start }
+        return min(max(seconds, start), max(start, edge - 2))
+    }
+
+    static func lagText(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        if total < 60 { return "\(total)秒" }
+        return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

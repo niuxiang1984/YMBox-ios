@@ -26,6 +26,10 @@ class ApiConfig: ObservableObject {
     @Published var liveChannelGroupList: [LiveChannelGroup] = []
     /// 直播源声明的 EPG 地址模板（lives[].epg，含 {name}/{date} 占位）；空为无 EPG 数据源。
     @Published var liveEpgAddress: String = ""
+    /// 全部源自带 EPG 地址（优先序：lives[].epg → m3u 头
+    /// tvg-url/x-tvg-url/url-tvg），逐个尝试；全局兜底设置由
+    /// LiveEpgService 追加在最后，不在此列。
+    @Published var liveEpgAddresses: [String] = []
     /// 直播多源名称（lives[].name 列表，供直播设置「多源切换」展示）。
     @Published var liveSourceNames: [String] = []
     @Published var dohList: [(name: String, url: String)] = []
@@ -708,6 +712,7 @@ class ApiConfig: ObservableObject {
             } else {
                 liveChannelGroupList = []
                 liveEpgAddress = ""
+                liveEpgAddresses = []
                 liveSourceNames = []
             }
         }
@@ -729,9 +734,15 @@ class ApiConfig: ObservableObject {
     ) async -> [LiveChannelGroup] {
         var mergedGroups: [String: LiveChannelGroup] = [:]
         var remoteLiveTargets: [(order: Int, url: String)] = []
-        // EPG 地址以直播源字段为准：取第一个非空 lives[].epg，不内置第三方默认源。
-        liveEpgAddress = lives.compactMap { $0.epg?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty } ?? ""
+        // EPG 地址以直播源为准：lives[].epg 全部非空值优先，
+        // m3u 头声明随后追加（见 parseLiveContent 回填），不内置第三方默认源。
+        var epgAddresses: [String] = []
+        for live in lives {
+            let epg = live.epg?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !epg.isEmpty, !epgAddresses.contains(epg) { epgAddresses.append(epg) }
+        }
+        liveEpgAddresses = epgAddresses
+        liveEpgAddress = epgAddresses.first ?? ""
         liveSourceNames = lives.enumerated().map { index, live in
             let name = live.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return name.isEmpty ? "线路\(index + 1)" : name
@@ -783,8 +794,13 @@ class ApiConfig: ObservableObject {
             
             for (_, content) in fetchedContents.sorted(by: { $0.0 < $1.0 }) {
                 guard activeLoadToken == loadToken else { return [] }
-                let groups = parseLiveContent(content)
-                mergeLiveGroups(groups, into: &mergedGroups)
+                let parsed = parseLiveContent(content)
+                // m3u 头 EPG 声明排在 lives[].epg 之后逐个尝试。
+                for url in parsed.epgUrls where !liveEpgAddresses.contains(url) {
+                    liveEpgAddresses.append(url)
+                }
+                liveEpgAddress = liveEpgAddresses.first ?? ""
+                mergeLiveGroups(parsed.groups, into: &mergedGroups)
                 liveChannelGroupList = sortedGroups(from: mergedGroups)
             }
         }
@@ -792,11 +808,13 @@ class ApiConfig: ObservableObject {
         return sortedGroups(from: mergedGroups)
     }
     
-    /// 解析 m3u / txt 格式的直播内容
-    private func parseLiveContent(_ content: String) -> [LiveChannelGroup] {
+    /// 解析 m3u / txt 格式的直播内容；epgUrls 为 #EXTM3U 头
+    /// tvg-url/x-tvg-url/url-tvg 声明的节目单地址（UZN 同口径）。
+    private func parseLiveContent(_ content: String) -> (groups: [LiveChannelGroup], epgUrls: [String]) {
         var groups: [String: LiveChannelGroup] = [:]
         var currentGroupName = "默认"
         
+        var epgUrls: [String] = []
         let lines = content.components(separatedBy: .newlines)
         let firstNonEmptyLine = lines.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let isM3U = firstNonEmptyLine?.uppercased().hasPrefix("#EXTM3U") == true
@@ -807,10 +825,13 @@ class ApiConfig: ObservableObject {
             var currentGroup = "默认"
             var currentLogo = ""
             var currentTvgId = ""
+            var currentTvgName = ""
 
             for line in lines {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("#EXTINF:") {
+                if trimmed.uppercased().hasPrefix("#EXTM3U") {
+                    epgUrls = Self.m3uHeaderEpgUrls(in: trimmed)
+                } else if trimmed.hasPrefix("#EXTINF:") {
                     // 解析频道名和分组
                     if let nameRange = trimmed.range(of: ",", options: .backwards) {
                         currentName = String(trimmed[nameRange.upperBound...]).trimmingCharacters(in: .whitespaces)
@@ -818,8 +839,8 @@ class ApiConfig: ObservableObject {
                     currentGroup = Self.m3uAttribute("group-title", in: trimmed) ?? "默认"
                     currentLogo = Self.m3uAttribute("tvg-logo", in: trimmed) ?? ""
                     currentTvgId = Self.m3uAttribute("tvg-id", in: trimmed) ?? ""
-                    let tvgName = Self.m3uAttribute("tvg-name", in: trimmed) ?? ""
-                    if currentName.isEmpty { currentName = tvgName }
+                    currentTvgName = Self.m3uAttribute("tvg-name", in: trimmed) ?? ""
+                    if currentName.isEmpty { currentName = currentTvgName }
                 } else if Self.isLiveStreamUrl(trimmed) {
                     if !currentName.isEmpty {
                         appendChannel(
@@ -827,12 +848,14 @@ class ApiConfig: ObservableObject {
                             urls: [trimmed],
                             logo: currentLogo,
                             tvgId: currentTvgId,
+                            tvgName: currentTvgName,
                             to: currentGroup,
                             groups: &groups
                         )
                         currentName = ""
                         currentLogo = ""
                         currentTvgId = ""
+                        currentTvgName = ""
                     }
                 }
             }
@@ -868,9 +891,23 @@ class ApiConfig: ObservableObject {
             }
         }
         
-        return sortedGroups(from: groups)
+        return (sortedGroups(from: groups), epgUrls)
     }
-    
+
+    /// #EXTM3U 头 EPG 地址：tvg-url / x-tvg-url / url-tvg 三拼写
+    /// 全认（UZN 同口径），值可逗号分隔多个，去重保序。
+    static func m3uHeaderEpgUrls(in line: String) -> [String] {
+        var urls: [String] = []
+        for key in ["tvg-url", "x-tvg-url", "url-tvg"] {
+            guard let value = m3uAttribute(key, in: line) else { continue }
+            for part in value.components(separatedBy: ",") {
+                let url = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                if url.count >= 5, !urls.contains(url) { urls.append(url) }
+            }
+        }
+        return urls
+    }
+
     private func parseInlineLiveChannels(_ channels: [AppConfigData.LiveConfig.LiveChannelConfig]) -> [LiveChannelGroup] {
         var groups: [String: LiveChannelGroup] = [:]
         for channel in channels {
@@ -894,6 +931,7 @@ class ApiConfig: ObservableObject {
                         .map { $0.1.isEmpty ? $0.0 : "\($0.0)$\($0.1)" },
                     logo: channel.logo,
                     tvgId: channel.tvgId,
+                    tvgName: channel.tvgName,
                     to: group.isPassword ? "\(group.groupName)_\(group.groupPassword)" : group.groupName,
                     groups: &groups
                 )
@@ -906,6 +944,7 @@ class ApiConfig: ObservableObject {
         urls: [String],
         logo: String,
         tvgId: String = "",
+        tvgName: String = "",
         to groupName: String,
         groups: inout [String: LiveChannelGroup]
     ) {
@@ -913,12 +952,22 @@ class ApiConfig: ObservableObject {
         guard !normalizedName.isEmpty else { return }
 
         // 线路可写成 url$name（Android 同口径），拆出线路名与地址。
+        // 单行多线路写成 url1#url2#url3（UZN 同口径）：仅当每段
+        // 去掉 $线路名 后都是直播地址才拆，避免误拆 URL 里的 # 片段。
         var splitUrls: [String] = []
         var splitNames: [String] = []
         for raw in urls {
-            let parts = raw.components(separatedBy: "$")
-            splitUrls.append(parts.first ?? raw)
-            splitNames.append(parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : "")
+            let segments = raw.components(separatedBy: "#")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let isMultiSource = segments.count > 1 && segments.allSatisfy { segment in
+                Self.isLiveStreamUrl(segment.components(separatedBy: "$").first ?? segment)
+            }
+            for segment in isMultiSource ? segments : [raw] {
+                let parts = segment.components(separatedBy: "$")
+                splitUrls.append(parts.first ?? segment)
+                splitNames.append(parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : "")
+            }
         }
         let validUrls = Self.uniqueLiveUrls(splitUrls)
         guard !validUrls.isEmpty else { return }
@@ -960,6 +1009,7 @@ class ApiConfig: ObservableObject {
                 existing.logo = trimmedLogo
             }
             if existing.tvgId.isEmpty { existing.tvgId = tvgId }
+            if existing.tvgName.isEmpty { existing.tvgName = tvgName }
             group.channels[existingIndex] = existing
         } else {
             var item = LiveChannelItem(channelName: normalizedName, channelIndex: group.channels.count)
@@ -967,6 +1017,7 @@ class ApiConfig: ObservableObject {
             item.sourceNames = validNames
             item.logo = logo.trimmingCharacters(in: .whitespacesAndNewlines)
             item.tvgId = tvgId
+            item.tvgName = tvgName
             group.channels.append(item)
         }
         
@@ -1010,7 +1061,18 @@ class ApiConfig: ObservableObject {
 
     /// 取 m3u #EXTINF 属性值（key="value"）。
     static func m3uAttribute(_ key: String, in line: String) -> String? {
-        guard let range = line.range(of: "\(key)=\"") else { return nil }
+        // 键名前须是空白/行首，避免 tvg-url 误吃 x-tvg-url 的后半截。
+        var searchStart = line.startIndex
+        var range: Range<String.Index>?
+        while let found = line.range(of: "\(key)=\"", range: searchStart..<line.endIndex) {
+            if found.lowerBound == line.startIndex
+                || line[line.index(before: found.lowerBound)].isWhitespace {
+                range = found
+                break
+            }
+            searchStart = found.upperBound
+        }
+        guard let range else { return nil }
         let after = line[range.upperBound...]
         guard let end = after.firstIndex(of: "\"") else { return nil }
         let value = String(after[..<end]).trimmingCharacters(in: .whitespaces)

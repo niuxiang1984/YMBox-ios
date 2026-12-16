@@ -40,19 +40,3 @@ export async function readBoundedJSONObject(
   return parseBoundedJSONObject(Buffer.concat(chunks), maximumBytes, label);
 }
 
-export function serializeBoundedJSONObject(
-  value,
-  maximumBytes = MAXIMUM_SECURE_CONFIG_BYTES,
-  label = "Secure configuration"
-) {
-  let serialized;
-  try {
-    serialized = JSON.stringify(value || {});
-  } catch {
-    throw new Error(`${label} cannot be serialized`);
-  }
-  if (Buffer.byteLength(serialized) > maximumBytes) {
-    throw new Error(`${label} exceeds the size limit`);
-  }
-  return serialized;
-}

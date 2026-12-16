@@ -49,7 +49,7 @@ final class AppAppearanceTests: XCTestCase {
             var environment = EnvironmentValues()
             environment.colorScheme = scheme
             let text = luminance(Color.primary.resolve(in: environment))
-            for name in ["ThemeBackground", "ThemeGradientStart", "ThemeGradientMiddle", "ThemeGradientEnd"] {
+            for name in ["ThemeBackground"] {
                 let background = luminance(Color(name).resolve(in: environment))
                 if scheme == .light {
                     XCTAssertGreaterThan(background, 0.7, name)

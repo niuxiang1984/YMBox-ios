@@ -125,7 +125,7 @@ final class SystemPlayerSessionController: ObservableObject {
 
 /// 视频播放器组件 - 对应 Android 版 PlayFragment。
 /// iOS 单内核 AetherEngine（对齐 Rex），失败不跳内核，停在可见错误层
-/// 重试/换源；macOS 保留系统/mpv 互回退。
+/// 重试/换源；macOS 系统 AVPlayer。
 struct PlayerView: View {
     let urlString: String
     var headers: [String: String] = [:]
@@ -137,7 +137,6 @@ struct PlayerView: View {
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
     var systemController: SystemPlayerSessionController? = nil
-    var mpvController: MPVPlayerController? = nil
     var aetherController: AetherPlayerSessionController? = nil
     /// 全屏宿主上下文（标题/集名/线路/选集入口等）；nil 为内联紧凑形态。
     var chromeContext: PlayerChromeContext? = nil
@@ -246,9 +245,8 @@ struct PlayerView: View {
         selectedEngine.fallbackChain.first { !triedEngines.contains($0) }
     }
 
-    /// 内核报告播放失败/起播超时：有回退链时逐个试（仅 macOS
-    /// 系统↔mpv）；iOS 单内核 AetherEngine 直接停在可见错误态，
-    /// 错误层可重试/换源，不再跳内核。
+    /// 内核报告播放失败/起播超时：有回退链时逐个试；
+    /// 现无第二内核，直接停在可见错误态，错误层可重试/换源。
     private func handleEngineFailure() {
         // 播放中断报错（已起播）：直接请求宿主自动换线，
         // 同一地址只请求一次防循环；无可换线路显错误态。
@@ -316,15 +314,6 @@ struct PlayerView: View {
                     onSwitchEngine: alternateEngine == nil ? nil : switchEngineManually,
                     onRetry: retryCurrentEngine
                 )
-            case .mpv:
-                #if os(macOS) && canImport(Libmpv)
-                MPVPlayerView(urlString: urlString, headers: headers, sourceSubtitles: sourceSubtitles, startPosition: childStartPosition,
-                              onProgressChanged: handleProgress, onPlaybackEnded: onPlaybackEnded,
-                              onToggleFullScreen: onToggleFullScreen, canPlayNext: canPlayNext,
-                              onPlayNext: onPlayNext, sharedController: mpvController)
-                #else
-                Text("当前平台暂不支持 mpv")
-                #endif
             case .aether:
                 AetherPlayerContentView(
                     urlString: urlString,
@@ -352,23 +341,6 @@ struct PlayerView: View {
                     onRetry: retryCurrentEngine
                 )
             }
-        }
-        .overlay(alignment: .topTrailing) {
-            #if os(macOS) && canImport(Libmpv)
-            if selectedEngine != .mpv, !sourceSubtitles.isEmpty {
-                Button {
-                    vodPlayTypeRaw = PlayerEngine.mpv.rawValue
-                } label: {
-                    Label("此源有 \(sourceSubtitles.count) 份外挂字幕 · 使用 mpv", systemImage: "captions.bubble")
-                        .font(.caption)
-                        .padding(8)
-                        .background(.black.opacity(0.75), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.white)
-                .padding(12)
-            }
-            #endif
         }
         .environment(\.colorScheme, .dark)
         .environment(\.playerChromeNextEpisode, onPlayNext.map {
@@ -406,7 +378,6 @@ struct PlayerView: View {
         if selectedEngine != .system {
             systemController?.stop()
         }
-        if selectedEngine != .mpv { mpvController?.stop() }
         if selectedEngine != .aether {
             aetherController?.stop()
         }
@@ -828,11 +799,13 @@ struct AVPlayerContentView: View {
     private func handleDoubleTap(_ zone: PlayerDoubleTapZone) {
         switch zone {
         case .left:
-            seek(by: -10)
-            chrome.showOSD(icon: "gobackward.10", text: "-10s")
+            seek(by: -seekStep)
+            chrome.showOSD(icon: "gobackward.\(Int(seekStep))",
+                           text: "-\(Int(seekStep))s")
         case .right:
-            seek(by: 10)
-            chrome.showOSD(icon: "goforward.10", text: "+10s")
+            seek(by: seekStep)
+            chrome.showOSD(icon: "goforward.\(Int(seekStep))",
+                           text: "+\(Int(seekStep))s")
         case .center:
             togglePlayPauseWithOSD()
         }

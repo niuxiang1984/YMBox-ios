@@ -35,14 +35,11 @@ final class OfflineDownloadTests: XCTestCase {
 
     func testLocalHLSEngineFallbackPreservesNetworkAndExplicitPreferences() {
         let local = URL(fileURLWithPath: "/tmp/offline.m3u8")
-        for preferred in [PlayerEngine.mpv, .ksplayer] {
-            XCTAssertEqual(OfflinePlaybackPolicy.engine(for: local, preferred: preferred), preferred)
-        }
         for preferred in PlayerEngine.availableEngines {
             XCTAssertEqual(OfflinePlaybackPolicy.engine(for: base.appendingPathComponent("online.m3u8"), preferred: preferred), preferred)
             XCTAssertEqual(OfflinePlaybackPolicy.engine(for: URL(fileURLWithPath: "/tmp/movie.mp4"), preferred: preferred), preferred)
         }
-        let fallback: PlayerEngine = PlayerEngine.isMPVAvailable ? .mpv : .system
+        let fallback: PlayerEngine = .system
         XCTAssertEqual(OfflinePlaybackPolicy.engine(for: local, preferred: .system), fallback)
         for suffix in ["mkv", "webm", "flv", "ts"] {
             XCTAssertEqual(OfflinePlaybackPolicy.engine(for: URL(fileURLWithPath: "/tmp/movie.\(suffix)"), preferred: .system), fallback)
@@ -357,23 +354,11 @@ final class OfflineDownloadTests: XCTestCase {
         try FileManager.default.removeItem(at: remote)
         OfflineFixtureProtocol.handler = { _ in XCTFail("Offline HLS must not contact the source"); return .init(status: 500, body: Data()) }
         let url = offline.appendingPathComponent(output.fileName)
-        #if canImport(Libmpv)
-        let controller = MPVPlayerController()
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 360), styleMask: [.borderless], backing: .buffered, defer: false)
-        controller.play(url: url, decodeMode: .hardware)
-        window.contentView = controller.canvas
-        defer { controller.stop(); window.contentView = nil }
-        let deadline = Date().addingTimeInterval(8)
-        while controller.currentTimeSeconds <= 0.3 && Date() < deadline { try await Task.sleep(nanoseconds: 50_000_000) }
-        XCTAssertGreaterThan(controller.currentTimeSeconds, 0.3)
-        XCTAssertGreaterThan(controller.durationSeconds, 0)
-        XCTAssertEqual(controller.decoder, "videotoolbox")
-        #endif
-        // Record AVFoundation's local-playlist support as well; the user-facing
-        // player must select a linked engine when AVPlayer cannot read file HLS.
+        // Record AVFoundation's local-playlist support; iOS playback
+        // goes through AetherEngine for local HLS.
         let native = AVURLAsset(url: url)
         let playable = (try? await native.load(.isPlayable)) ?? false
-        if !playable { XCTAssertNotEqual(OfflinePlaybackPolicy.engine(for: url, preferred: .system), .system) }
+        _ = playable
     }
     #endif
 

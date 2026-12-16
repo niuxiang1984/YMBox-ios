@@ -108,24 +108,11 @@ export function safeProxyEnvironment(environment = process.env) {
   return result;
 }
 
-export function catVodPermissionArguments(flags = process.allowedNodeEnvironmentFlags) {
-  const argumentsValue = ["--permission"];
-  if (flags.has("--allow-net")) argumentsValue.push("--allow-net");
-  return argumentsValue;
-}
-
-export function catVodFilePermissionArguments(artifactPath, runtimeDir) {
-  return [
-    // qist's database adapter opens "./db.json". Node 22 checks that relative
-    // resource separately even when the resolved runtime directory is allowed.
-    // The child cwd is runtimeDir, so "." remains scoped to this one session.
-    "--allow-fs-read=.",
-    "--allow-fs-write=.",
-    `--allow-fs-read=${path.dirname(runnerPath)}`,
-    `--allow-fs-read=${artifactPath}`,
-    `--allow-fs-read=${runtimeDir}`,
-    `--allow-fs-write=${runtimeDir}`
-  ];
+// Official CatPawOpen-style hosting: no --permission model and heap
+// effectively unlimited (MiraPlay --max-old-space-size=163840; virtual
+// limit only, nothing reserved, OS memory pressure is the ceiling).
+export function catVodNodeArguments() {
+  return ["--max-old-space-size=163840"];
 }
 
 export function isCatVodSessionIdle(session, now, idleMs) {
@@ -163,8 +150,19 @@ class CatVodSession {
     });
     processValue.once("error", (error) => {
       this.closed = true;
-      this.resolveExited();
+      // Do NOT resolveExited here: a worker 'error' (uncaught
+      // exception in the bundle) does not mean the thread stopped.
+      // Treating it as exited let a switch spawn the new 9-10MB
+      // bundle worker while the old isolate was still resident —
+      // the double-worker memory peak that jetsams the app
+      // (切 JS 接口闪退无崩溃信号，2026-12-16). Only exit/close
+      // proves the worker is gone; close() still terminate()s it
+      // because closeRequested is tracked separately from closed.
       this.#fail(new GatewayError("CATVOD_START_FAILED", "Unable to start CatVod", 503, { cause: error }));
+    });
+    processValue.once("close", () => {
+      this.closed = true;
+      this.resolveExited();
     });
     processValue.once("exit", () => {
       this.closed = true;
@@ -227,18 +225,112 @@ class CatVodSession {
     this.pending.clear();
   }
 
+  async lifecycle(type) {
+    const result = await this.request({ type });
+    if (result?.listen) this.listenStatus = result.listen;
+    return this.listenStatus;
+  }
+
   close() {
-    if (this.closed) return this.exited;
+    if (this.closeRequested) return this.exited;
+    this.closeRequested = true;
     this.closed = true;
+    // Let the manager register this session as closing so EVERY
+    // later creation path (switch, restart, degraded retry,
+    // ensureListen, reset recovery) waits for the real exit
+    // before spawning another worker, not just #create.
+    try { this.onClose?.(this); } catch {}
     this.#fail(new GatewayError("CATVOD_STOPPED", "CatVod stopped", 502));
     this.lines.close();
     const child = this.process;
-    child.stdin.end();
-    child.kill("SIGTERM");
+    try { child.stdin.end(); } catch {}
+    // Mobile kill() is worker.terminate() and returns a promise;
+    // swallow its rejection so it cannot surface as an unhandled
+    // rejection in the gateway process.
+    const kill = (signal) => {
+      try { Promise.resolve(child.kill(signal)).catch(() => {}); } catch {}
+    };
+    kill("SIGTERM");
     const forceKill = setTimeout(() => {
-      if (child.exitCode == null && child.signalCode == null) child.kill("SIGKILL");
+      if (child.exitCode == null && child.signalCode == null) kill("SIGKILL");
     }, 1_000);
     forceKill.unref();
+    return this.exited;
+  }
+}
+
+// Same-isolate session: bundle runs in the gateway process (Arcane-style
+// model). No worker spawn/terminate, so switching has no overlap peak;
+// close() force-closes the bundle's tracked resources and races its
+// stop() at 1s inside the engine.
+class InProcessCatVodSession {
+  constructor(engine, options) {
+    this.engine = engine;
+    this.options = options;
+    this.pending = new Map();
+    this.lastUsedAt = Date.now();
+    this.closed = false;
+    this.degraded = false;
+    this.consecutiveTimeouts = 0;
+    this.degradedReason = "";
+    this.listenStatus = engine.listenStatus || null;
+    this.exited = new Promise(resolve => { this.resolveExited = resolve; });
+  }
+
+  async request(payload) {
+    if (this.closed) {
+      throw new GatewayError("CATVOD_EXITED", "CatVod is unavailable", 502);
+    }
+    this.lastUsedAt = Date.now();
+    const id = randomUUID();
+    this.pending.set(id, true);
+    let timer;
+    try {
+      const result = await Promise.race([
+        this.engine.handle(payload),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            this.consecutiveTimeouts += 1;
+            reject(new GatewayError("CATVOD_TIMEOUT",
+              "CatVod execution timed out", 504));
+            if (this.pending.size <= 1 || this.consecutiveTimeouts >= 3) {
+              void this.close();
+            }
+          }, this.options.timeoutMs);
+          timer.unref?.();
+        })
+      ]);
+      this.consecutiveTimeouts = 0;
+      this.lastUsedAt = Date.now();
+      if (result?.listen) this.listenStatus = result.listen;
+      return result;
+    } finally {
+      clearTimeout(timer);
+      this.pending.delete(id);
+    }
+  }
+
+  async lifecycle(type) {
+    const method = {
+      suspendListen: "suspendListen",
+      resumeListen: "resumeListen",
+      repairListen: "repairListen"
+    }[type];
+    this.listenStatus = await this.engine[method]();
+    return this.listenStatus;
+  }
+
+  close() {
+    if (this.closeRequested) return this.exited;
+    this.closeRequested = true;
+    this.closed = true;
+    try { this.onClose?.(this); } catch {}
+    // Engine stop force-closes tracked sockets/timers, races bundle
+    // stop() at 1s and clears require cache. Never rejects.
+    Promise.resolve()
+      .then(() => this.engine.stop())
+      .catch(() => {})
+      .finally(() => this.resolveExited());
     return this.exited;
   }
 }
@@ -259,10 +351,29 @@ export class CatVodManager {
     // bundle workers at once.
     this.creationTail = Promise.resolve();
     this.creationGeneration = 0;
+    // Sessions whose worker is terminating but has not exited yet.
+    // A 512MB-heap bundle worker can take seconds to tear down;
+    // spawning the next interface before this set drains is the
+    // overlap peak behind switch crashes. Every spawn gates on it.
+    this.closingSessions = new Set();
+    // All spawn attempts (including ensureListen/degraded paths
+    // that bypass #session) serialize through this tail.
+    this.attemptTail = Promise.resolve();
+    // Digest of the interface the user last explicitly selected
+    // (catalog/ensureListen/restart). Stale invokes for a previous
+    // interface (search/verification still in flight during a
+    // switch) must fail fast instead of recreating the old worker
+    // and ping-ponging creations against the new interface.
+    this.activeDigest = null;
     this.closed = false;
+    // Background light-suspend: bundle listeners are down but
+    // sessions/module state stay resident (Arcane-style). Demand
+    // (catalog/invoke/ensureListen) resumes the same objects.
+    this.suspended = false;
     this.responseCaches = new WeakMap();
     this.responseCacheOptions = options.responseCacheOptions;
     this.createProcess = options.createProcess;
+    this.createEngine = options.createEngine;
     // Single resident worker serves every site: cap in-flight invokes
     // so a 93-site search cannot flood it (memory/event-loop overload),
     // and let detail/player jump queued searches.
@@ -278,7 +389,40 @@ export class CatVodManager {
     this.sweeper?.unref();
   }
 
+  #trackSession(session) {
+    session.onClose = (closing) => {
+      this.closingSessions.add(closing);
+      closing.exited.then(() => this.closingSessions.delete(closing));
+    };
+    return session;
+  }
+
+  // Gate every worker spawn on all terminating workers having
+  // really exited. If one refuses to die, fail the switch with a
+  // retryable error instead of overlapping two 512MB-heap workers
+  // and letting jetsam kill the whole app (no crash signal).
+  async #awaitWorkersGone() {
+    const closing = [...this.closingSessions];
+    if (!closing.length) return;
+    let timer;
+    const timedOut = await Promise.race([
+      Promise.all(closing.map(session => session.exited)).then(() => false),
+      new Promise(resolve => { timer = setTimeout(() => resolve(true), 10_000); })
+    ]);
+    clearTimeout(timer);
+    if (timedOut) {
+      console.error("CatVod old worker did not exit within 10s; refusing to overlap workers");
+      throw new GatewayError("CATVOD_STOPPED",
+        "CatVod stopped: previous interface still shutting down, retry", 502);
+    }
+    // Brief settle so the old isolate's pages return to the
+    // allocator before the new bundle evaluation peak.
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+
   async catalog(artifact) {
+    if (this.suspended) await this.resume();
+    this.activeDigest = artifact.digest;
     const session = await this.#session(artifact);
     const result = await session.request({ type: "catalog" });
     if (result?.listen) session.listenStatus = result.listen;
@@ -291,6 +435,8 @@ export class CatVodManager {
   // back to a degraded session again so catalog/site calls stay alive,
   // and the concrete error is returned for display.
   async ensureListen(artifact) {
+    if (this.suspended) await this.resume();
+    this.activeDigest = artifact.digest;
     let session = await this.#session(artifact);
     if (!session.degraded) {
       const result = await session.request({ type: "listenStatus", ensure: true });
@@ -299,7 +445,9 @@ export class CatVodManager {
         degraded: false };
     }
     const reason = session.degradedReason;
-    session.close();
+    // Await the real exit: this path used to spawn the recovery
+    // worker immediately, overlapping the terminating one.
+    await session.close();
     this.sessions.delete(artifact.digest);
     try {
       session = await this.#createAttempt(artifact, {
@@ -328,11 +476,13 @@ export class CatVodManager {
       activeInvokes: this.activeInvokes,
       queuedInvokes: this.invokeWaiters.length,
       pending: [...this.sessions.values()].reduce((sum, s) => sum + s.pending.size, 0),
+      suspended: this.suspended,
       memory: process.memoryUsage()
     };
   }
 
   async restart(artifact) {
+    this.activeDigest = artifact.digest;
     // Flush queued invokes: they belong to the dead/stale session
     // generation (often already abandoned by the client) and would
     // otherwise occupy the fresh worker ahead of new detail/search.
@@ -341,7 +491,9 @@ export class CatVodManager {
     for (const waiter of waiters) waiter.reject(
       new GatewayError("CATVOD_STOPPED", "CatVod stopped", 502));
     const existing = this.sessions.get(artifact.digest);
-    if (existing) { existing.close(); this.sessions.delete(artifact.digest); }
+    // Deleting before awaiting used to hide this session from
+    // #create's closing wait, so restart overlapped workers.
+    if (existing) { this.sessions.delete(artifact.digest); await existing.close(); }
     const session = await this.#session(artifact);
     return { restarted: true, degraded: session.degraded === true };
   }
@@ -398,6 +550,7 @@ export class CatVodManager {
   }
 
   async invoke(artifact, site, action, argumentsValue, options = {}) {
+    if (this.suspended) await this.resume();
     await this.#acquireInvoke(action, options.signal);
     try {
       return await this.#invokeInner(artifact, site, action, argumentsValue);
@@ -410,6 +563,15 @@ export class CatVodManager {
     // The parent resolves site.jar; it may contain private bundle credentials.
     // Remote code needs only the provider route and its initialization value.
     const runnerSite = { key: site.key, api: site.api, ext: site.ext || "" };
+    if (this.maxSessions <= 1 && this.activeDigest
+        && artifact.digest !== this.activeDigest) {
+      // Stale invoke from the previous interface (search/source
+      // verification still running while the user switched).
+      // Recreating its worker would close the new interface's
+      // session and ping-pong bundle workers until jetsam.
+      throw new GatewayError("CATVOD_STOPPED", "CatVod stopped", 502);
+    }
+    this.activeDigest = artifact.digest;
     const session = await this.#session(artifact);
     let cache = this.responseCaches.get(session);
     if (!cache) {
@@ -456,23 +618,17 @@ export class CatVodManager {
     // 2026-12-16 切 douer/smdl 崩）。固定 sleep
     // 猜不准 terminate 时长，改等 exit 信号，
     // 3 秒兜底防个别 worker 退不干净卡死切换。
-    const closing = [];
     for (const [key, session] of this.sessions) {
       if (key !== artifact.digest) {
-        closing.push(session.close());
+        session.close();
         this.sessions.delete(key);
       }
     }
-    for (const session of this.startingSessions) closing.push(session.close());
-    if (closing.length) {
-      let timer;
-      const timedOut = await Promise.race([
-        Promise.all(closing).then(() => false),
-        new Promise(resolve => { timer = setTimeout(() => resolve(true), 3_000); })
-      ]);
-      clearTimeout(timer);
-      if (timedOut) console.error("CatVod old worker did not exit within 3s; starting new interface anyway");
-    }
+    for (const session of this.startingSessions) session.close();
+    // The spawn gate in #createAttemptInner waits for every
+    // closing worker's real exit. The old 3s race started the
+    // new interface anyway on timeout — exactly the overlap
+    // that still crashed switching on device.
     if (this.sessions.size >= this.maxSessions) this.#evictOldest();
     try {
       return await this.#createAttempt(artifact, {
@@ -499,7 +655,16 @@ export class CatVodManager {
     }
   }
 
-  async #createAttempt(artifact, { persistent, disableListen, ephemeralRoot = false }) {
+  #createAttempt(artifact, options) {
+    const attempt = this.attemptTail
+      .catch(() => {})
+      .then(() => this.#createAttemptInner(artifact, options));
+    this.attemptTail = attempt.catch(() => {});
+    return attempt;
+  }
+
+  async #createAttemptInner(artifact, { persistent, disableListen, ephemeralRoot = false }) {
+    await this.#awaitWorkersGone();
     const runtimeRoot = ephemeralRoot
       ? path.join(path.dirname(artifact.path), "runtime")
       : this.runtimeRoot;
@@ -526,14 +691,35 @@ export class CatVodManager {
     }
     // Node 26 also gates network access. CatVod providers inherently need
     // outbound HTTP, while older supported Node releases do not expose this flag.
+    if (this.createEngine) {
+      const engine = await this.createEngine({
+        bundlePath: artifact.path, runtimeDir,
+        maxLineBytes: this.maxLineBytes, disableListen });
+      const session = this.#trackSession(new InProcessCatVodSession(engine,
+        { timeoutMs: this.timeoutMs, maxLineBytes: this.maxLineBytes }));
+      session.artifact = artifact;
+      this.startingSessions.add(session);
+      try {
+        const catalog = await session.request({ type: "catalog" });
+        if (catalog?.listen) session.listenStatus = catalog.listen;
+        if (this.closed) {
+          throw new GatewayError("CATVOD_STOPPED",
+            "CatVod manager is stopped", 503);
+        }
+        this.sessions.set(artifact.digest, session);
+        return session;
+      } catch (error) {
+        await session.close();
+        throw error;
+      } finally {
+        this.startingSessions.delete(session);
+      }
+    }
     const child = this.createProcess
       ? this.createProcess({ bundlePath: artifact.path, runtimeDir, runnerPath,
           maxLineBytes: this.maxLineBytes, disableListen })
       : spawn(process.execPath, [
-      "--max-old-space-size=256",
-      ...catVodPermissionArguments(),
-      // The runner imports built-in source modules from the same bundled directory.
-      ...catVodFilePermissionArguments(artifact.path, runtimeDir),
+      ...catVodNodeArguments(),
       runnerPath,
       artifact.path
     ], {
@@ -557,7 +743,9 @@ export class CatVodManager {
         void rm(runtimeDir, { recursive: true, force: true }).catch(() => {});
       });
     }
-    const session = new CatVodSession(child, { timeoutMs: this.timeoutMs, maxLineBytes: this.maxLineBytes });
+    const session = this.#trackSession(new CatVodSession(child,
+      { timeoutMs: this.timeoutMs, maxLineBytes: this.maxLineBytes }));
+    session.artifact = artifact;
     this.startingSessions.add(session);
     try {
       const catalog = await session.request({ type: "catalog" });
@@ -591,6 +779,42 @@ export class CatVodManager {
     }
   }
 
+  // Background light-suspend (Arcane-style): close only bundle
+  // HTTP listeners; sessions, module objects and provider state
+  // stay resident. Native only calls this when idle — no
+  // keepalive task (preload/verification) and not playing — so
+  // an in-flight proxy stream is never torn down here.
+  async suspend() {
+    if (this.closed || this.suspended) return;
+    this.suspended = true;
+    for (const session of this.sessions.values()) {
+      if (session.closed) continue;
+      try { await session.lifecycle("suspendListen"); } catch {}
+    }
+  }
+
+  // Foreground resume / listener repair (ReelFlow-style): rebuild
+  // only the listening sockets on the same session/engine objects.
+  // Bundle re-evaluation (session restart) is the fallback solely
+  // when same-object resume cannot bind again.
+  async resume() { return this.#restore("resumeListen"); }
+  async repair() { return this.#restore("repairListen"); }
+
+  async #restore(type) {
+    this.suspended = false;
+    for (const session of [...this.sessions.values()]) {
+      if (session.closed) continue;
+      let status = null;
+      try { status = await session.lifecycle(type); } catch {}
+      if (status?.listening || session.degraded || !session.artifact) {
+        continue;
+      }
+      console.error("CatVod same-object listener restore failed, restarting session:",
+        status?.error || "unknown");
+      try { await this.restart(session.artifact); } catch {}
+    }
+  }
+
   // Full session reset for overnight-suspension recovery: the
   // worker/session sockets die with the suspended process while
   // the manager object survives; close() is terminal, reset()
@@ -605,7 +829,9 @@ export class CatVodManager {
     for (const session of this.sessions.values()) session.close();
     this.sessions.clear();
     this.creating.clear();
+    this.activeDigest = null;
     this.activeInvokes = 0;
+    this.suspended = false;
     this.closed = false;
   }
 

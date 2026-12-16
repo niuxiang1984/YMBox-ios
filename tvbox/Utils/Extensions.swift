@@ -9,7 +9,6 @@ import AppKit
 struct HawkConfig {
     static let API_URL = "api_url"
     static let HOME_API = "home_api"
-    static let HOME_REC = "home_rec"
     static let PLAY_TYPE = "play_type"
     static let PLAY_TYPE_VOD = "play_type_vod"
     static let PLAY_TYPE_LIVE = "play_type_live"
@@ -20,24 +19,18 @@ struct HawkConfig {
     /// load 后异常退出未解（2026-12-16），统一切系统
     /// 内核并落盘，之后直播设置里可手动切回 AE。
     static let PLAY_LIVE_SYSTEM_MIGRATED = "play_live_system_migrated"
-    static let SEARCH_VIEW = "search_view"
     static let LIVE_API_URL = "live_api_url"
     /// 直播跟随点播源开关（默认开，对齐 Android 跟随点播源卡）：
     /// 开=直播用点播配置里的直播地址，关=用单独直播订阅。
     /// 旧数据无此键时按直播地址是否为空迁移（空=跟随）。
     static let LIVE_FOLLOW_VOD = "live_follow_vod"
-    static let PARSE_WEBVIEW = "parse_webview"
-    static let IJK_CODEC = "ijk_codec"
-    static let RENDER_TYPE = "render_type"
     static let PLAY_SCALE = "play_scale"
     /// 画面比例（0 原始/1 16:9/2 4:3/3 21:9，与画面适配方式
     /// PLAY_SCALE 两组并存可组合；直播 LIVE_SCALE 独立不动）。
     static let PLAY_ASPECT_RATIO = "play_aspect_ratio"
     static let PLAY_SPEED = "play_speed"
     static let PLAY_VOLUME = "play_volume"
-    static let PLAY_DECODE_MODE = "play_decode_mode"
     static let PLAY_TIME_STEP = "play_time_step"
-    static let HOME_REC_STYLE = "home_rec_style"
     static let HISTORY_NUM = "history_num"
     static let SEARCH_HISTORY = "search_history"
     /// 默认启动页：0 点播（首页）/ 1 直播，对齐 Android 默认启动页。
@@ -91,6 +84,9 @@ struct HawkConfig {
     static let PLAY_AUTO_RESUME_FOREGROUND = "play_auto_resume_foreground"
     /// 导航栏隐藏直播（默认关）：底栏/侧栏直播入口隐藏。
     static let PREF_HIDE_LIVE_TAB = "pref_hide_live_tab"
+    /// 全局 EPG 兜底地址（XMLTV .xml/.xml.gz 或含 {name}/{date} 模板）：
+    /// 直播源自带 EPG（lives[].epg / m3u 头 tvg-url）优先，无结果时才用它。空为不兜底。
+    static let LIVE_EPG_GLOBAL_URL = "live_epg_global_url"
     /// 收藏页布局列数：2 双列 / 3 三列（默认三列，对齐 Android）。
     static let PREF_FAVORITES_COLUMNS = "pref_favorites_columns"
     /// 弹幕开关（播放器内开关同键，默认开，对齐 Android）。
@@ -101,8 +97,6 @@ struct HawkConfig {
     static let DANMAKU_ALPHA = "player_danmaku_alpha"
     /// 弹幕字号缩放（0.6...2，默认 0.8，对齐 Android）。
     static let DANMAKU_SIZE = "player_danmaku_size"
-    /// 弹幕速度倍率（默认 1.5，对齐 Android）。
-    static let DANMAKU_SPEED = "player_danmaku_speed"
     /// 弹幕最大行数（1...15，默认 3，对齐 Android）。
     static let DANMAKU_MAX_LINE = "player_danmaku_max_line"
     /// 弹幕随机颜色（默认关，对齐 Android DANMU_RANDOM_COLOR）。
@@ -128,7 +122,7 @@ struct HawkConfig {
     static let ASSRT_TOKEN = "player_assrt_token"
     /// 直播显示时间（默认关，对齐 Android 偏好设置）。
     static let LIVE_SHOW_TIME = "live_show_time"
-    /// 直播显示网速（默认关；网速采样未接通时仅存开关）。
+    /// 直播显示网速（默认关；系统内核 accessLog / AE 遥测）。
     static let LIVE_SHOW_SPEED = "live_show_speed"
     /// 直播换台反转（默认关）：上下滑/横滑换台方向取反。
     static let LIVE_REVERSE = "live_reverse_channel"
@@ -258,14 +252,6 @@ enum AppSettings {
             : defaults.bool(forKey: HawkConfig.PLAY_AUTO_NEXT)
     }
 
-    /// 直播跟随点播源：无存值时由调用方按直播地址空否迁移，
-    /// 这里只读已落盘的开关（默认开）。
-    static var liveFollowVod: Bool {
-        let defaults = UserDefaults.standard
-        return defaults.object(forKey: HawkConfig.LIVE_FOLLOW_VOD) == nil
-            ? true
-            : defaults.bool(forKey: HawkConfig.LIVE_FOLLOW_VOD)
-    }
 
     /// 音乐播放页自动打开（默认开）。
     static var musicAutoOpenPage: Bool {
@@ -550,7 +536,6 @@ struct AppTheme {
     }
 
     static let background = Color("ThemeBackground")
-    static let glassBackgroud = Color.primary.opacity(0.1)
     static let cardRadius: CGFloat = 16
     static let glassRadius: CGFloat = 20
 

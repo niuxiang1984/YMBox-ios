@@ -954,23 +954,6 @@ struct DiscRevealModifier: AnimatableModifier {
     }
 }
 
-/// reveal 窗口裁剪（视觉坐标）：圆角矩形居中横向、
-/// 纵向中心随交棒点滑到屏中。
-private struct DiscRevealWindowShape: Shape {
-    var width: CGFloat
-    var height: CGFloat
-    var centerY: CGFloat
-    var radius: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        Path(roundedRect: CGRect(
-            x: rect.midX - width * 0.5,
-            y: centerY - height * 0.5,
-            width: width, height: height),
-            cornerRadius: min(max(radius, 0),
-                              min(width, height) * 0.5))
-    }
-}
 
 /// reveal 窗口裁剪（未缩放坐标）：宽占满、高度/圆角
 /// 由调用方按 scale 换算，逐帧只变两个 CGFloat。

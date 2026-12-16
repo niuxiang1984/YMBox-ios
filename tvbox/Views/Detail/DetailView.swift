@@ -30,7 +30,6 @@ struct DetailView: View {
 
     @StateObject private var viewModel = DetailViewModel()
     @StateObject private var sharedSystemController = SystemPlayerSessionController()
-    @StateObject private var sharedMPVController = MPVPlayerController()
     @StateObject private var sharedAetherController = AetherPlayerSessionController()
     @ObservedObject private var followStore = FollowStore.shared
     @EnvironmentObject var appState: AppState
@@ -725,7 +724,6 @@ struct DetailView: View {
                 audioReturnToDetail = false
                 persistHistoryIfNeeded(force: true)
                 sharedSystemController.stop()
-                sharedMPVController.stop()
                 sharedAetherController.stop()
                 viewModel.stopPlayback()
                 // 退出播放器删除全部影视资源缓存（开关默认
@@ -755,7 +753,6 @@ struct DetailView: View {
                     canPlayNext: canPlayNextEpisode,
                     onPlayNext: playNextEpisodeIfNeeded,
                     systemController: sharedSystemController,
-                    mpvController: sharedMPVController,
                     aetherController: sharedAetherController,
                     onCloseRequested: closeMacFullScreenOverlay,
                     hostContext: fullScreenHostContext,
@@ -944,7 +941,6 @@ struct DetailView: View {
         DiscTransitionWindowController.shared.dismiss()
         #endif
         sharedSystemController.stop()
-        sharedMPVController.stop()
         sharedAetherController.stop()
         #if os(macOS)
         pendingMacWindowFullScreen = false
@@ -986,7 +982,6 @@ struct DetailView: View {
                     canPlayNext: canPlayNextEpisode,
                     onPlayNext: playNextEpisodeIfNeeded,
                     systemController: sharedSystemController,
-                    mpvController: sharedMPVController,
                     aetherController: sharedAetherController,
                     onCloseRequested: { startDiscExit() },
                     hostContext: fullScreenHostContext,
@@ -2763,7 +2758,6 @@ struct DetailView: View {
         viewModel.commitPlaybackProgressSnapshot()
         persistHistoryIfNeeded(force: true)
         sharedSystemController.stop()
-        sharedMPVController.stop()
         sharedAetherController.stop()
         posterColor = nil
         switchedVideo = newVideo
@@ -2851,7 +2845,6 @@ struct DetailView: View {
         // 同 playNextEpisodeIfNeeded：暂停保帧不 stop，
         // 新集 play() 接管/换源时再处置旧机。
         sharedSystemController.stop()
-        sharedMPVController.stop()
         sharedAetherController.pauseForEpisodeSwitch()
         var moved = false
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
@@ -3050,7 +3043,7 @@ struct DetailView: View {
         // 切集解析期保留旧地址尾帧：旧集进度不回写新集。
         guard viewModel.playUrl == url,
               !viewModel.isResolvingPlayback else { return }
-        viewModel.observePlaybackEvidence(seconds: seconds, playing: sharedSystemController.isActuallyPlaying || sharedMPVController.isActuallyPlaying || sharedAetherController.isActuallyPlaying)
+        viewModel.observePlaybackEvidence(seconds: seconds, playing: sharedSystemController.isActuallyPlaying || sharedAetherController.isActuallyPlaying)
         viewModel.updatePlaybackProgress(seconds: seconds, duration: duration)
         persistHistoryIfNeeded(force: false, currentProgress: seconds)
     }
@@ -3150,7 +3143,6 @@ struct DetailView: View {
         // load 同机换源，所有权不被清、不会成孤儿；
         // 解析期进度/ended 回调由 isResolvingPlayback 封死。
         sharedSystemController.stop()
-        sharedMPVController.stop()
         sharedAetherController.pauseForEpisodeSwitch()
         var moved = false
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
@@ -3485,7 +3477,6 @@ struct FullScreenPlayerView: View {
     var canPlayPrevious: Bool = false
     var onPlayPrevious: (() -> Void)? = nil
     var systemController: SystemPlayerSessionController? = nil
-    var mpvController: MPVPlayerController? = nil
     var aetherController: AetherPlayerSessionController? = nil
     var onCloseRequested: (() -> Void)? = nil
     var hostContext: FullScreenHostContext? = nil
@@ -3609,7 +3600,6 @@ struct FullScreenPlayerView: View {
                 canPlayNext: canPlayNext,
                 onPlayNext: onPlayNext,
                 systemController: systemController,
-                mpvController: mpvController,
                 aetherController: aetherController,
                 chromeContext: chromeContext,
                 danmakuTitle: hostContext?.title ?? "",

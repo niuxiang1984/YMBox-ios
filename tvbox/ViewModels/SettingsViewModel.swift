@@ -56,12 +56,6 @@ class SettingsViewModel: ObservableObject {
     @Published var configNameInput: String = ""
     /// 最近一次配置协议与兼容性检测结果。
     @Published var configInspectionResult: VodConfigInspectionResult?
-    /// 点播播放器内核选择。
-    @Published var vodPlayerEngine: PlayerEngine = PlayerEngine.defaultEngine
-    /// 直播播放器内核选择。
-    @Published var livePlayerEngine: PlayerEngine = PlayerEngine.defaultEngine
-    /// 解码模式选择。
-    @Published var decodeMode: VideoDecodeMode = .auto
     /// 快进/快退步长（秒）。
     @Published var playTimeStep: Int = 10
     /// 缓存占用展示文本。
@@ -69,10 +63,6 @@ class SettingsViewModel: ObservableObject {
     
     /// 快进步长候选项。
     let playTimeStepOptions: [Int] = [5, 10, 15, 30, 60]
-    /// 当前构建可用播放器列表。
-    let playerEngineOptions: [PlayerEngine] = PlayerEngine.availableEngines
-    /// 解码模式候选。
-    let decodeModeOptions: [VideoDecodeMode] = VideoDecodeMode.allCases
     /// 随当前构建打包的候选配置；成功加载后也会加入用户的点播配置列表。
     let configPresets: [TVBoxConfigPreset] = TVBoxConfigPreset.all
     /// 多仓库选择前记录是否需要在最终加载后展示检测结果。
@@ -145,18 +135,6 @@ class SettingsViewModel: ObservableObject {
         if defaults.object(forKey: HawkConfig.PLAY_TYPE_LIVE) == nil {
             defaults.set(hasLegacyPlayer ? legacyPlayerRaw : defaultLiveRaw, forKey: HawkConfig.PLAY_TYPE_LIVE)
         }
-        vodPlayerEngine = PlayerEngine.fromStoredValue(
-            defaults.integer(forKey: HawkConfig.PLAY_TYPE_VOD)
-        )
-        // 直播内核存值直读：system 是直播合法选项，
-        // fromStoredValue 会按点播可用列表把它迁回 AE。
-        livePlayerEngine = PlayerEngine(
-            rawValue: defaults.integer(forKey: HawkConfig.PLAY_TYPE_LIVE)
-        ) ?? .system
-        decodeMode = VideoDecodeMode.fromStoredValue(
-            defaults.integer(forKey: HawkConfig.PLAY_DECODE_MODE)
-        )
-        
         let savedStep = defaults.integer(forKey: HawkConfig.PLAY_TIME_STEP)
         playTimeStep = savedStep > 0 ? savedStep : 10
         refreshCacheSize()
@@ -276,19 +254,6 @@ class SettingsViewModel: ObservableObject {
         }
     }
 
-    /// 从“我的点播配置”移除一项；不会中断当前已经加载的播放配置。
-    func removeSavedVodConfig(_ config: SavedVodConfig) {
-        let previousConfigs = savedVodConfigs
-        savedVodConfigs.removeAll { $0.id == config.id }
-        do {
-            try persistSavedVodConfigs()
-            SourceVerificationStore.shared.remove(configURL: config.url)
-            configError = nil
-        } catch {
-            savedVodConfigs = previousConfigs
-            configError = error.localizedDescription
-        }
-    }
 
     /// 用规范化后的 URL 判断当前地址是否来自某个构建候选。
     static func matchingPreset(
@@ -810,28 +775,7 @@ class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(step, forKey: HawkConfig.PLAY_TIME_STEP)
     }
     
-    /// 设置点播播放器内核
-    func setVodPlayerEngine(_ engine: PlayerEngine) {
-        guard playerEngineOptions.contains(engine) else { return }
-        vodPlayerEngine = engine
-        UserDefaults.standard.set(engine.rawValue, forKey: HawkConfig.PLAY_TYPE_VOD)
-    }
     
-    /// 设置直播播放器内核
-    func setLivePlayerEngine(_ engine: PlayerEngine) {
-        // 直播可选系统内核（默认）与 AE，点播可用列表不含 system。
-        guard engine == .system || playerEngineOptions.contains(engine) else { return }
-        livePlayerEngine = engine
-        UserDefaults.standard.set(engine.rawValue, forKey: HawkConfig.PLAY_TYPE_LIVE)
-    }
-    
-    /// 设置视频解码模式
-    func setDecodeMode(_ mode: VideoDecodeMode) {
-        guard decodeModeOptions.contains(mode) else { return }
-        decodeMode = mode
-        UserDefaults.standard.set(mode.rawValue, forKey: HawkConfig.PLAY_DECODE_MODE)
-    }
-
     
     /// 统计并刷新缓存占用展示（网络缓存 + 图片缓存磁盘占用）。
     private func refreshCacheSize() {

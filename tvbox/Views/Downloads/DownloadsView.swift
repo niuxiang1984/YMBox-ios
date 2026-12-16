@@ -249,7 +249,6 @@ private struct OfflinePlaybackView: View {
         index += 1
     }
     @StateObject private var system = SystemPlayerSessionController()
-    @StateObject private var mpv = MPVPlayerController()
     @StateObject private var ks = AetherPlayerSessionController()
     #if os(iOS)
     @Environment(\.dismiss) private var dismiss
@@ -272,7 +271,7 @@ private struct OfflinePlaybackView: View {
             #if os(iOS)
             .onAppear { fullScreen = true }
             .fullScreenCover(isPresented: $fullScreen, onDismiss: {
-                system.stop(); mpv.stop(); ks.stop()
+                system.stop(); ks.stop()
                 dismiss()
             }) {
                 FullScreenPlayerView(urlString: url.absoluteString,
@@ -282,12 +281,12 @@ private struct OfflinePlaybackView: View {
                                      canPlayPrevious: canPrevious,
                                      onPlayPrevious: { if canPrevious { index -= 1 } },
                                      systemController: system,
-                                     mpvController: mpv, aetherController: ks,
+                                     aetherController: ks,
                                      fallbackBadgeTitle: title)
             }
             #else
             .onDisappear {
-                system.stop(); mpv.stop(); ks.stop()
+                system.stop(); ks.stop()
             }
             #endif
     }
@@ -299,7 +298,7 @@ private struct OfflinePlaybackView: View {
                    onToggleFullScreen: {
                        (NSApp.keyWindow ?? NSApp.mainWindow)?.toggleFullScreen(nil)
                    }, canPlayNext: canNext, onPlayNext: { advance(from: index) },
-                   systemController: system, mpvController: mpv, aetherController: ks)
+                   systemController: system, aetherController: ks)
     }
     #endif
 }

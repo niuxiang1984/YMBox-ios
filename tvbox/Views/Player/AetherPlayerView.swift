@@ -51,6 +51,12 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published var videoSize: CGSize = .zero
     @Published var netSpeedText = "0B/s"
     @Published var badgeRuntimeSources: [String] = []
+    /// 直播 DVR 窗口（学 Arcane 本地 DVR）：edge 为已生产
+    /// 到的直播边缘、start 为可回拖的最早点（edge-窗口）。
+    /// 直播页轮询读，不逐 tick 驱动整页。
+    @Published private(set) var liveWindowStartSeconds: Double = 0
+    @Published private(set) var liveEdgeSeconds: Double = 0
+    static let liveDvrWindowSeconds: Double = 1800
     @Published private(set) var surfaceRevision = 0
     /// 画中画可用（原生路线有 nativePlayerLayer 或软件
     /// 路线有 softwarePiPSource）：顶栏按钮据此渲染，
@@ -690,6 +696,8 @@ final class AetherPlayerSessionController: ObservableObject {
         playbackError = nil
         isPreparing = true
         isPlaying = false
+        liveWindowStartSeconds = 0
+        liveEdgeSeconds = 0
         currentTimeSeconds = max(startPosition, 0)
         durationSeconds = 0
         bufferedSeconds = nil
@@ -709,10 +717,13 @@ final class AetherPlayerSessionController: ObservableObject {
         var options = LoadOptions()
         options.httpHeaders = Self.effectiveHeaders(currentHeaders)
         options.isLive = currentIsLive
-        // 直播不设 DVR 窗口：3600s 回看缓存吃内存，
-        // 进直播 3 秒异常退出疑似被杀（用户
-        // 2026-12-16）；换台/看直播不需要回看。
-        if currentIsLive { options.dvrWindowSeconds = 0 }
+        // 直播本地 DVR 窗口 30 分钟（学 Arcane，用户
+        // 2026-12-16 要求）：暂停可回拖、落后可回直播。
+        // 此前 3600s 疑似吃内存进直播异常退出，减半
+        // 到 1800s，真机观察内存/进直播稳定性。
+        if currentIsLive {
+            options.dvrWindowSeconds = 1800
+        }
         options.externalSubtitles = currentSubtitles.map { subtitle in
             ExternalSubtitleTrack(
                 url: subtitle.url,
@@ -1278,6 +1289,50 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     func seek(by offset: Double) { seek(to: currentTimeSeconds + offset) }
+
+    /// 直播 DVR 窗内拖动：不走点播 seek 的 duration
+    /// 钳制（直播 duration 语义是窗口/未知），目标钳
+    /// 进 [窗口起点, 边缘-2s]；暂停态拖完保持暂停。
+    func liveSeek(to seconds: Double) {
+        guard let engine, isOwner, currentIsLive,
+              seconds.isFinite else { return }
+        let upper = max(liveWindowStartSeconds, liveEdgeSeconds - 2)
+        let target = min(max(seconds, liveWindowStartSeconds), upper)
+        currentTimeSeconds = target
+        bufferedSeconds = nil
+        seekTask?.cancel()
+        seekTask = Task { @MainActor [weak self] in
+            await engine.seek(to: target)
+            guard let self, self.isOwner else { return }
+            if self.wantsPlay {
+                self.applyPlaybackRate()
+            } else {
+                // seek 可能带回播放态：暂停拖动保持暂停。
+                engine.pause()
+            }
+        }
+    }
+
+    /// 回到直播边缘并播放（落后/暂停超窗都走这里）。
+    func jumpToLiveEdge() {
+        guard currentIsLive else { return }
+        wantsPlay = true
+        liveSeek(to: liveEdgeSeconds)
+        engine?.play()
+        applyPlaybackRate()
+    }
+
+    /// 窗口推进：边缘取已缓冲/已生产到的最远点且单调
+    /// 不回退（seek 后 bufferedPosition 回落不缩窗口）。
+    private func updateLiveWindow() {
+        guard currentIsLive else { return }
+        let edge = max(liveEdgeSeconds, currentTimeSeconds,
+                       bufferedSeconds ?? 0)
+        guard edge > liveEdgeSeconds else { return }
+        liveEdgeSeconds = edge
+        liveWindowStartSeconds = max(
+            0, edge - Self.liveDvrWindowSeconds)
+    }
 
     private func reloadAt(_ position: Double) {
         guard let urlString = currentURLString,
@@ -1909,6 +1964,7 @@ final class AetherPlayerSessionController: ObservableObject {
                     || time < self.currentTimeSeconds {
                     self.currentTimeSeconds = time
                 }
+                self.updateLiveWindow()
                 let nearEnd = self.durationSeconds > 0
                     && self.durationSeconds - time <= 200
                 if nearEnd || self.lastProgressCallbackAt.map({
@@ -1940,6 +1996,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 }
                 // 缓冲领先变化即时上报：不足让路、恢复全速，
                 // 不等 5 秒轮询。
+                self.updateLiveWindow()
                 self.reportCachePlaybackHealth()
                 self.refreshCachedFractions()
             }
@@ -2396,6 +2453,9 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published var videoSize: CGSize = .zero
     @Published var netSpeedText = "0B/s"
     @Published var badgeRuntimeSources: [String] = []
+    @Published private(set) var liveWindowStartSeconds: Double = 0
+    @Published private(set) var liveEdgeSeconds: Double = 0
+    static let liveDvrWindowSeconds: Double = 1800
     @Published private(set) var surfaceRevision = 0
     @Published private(set) var pictureInPictureAvailable = false
     var isActuallyPlaying: Bool { false }
@@ -2417,6 +2477,8 @@ final class AetherPlayerSessionController: ObservableObject {
     func togglePlayback() {}
     func seek(to seconds: Double) {}
     func seek(by offset: Double) {}
+    func liveSeek(to seconds: Double) {}
+    func jumpToLiveEdge() {}
     func setPlaybackRate(_ rate: Float) { playbackRate = rate }
     func setRateTransient(_ rate: Float) {}
     func restorePlaybackRate() {}
@@ -2600,6 +2662,8 @@ struct AetherPlayerContentView: View {
     var audioInfo: AudioModeInfo? = nil
     var onShowAudioMode: (() -> Void)? = nil
     var onPlaybackFailed: (() -> Void)? = nil
+    /// 网速文案回调（直播显示网速用，AE 遥测口径）。
+    var onNetSpeedChanged: ((String) -> Void)? = nil
     var onSwitchEngine: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     var interactive: Bool = true
@@ -2862,6 +2926,9 @@ struct AetherPlayerContentView: View {
         }
         .onChange(of: controller.currentTimeSeconds) { _, _ in
             updateNowPlaying()
+        }
+        .onChange(of: controller.netSpeedText) { _, text in
+            onNetSpeedChanged?(text)
         }
         .onChange(of: controller.playbackRate) { _, rate in
             updateNowPlaying()
@@ -3140,14 +3207,23 @@ struct AetherPlayerContentView: View {
         }
     }
 
+    /// 双击快进步长读播放设置（与系统内核/键盘一致）。
+    private var seekStep: Double {
+        let saved = UserDefaults.standard.integer(
+            forKey: HawkConfig.PLAY_TIME_STEP)
+        return Double(saved > 0 ? saved : 10)
+    }
+
     private func handleDoubleTap(_ zone: PlayerDoubleTapZone) {
         switch zone {
         case .left:
-            controller.seek(by: -10)
-            chrome.showOSD(icon: "gobackward.10", text: "-10s")
+            controller.seek(by: -seekStep)
+            chrome.showOSD(icon: "gobackward.\(Int(seekStep))",
+                           text: "-\(Int(seekStep))s")
         case .right:
-            controller.seek(by: 10)
-            chrome.showOSD(icon: "goforward.10", text: "+10s")
+            controller.seek(by: seekStep)
+            chrome.showOSD(icon: "goforward.\(Int(seekStep))",
+                           text: "+\(Int(seekStep))s")
         case .center:
             togglePlaybackWithOSD()
         }

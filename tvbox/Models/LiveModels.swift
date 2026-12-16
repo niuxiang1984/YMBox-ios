@@ -45,6 +45,8 @@ struct LiveChannelItem: Codable, Identifiable, Hashable {
     var sourceNames: [String] = []
     /// EPG 匹配标识（m3u tvg-id）。
     var tvgId: String = ""
+    /// EPG 匹配名（m3u tvg-name），与频道显示名不同时作第二关键字。
+    var tvgName: String = ""
     /// 当前线路名称。
     var currentSourceName: String {
         guard sourceIndex >= 0, sourceIndex < sourceNames.count else { return "" }
@@ -91,15 +93,3 @@ struct Epginfo: Codable, Identifiable, Hashable {
     }
 }
 
-/// EPG 日期分组
-struct LiveEpgDate: Codable, Identifiable, Hashable {
-    var id: String { datePresent }
-    /// 供 UI 展示的日期文案。
-    var datePresent: String = ""
-    /// 供接口查询的原始日期值。
-    var date: String = ""
-    /// 在日期列表中的位置索引。
-    var index: Int = 0
-    /// 是否被当前 UI 选中。
-    var isSelected: Bool = false
-}

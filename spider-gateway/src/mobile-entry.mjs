@@ -3,7 +3,7 @@ import { loadConfig } from './config.mjs';
 import { createGateway } from './server.mjs';
 import { CatVodManager } from './catvod-manager.mjs';
 import { NodeBundleCache } from './node-bundle-cache.mjs';
-import { createMobileCatVodProcess } from './mobile-catvod-process.mjs';
+import { createCatVodEngine } from './catvod-runner.mjs';
 
 // This binding is available only on the native engine thread. Credentials never
 // enter argv, environment variables, bootstrap files or provider workers.
@@ -22,7 +22,22 @@ export async function startMobileGateway(bridge, dependencies = {}) {
     catVodMaxSessions: 1, catVodIdleMs: 0, catVodPersistentRuntime: true
   });
   const nodeBundleCache = new NodeBundleCache(config);
-  const catVod = new CatVodManager({ ...config, createProcess: createMobileCatVodProcess });
+  // Same-isolate CatVod (Arcane-style model, our own implementation):
+  // bundle evaluated in this gateway process, no per-interface worker.
+  // Bundle errors must never kill the gateway: global handlers log and
+  // swallow; per-request errors still surface through invoke results.
+  if (!globalThis.__catvodGlobalHandlers) {
+    globalThis.__catvodGlobalHandlers = true;
+    process.on('uncaughtException', error =>
+      console.error('CatVod uncaughtException swallowed:',
+        error?.message || error));
+    process.on('unhandledRejection', error =>
+      console.error('CatVod unhandledRejection swallowed:',
+        error?.message || error));
+  }
+  const catVod = new CatVodManager({ ...config,
+    createEngine: ({ bundlePath, runtimeDir, disableListen }) =>
+      createCatVodEngine(bundlePath, { runtimeDir, disableListen }) });
   const gateway = createGateway(config, {
     nodeBundleCache, catVod, ...dependencies,
     beforeRequest() {
@@ -35,42 +50,85 @@ export async function startMobileGateway(bridge, dependencies = {}) {
   });
   let address = await gateway.listen();
   bridge.ready(`http://127.0.0.1:${address.port}`);
+  // Lifecycle commands from native (background suspend /
+  // foreground resume / listener repair) arrive through the
+  // bridge because the HTTP channel itself may be the thing
+  // that is down. Poll cheaply; commands serialize so a fast
+  // background->foreground flip cannot interleave suspend and
+  // resume halfway. Timers freeze while iOS suspends the
+  // process, so an overdue poll fires right after resume.
+  let lifecycleTail = Promise.resolve();
+  let desiredLifecycle = "resume";
+  const enqueueLifecycle = (command) => {
+    desiredLifecycle = command;
+    lifecycleTail = lifecycleTail.catch(() => {}).then(async () => {
+      if (command === "suspend") {
+        // Let in-flight invokes (search/detail the user just
+        // backgrounded) finish delivering before closing the
+        // gateway socket; a foreground flip meanwhile cancels
+        // the suspend instead of tearing down then rebuilding.
+        const deadline = Date.now() + 8_000;
+        while (desiredLifecycle === "suspend"
+            && Date.now() < deadline) {
+          const status = gateway.status().catVod;
+          if (!status || ((status.activeInvokes || 0) === 0
+              && (status.pending || 0) === 0)) break;
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        if (desiredLifecycle !== "suspend") return;
+        await gateway.suspend();
+      } else if (command === "resume") {
+        address = await gateway.resume();
+        bridge.ready(`http://127.0.0.1:${address.port}`);
+      } else if (command === "repair") {
+        address = await gateway.relisten();
+        bridge.ready(`http://127.0.0.1:${address.port}`);
+      }
+    }).catch(error =>
+      console.error("CatVod lifecycle", command, "failed:",
+        error?.message || error));
+    return lifecycleTail;
+  };
+  const lifecyclePoll = setInterval(() => {
+    let command = "";
+    try { command = bridge.lifecyclePending?.() || ""; } catch {}
+    if (!command) {
+      // Legacy native signal: repair listeners only, no reset.
+      try {
+        if (bridge.restartPending?.() === true) command = "repair";
+      } catch {}
+    }
+    if (command) void enqueueLifecycle(command);
+  }, 500);
+  lifecyclePoll.unref?.();
   // Suspension watchdog: after overnight backgrounding the
-  // listening socket is dead but this event loop resumes, so a
-  // timer can still self-heal. Native side also flags
-  // restartPending() when its health check cannot connect
-  // (the HTTP restart endpoint is unreachable in that state).
+  // listening socket may be dead but this event loop resumes,
+  // so a timer can still self-heal by rebuilding only the
+  // listeners (sessions/state resident). Skipped while
+  // intentionally suspended for idle background — health
+  // failing then is the design, not a fault.
   let relistening = false;
   let lastRelistenAt = 0;
   let healthFailures = 0;
   const watchdog = setInterval(async () => {
-    if (relistening) return;
+    if (relistening || gateway.suspended) return;
     let needed = false;
-    try { needed = bridge.restartPending?.() === true; } catch {}
-    if (!needed) {
-      try {
-        const response = await fetch(`http://127.0.0.1:${address.port}/health`,
-          { signal: AbortSignal.timeout(1_500) });
-        needed = !response.ok;
-        healthFailures = needed ? healthFailures + 1 : 0;
-        needed = healthFailures >= 2;
-      } catch {
-        healthFailures += 1;
-        needed = healthFailures >= 2;
-      }
+    try {
+      const response = await fetch(`http://127.0.0.1:${address.port}/health`,
+        { signal: AbortSignal.timeout(1_500) });
+      needed = !response.ok;
+      healthFailures = needed ? healthFailures + 1 : 0;
+      needed = healthFailures >= 2;
+    } catch {
+      healthFailures += 1;
+      needed = healthFailures >= 2;
     }
     if (!needed || Date.now() - lastRelistenAt < 10_000) return;
     relistening = true;
     lastRelistenAt = Date.now();
     healthFailures = 0;
     try {
-      address = await gateway.relisten();
-      bridge.ready(`http://127.0.0.1:${address.port}`);
-    } catch {
-      try {
-        address = await gateway.relisten();
-        bridge.ready(`http://127.0.0.1:${address.port}`);
-      } catch {}
+      await enqueueLifecycle("repair");
     } finally {
       relistening = false;
     }

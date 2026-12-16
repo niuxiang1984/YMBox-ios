@@ -167,12 +167,8 @@ struct HomeView: View {
         .task(id: apiConfig.configUrl) {
             await viewModel.refreshIfNeeded()
             syncSelectionWithLayout()
-            // 首页首屏加载完再后台检测站源，不与首页抢网关；
-            // 同一接口本次启动只测一次，切换接口后新接口再测。
-            guard !Task.isCancelled else { return }
-            AutoSourceVerification.shared.scheduleAfterHomeLoad(
-                configURL: apiConfig.configUrl,
-                sources: apiConfig.sourceBeanList)
+            // 不再启动自动检测站源（费电占网关）；手动检测仍可用，
+            // 已有检测排序 searchRanks 继续生效。
         }
         .onChange(of: layoutMode) { _, _ in syncSelectionWithLayout() }
         .onChange(of: scrollOffset) { _, _ in

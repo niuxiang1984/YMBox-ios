@@ -91,13 +91,10 @@ struct OfflineDownloadOutput {
 
 enum OfflinePlaybackPolicy {
     static func engine(for url: URL?, preferred: PlayerEngine) -> PlayerEngine {
-        // AVPlayer expects its own HLS asset-download format and cannot read
-        // several of the other supported containers. Keep explicit mpv /
-        // KSPlayer preferences and native MP4 playback unchanged.
-        guard let url, url.isFileURL, ["m3u8", "mkv", "webm", "flv", "ts"].contains(url.pathExtension.lowercased()),
-              preferred == .system else { return preferred }
-        if PlayerEngine.isMPVAvailable { return .mpv }
-        return preferred
+        // mpv 移除后无第二内核可兜底本地容器：iOS 首选已是
+        // AetherEngine（可读 mkv/HLS 本地文件）；macOS 系统内核
+        // 读不了的容器在播放层显错误态，不在此假装可播。
+        preferred
     }
 }
 

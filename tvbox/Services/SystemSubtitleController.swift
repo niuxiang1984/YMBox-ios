@@ -84,7 +84,7 @@ final class SystemSubtitleController {
             } catch {
                 guard let self, !Task.isCancelled, self.generation == generation else { return }
                 self.state.isLoading = false
-                self.state.unavailableMessage = "无法读取字幕轨，可尝试切换 mpv 播放器"
+                self.state.unavailableMessage = "无法读取字幕轨"
             }
         }
     }

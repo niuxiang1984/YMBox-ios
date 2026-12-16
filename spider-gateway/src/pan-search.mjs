@@ -389,6 +389,3 @@ export async function handlePanSearchAction(options) {
   throw new Error("不支持的内置盘搜引擎");
 }
 
-export const panSearchTestSupport = {
-  providerForURL
-};

@@ -8,6 +8,7 @@ static NSString *configurationJSON;
 static NSString *listeningURL;
 static NSString *startupError;
 static BOOL restartRequested;
+static NSMutableArray<NSString *> *lifecycleCommands;
 
 static napi_value configuration(napi_env env, napi_callback_info info) {
     @synchronized (TVBoxNodeRuntime.class) {
@@ -53,6 +54,19 @@ static napi_value restartPending(napi_env env, napi_callback_info info) {
     return value;
 }
 
+static napi_value lifecyclePending(napi_env env, napi_callback_info info) {
+    NSString *command = @"";
+    @synchronized (TVBoxNodeRuntime.class) {
+        if (lifecycleCommands.count > 0) {
+            command = lifecycleCommands.firstObject;
+            [lifecycleCommands removeObjectAtIndex:0];
+        }
+    }
+    napi_value value;
+    napi_create_string_utf8(env, command.UTF8String, NAPI_AUTO_LENGTH, &value);
+    return value;
+}
+
 static napi_value failed(napi_env env, napi_callback_info info) {
     // Do not forward provider URLs, credentials or arbitrary exception text.
     @synchronized (TVBoxNodeRuntime.class) { startupError = @"手机内置脚本引擎启动失败，请重新启动 App"; }
@@ -70,49 +84,18 @@ static napi_value initializeBridge(napi_env env, napi_value exports) {
         { "configuration", NULL, configuration, NULL, NULL, NULL, napi_default, NULL },
         { "ready", NULL, ready, NULL, NULL, NULL, napi_default, NULL },
         { "failed", NULL, failed, NULL, NULL, NULL, napi_default, NULL },
-        { "restartPending", NULL, restartPending, NULL, NULL, NULL, napi_default, NULL }
+        { "restartPending", NULL, restartPending, NULL, NULL, NULL, napi_default, NULL },
+        { "lifecyclePending", NULL, lifecyclePending, NULL, NULL, NULL, napi_default, NULL }
     };
-    napi_define_properties(env, exports, 4, methods);
+    napi_define_properties(env, exports, 5, methods);
     return exports;
-}
-
-// Node's permission model matches --allow-fs-* grants as literal path
-// prefixes; it does not canonicalise symlinks on either side (verified
-// on Node 24: granting the real path and reading through a symlink, or
-// vice versa, both fail ERR_ACCESS_DENIED). On iOS the same container
-// directory surfaces as /var/mobile/... from some Foundation APIs and
-// /private/var/mobile/... from others, so a grant built from
-// MobileSpiderGateway's configDirectory did not cover the
-// LocalBundles file URL built in SettingsView, even though the file
-// sits inside the granted directory (真机 2026-12-16 聚合音乐.js).
-// Emit every spelling of each granted directory.
-static NSArray<NSString *> *pathVariants(NSString *path) {
-    NSMutableOrderedSet<NSString *> *variants = [NSMutableOrderedSet orderedSet];
-    if (path.length == 0) return @[];
-    [variants addObject:path];
-    NSString *resolved = path.stringByResolvingSymlinksInPath;
-    if (resolved.length > 0) [variants addObject:resolved];
-    for (NSString *candidate in variants.array) {
-        if ([candidate hasPrefix:@"/private/"]) {
-            [variants addObject:[candidate substringFromIndex:@"/private".length]];
-        } else if ([candidate hasPrefix:@"/var/"] || [candidate hasPrefix:@"/tmp/"] ||
-                   [candidate hasPrefix:@"/etc/"]) {
-            [variants addObject:[@"/private" stringByAppendingString:candidate]];
-        }
-    }
-    return variants.array;
-}
-
-static void addGrants(NSMutableArray<NSString *> *arguments, NSString *flag, NSString *path) {
-    for (NSString *variant in pathVariants(path)) {
-        [arguments addObject:[flag stringByAppendingString:variant]];
-    }
 }
 
 @implementation TVBoxNodeRuntime
 
 + (void)startWithScript:(NSString *)script assetsDirectory:(NSString *)assetsDirectory runtimeDirectory:(NSString *)directory configDirectory:(NSString *)configDirectory configuration:(NSString *)configuration {
     @synchronized (self) {
+        (void)assetsDirectory; (void)configDirectory;
         configurationJSON = [configuration copy];
         if (engineThread && engineThread.isExecuting) return;
         // Engine thread exited (worker crash/OOM): allow a fresh
@@ -125,33 +108,21 @@ static void addGrants(NSMutableArray<NSString *> *arguments, NSString *flag, NSS
         // native addons from disk. The stable N-API avoids a V8 C++ ABI dependency.
         static napi_module bridge = { NAPI_MODULE_VERSION, 0x02, NULL, initializeBridge, "tvbox_mobile", NULL, { NULL } };
         napi_module_register(&bridge);
+        // Official CatPawOpen-style hosting (MiraPlay/UZN/Arcane): no
+        // --permission model, bundle runs with full Node capabilities
+        // inside the iOS sandbox; heap effectively unlimited like
+        // MiraPlay's --max-old-space-size=163840 (a virtual limit, no
+        // memory is reserved; system jetsam is the real ceiling, and
+        // a V8 OOM abort would now kill the whole gateway isolate).
         NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithArray:@[
-            @"node", @"--permission", @"--allow-worker", @"--allow-addons", @"--max-old-space-size=128"
+            @"node", @"--max-old-space-size=163840"
         ]];
-        addGrants(arguments, @"--allow-fs-read=", script.stringByDeletingLastPathComponent);
-        addGrants(arguments, @"--allow-fs-read=", assetsDirectory);
-        addGrants(arguments, @"--allow-fs-read=", directory);
-        addGrants(arguments, @"--allow-fs-write=", directory);
-        // Persistent engine config (/website credentials) lives in
-        // Application Support, outside the cache runtime directory.
-        // Without this grant the manager's mkdir of the persistent
-        // runtime dir fails ERR_ACCESS_DENIED and the session
-        // degrades to listener-disabled, killing 9988/website.
-        addGrants(arguments, @"--allow-fs-read=", configDirectory);
-        addGrants(arguments, @"--allow-fs-write=", configDirectory);
-        // Locally imported bundles live under the config directory;
-        // grant the subdirectory explicitly as well so the import
-        // path is covered even if it is spelled differently from
-        // the parent grant (see pathVariants).
-        NSString *localBundles = [configDirectory stringByAppendingPathComponent:@"LocalBundles"];
-        addGrants(arguments, @"--allow-fs-read=", localBundles);
-        addGrants(arguments, @"--allow-fs-write=", localBundles);
         [arguments addObject:script];
         engineThread = [[NSThread alloc] initWithBlock:^{
             @autoreleasepool {
-                // Node implicitly permits reads under its initial cwd, even
-                // for worker environments. iOS normally starts at "/". Scope
-                // that implicit grant to disposable runtime data before boot.
+                // Bundle relative paths (./db.json) resolve against cwd;
+                // keep cwd in disposable runtime data. Credential
+                // runtimeDir is passed explicitly to the engine.
                 if (chdir(directory.fileSystemRepresentation) != 0) {
                     @synchronized (self) { startupError = @"无法创建手机脚本运行目录"; }
                     return;
@@ -190,4 +161,15 @@ static void addGrants(NSMutableArray<NSString *> *arguments, NSString *flag, NSS
 + (NSString *)listeningURL { @synchronized (self) { return listeningURL; } }
 + (NSString *)startupError { @synchronized (self) { return startupError; } }
 + (void)requestRestart { @synchronized (self) { restartRequested = YES; } }
++ (void)requestLifecycle:(NSString *)command {
+    if (!command.length) return;
+    @synchronized (self) {
+        if (!lifecycleCommands) lifecycleCommands = [NSMutableArray array];
+        // Coalesce a fast background/foreground flip: only the
+        // latest intent matters, and an unbounded queue could
+        // replay stale suspends after the user is back.
+        [lifecycleCommands removeAllObjects];
+        [lifecycleCommands addObject:[command copy]];
+    }
+}
 @end

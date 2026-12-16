@@ -628,6 +628,8 @@ class SourceService {
         var outcome = SearchOutcome(searchedSourceCount: sources.count)
         guard !sources.isEmpty, !Task.isCancelled else { return outcome }
 
+        CrashLogStore.breadcrumb("搜索开始 站数\(sources.count)")
+
         await withTaskGroup(of: (isSpider: Bool, result: SourceSearchResult).self) { group in
             // 双车道滑动窗口：Spider 4 路（护网关队列）+ HTTP 8 路
             // （直连不经网关）。哪一路先空哪一路先补，排在前面的

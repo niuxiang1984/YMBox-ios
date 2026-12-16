@@ -447,6 +447,9 @@ final class SparseMediaCache: @unchecked Sendable {
         let first = preloadPriorityCount == 1
         lock.unlock()
         if first {
+            // 预载解析/片头拉取期切后台同样保活；先 begin
+            // 再 cancelPrefetch（其 end 只抵预缓存那一份）。
+            BackgroundKeepAlive.shared.begin(.preload)
             cancelPrefetch(reason: "预载优先", keepSuspended: true)
             preloadPriorityWatchdog?.cancel()
             preloadPriorityWatchdog = Task { [weak self] in
@@ -468,6 +471,7 @@ final class SparseMediaCache: @unchecked Sendable {
         preloadPriorityCount -= 1
         var resume: (proxyURL: String?, fraction: Double, playing: Bool)?
         if preloadPriorityCount == 0 {
+            BackgroundKeepAlive.shared.end(.preload)
             resume = suspendedPrefetch
             suspendedPrefetch = nil
             preloadPriorityWatchdog?.cancel()
@@ -499,6 +503,7 @@ final class SparseMediaCache: @unchecked Sendable {
             return
         }
         preloadPriorityCount = 0
+        BackgroundKeepAlive.shared.end(.preload)
         preloadPriorityGeneration += 1
         let resume = suspendedPrefetch
         suspendedPrefetch = nil
@@ -1530,6 +1535,10 @@ final class SparseMediaCache: @unchecked Sendable {
         #if os(iOS)
         DispatchQueue.main.async { [weak self] in
             guard let self, self.backgroundTaskID == .invalid else { return }
+            // 预载/连续预缓存进行中切后台：静音保活补位
+            // beginBackgroundTask 的有限时间（按需开关，
+            // 与下方 end 成对，回前台/预拉结束即停）。
+            BackgroundKeepAlive.shared.begin(.preload)
             self.backgroundTaskID = UIApplication.shared
                 .beginBackgroundTask(withName: "ymbox-cache-prefetch") {
                     [weak self] in
@@ -1544,6 +1553,7 @@ final class SparseMediaCache: @unchecked Sendable {
         #if os(iOS)
         DispatchQueue.main.async { [weak self] in
             guard let self, self.backgroundTaskID != .invalid else { return }
+            BackgroundKeepAlive.shared.end(.preload)
             UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
             self.backgroundTaskID = .invalid
         }

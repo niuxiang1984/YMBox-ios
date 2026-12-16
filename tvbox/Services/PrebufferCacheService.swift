@@ -76,37 +76,6 @@ final class PrebufferCacheService {
         }
     }
 
-    nonisolated static func evict(limitBytes: Int64) {
-        let fm = FileManager.default
-        var files: [(url: URL, size: Int64, date: Date)] = []
-        for dir in [segmentsDirectory, headsDirectory] {
-            guard let items = try? fm.contentsOfDirectory(
-                at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])
-            else { continue }
-            for item in items {
-                let values = try? item.resourceValues(
-                    forKeys: [.fileSizeKey, .contentModificationDateKey])
-                files.append((item,
-                              Int64(values?.fileSize ?? 0),
-                              values?.contentModificationDate ?? .distantPast))
-            }
-        }
-        var total = files.reduce(Int64(0)) { $0 + $1.size }
-        // 磁盘可用不足 1GB 时收紧到上限一半，优先保系统空间。
-        if let available = try? cacheDirectory.resourceValues(
-            forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-            .volumeAvailableCapacityForImportantUsage,
-           available < 1024 * 1024 * 1024 {
-            total = max(total, limitBytes / 2 + 1)
-        }
-        guard total > limitBytes else { return }
-        for file in files.sorted(by: { $0.date < $1.date }) {
-            if total <= limitBytes { break }
-            try? fm.removeItem(at: file.url)
-            total -= file.size
-        }
-    }
-
     // MARK: - HLS 缓存代理入口
 
     /// 地址完整性校验：scheme 必须 http/https、host 非空、

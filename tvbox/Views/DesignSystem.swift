@@ -507,43 +507,6 @@ extension View {
     }
 }
 
-// MARK: - Rex 表面色（资产实测）
-
-/// Rex 深/浅主题表面色板（RexDesign Assets.car 实测）：
-/// pageBackground 浅 #F2F2F7 / 深 #000000，groupedFill 浅 #F2F2F7 /
-/// 深 #1C1C1E，canvasFill 浅 #FFFFFF / 深 #222222，
-/// washFill 浅 P3(0.929,0.929,0.984) α0.5 / 深 #3D3D41，
-/// hairline 浅黑 α0.05 / 深白 α0.10。首页壳层（顶栏/dock/背景）
-/// 按此对齐 Rex；内容区卡片/标题/评分仍按 YMBox。
-enum RexSurface {
-    static func pageBackground(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? .black
-            : Color(.sRGB, red: 0.949, green: 0.949, blue: 0.969, opacity: 1)
-    }
-    static func groupedFill(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(.sRGB, red: 0.110, green: 0.110, blue: 0.118, opacity: 1)
-            : Color(.sRGB, red: 0.949, green: 0.949, blue: 0.969, opacity: 1)
-    }
-    static func canvasFill(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(.sRGB, red: 0.133, green: 0.133, blue: 0.133, opacity: 1)
-            : .white
-    }
-    static func washFill(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(.sRGB, red: 0.239, green: 0.239, blue: 0.255, opacity: 1)
-            : Color(.displayP3, red: 0.929, green: 0.929, blue: 0.984, opacity: 0.5)
-    }
-    /// dock 选中 pill tint（用户 2026-12-12 纠正口径，例外于玻璃深色
-    /// 固定）：纯透明灰色玻璃，Rex 口径——不带淡蓝（不用 washFill
-    /// 浅值的蓝紫偏色），中性灰低透明度，真玻璃折射为主；深/浅主题
-    /// 下都用这一档，不随主题翻转、不用深色 washFill 的不透明灰。
-    static let selectionPillTint = Color(white: 0.82, opacity: 0.18)
-    static func hairline(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.05)
-    }
-}
 
 // MARK: - True Glass（真玻璃，参考 Rex / iOS 26 Liquid Glass）
 
@@ -639,18 +602,6 @@ extension View {
         }
     }
 
-    /// 玻璃形变身份（iOS 26 glassEffectID）：同一容器内同 id 的玻璃
-    /// 在位置/尺寸变化时液态拉伸融合过渡（Rex dock 选中 pill 同款），
-    /// 配合 matchedGeometryEffect + 弹性 spring 实现滑动形变；
-    /// 低版本无此 API，原样返回，靠 matchedGeometry 滑动。
-    @ViewBuilder
-    func glassMorph<ID: Hashable>(id: ID, in namespace: Namespace.ID) -> some View {
-        if #available(iOS 26.0, macOS 26.0, *) {
-            glassEffectID(id, in: namespace)
-        } else {
-            self
-        }
-    }
 
     /// 真玻璃圆形按钮。`clear` 与 dock 同款透明玻璃。
     func glassCircle(interactive: Bool = true, clear: Bool = false) -> some View {

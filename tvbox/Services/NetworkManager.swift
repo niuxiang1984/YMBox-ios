@@ -88,6 +88,24 @@ class NetworkManager {
         return str
     }
     
+    /// GET 请求获取原始数据（EPG xml.gz 等二进制响应走此路，
+    /// getString 的文本解码会把 gzip 字节弄坏）。
+    func getData(
+        from urlString: String,
+        headers: [String: String]? = nil,
+        maxRetries: Int = NetworkManager.defaultMaxRetries
+    ) async throws -> Data {
+        let prepared = try Self.prepareURL(from: urlString)
+        var request = URLRequest(url: prepared.url)
+        request.httpMethod = "GET"
+        if let authorization = prepared.authorization {
+            request.setValue(authorization, forHTTPHeaderField: "Authorization")
+        }
+        headers?.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+        let (data, _) = try await performRequest(request, maxRetries: maxRetries)
+        return data
+    }
+
     /// GET 请求解码 JSON，支持自动重试。
     func getJSON<T: Decodable>(
         from urlString: String,
@@ -104,19 +122,6 @@ class NetworkManager {
         return try JSONDecoder().decode(T.self, from: data)
     }
     
-    /// GET 请求获取原始 Data，支持自动重试和 HTTP 状态码校验。
-    func getData(
-        from urlString: String,
-        maxRetries: Int = NetworkManager.defaultMaxRetries
-    ) async throws -> Data {
-        let prepared = try Self.prepareURL(from: urlString)
-        var request = URLRequest(url: prepared.url)
-        if let authorization = prepared.authorization {
-            request.setValue(authorization, forHTTPHeaderField: "Authorization")
-        }
-        let (data, _) = try await performRequest(request, maxRetries: maxRetries)
-        return data
-    }
 
     /// POST JSON 并返回响应文本，供结构化远程服务调用。
     func postJSON<T: Encodable>(

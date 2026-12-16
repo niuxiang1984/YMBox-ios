@@ -123,6 +123,34 @@ final class SourceVerificationTests: XCTestCase {
         XCTAssertTrue(store.report(for: url)?.homeSummary.contains("15 个未测") == true)
     }
 
+    func testVerificationFreshFor24HoursThenExpiresAndCatalogChangeInvalidates() throws {
+        var persisted = ""
+        let store = SourceVerificationStore(persist: { persisted = $0 })
+        let sources = [source("one"), source("two")]
+        let done = Date(timeIntervalSince1970: 1_000_000)
+        store.register(configURL: url, sources: sources)
+        XCTAssertFalse(store.hasFreshVerification(configURL: url, sources: sources, now: done))
+        store.markCheckCompleted(configURL: url, at: done)
+        XCTAssertTrue(store.hasFreshVerification(configURL: url, sources: sources, now: done.addingTimeInterval(23 * 3600)))
+        XCTAssertFalse(store.hasFreshVerification(configURL: url, sources: sources, now: done.addingTimeInterval(24 * 3600)))
+        // 冷启动恢复：持久化往返后仍新鲜。
+        let restored = SourceVerificationStore(persisted: persisted)
+        XCTAssertTrue(restored.hasFreshVerification(configURL: url, sources: sources, now: done.addingTimeInterval(3600)))
+        // 接口站点集合变了不再复用。
+        XCTAssertFalse(restored.hasFreshVerification(configURL: url, sources: [source("one"), source("three")], now: done.addingTimeInterval(3600)))
+        restored.register(configURL: url, sources: [source("one"), source("three")])
+        XCTAssertNil(restored.report(for: url)?.lastCheckCompletedAt)
+    }
+
+    func testPartialCheckWithoutCompletionIsNotFresh() {
+        let store = SourceVerificationStore()
+        let sources = [source("one"), source("two")]
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        store.register(configURL: url, sources: sources)
+        store.recordHome(.content, context: store.context(configURL: url, source: sources[0]), at: now)
+        XCTAssertFalse(store.hasFreshVerification(configURL: url, sources: sources, now: now.addingTimeInterval(60)))
+    }
+
     func testPlaybackRequiresSustainedAdvancementAndDoesNotCountSeekOrPause() {
         var tracker = PlaybackProgressEvidence()
         let start = Date(timeIntervalSince1970: 100)

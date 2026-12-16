@@ -18,8 +18,14 @@ final class SourceVerificationProbe: ObservableObject {
     private var budget: HomeLoadBudget?
     private var generation = UUID()
 
-    /// 跨来源并发检测数；提高吞吐以在时限内覆盖更多站点。
+    /// 跨来源并发检测数（手动）：提高吞吐以在时限内覆盖更多站点。
     private static let maxConcurrentChecks = 5
+    /// 自动检测并发：启动后用户可能立刻搜索，检测的 home/category
+    /// 是高优先 invoke 且分类还会扇出，5 路曾与搜索 5 路 spider
+    /// 一起压单 worker（网关仅 3 路在途），内存/队列峰值疑似
+    /// 搜索崩溃（无信号、疑似 jetsam）。自动轮压到 2 路，
+    /// 分类抽查改串行，峰值高优先 invoke 从 15 降到 2。
+    private static let maxAutoConcurrentChecks = 2
     /// 首页为空时并行抽查的分类数。
     private static let maxCategorySamples = 3
 
@@ -41,6 +47,11 @@ final class SourceVerificationProbe: ObservableObject {
 
     func check(configURL: String, sources: [SourceBean], seconds: Double = 45, requestSeconds: Double = 6, manual: Bool = false) async {
         stop()
+        // 检测中切后台靠静音保活不被系统挂起（按需开关，
+        // 回前台/检测结束即停）；新一轮 check 顶替旧轮时
+        // begin/end 引用计数自平衡。
+        BackgroundKeepAlive.shared.begin(.verification)
+        defer { BackgroundKeepAlive.shared.end(.verification) }
         isManualCheck = manual
         let token = UUID()
         generation = token
@@ -56,9 +67,11 @@ final class SourceVerificationProbe: ObservableObject {
         await withTaskGroup(of: (SourceBean, SourceVerificationStore.HomeState).self) { group in
             var iterator = candidates.makeIterator()
             func enqueue(_ source: SourceBean) {
-                group.addTask { (source, await self.inspect(source, budget: budget)) }
+                group.addTask { (source, await self.inspect(
+                    source, budget: budget, parallelCategories: manual)) }
             }
-            for _ in 0..<Self.maxConcurrentChecks { if let source = iterator.next() { enqueue(source) } }
+            let concurrency = manual ? Self.maxConcurrentChecks : Self.maxAutoConcurrentChecks
+            for _ in 0..<concurrency { if let source = iterator.next() { enqueue(source) } }
             for await (source, state) in group {
                 guard generation == token, !Task.isCancelled else { group.cancelAll(); break }
                 store.recordHome(state, context: store.context(configURL: configURL, source: source))
@@ -67,6 +80,9 @@ final class SourceVerificationProbe: ObservableObject {
             }
         }
         guard generation == token else { return }
+        // 本轮跑完（含到时限的部分覆盖）即记完成时间，24 小时内冷启动复用；
+        // 被取消/停止的不记，下次启动会重测。手动检测同样刷新该时间。
+        if !Task.isCancelled { store.markCheckCompleted(configURL: configURL) }
         let expired = budget.isExpired
         budget.cancel()
         self.budget = nil
@@ -74,12 +90,29 @@ final class SourceVerificationProbe: ObservableObject {
         message = expired ? "已到检测时限；尚未检测的站点保留为未检测，可再次检测" : "检测结束；仅抽查首页及前三个分类，不代表全部影片均可播放"
     }
 
-    private func inspect(_ source: SourceBean, budget: HomeLoadBudget) async -> SourceVerificationStore.HomeState {
+    private func inspect(_ source: SourceBean, budget: HomeLoadBudget,
+                         parallelCategories: Bool) async -> SourceVerificationStore.HomeState {
         do {
             let result = try await budget.run { try await self.home(source) }
             if !result.homeVideos.isEmpty { return .content }
             let sorts = Array(result.sorts.filter { !$0.isRecommendation }.prefix(Self.maxCategorySamples))
             guard !sorts.isEmpty else { return .empty }
+            if !parallelCategories {
+                // 自动轮串行抽查：任一分类有内容即判定可用，
+                // 不扇出 3 路高优先 invoke 与搜索抢单 worker。
+                var failure: SourceVerificationStore.HomeState?
+                for sort in sorts {
+                    do {
+                        let videos = try await budget.run {
+                            try await self.category(source, sort, 1, [:])
+                        }
+                        if !videos.isEmpty { return .content }
+                    } catch {
+                        if failure == nil { failure = Self.failureState(error) }
+                    }
+                }
+                return failure ?? .empty
+            }
             // 并行抽查前若干分类：任一分类有内容即判定可用并取消其余请求，
             // 否则记录首个失败态（超时/错误），全部为空则视为 .empty。
             return await withTaskGroup(of: SourceVerificationStore.HomeState?.self) { group in
@@ -114,23 +147,3 @@ final class SourceVerificationProbe: ObservableObject {
 }
 
 
-/// App 启动后自动检测一次：首页首屏加载完成后由 HomeView 触发，
-/// 后台跑、不弹 UI；同一接口配置本次启动只测一次，切换接口后
-/// 新配置可再测。结果写入 SourceVerificationStore 供搜索排序。
-@MainActor
-final class AutoSourceVerification {
-    static let shared = AutoSourceVerification()
-    private var checkedConfigIDs: Set<String> = []
-    private var task: Task<Void, Never>?
-
-    func scheduleAfterHomeLoad(configURL: String, sources: [SourceBean]) {
-        guard !configURL.isEmpty, !sources.isEmpty else { return }
-        let configID = SourceVerificationStore.configID(configURL)
-        guard checkedConfigIDs.insert(configID).inserted else { return }
-        task?.cancel()
-        task = Task { @MainActor in
-            await SourceVerificationProbe.shared.check(
-                configURL: configURL, sources: sources)
-        }
-    }
-}

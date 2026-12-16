@@ -6,32 +6,10 @@ import XCTest
 
 @MainActor
 final class SubtitleControlsSnapshotTests: XCTestCase {
-    func testRenderSystemAndMPVSubtitleControls() async throws {
+    func testRenderSystemSubtitleControls() async throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "subtitles", withExtension: "mp4"))
         try snapshot(AVPlayerContentView(urlString: url.absoluteString,
                                         onToggleFullScreen: {}, canPlayNext: true, onPlayNext: {}), name: "system")
-        #if canImport(Libmpv)
-        // Explicit ownership and an awaited native shutdown are required here.
-        // XCTest can exit immediately after this test, while queued teardown is
-        // still compiling shaders; C++ global destructors then race the VO.
-        let controller = MPVPlayerController()
-        do {
-            try snapshot(MPVPlayerView(urlString: url.absoluteString,
-                                      onToggleFullScreen: {}, canPlayNext: true, onPlayNext: {},
-                                      sharedController: controller), name: "mpv")
-            try snapshot(MPVPlayerView(urlString: url.absoluteString,
-                                      onToggleFullScreen: {}, canPlayNext: true, onPlayNext: {},
-                                      sharedController: controller), name: "mpv-compact", width: 640)
-        } catch {
-            await controller.stopAndWaitForTesting()
-            throw error
-        }
-        await controller.stopAndWaitForTesting()
-        #endif
-        #if canImport(Libmpv)
-        XCTAssertEqual(MPVPlayerController.pendingShutdownsForTesting, 0,
-                       "Snapshot tests must drain native rendering before the XCTest process exits")
-        #endif
     }
 
     private func snapshot<V: View>(_ view: V, name: String, width: CGFloat = 960) throws {

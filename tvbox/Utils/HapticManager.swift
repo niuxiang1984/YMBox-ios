@@ -26,10 +26,6 @@ final class HapticManager {
         lightGenerator.impactOccurred(intensity: intensity)
     }
 
-    /// 中等级别冲击反馈 - 用于频道选择、播放按钮
-    func mediumImpact() {
-        mediumGenerator.impactOccurred()
-    }
 
     /// 选择级别反馈 - 用于标签切换
     func selection() {

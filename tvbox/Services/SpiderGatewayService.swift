@@ -606,6 +606,25 @@ final class SpiderGatewayService {
 
     private func restartEngineSession(bundleURL: String?) async -> Bool {
         let bundle = bundleURL ?? rememberedBundle
+        // ReelFlow 式监听修复优先：健康检查连不上多半是后台
+        // 挂起杀了 loopback socket、引擎与接口包状态还活着。
+        // 先经原生桥只重建监听（不重加载接口包、不清状态），
+        // 恢复即止；修不好才走下面的会话重启。
+        #if os(iOS)
+        if !(await engineHealth().ok) {
+            MobileSpiderGateway.shared.requestLifecycle("repair")
+            let repairDeadline = Date().addingTimeInterval(6)
+            while Date() < repairDeadline {
+                try? await prepareGatewayIfNeeded(bundleURL: bundle)
+                if await engineHealth().ok {
+                    markEngineOK()
+                    CrashLogStore.breadcrumb("网关监听修复恢复")
+                    return true
+                }
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            }
+        }
+        #endif
         if let bundle {
             do {
                 try await prepareGatewayIfNeeded(bundleURL: bundle)
@@ -626,9 +645,9 @@ final class SpiderGatewayService {
                 // 监听已死时 restart 端点本身连不上，走原生信号真重启。
             }
         }
-        // 真重启：通知 JS 看门狗重监听+重置会话（HTTP 通道
-        // 已死，只能走原生桥），轮询健康直到恢复（看门狗
-        // 2 秒一拍，含重监听与会话重建预留 15 秒）。
+        // 兜底：通知 JS 重建监听（HTTP 通道已死，只能走
+        // 原生桥），轮询健康直到恢复（命令轮询 0.5 秒一拍，
+        // 含重监听预留 15 秒）。会话状态仍保留。
         #if os(iOS)
         MobileSpiderGateway.shared.requestEngineRestart()
         #endif
@@ -673,7 +692,10 @@ final class SpiderGatewayService {
 
     private func parseVideos(_ object: [String: Any], sourceKey: String) -> [Movie.Video] {
         guard let values = object["list"] as? [[String: Any]] else { return [] }
-        return values.compactMap { item in
+        // 先截断再逐条重序列化解码：单站异常返回上万条时，
+        // 5 路 spider 并发全量解析是内存/CPU 峰值（HTTP 路径
+        // 已有同口径 1000 截断，spider 路径此前漏了）。
+        return values.prefix(1000).compactMap { item in
             guard let data = try? JSONSerialization.data(withJSONObject: item),
                   var video = try? JSONDecoder().decode(Movie.Video.self, from: data) else { return nil }
             video.sourceKey = sourceKey

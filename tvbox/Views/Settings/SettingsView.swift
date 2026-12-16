@@ -86,6 +86,7 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.PLAY_AUTO_RESUME_FOREGROUND) private var autoResumeForeground = true
     /// 导航栏隐藏直播（默认关）。
     @AppStorage(HawkConfig.PREF_HIDE_LIVE_TAB) private var hideLiveTab = false
+    @AppStorage(HawkConfig.LIVE_EPG_GLOBAL_URL) private var liveEpgGlobalUrl = ""
     /// 收藏页布局列数：2 双列 / 3 三列（默认三列）。
     @AppStorage(HawkConfig.PREF_FAVORITES_COLUMNS) private var favoritesColumns = 3
     /// 弹幕开关（播放器内同键，默认开）。
@@ -114,7 +115,6 @@ struct SettingsView: View {
 
     enum PickerType {
         case none
-        case decode
         case playTimeStep
         case startPage
         case historyLimit
@@ -127,7 +127,7 @@ struct SettingsView: View {
         case detailPreloadMode
     }
 
-    /// 默认倍速候选（与播放器内倍速档位一致）。
+    /// 默认倍速候选（AE 上限 2x，不设 3x/4x 假档）。
     private struct SpeedOption: Identifiable, Equatable {
         let value: Double
         var id: Double { value }
@@ -135,7 +135,7 @@ struct SettingsView: View {
     }
 
     private var defaultSpeedOptions: [SpeedOption] {
-        [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0].map { SpeedOption(value: $0) }
+        [0.5, 0.75, 1.0, 1.25, 1.5, 2.0].map { SpeedOption(value: $0) }
     }
 
     /// 当前默认倍速的最近档位（存储值可能来自播放器内选择）。
@@ -147,8 +147,7 @@ struct SettingsView: View {
     /// 应用版本（信息卡胶囊与关于弹层共用）。
     private var appVersionText: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
-        return build.isEmpty ? version : "\(version) (\(build))"
+        return version
     }
     
     var body: some View {
@@ -711,8 +710,8 @@ struct SettingsView: View {
             let support = try FileManager.default.url(
                 for: .applicationSupportDirectory,
                 in: .userDomainMask, appropriateFor: nil, create: true)
-            // 必须落在引擎已授权读写的 MobileSpiderConfig 目录内，
-            // 否则网关 --permission 读不到（ERR_ACCESS_DENIED 真机）。
+            // 落在 MobileSpiderConfig 目录内与凭据 runtime 同根，
+            // 备份/迁移按同一棵目录走。
             let dir = support.appendingPathComponent(
                 "TVBox/MobileSpiderConfig/LocalBundles", isDirectory: true)
             try FileManager.default.createDirectory(
@@ -1079,15 +1078,8 @@ struct SettingsView: View {
     private var playbackSettingsView: some View {
         ScrollView {
             VStack(spacing: 24) {
-                // 单内核不展示内核行（用户 2026-12-12）；视频解码
-                // 仅 macOS mpv 消费时保留。
+                // 单内核不展示内核行（用户 2026-12-12）。
                 SectionCard(title: "画面") {
-                    if PlayerEngine.isMPVAvailable {
-                        SettingsRow(icon: "cpu", title: "视频解码", value: viewModel.decodeMode.title) {
-                            showingPicker = .decode
-                        }
-                        Divider().background(Color.primary.opacity(0.1))
-                    }
                     SettingsRow(
                         icon: "rectangle.arrowtriangle.2.inward",
                         title: "画面适配方式",
@@ -1215,6 +1207,8 @@ struct SettingsView: View {
             skipOutroDraft = Double(skipOutroSeconds)
             longPressSpeedDraft = min(max(longPressSpeed, 1), 2)
             longPressSpeed = longPressSpeedDraft
+            // 旧存值 3x/4x 超 AE 上限，钳回 2x 防假档残留。
+            if defaultPlaySpeed > 2 { defaultPlaySpeed = 2 }
         }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -1258,6 +1252,37 @@ struct SettingsView: View {
                         subtitle: "隐藏底栏直播入口",
                         isOn: $hideLiveTab
                     )
+                    Divider().background(Color.primary.opacity(0.1))
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 16) {
+                            Image(systemName: "calendar")
+                                .font(.system(size: 16))
+                                .foregroundColor(AppTheme.primary)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("全局 EPG 兜底地址")
+                                    .font(.body)
+                                    .foregroundColor(.primary)
+                                Text("直播源自带节目单优先，无结果时用它（XMLTV .xml/.xml.gz 或含 {name} 模板）")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                        }
+                        TextField("请输入 EPG 地址", text: $liveEpgGlobalUrl)
+                            .textFieldStyle(.plain)
+                            .font(.subheadline)
+                            #if os(iOS)
+                            .autocapitalization(.none)
+                            .keyboardType(.URL)
+                            #endif
+                            .padding(10)
+                            .background(Color.secondary.opacity(0.1))
+                            .cornerRadius(8)
+                            .padding(.leading, 40)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
                 }
 
                 SectionCard(title: "弹幕与去广告") {
@@ -1381,19 +1406,6 @@ struct SettingsView: View {
     @ViewBuilder
     private var pickerOverlay: some View {
         switch showingPicker {
-        case .decode:
-            SelectionModal(
-                title: "视频解码模式",
-                icon: "cpu.fill",
-                items: viewModel.decodeModeOptions,
-                selectedItem: viewModel.decodeMode,
-                itemTitle: { $0.title },
-                onSelect: { mode in
-                    viewModel.setDecodeMode(mode)
-                    showingPicker = .none
-                },
-                onCancel: { showingPicker = .none }
-            )
         case .playTimeStep:
             SelectionModal(
                 title: "快进步长",

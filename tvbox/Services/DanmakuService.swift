@@ -604,8 +604,6 @@ enum DanmakuService {
         "\(primary ?? "builtin")|\(query.name)|\(query.episode)"
     }
 
-    /// 清缓存（测试/换接口后）。
-    static func resetCache() { cache.clear() }
 
     /// 查询分级（借鉴 Arcane）：TMDB 校正标题 + 季/集号映射
     /// 优先——弹幕源多按「片名 第二季」分番、集号以 TMDB

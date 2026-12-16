@@ -312,11 +312,6 @@ final class BadgeStore: ObservableObject {
         return true
     }
 
-    /// 该代次是否仍是最新匹配（旧渲染任务据此停手，不再
-    /// 覆盖新一轮徽章行的图片与诊断）。
-    func isCurrentGeneration(_ generation: Int) -> Bool {
-        generation == matchGeneration
-    }
 
     // MARK: - 切包 / 导入
 

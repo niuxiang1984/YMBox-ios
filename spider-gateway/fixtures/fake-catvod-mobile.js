@@ -12,6 +12,19 @@ if(route.endsWith("/home")){
 if(route.endsWith("/category"))return response({list:[{vod_id:payload.id+payload.page,vod_name:activeExt}]});
 if(route.endsWith("/detail"))return response({list:[{vod_id:payload.id[0],vod_name:"Offline fixture",vod_play_from:"direct",vod_play_url:"第一集$https://media.example.test/fixture.mp4"}]});
 if(route.endsWith("/search")){
+   if(payload.wd==="host-globals"){
+    return response({list:[{vod_id:"host-globals",vod_name:JSON.stringify({
+     dbName:String(globalThis.DB_NAME||"").split("/").pop(),
+     catServerFactory:typeof globalThis.catServerFactory,
+     catDartServerPort:typeof globalThis.catDartServerPort,
+     messageToDart:typeof globalThis.messageToDart,
+     fs:typeof globalThis.fs?.readFileSync,
+     http:typeof globalThis.http?.createServer,
+     crypto:typeof globalThis.crypto?.createHash,
+     path:typeof globalThis.path?.join,
+     childProcess:typeof globalThis.child_process?.spawn,
+     workerThreads:typeof globalThis.worker_threads?.Worker})}]});
+   }
  if(payload.wd==="loop")while(true){}
  if(payload.wd==="throw")throw new Error("fixture exception");
  if(payload.wd==="exit")process.exit(7);

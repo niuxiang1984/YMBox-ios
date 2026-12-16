@@ -15,8 +15,7 @@ import { createGateway } from "../src/server.mjs";
 import { actionRequest, createSiteRequestQueue, hasLocalProxyURL, listenCatVodServer, normalizeLocalProxyURL, normalizePlayerLocalProxy, normalizePlayerResult, patchBundle, resolvePlayerResult } from "../src/catvod-runner.mjs";
 import {
   CatVodManager,
-  catVodFilePermissionArguments,
-  catVodPermissionArguments,
+  catVodNodeArguments,
   isCatVodSessionIdle,
   safeProxyEnvironment
 } from "../src/catvod-manager.mjs";
@@ -918,19 +917,10 @@ test("CatVod runner only inherits non-credentialed proxy URLs", () => {
   }), { HTTP_PROXY: "http://127.0.0.1:7897/" });
 });
 
-test("CatVod enables the Node 26 network permission when available", () => {
-  assert.deepEqual(catVodPermissionArguments(new Set(["--allow-net"])), ["--permission", "--allow-net"]);
-  assert.deepEqual(catVodPermissionArguments(new Set()), ["--permission"]);
-});
-
-test("CatVod file permissions allow relative database access only inside its runtime cwd", () => {
-  const permissions = catVodFilePermissionArguments("/cache/bundle.js", "/cache/runtime/session");
-  assert.ok(permissions.includes("--allow-fs-read=."));
-  assert.ok(permissions.includes("--allow-fs-write=."));
-  assert.ok(permissions.includes("--allow-fs-read=/cache/bundle.js"));
-  assert.ok(permissions.includes("--allow-fs-write=/cache/runtime/session"));
-  assert.ok(!permissions.includes("--allow-fs-read=/"));
-  assert.ok(!permissions.includes("--allow-fs-write=/"));
+test("CatVod node arguments carry no permission model and unlimited heap", () => {
+  const args = catVodNodeArguments();
+  assert.deepEqual(args, ["--max-old-space-size=163840"]);
+  assert.ok(!args.some(arg => arg.startsWith("--permission") || arg.startsWith("--allow-")));
 });
 
 test("CatVod player preserves direct episode URLs when a provider returns an empty URL", () => {

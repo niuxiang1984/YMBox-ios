@@ -174,11 +174,12 @@ class LiveViewModel: ObservableObject {
     private func loadEPG(for channel: LiveChannelItem) {
         epgTask?.cancel()
         epgList = []
-        let template = ApiConfig.shared.liveEpgAddress
-        guard !template.isEmpty else { return }
+        // 源自带地址逐个试，全局兜底由服务追加；源无 EPG 时
+        // 也要走一遍，全局设置可能有地址。
+        let templates = ApiConfig.shared.liveEpgAddresses
         isEpgLoading = true
         epgTask = Task { [weak self] in
-            let list = await LiveEpgService.shared.fetchEpg(template: template, channel: channel)
+            let list = await LiveEpgService.shared.fetchEpg(templates: templates, channel: channel)
             guard !Task.isCancelled else { return }
             self?.isEpgLoading = false
             // 切台后丢弃过期结果。

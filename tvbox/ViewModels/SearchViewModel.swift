@@ -290,37 +290,6 @@ class SearchViewModel: ObservableObject {
         }
     }
 
-    /// 在指定源搜索。走与全站搜相同的单站超时竞速/上限路径，
-    /// 不再直连无超时请求（旧版单站挂起可无限转圈且不可取消）。
-    func searchInSource(_ source: SourceBean) async {
-        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let requestId = UUID()
-        latestSearchRequestId = requestId
-        defer {
-            if requestId == latestSearchRequestId {
-                isSearching = false
-                searchWatchdogTask?.cancel()
-                searchWatchdogTask = nil
-            }
-        }
-
-        isSearching = true
-        errorMessage = nil
-        completedSourceCount = 0
-        totalSourceCount = 1
-        lastProgressAt = Date()
-        startWatchdog(requestId: requestId, deadline: Date().addingTimeInterval(60))
-
-        let outcome = await sourceService.searchAllOutcome(
-            keyword: trimmed, sources: [source]
-        )
-        guard requestId == latestSearchRequestId, !Task.isCancelled else { return }
-        completedSourceCount = outcome.completedSourceCount
-        totalSourceCount = outcome.searchedSourceCount
-        self.results = outcome.videos
-        errorMessage = Self.errorMessage(for: outcome)
-    }
     
     // MARK: - 搜索历史
     

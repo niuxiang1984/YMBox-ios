@@ -38,7 +38,7 @@ App 不执行 Java/DEX，也不保证兼容所有第三方规则、网页嗅探�
 ## 功能
 
 - **发现与搜索**：浏览分类和首页推荐，按年份、地区、类型筛选，搜索不同来源的影视资源。
-- **播放与字幕**：切换线路、剧集与来源提供的字幕；Mac 另提供支持 VideoToolbox 硬解的 mpv 播放器和字幕时间偏移。
+- **播放与字幕**：切换线路、剧集与来源提供的字幕；Mac 使用系统 AVPlayer 播放器。
 - **离线观看**：批量选择剧集下载，暂停、继续或重试任务，完成后直接播放本地文件。
 - **收藏与续播**：保存想看的影片，通过播放历史继续观看。
 - **接口与直播**：支持 CMS JSON/XML、CatVod 脚本接口及直播列表。Mac 与移动端预览版均内置 CatVod 引擎。
@@ -60,4 +60,4 @@ App 不执行 Java/DEX，也不保证兼容所有第三方规则、网页嗅探�
 
 ## 致谢与许可
 
-基于 [Jstrom2022/tvbox-Swift](https://github.com/Jstrom2022/tvbox-Swift) 继续开发，使用 [MIT License](LICENSE)。感谢 KSPlayer、mpv、Node.js 等开源组件，相关许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+基于 [Jstrom2022/tvbox-Swift](https://github.com/Jstrom2022/tvbox-Swift) 继续开发，使用 [MIT License](LICENSE)。感谢 AetherEngine、Node.js 等开源组件，相关许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。

@@ -29,20 +29,7 @@ struct TmdbSettingsView: View {
     private let posterStyleTitles = ["固定", "随机", "轮播"]
 
     var body: some View {
-        if embedded {
-            content
-        } else {
-            ScrollView {
-                content
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 24)
-            }
-            .themedPageBackground()
-            .navigationTitle("TMDB")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-        }
+        content
     }
 
     private var content: some View {
