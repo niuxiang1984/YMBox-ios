@@ -76,6 +76,17 @@ final class SpiderGatewayTests: XCTestCase {
         ).map(\.key), [movie.key])
     }
 
+    func testVerificationFailedSourcesSearchLast() {
+        let home = SourceBean(key: "home", api: "https://example.test/home")
+        let bad = SourceBean(key: "bad", api: "https://example.test/bad")
+        let good = SourceBean(key: "good", api: "https://example.test/good")
+        let unknown = SourceBean(key: "unknown", api: "https://example.test/unknown")
+        let ordered = SourceService.prioritizedSearchSources(
+            [home, bad, good, unknown], homeSource: home,
+            verificationRanks: ["bad": 3, "good": 0])
+        XCTAssertEqual(ordered.map(\.key), ["home", "good", "unknown", "bad"])
+    }
+
     func testCatVodShareCatalogsCannotCrowdStreamingSourcesOutOfSearch() {
         let shares = (0..<12).map {
             SourceBean(key: "share-\($0)", api: "/spider/kuaiying/3", quickSearch: 1,

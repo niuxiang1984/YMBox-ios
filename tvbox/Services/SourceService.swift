@@ -614,7 +614,16 @@ class SourceService {
             candidateSources = await ApiConfig.shared.getSearchableSources()
         }
         let homeSource = await ApiConfig.shared.homeSourceBean
-        let sources = Self.prioritizedSearchSources(candidateSources, homeSource: homeSource)
+        // 消费启动自动检测结果：检测为空/超时/失败的站排最后，
+        // 已证可用的靠前，未检测居中（见 SourceVerificationStore.searchRanks）。
+        let configURL = await ApiConfig.shared.configUrl
+        let verificationRanks = await MainActor.run {
+            SourceVerificationStore.shared.searchRanks(
+                configURL: configURL, sources: candidateSources)
+        }
+        let sources = Self.prioritizedSearchSources(
+            candidateSources, homeSource: homeSource,
+            verificationRanks: verificationRanks)
 
         var outcome = SearchOutcome(searchedSourceCount: sources.count)
         guard !sources.isEmpty, !Task.isCancelled else { return outcome }
@@ -725,7 +734,8 @@ class SourceService {
     static func prioritizedSearchSources(
         _ sources: [SourceBean],
         homeSource: SourceBean?,
-        limit: Int? = nil
+        limit: Int? = nil,
+        verificationRanks: [String: Int] = [:]
     ) -> [SourceBean] {
         // 同 key 只搜一次：结果按 sourceKey 归属，重复 key 的第二站
         // 结果点开会落到第一站，搜了也是错位；保留首个合格站。
@@ -785,7 +795,7 @@ class SourceService {
                     panIndex += 1
                 }
             }
-            return selected
+            return deprioritizeUnverified(selected, ranks: verificationRanks)
         }
 
         let maximumCount = max(1, limit)
@@ -803,7 +813,20 @@ class SourceService {
                 contentsOf: panSources.dropFirst(initialPanCount).prefix(available).map(\.element)
             )
         }
-        return selected
+        return deprioritizeUnverified(selected, ranks: verificationRanks)
+    }
+
+    /// 检测等级 2/3（抽查为空/超时/失败）稳定排到队尾，队首
+    /// （主页源）不动；其余保持原调度顺序。
+    static func deprioritizeUnverified(
+        _ sources: [SourceBean], ranks: [String: Int]
+    ) -> [SourceBean] {
+        guard !ranks.isEmpty, sources.count > 1 else { return sources }
+        let head = Array(sources.prefix(1))
+        let rest = Array(sources.dropFirst())
+        return head
+            + rest.filter { (ranks[$0.key] ?? 1) < 2 }
+            + rest.filter { (ranks[$0.key] ?? 1) >= 2 }
     }
 
     private static func panSearchPriority(_ source: SourceBean) -> Int {

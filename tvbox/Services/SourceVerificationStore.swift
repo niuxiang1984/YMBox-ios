@@ -82,6 +82,24 @@ final class SourceVerificationStore: ObservableObject {
         save()
     }
 
+    /// 搜索调度等级：0 已证可用（首页有内容/曾播放），1 未检测，
+    /// 2 抽查为空，3 超时/失败。2/3 排到搜索队列最后。
+    func searchRanks(configURL: String, sources: [SourceBean]) -> [String: Int] {
+        guard let report = report(for: configURL) else { return [:] }
+        var ranks: [String: Int] = [:]
+        for source in sources {
+            guard let evidence = report.evidence[Self.sourceID(source)] else { continue }
+            if evidence.playedAt != nil || evidence.home == .content {
+                ranks[source.key] = 0
+            } else if evidence.home == .empty {
+                ranks[source.key] = 2
+            } else if evidence.home != nil {
+                ranks[source.key] = 3
+            }
+        }
+        return ranks
+    }
+
     func context(configURL: String, source: SourceBean) -> Context {
         .init(configID: Self.configID(configURL), sourceID: Self.sourceID(source))
     }

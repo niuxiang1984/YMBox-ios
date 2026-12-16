@@ -164,9 +164,15 @@ struct HomeView: View {
             .toolbar(.hidden, for: .navigationBar)
             #endif
         }
-        .task {
+        .task(id: apiConfig.configUrl) {
             await viewModel.refreshIfNeeded()
             syncSelectionWithLayout()
+            // 首页首屏加载完再后台检测站源，不与首页抢网关；
+            // 同一接口本次启动只测一次，切换接口后新接口再测。
+            guard !Task.isCancelled else { return }
+            AutoSourceVerification.shared.scheduleAfterHomeLoad(
+                configURL: apiConfig.configUrl,
+                sources: apiConfig.sourceBeanList)
         }
         .onChange(of: layoutMode) { _, _ in syncSelectionWithLayout() }
         .onChange(of: scrollOffset) { _, _ in

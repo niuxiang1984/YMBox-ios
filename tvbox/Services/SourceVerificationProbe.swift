@@ -4,10 +4,14 @@ import Combine
 /// Read-only sampling; never switches configuration, resolves playback or auto-plays media.
 @MainActor
 final class SourceVerificationProbe: ObservableObject {
+    /// 自动检测与设置页手动检测共用同一实例，避免两路检测同时压网关。
+    static let shared = SourceVerificationProbe()
     @Published private(set) var checkingConfigID: String?
     @Published private(set) var completedCount = 0
     @Published private(set) var totalCount = 0
     @Published private(set) var message: String?
+    /// 本轮是否设置页手动触发；离开设置页只停手动轮次，不停自动检测。
+    private(set) var isManualCheck = false
     private let store: SourceVerificationStore
     private let home: HomeViewModel.SortLoader
     private let category: HomeViewModel.ListLoader
@@ -35,8 +39,9 @@ final class SourceVerificationProbe: ObservableObject {
         message = "已停止检测，已完成结果已保留"
     }
 
-    func check(configURL: String, sources: [SourceBean], seconds: Double = 45, requestSeconds: Double = 6) async {
+    func check(configURL: String, sources: [SourceBean], seconds: Double = 45, requestSeconds: Double = 6, manual: Bool = false) async {
         stop()
+        isManualCheck = manual
         let token = UUID()
         generation = token
         let budget = HomeLoadBudget(seconds: seconds, requestSeconds: requestSeconds)
@@ -105,5 +110,27 @@ final class SourceVerificationProbe: ObservableObject {
     private static func failureState(_ error: Error) -> SourceVerificationStore.HomeState {
         if error is HomeLoadBudget.Failure || (error as? URLError)?.code == .timedOut { return .timedOut }
         return .failed
+    }
+}
+
+
+/// App 启动后自动检测一次：首页首屏加载完成后由 HomeView 触发，
+/// 后台跑、不弹 UI；同一接口配置本次启动只测一次，切换接口后
+/// 新配置可再测。结果写入 SourceVerificationStore 供搜索排序。
+@MainActor
+final class AutoSourceVerification {
+    static let shared = AutoSourceVerification()
+    private var checkedConfigIDs: Set<String> = []
+    private var task: Task<Void, Never>?
+
+    func scheduleAfterHomeLoad(configURL: String, sources: [SourceBean]) {
+        guard !configURL.isEmpty, !sources.isEmpty else { return }
+        let configID = SourceVerificationStore.configID(configURL)
+        guard checkedConfigIDs.insert(configID).inserted else { return }
+        task?.cancel()
+        task = Task { @MainActor in
+            await SourceVerificationProbe.shared.check(
+                configURL: configURL, sources: sources)
+        }
     }
 }
