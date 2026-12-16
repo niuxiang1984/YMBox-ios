@@ -688,9 +688,6 @@ struct SettingsView: View {
                 .buttonStyle(.plain)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Divider().background(Color.primary.opacity(0.1))
-                SettingsHelpRow(
-                    text: "添加接口后会自动识别配置协议、站点协议和适配情况；长按订阅可多选编辑或删除，右上角可换仓。"
-                )
             }
             .padding(.top, 8)
         }
@@ -948,10 +945,6 @@ struct SettingsView: View {
             ForEach(sortedLiveConfigs) { config in
                 liveConfigCard(config)
             }
-
-            SettingsHelpRow(
-                text: "支持配置 JSON / m3u / txt 直播源；长按订阅可多选编辑或删除，关掉当前直播订阅将回到跟随点播源。"
-            )
             .glassCard(cornerRadius: 16)
         }
     }
