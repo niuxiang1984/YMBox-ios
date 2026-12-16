@@ -76,6 +76,39 @@ static napi_value initializeBridge(napi_env env, napi_value exports) {
     return exports;
 }
 
+// Node's permission model matches --allow-fs-* grants as literal path
+// prefixes; it does not canonicalise symlinks on either side (verified
+// on Node 24: granting the real path and reading through a symlink, or
+// vice versa, both fail ERR_ACCESS_DENIED). On iOS the same container
+// directory surfaces as /var/mobile/... from some Foundation APIs and
+// /private/var/mobile/... from others, so a grant built from
+// MobileSpiderGateway's configDirectory did not cover the
+// LocalBundles file URL built in SettingsView, even though the file
+// sits inside the granted directory (真机 2026-12-16 聚合音乐.js).
+// Emit every spelling of each granted directory.
+static NSArray<NSString *> *pathVariants(NSString *path) {
+    NSMutableOrderedSet<NSString *> *variants = [NSMutableOrderedSet orderedSet];
+    if (path.length == 0) return @[];
+    [variants addObject:path];
+    NSString *resolved = path.stringByResolvingSymlinksInPath;
+    if (resolved.length > 0) [variants addObject:resolved];
+    for (NSString *candidate in variants.array) {
+        if ([candidate hasPrefix:@"/private/"]) {
+            [variants addObject:[candidate substringFromIndex:@"/private".length]];
+        } else if ([candidate hasPrefix:@"/var/"] || [candidate hasPrefix:@"/tmp/"] ||
+                   [candidate hasPrefix:@"/etc/"]) {
+            [variants addObject:[@"/private" stringByAppendingString:candidate]];
+        }
+    }
+    return variants.array;
+}
+
+static void addGrants(NSMutableArray<NSString *> *arguments, NSString *flag, NSString *path) {
+    for (NSString *variant in pathVariants(path)) {
+        [arguments addObject:[flag stringByAppendingString:variant]];
+    }
+}
+
 @implementation TVBoxNodeRuntime
 
 + (void)startWithScript:(NSString *)script assetsDirectory:(NSString *)assetsDirectory runtimeDirectory:(NSString *)directory configDirectory:(NSString *)configDirectory configuration:(NSString *)configuration {
@@ -92,20 +125,28 @@ static napi_value initializeBridge(napi_env env, napi_value exports) {
         // native addons from disk. The stable N-API avoids a V8 C++ ABI dependency.
         static napi_module bridge = { NAPI_MODULE_VERSION, 0x02, NULL, initializeBridge, "tvbox_mobile", NULL, { NULL } };
         napi_module_register(&bridge);
-        NSArray<NSString *> *arguments = @[
-            @"node", @"--permission", @"--allow-worker", @"--allow-addons", @"--max-old-space-size=128",
-            [@"--allow-fs-read=" stringByAppendingString:script.stringByDeletingLastPathComponent],
-            [@"--allow-fs-read=" stringByAppendingString:assetsDirectory],
-            [@"--allow-fs-read=" stringByAppendingString:directory],
-            [@"--allow-fs-write=" stringByAppendingString:directory],
-            // Persistent engine config (/website credentials) lives in
-            // Application Support, outside the cache runtime directory.
-            // Without this grant the manager's mkdir of the persistent
-            // runtime dir fails ERR_ACCESS_DENIED and the session
-            // degrades to listener-disabled, killing 9988/website.
-            [@"--allow-fs-read=" stringByAppendingString:configDirectory],
-            [@"--allow-fs-write=" stringByAppendingString:configDirectory], script
-        ];
+        NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithArray:@[
+            @"node", @"--permission", @"--allow-worker", @"--allow-addons", @"--max-old-space-size=128"
+        ]];
+        addGrants(arguments, @"--allow-fs-read=", script.stringByDeletingLastPathComponent);
+        addGrants(arguments, @"--allow-fs-read=", assetsDirectory);
+        addGrants(arguments, @"--allow-fs-read=", directory);
+        addGrants(arguments, @"--allow-fs-write=", directory);
+        // Persistent engine config (/website credentials) lives in
+        // Application Support, outside the cache runtime directory.
+        // Without this grant the manager's mkdir of the persistent
+        // runtime dir fails ERR_ACCESS_DENIED and the session
+        // degrades to listener-disabled, killing 9988/website.
+        addGrants(arguments, @"--allow-fs-read=", configDirectory);
+        addGrants(arguments, @"--allow-fs-write=", configDirectory);
+        // Locally imported bundles live under the config directory;
+        // grant the subdirectory explicitly as well so the import
+        // path is covered even if it is spelled differently from
+        // the parent grant (see pathVariants).
+        NSString *localBundles = [configDirectory stringByAppendingPathComponent:@"LocalBundles"];
+        addGrants(arguments, @"--allow-fs-read=", localBundles);
+        addGrants(arguments, @"--allow-fs-write=", localBundles);
+        [arguments addObject:script];
         engineThread = [[NSThread alloc] initWithBlock:^{
             @autoreleasepool {
                 // Node implicitly permits reads under its initial cwd, even
