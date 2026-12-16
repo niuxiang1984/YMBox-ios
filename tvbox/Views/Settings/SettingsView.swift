@@ -1360,6 +1360,8 @@ struct SettingsView: View {
                         SettingsRow(icon: "tv", title: "直播分组", value: "\(apiConfig.liveChannelGroupList.count)", showsChevron: false, action: nil)
                     }
                     SectionCard(title: "免责声明") {
+                        SettingsHelpRow(
+                            text: "本应用仅为媒体播放工具，不提供、不存储任何影视内容；所有内容均来自用户自行配置的第三方接口，版权归原权利人所有。如有侵权，请联系内容提供方删除。本应用仅供学习交流，请勿用于商业用途，使用者需自行承担使用第三方接口的责任。")
                     }
                 }
                 .padding(.horizontal, 20)
