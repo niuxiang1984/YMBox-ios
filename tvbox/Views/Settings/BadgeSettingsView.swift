@@ -47,9 +47,6 @@ struct BadgeSettingsSection: View {
             ) {
                 showImport = true
             }
-            Divider().background(Color.primary.opacity(0.1))
-            SettingsHelpRow(
-                text: "徽章按片名、集名、片源地址与实际流信息（分辨率/编码/动态范围/音频）匹配，图标在播放器左下 Logo 下方显示。心悦包随应用内置，离线可用。")
         }
         .onAppear { store.warmUp() }
         .sheet(isPresented: $showImport) {
