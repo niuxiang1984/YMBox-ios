@@ -1031,6 +1031,10 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             }
         }
         rateMenu
+            if let onShowEpisodes = context.onShowEpisodes {
+                functionButton("选集") { onShowEpisodes() }
+            }
+        if let context, isFullScreen {
         Button {
             actions.onInteract()
             activePopup = .skipMark
@@ -1043,10 +1047,6 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("片头片尾标记")
-        if let context, isFullScreen {
-            if let onShowEpisodes = context.onShowEpisodes {
-                functionButton("选集") { onShowEpisodes() }
-            }
             if context.qualityOptions.count > 1, context.onSelectQuality != nil {
                 Button {
                     actions.onInteract()
