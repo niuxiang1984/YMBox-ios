@@ -832,6 +832,9 @@ export async function createCatVodEngine(bundlePath, options = {}) {
         delete globalThis.__catvodServer;
         delete globalThis.__catvodGenericHTTP;
       }
+      // Same-isolate residue only dies by GC; collect on switch
+      // instead of letting it balloon toward SIGABRT/jetsam.
+      try { globalThis.gc?.(); } catch {}
     }
   };
   });

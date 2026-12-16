@@ -108,11 +108,14 @@ export function safeProxyEnvironment(environment = process.env) {
   return result;
 }
 
-// Official CatPawOpen-style hosting: no --permission model and heap
-// effectively unlimited (MiraPlay --max-old-space-size=163840; virtual
-// limit only, nothing reserved, OS memory pressure is the ceiling).
+// Official CatPawOpen-style hosting: no --permission model. Heap
+// capped at 1024MB instead of MiraPlay's unlimited 163840: with an
+// effectively infinite limit V8 GC turns lazy, same-isolate bundle
+// residue balloons, and the process dies by SIGABRT/jetsam instead
+// of collecting (device SIGABRT x2, 2026-12-17). 1024MB is 2x the
+// largest bundle need seen (smdl 512MB) and forces timely GC.
 export function catVodNodeArguments() {
-  return ["--max-old-space-size=163840"];
+  return ["--max-old-space-size=1024", "--expose-gc"];
 }
 
 export function isCatVodSessionIdle(session, now, idleMs) {

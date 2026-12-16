@@ -41,6 +41,11 @@ final class MobileSpiderGateway {
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("TVBox/MobileSpiderConfig", isDirectory: true)
         try FileManager.default.createDirectory(at: configDirectory, withIntermediateDirectories: true)
+        // LocalBundles 随网关启动建好，本地导入/已保存本地接口
+        // 不因目录不存在 ENOENT（2026-12-17）。
+        try FileManager.default.createDirectory(
+            at: configDirectory.appendingPathComponent("LocalBundles", isDirectory: true),
+            withIntermediateDirectories: true)
         let config = try JSONSerialization.data(withJSONObject: [
             "token": authenticationToken,
             "cloudConfig": CloudDriveCredentialStore.gatewayValues,

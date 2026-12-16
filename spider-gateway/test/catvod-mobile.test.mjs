@@ -227,3 +227,20 @@ test('host globals follow CatPawOpen contract with builtins exposed', async t =>
     assert.equal(globals[key], 'function', key);
   }
 });
+
+test('tracked http module keeps ServerResponse class identity for light-my-request inject', async () => {
+  const http = (await import('node:http')).default;
+  const { wrapTrackedModule, createResourceContext } =
+    await import('../src/catvod-resources.mjs');
+  const wrapped = wrapTrackedModule('http', http, createResourceContext('t'));
+  assert.equal(wrapped.ServerResponse, http.ServerResponse);
+  // light-my-request pattern: ServerResponse.call(this, req) then
+  // setHeader('foo','bar') — bound class broke this (kstore bundle).
+  function MockResponse(req) {
+    wrapped.ServerResponse.call(this, req);
+    this.setHeader('foo', 'bar');
+    this.removeHeader('foo');
+  }
+  MockResponse.prototype = Object.create(wrapped.ServerResponse.prototype);
+  assert.doesNotThrow(() => new MockResponse({ method: 'GET' }));
+});

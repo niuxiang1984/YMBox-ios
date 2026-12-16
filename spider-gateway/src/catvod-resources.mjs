@@ -125,7 +125,15 @@ export function wrapTrackedModule(name, moduleValue, ctx) {
           return timer;
         };
       }
-      return value.bind(object);
+      // Never bind anything else: classes (http.ServerResponse,
+      // net.Socket, https.Agent...) bound to the module object
+      // break the `ServerResponse.call(this, req)` initialization
+      // light-my-request (Fastify inject) relies on — the mock
+      // response then has no header store and setHeader('foo')
+      // throws "Cannot set properties of undefined" (kstore
+      // bundle, 2026-12-17). Unbound references are identical to
+      // the real module's.
+      return value;
     }
   });
 }

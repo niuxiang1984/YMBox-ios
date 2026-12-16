@@ -105,7 +105,19 @@ export class NodeBundleCache {
         throw new GatewayError("INVALID_BUNDLE_URL",
           "Local CatVod bundle must end with .js", 400);
       }
-      const info = await stat(filePath);
+      let info;
+      try {
+        info = await stat(filePath);
+      } catch (error) {
+        // Saved local-bundle path whose file is gone (container
+        // changed with Bundle ID, file deleted): raw ENOENT stat
+        // told the user nothing (2026-12-17). Name the remedy.
+        if (error.code === "ENOENT") {
+          throw new GatewayError("LOCAL_BUNDLE_MISSING",
+            "本地接口文件不存在，请重新导入该 .js 文件", 400);
+        }
+        throw error;
+      }
       if (!info.isFile() || info.size === 0
           || info.size > this.maxBytes) {
         throw new GatewayError("INVALID_BUNDLE_URL",

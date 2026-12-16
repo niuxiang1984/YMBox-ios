@@ -110,12 +110,12 @@ static napi_value initializeBridge(napi_env env, napi_value exports) {
         napi_module_register(&bridge);
         // Official CatPawOpen-style hosting (MiraPlay/UZN/Arcane): no
         // --permission model, bundle runs with full Node capabilities
-        // inside the iOS sandbox; heap effectively unlimited like
-        // MiraPlay's --max-old-space-size=163840 (a virtual limit, no
-        // memory is reserved; system jetsam is the real ceiling, and
-        // a V8 OOM abort would now kill the whole gateway isolate).
+        // inside the iOS sandbox. Heap capped at 1024MB, not
+        // MiraPlay's unlimited 163840: an infinite limit makes V8
+        // GC lazy, same-isolate residue balloons, and the process
+        // dies by SIGABRT/jetsam (device SIGABRT x2, 2026-12-17).
         NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithArray:@[
-            @"node", @"--max-old-space-size=163840"
+            @"node", @"--max-old-space-size=1024", @"--expose-gc"
         ]];
         [arguments addObject:script];
         engineThread = [[NSThread alloc] initWithBlock:^{

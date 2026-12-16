@@ -919,7 +919,7 @@ test("CatVod runner only inherits non-credentialed proxy URLs", () => {
 
 test("CatVod node arguments carry no permission model and unlimited heap", () => {
   const args = catVodNodeArguments();
-  assert.deepEqual(args, ["--max-old-space-size=163840"]);
+  assert.deepEqual(args, ["--max-old-space-size=1024", "--expose-gc"]);
   assert.ok(!args.some(arg => arg.startsWith("--permission") || arg.startsWith("--allow-")));
 });
 
