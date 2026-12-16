@@ -1180,9 +1180,6 @@ struct SettingsView: View {
                         isOn: $prebufferClearOnClose
                     )
                     Divider().background(Color.primary.opacity(0.1))
-                    SettingsHelpRow(
-                        text: "上限是落盘缓存的总大小：采集、网盘、直链所有资源都缓存，暂停后继续预拉到上限，进度条缓存条按实际落盘比例显示。超上限按最旧清理，当前播放集不删；切到下一集自动删除上一集缓存。关闭「关闭播放器时清空视频缓存」则退出后保留缓存跨次复用。"
-                    )
                 }
 
                 SectionCard(title: "下一集预加载") {
