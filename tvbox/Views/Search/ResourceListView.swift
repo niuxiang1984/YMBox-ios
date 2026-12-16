@@ -176,7 +176,7 @@ struct ResourceRowView: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text(sourceName).font(.headline).foregroundStyle(.primary)
                 Text(video.name).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                if ["夸克网盘", "阿里云盘", "123网盘"].contains(video.note) {
+                if ["夸克网盘", "阿里云盘", "123网盘", "百度网盘", "UC网盘"].contains(video.note) {
                     Text(video.note).font(.caption).foregroundStyle(AppTheme.primary)
                 }
                 Text(state?.label ?? "等待检查…")

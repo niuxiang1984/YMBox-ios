@@ -16,6 +16,30 @@ const QUARK_DOMAINS = new Set(["pan.quark.cn"]);
 const QUARK_API_BASE = "https://drive.quark.cn/1/clouddrive/";
 const QUARK_QUERY = "pr=ucpro&fr=pc";
 const QUARK_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
+// UC 网盘 runs the same clouddrive backend as Quark. Request shape
+// from the CatVod UCApi spider: pc-api.uc.cn host, pr=UCBrowser
+// query, mobile UA, drive.uc.cn referer, __pus/__puus cookie.
+const UC_API_BASE = "https://pc-api.uc.cn/1/clouddrive/";
+const UC_QUERY = "pr=UCBrowser&fr=pc&sys=darwin&ve=1.8.6&ut=Nk27FcCv6q1eo6rXz8QHR/nIG6qLA3jh7KdL+agFgcOvww==";
+const UC_USER_AGENT = "Mozilla/5.0 (Linux; Android 8.0.0; SM-G955U Build/R16NW) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36";
+const UC_DOMAINS = new Set(["drive.uc.cn", "fast.uc.cn", "drive.ucweb.com"]);
+
+const QUARK_CFG = Object.freeze({
+  provider: "quark", label: "夸克", domains: QUARK_DOMAINS,
+  apiBase: QUARK_API_BASE, query: QUARK_QUERY, userAgent: QUARK_USER_AGENT,
+  referer: "https://pan.quark.cn", cookieKey: "quarkCookie",
+  cookieDomainSuffix: "quark.cn", playFrom: "夸克网盘-普画"
+});
+const UC_CFG = Object.freeze({
+  provider: "uc", label: "UC", domains: UC_DOMAINS,
+  apiBase: UC_API_BASE, query: UC_QUERY, userAgent: UC_USER_AGENT,
+  referer: "https://drive.uc.cn", cookieKey: "ucCookie",
+  cookieDomainSuffix: "uc.cn", playFrom: "UC网盘-普画"
+});
+const PROVIDER_NAMES = {
+  quark: "夸克网盘", aliyun: "阿里云盘", 123: "123网盘",
+  baidu: "百度网盘", uc: "UC网盘"
+};
 
 export const cloudPanSite = Object.freeze({
   key: "builtin_cloudpan",
@@ -76,7 +100,7 @@ export function createCloudSearchResult(provider, entry) {
     note,
     image
   };
-  const providerName = provider === "123" ? "123网盘" : provider === "quark" ? "夸克网盘" : "阿里云盘";
+  const providerName = PROVIDER_NAMES[provider] || "网盘";
   return {
     vod_id: encodePayload(payload),
     vod_name: note,
@@ -95,13 +119,13 @@ export async function searchCloudResources(keyword, fetchValue = fetch, endpoint
     const url = new URL(endpointValue);
     url.searchParams.set("kw", query);
     url.searchParams.set("res", "merge");
-    url.searchParams.set("cloud_types", "quark,aliyun,123");
+    url.searchParams.set("cloud_types", "quark,aliyun,123,baidu,uc");
     for (const options of [
       { headers: { accept: "application/json" } },
       {
         method: "POST",
         headers: { accept: "application/json", "content-type": "application/json" },
-        body: JSON.stringify({ kw: query, res: "merge", cloud_types: ["quark", "aliyun", "123"] })
+        body: JSON.stringify({ kw: query, res: "merge", cloud_types: ["quark", "aliyun", "123", "baidu", "uc"] })
       }
     ]) {
       try {
@@ -125,7 +149,7 @@ export async function searchCloudResources(keyword, fetchValue = fetch, endpoint
   const merged = data.merged_by_type;
   const values = [];
   const seen = new Set();
-  for (const provider of ["quark", "aliyun", "123"]) {
+  for (const provider of ["quark", "aliyun", "123", "baidu", "uc"]) {
     for (const entry of Array.isArray(merged[provider]) ? merged[provider] : []) {
       try {
         const item = createCloudSearchResult(provider, entry);
@@ -150,32 +174,32 @@ function cloudDetail(payload, playMap) {
       vod_id: encodePayload(payload),
       vod_name: payload.note,
       vod_pic: payload.image || "",
-      vod_content: `${payload.provider === "quark" ? "夸克" : "阿里"}网盘分享`,
+      vod_content: `${PROVIDER_NAMES[payload.provider] || "网盘"}分享`,
       vod_play_from: entries.map(([flag]) => flag).join("$$$"),
       vod_play_url: entries.map(([, value]) => value).join("$$$")
     }]
   };
 }
 
-function parseQuarkShare(payload) {
+function parseQuarkShare(payload, cfg = QUARK_CFG) {
   const url = new URL(payload.url);
-  if (!QUARK_DOMAINS.has(url.hostname.toLowerCase())) throw new Error("不支持的夸克网盘分享域名");
+  if (!cfg.domains.has(url.hostname.toLowerCase())) throw new Error(`不支持的${cfg.label}网盘分享域名`);
   const match = url.pathname.match(/^\/s\/([^/?#]+)/);
-  if (!match) throw new Error("夸克网盘分享地址无效");
+  if (!match) throw new Error(`${cfg.label}网盘分享地址无效`);
   return {
     shareId: match[1],
     password: payload.password || url.searchParams.get("pwd") || ""
   };
 }
 
-function quarkHeaders(cookie = "", hasBody = false) {
+function quarkHeaders(cookie = "", hasBody = false, cfg = QUARK_CFG) {
   // Axios (cat source) sends content-type only with a JSON body;
   // a bodyless GET carrying application/json is a shape the cat
   // source never produces.
   const headers = {
     accept: "application/json, text/plain, */*",
-    referer: "https://pan.quark.cn",
-    "user-agent": QUARK_USER_AGENT
+    referer: cfg.referer,
+    "user-agent": cfg.userAgent
   };
   if (hasBody) headers["content-type"] = "application/json";
   if (cookie) headers.cookie = cookie;
@@ -189,13 +213,13 @@ function stripQuarkPuus(cookie) {
     .join("; ");
 }
 
-function quarkPlaybackHeaders(playbackURL, cookie) {
+function quarkPlaybackHeaders(playbackURL, cookie, cfg = QUARK_CFG) {
   const headers = {
-    referer: "https://pan.quark.cn",
-    "user-agent": QUARK_USER_AGENT
+    referer: cfg.referer,
+    "user-agent": cfg.userAgent
   };
   const hostname = new URL(playbackURL).hostname.toLowerCase();
-  if (hostname === "quark.cn" || hostname.endsWith(".quark.cn")) {
+  if (hostname === cfg.cookieDomainSuffix || hostname.endsWith(`.${cfg.cookieDomainSuffix}`)) {
     headers.cookie = cookie;
   }
   return headers;
@@ -238,8 +262,8 @@ export function credentialDiagnostic(cookie) {
     + (keys.length ? `（${keys.join(",")}）` : "");
 }
 
-function updateQuarkCookie(credentials, response) {
-  if (!credentials?.quarkCookie) return;
+function updateQuarkCookie(credentials, response, cfg = QUARK_CFG) {
+  if (!credentials?.[cfg.cookieKey]) return;
   const setCookie = typeof response.headers.getSetCookie === "function"
     ? response.headers.getSetCookie().join(";")
     : response.headers.get("set-cookie") || "";
@@ -248,19 +272,19 @@ function updateQuarkCookie(credentials, response) {
   // Rotation is best-effort: never let a credential-store write fail an
   // otherwise successful API call.
   try {
-    if (/(?:^|;\s*)__puus=[^;]*/.test(credentials.quarkCookie)) {
-      credentials.quarkCookie = credentials.quarkCookie.replace(
+    if (/(?:^|;\s*)__puus=[^;]*/.test(credentials[cfg.cookieKey])) {
+      credentials[cfg.cookieKey] = credentials[cfg.cookieKey].replace(
         /(?:^|;\s*)__puus=[^;]*/,
         (value) => `${value.startsWith(";") ? "; " : ""}__puus=${refreshed}`
       );
     } else {
-      credentials.quarkCookie = `${credentials.quarkCookie}; __puus=${refreshed}`;
+      credentials[cfg.cookieKey] = `${credentials[cfg.cookieKey]}; __puus=${refreshed}`;
     }
   } catch { /* Keep the pre-rotation cookie for this request. */ }
 }
 
-function quarkStepName(pathValue) {
-  const pathname = new URL(pathValue, QUARK_API_BASE).pathname;
+function quarkStepName(pathValue, cfg = QUARK_CFG) {
+  const pathname = new URL(pathValue, cfg.apiBase).pathname;
   return pathname.replace(/^\/1\/clouddrive\//, "") || pathname;
 }
 
@@ -270,15 +294,16 @@ async function quarkJSON(pathValue, {
   body,
   credentials,
   fetchValue,
+  cfg = QUARK_CFG,
   method = body === undefined ? "GET" : "POST"
 }) {
-  const step = quarkStepName(pathValue);
+  const step = quarkStepName(pathValue, cfg);
   // Callers may pass an absolute drive URL; normalize to a relative path.
-  const parsedPath = new URL(pathValue, QUARK_API_BASE);
+  const parsedPath = new URL(pathValue, cfg.apiBase);
   const relativePath = parsedPath.pathname.replace(/^\/1\/clouddrive\//, "")
     + parsedPath.search;
   const originalDownload = parsedPath.pathname.endsWith("/file/download");
-  const cookie = credentials?.quarkCookie || "";
+  const cookie = credentials?.[cfg.cookieKey] || "";
   // Cat-source shape first, full cookie as stored. __puus is a
   // short-lived signature rotated via Set-Cookie and only kept
   // in-process (server.mjs override), so after an app restart the
@@ -300,17 +325,17 @@ async function quarkJSON(pathValue, {
     // such as detail→save→task→play) instead of failing outright.
     for (let attempt = 0; ; attempt += 1) {
       try {
-        response = await fetchValue(new URL(relativePath, QUARK_API_BASE), {
+        response = await fetchValue(new URL(relativePath, cfg.apiBase), {
           method,
           redirect: "error",
           signal: AbortSignal.timeout(15_000),
-          headers: quarkHeaders(form.cookie, body !== undefined),
+          headers: quarkHeaders(form.cookie, body !== undefined, cfg),
           ...(body === undefined ? {} : { body: JSON.stringify(body) })
         });
       } catch (error) {
-        throw new Error(`夸克${step}请求网络错误：${error?.name || "fetch"}`);
+        throw new Error(`${cfg.label}${step}请求网络错误：${error?.name || "fetch"}`);
       }
-      updateQuarkCookie(credentials, response);
+      updateQuarkCookie(credentials, response, cfg);
       if (response.status !== 429 || attempt >= 2) break;
       await response.body?.cancel().catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -321,7 +346,7 @@ async function quarkJSON(pathValue, {
       failureCode = value?.code ?? value?.status;
     } catch { /* Non-JSON body: keep the HTTP status only. */ }
     if (originalDownload && Number(failureCode) === 23018) {
-      throw new GatewayError("CLOUD_ORIGINAL_SIZE_LIMIT", "夸克限制该文件的原画地址", 422);
+      throw new GatewayError("CLOUD_ORIGINAL_SIZE_LIMIT", `${cfg.label}限制该文件的原画地址`, 422);
     }
     const authRejected = [401, 403].includes(response.status)
       || QUARK_AUTH_CODES.includes(Number(failureCode));
@@ -334,51 +359,50 @@ async function quarkJSON(pathValue, {
     if (!response.ok) {
       if (authRejected) {
         throw new GatewayError("CLOUD_AUTH_REQUIRED",
-          `夸克请求被拒（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}）`, 401);
+          `${cfg.label}请求被拒（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}）`, 401);
       }
-      if ([429, 503].includes(response.status)) throw new GatewayError("CLOUD_BUSY", `夸克暂时繁忙（${step} HTTP ${response.status}）`, 503);
-      throw new Error(`夸克${step}返回 HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}`);
+      if ([429, 503].includes(response.status)) throw new GatewayError("CLOUD_BUSY", `${cfg.label}暂时繁忙（${step} HTTP ${response.status}）`, 503);
+      throw new Error(`${cfg.label}${step}返回 HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}`);
     }
     if (failureCode !== undefined && ![0, 200].includes(Number(failureCode))) {
       if (authRejected) {
         throw new GatewayError("CLOUD_AUTH_REQUIRED",
-          `夸克请求被拒（${step} HTTP ${response.status}，code ${failureCode}${triedNote}）`, 401);
+          `${cfg.label}请求被拒（${step} HTTP ${response.status}，code ${failureCode}${triedNote}）`, 401);
       }
-      throw new Error(`夸克${step}失败（code ${failureCode}）`);
+      throw new Error(`${cfg.label}${step}失败（code ${failureCode}）`);
     }
     // Stripped-__puus form succeeded: if the server issued no fresh
     // __puus, drop the stale one from the stored credential so later
     // calls do not repeat the doomed first form.
-    if (form.cookie !== cookie && credentials?.quarkCookie
-        && stripQuarkPuus(credentials.quarkCookie) === stripped
-        && /(?:^|;\s*)__puus=/.test(credentials.quarkCookie)
-        && credentials.quarkCookie.includes(
+    if (form.cookie !== cookie && credentials?.[cfg.cookieKey]
+        && stripQuarkPuus(credentials[cfg.cookieKey]) === stripped
+        && /(?:^|;\s*)__puus=/.test(credentials[cfg.cookieKey])
+        && credentials[cfg.cookieKey].includes(
           cookie.match(/(?:^|;\s*)__puus=([^;]*)/)?.[1] || "\0")) {
-      try { credentials.quarkCookie = stripped; } catch { /* Best effort. */ }
+      try { credentials[cfg.cookieKey] = stripped; } catch { /* Best effort. */ }
     }
     return value;
   }
-  throw new Error(`夸克${step}失败`);
+  throw new Error(`${cfg.label}${step}失败`);
 }
 
-async function quarkShareToken(share, credentials, fetchValue) {
-  const body = await quarkJSON(`share/sharepage/token?${QUARK_QUERY}`, {
+async function quarkShareToken(share, credentials, fetchValue, cfg = QUARK_CFG) {
+  const body = await quarkJSON(`share/sharepage/token?${cfg.query}`, {
     body: { pwd_id: share.shareId, passcode: share.password },
     credentials,
-    fetchValue
+    fetchValue,
+    cfg
   });
   const token = body?.data?.stoken;
-  if (!token) throw new Error("夸克分享链接已失效，或提取码不正确");
+  if (!token) throw new Error(`${cfg.label}分享链接已失效，或提取码不正确`);
   return token;
 }
 
-async function listQuarkFolder(share, stoken, folderId, credentials, fetchValue) {
+async function listQuarkFolder(share, stoken, folderId, credentials, fetchValue, cfg = QUARK_CFG) {
   const files = [];
   for (let page = 1; page <= 20; page += 1) {
-    const url = new URL("share/sharepage/detail", QUARK_API_BASE);
+    const url = new URL(`share/sharepage/detail?${cfg.query}`, cfg.apiBase);
     for (const [name, value] of Object.entries({
-      pr: "ucpro",
-      fr: "pc",
       pwd_id: share.shareId,
       stoken,
       pdir_fid: String(folderId),
@@ -387,7 +411,7 @@ async function listQuarkFolder(share, stoken, folderId, credentials, fetchValue)
       _size: "200",
       _sort: "file_type:asc,file_name:asc"
     })) url.searchParams.set(name, value);
-    const body = await quarkJSON(url, { credentials, fetchValue });
+    const body = await quarkJSON(url, { credentials, fetchValue, cfg });
     const pageFiles = Array.isArray(body?.data?.list) ? body.data.list : [];
     files.push(...pageFiles);
     const total = Number(body?.metadata?._total ?? body?.data?.metadata?._total ?? pageFiles.length);
@@ -396,7 +420,7 @@ async function listQuarkFolder(share, stoken, folderId, credentials, fetchValue)
   return files;
 }
 
-async function collectQuarkVideos(share, stoken, credentials, fetchValue, targetFileId) {
+async function collectQuarkVideos(share, stoken, credentials, fetchValue, targetFileId, cfg = QUARK_CFG) {
   const videos = [];
   const queue = [{ id: "0", prefix: "" }];
   const visited = new Set();
@@ -404,7 +428,7 @@ async function collectQuarkVideos(share, stoken, credentials, fetchValue, target
     const folder = queue.shift();
     if (visited.has(String(folder.id))) continue;
     visited.add(String(folder.id));
-    const files = await listQuarkFolder(share, stoken, folder.id, credentials, fetchValue);
+    const files = await listQuarkFolder(share, stoken, folder.id, credentials, fetchValue, cfg);
     for (const file of files) {
       if (file?.dir === true || Number(file?.dir) === 1) {
         queue.push({ id: file.fid, prefix: `${folder.prefix}${cleanText(file.file_name)}/` });
@@ -505,14 +529,14 @@ async function cachedQuarkSourceFile(file, resource, credentials, fetchValue) {
   throw new Error("夸克播放缓存内容与原文件不一致");
 }
 
-async function detailQuark(payload, credentials, fetchValue) {
-  const share = parseQuarkShare(payload);
-  const stoken = await quarkShareToken(share, credentials, fetchValue);
-  const videos = await collectQuarkVideos(share, stoken, credentials, fetchValue);
-  if (videos.length === 0) throw new Error("夸克网盘分享中没有找到可播放视频");
+async function detailQuark(payload, credentials, fetchValue, cfg = QUARK_CFG) {
+  const share = parseQuarkShare(payload, cfg);
+  const stoken = await quarkShareToken(share, credentials, fetchValue, cfg);
+  const videos = await collectQuarkVideos(share, stoken, credentials, fetchValue, undefined, cfg);
+  if (videos.length === 0) throw new Error(`${cfg.label}网盘分享中没有找到可播放视频`);
   const episodes = videos.map((file) => {
     const id = encodePayload({
-      provider: "quark",
+      provider: cfg.provider,
       shareId: share.shareId,
       stoken,
       fileId: file.fileId,
@@ -525,8 +549,8 @@ async function detailQuark(payload, credentials, fetchValue) {
       vod_id: encodePayload(payload),
       vod_name: payload.note,
       vod_pic: payload.image || "",
-      vod_content: "夸克网盘分享",
-      vod_play_from: "夸克网盘-普画",
+      vod_content: `${cfg.label}网盘分享`,
+      vod_play_from: cfg.playFrom,
       vod_play_url: episodes
     }]
   };
@@ -577,41 +601,45 @@ function quarkCacheDirectoryName(cookie) {
   return `.TVBox播放缓存-${owner}`;
 }
 
-async function ensureQuarkCacheDirectory(credentials, fetchValue) {
-  const name = quarkCacheDirectoryName(credentials.quarkCookie);
-  const listing = await quarkJSON(`file/sort?${QUARK_QUERY}&pdir_fid=0&_page=1&_size=200&_sort=file_type:asc,updated_at:desc`, {
+async function ensureQuarkCacheDirectory(credentials, fetchValue, cfg = QUARK_CFG) {
+  const name = quarkCacheDirectoryName(credentials[cfg.cookieKey]);
+  const listing = await quarkJSON(`file/sort?${cfg.query}&pdir_fid=0&_page=1&_size=200&_sort=file_type:asc,updated_at:desc`, {
     credentials,
-    fetchValue
+    fetchValue,
+    cfg
   });
   const existing = listing?.data?.list?.find((file) => Number(file?.dir) === 1 && file?.file_name === name);
   if (existing?.fid) return existing.fid;
-  const created = await quarkJSON(`file?${QUARK_QUERY}`, {
+  const created = await quarkJSON(`file?${cfg.query}`, {
     body: { pdir_fid: "0", file_name: name, dir_path: "", dir_init_lock: false },
     credentials,
-    fetchValue
+    fetchValue,
+    cfg
   });
-  if (!created?.data?.fid) throw new Error("无法创建夸克播放缓存目录");
+  if (!created?.data?.fid) throw new Error(`无法创建${cfg.label}播放缓存目录`);
   return created.data.fid;
 }
 
-async function clearQuarkCacheDirectory(directoryId, credentials, fetchValue) {
-  const listing = await quarkJSON(`file/sort?${QUARK_QUERY}&pdir_fid=${encodeURIComponent(directoryId)}&_page=1&_size=200&_sort=file_type:asc,updated_at:desc`, {
+async function clearQuarkCacheDirectory(directoryId, credentials, fetchValue, cfg = QUARK_CFG) {
+  const listing = await quarkJSON(`file/sort?${cfg.query}&pdir_fid=${encodeURIComponent(directoryId)}&_page=1&_size=200&_sort=file_type:asc,updated_at:desc`, {
     credentials,
-    fetchValue
+    fetchValue,
+    cfg
   });
   const fileIds = (listing?.data?.list || []).map((file) => file?.fid).filter(Boolean);
   if (fileIds.length === 0) return;
-  await quarkJSON(`file/delete?${QUARK_QUERY}`, {
+  await quarkJSON(`file/delete?${cfg.query}`, {
     body: { action_type: 2, filelist: fileIds, exclude_fids: [] },
     credentials,
-    fetchValue
+    fetchValue,
+    cfg
   });
 }
 
-async function saveQuarkShareFile(file, credentials, fetchValue, targetDirectoryId) {
-  const directoryId = targetDirectoryId || await ensureQuarkCacheDirectory(credentials, fetchValue);
-  if (!targetDirectoryId) await clearQuarkCacheDirectory(directoryId, credentials, fetchValue);
-  const saved = await quarkJSON(`share/sharepage/save?${QUARK_QUERY}`, {
+async function saveQuarkShareFile(file, credentials, fetchValue, targetDirectoryId, cfg = QUARK_CFG) {
+  const directoryId = targetDirectoryId || await ensureQuarkCacheDirectory(credentials, fetchValue, cfg);
+  if (!targetDirectoryId) await clearQuarkCacheDirectory(directoryId, credentials, fetchValue, cfg);
+  const saved = await quarkJSON(`share/sharepage/save?${cfg.query}`, {
     body: {
       fid_list: [file.fileId],
       fid_token_list: [file.fileToken],
@@ -622,45 +650,48 @@ async function saveQuarkShareFile(file, credentials, fetchValue, targetDirectory
       scene: "link"
     },
     credentials,
-    fetchValue
+    fetchValue,
+    cfg
   });
   const taskId = saved?.data?.task_id;
-  if (!taskId) throw new Error("夸克网盘无法保存分享文件，请检查账号空间");
+  if (!taskId) throw new Error(`${cfg.label}网盘无法保存分享文件，请检查账号空间`);
   // Reference spider polls ~1s × 6; 300ms × 6 (1.8s) expired before
   // large transfers finished registering.
   for (let retry = 0; retry < 12; retry += 1) {
-    const task = await quarkJSON(`task?${QUARK_QUERY}&task_id=${encodeURIComponent(taskId)}&retry_index=${retry}`, {
+    const task = await quarkJSON(`task?${cfg.query}&task_id=${encodeURIComponent(taskId)}&retry_index=${retry}`, {
       credentials,
-      fetchValue
+      fetchValue,
+      cfg
     });
     const fileId = task?.data?.save_as?.save_as_top_fids?.[0];
     if (fileId) return fileId;
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
-  throw new Error("夸克网盘保存文件超时（task 轮询 12 次未完成），请稍后重试");
+  throw new Error(`${cfg.label}网盘保存文件超时（task 轮询 12 次未完成），请稍后重试`);
 }
 
-async function playQuark(episodeID, credentials, fetchValue) {
-  if (credentials?.quarkCookie) {
-    credentials.quarkCookie = normalizeCloudCookie(credentials.quarkCookie);
+async function playQuark(episodeID, credentials, fetchValue, cfg = QUARK_CFG) {
+  if (credentials?.[cfg.cookieKey]) {
+    credentials[cfg.cookieKey] = normalizeCloudCookie(credentials[cfg.cookieKey]);
   }
-  if (!credentials?.quarkCookie) {
-    throw new Error("请先在“设置 → 网盘账号”中扫码登录夸克网盘");
+  if (!credentials?.[cfg.cookieKey]) {
+    throw new Error(`请先在“设置 → 网盘账号”中扫码登录${cfg.label}网盘`);
   }
   const file = decodePayload(episodeID);
-  const savedFileId = await saveQuarkShareFile(file, credentials, fetchValue);
-  return quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue);
+  const savedFileId = await saveQuarkShareFile(file, credentials, fetchValue, undefined, cfg);
+  return quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue, cfg);
 }
 
-async function quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue) {
-  const body = await quarkJSON(`file/v2/play?${QUARK_QUERY}`, {
+async function quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue, cfg = QUARK_CFG) {
+  const body = await quarkJSON(`file/v2/play?${cfg.query}`, {
     body: {
       fid: savedFileId,
       resolutions: "normal,low,high,super,2k,4k",
       supports: "fmp4"
     },
     credentials,
-    fetchValue
+    fetchValue,
+    cfg
   });
   const videos = Array.isArray(body?.data?.video_list) ? body.data.video_list : [];
   const qualityNames = new Map([
@@ -683,12 +714,12 @@ async function quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue) {
   ));
   const selected = qualityVideos[0];
   const playbackURL = selected?.video_info?.url;
-  if (!playbackURL) throw new Error("夸克网盘没有返回可播放地址（请求被拒或文件不可用）");
+  if (!playbackURL) throw new Error(`${cfg.label}网盘没有返回可播放地址（请求被拒或文件不可用）`);
   return {
     parse: 0,
     jx: 0,
     url: playbackURL,
-    header: quarkPlaybackHeaders(playbackURL, credentials.quarkCookie),
+    header: quarkPlaybackHeaders(playbackURL, credentials[cfg.cookieKey], cfg),
     qualityOptions: qualityVideos.map((video, index) => {
       const resolution = String(video?.resolution || "").toLowerCase();
       return {
@@ -840,6 +871,146 @@ async function play123(episodeID, fetchValue) {
   return { parse: 0, jx: 0, url: playbackURL, header: { Referer: "https://yun.123pan.com/" } };
 }
 
+// --- 百度网盘 ---
+// Share listing shape from the TV DriveCheckService reference:
+// POST /share/verify?surl= (pwd) -> randsk/BDCLND, then
+// GET /share/list?shorturl=&root=1 for the root and
+// ?shareid=&uk=&dir= for subfolders. Playback reuses the
+// CatVod-episode resolver in catvod-cloud-player.mjs
+// (sharedownload + transfer fallback), which needs
+// surl/shareId/uk/fsId/pwd — all captured here.
+const BAIDU_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+function parseBaiduShare(payload) {
+  const url = new URL(payload.url);
+  if (url.hostname.toLowerCase() !== "pan.baidu.com") {
+    throw new Error("不支持的百度网盘分享域名");
+  }
+  const match = url.pathname.match(/^\/s\/1?([A-Za-z0-9_-]+)/);
+  const surl = match?.[1] || url.searchParams.get("surl") || "";
+  if (!surl) throw new Error("百度网盘分享地址无效");
+  return {
+    surl,
+    password: payload.password || url.searchParams.get("pwd") || ""
+  };
+}
+
+async function baiduJSON(url, options, fetchValue) {
+  const response = await fetchValue(url, {
+    ...options,
+    signal: AbortSignal.timeout(15_000)
+  });
+  if (!response.ok) throw new Error(`百度网盘返回 HTTP ${response.status}`);
+  const body = await readBoundedJSON(response);
+  const errno = body?.errno;
+  if (errno !== undefined && errno !== 0) {
+    if ([-9, -12].includes(errno)) {
+      throw new Error("百度分享需要提取码，或提取码不正确");
+    }
+    if (errno === -6) {
+      throw new GatewayError("CLOUD_AUTH_REQUIRED",
+        "百度请求被拒（登录态失效），请在配置中心重新登录百度网盘", 401);
+    }
+    throw new Error(`百度网盘请求失败（errno ${errno}）`);
+  }
+  return { body, response };
+}
+
+async function detailBaidu(payload, credentials, fetchValue) {
+  const share = parseBaiduShare(payload);
+  let cookie = credentials?.baiduCookie
+    ? normalizeCloudCookie(credentials.baiduCookie) : "";
+  const headers = () => ({
+    accept: "application/json, text/plain, */*",
+    referer: `https://pan.baidu.com/s/1${share.surl}`,
+    "user-agent": BAIDU_UA,
+    ...(cookie ? { cookie } : {})
+  });
+  if (share.password) {
+    const { body } = await baiduJSON(
+      `https://pan.baidu.com/share/verify?surl=${encodeURIComponent(share.surl)}`
+        + `&t=${Date.now()}&channel=chunlei&web=1&app_id=250528&clienttype=0`,
+      {
+        method: "POST",
+        headers: { ...headers(), "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ pwd: share.password, vcode: "", vcode_str: "" })
+      },
+      fetchValue
+    );
+    const randsk = body?.randsk || "";
+    if (randsk) {
+      cookie = cookie
+        ? `${cookie.replace(/(?:^|;\s*)BDCLND=[^;]*/g, "").replace(/^;\s*/, "")}; BDCLND=${randsk}`
+        : `BDCLND=${randsk}`;
+    }
+  }
+  const listFolder = async (dir, shareid, uk) => {
+    const files = [];
+    for (let page = 1; page <= 20; page += 1) {
+      const url = new URL("https://pan.baidu.com/share/list");
+      const params = dir === null
+        ? { web: "1", page: String(page), num: "100", order: "time", desc: "1",
+            showempty: "0", shorturl: share.surl, root: "1", clienttype: "0" }
+        : { web: "1", page: String(page), num: "100", order: "time", desc: "1",
+            showempty: "0", shareid: String(shareid), uk: String(uk),
+            dir, root: "0", clienttype: "0" };
+      for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value);
+      const { body } = await baiduJSON(url, { headers: headers() }, fetchValue);
+      const pageFiles = Array.isArray(body?.list) ? body.list : [];
+      files.push(...pageFiles);
+      if (pageFiles.length < 100) return { files, body };
+    }
+    return { files, body: null };
+  };
+  const root = await listFolder(null);
+  const shareid = root.body?.shareid ?? root.body?.share_id
+    ?? root.body?.data?.shareid ?? "";
+  const uk = root.body?.uk ?? root.body?.data?.uk ?? "";
+  const videos = [];
+  const queue = [{ files: root.files, prefix: "" }];
+  let folders = 0;
+  while (queue.length > 0 && folders < 100 && videos.length < 200) {
+    const { files, prefix } = queue.shift();
+    for (const file of files) {
+      const name = String(file?.server_filename || "");
+      if (Number(file?.isdir) === 1) {
+        if (!shareid || !uk || !file?.path) continue;
+        folders += 1;
+        const sub = await listFolder(file.path, shareid, uk);
+        queue.push({ files: sub.files, prefix: `${prefix}${cleanText(name)}/` });
+      } else if (
+        Number(file?.category) === 1
+        || VIDEO_EXTENSIONS.has(name.split(".").pop()?.toLowerCase())
+      ) {
+        if (Number(file?.size || 0) < 5 * 1024 * 1024) continue;
+        videos.push({ displayName: `${prefix}${cleanText(name)}`, fsId: String(file.fs_id || "") });
+      }
+    }
+  }
+  if (videos.length === 0) throw new Error("百度网盘分享中没有找到可播放视频");
+  const episodes = videos.map((file) => {
+    const id = encodePayload({
+      provider: "baidu",
+      surl: share.surl,
+      shareId: String(shareid || ""),
+      uk: String(uk || ""),
+      fsId: file.fsId,
+      pwd: share.password
+    });
+    return `${cleanText(file.displayName)}$${id}`;
+  }).join("#");
+  return {
+    list: [{
+      vod_id: encodePayload(payload),
+      vod_name: payload.note,
+      vod_pic: payload.image || "",
+      vod_content: "百度网盘分享",
+      vod_play_from: "百度网盘",
+      vod_play_url: episodes
+    }]
+  };
+}
+
 export async function handleCloudPanAction({
   action,
   argumentsValue,
@@ -861,6 +1032,8 @@ export async function handleCloudPanAction({
         return detailQuarkWithFallback(payload, credentials, fetchValue, searchEndpoint);
       }
       if (payload.provider === "123") return detail123(payload, fetchValue);
+      if (payload.provider === "uc") return detailQuark(payload, credentials, fetchValue, UC_CFG);
+      if (payload.provider === "baidu") return detailBaidu(payload, credentials, fetchValue);
       await initializeCloud();
       if (!cloud?.detail) throw new Error("当前 CatVod 包没有提供云盘解析器");
       return cloudDetail(payload, await cloud.detail([payload.url], payload.note));
@@ -868,6 +1041,12 @@ export async function handleCloudPanAction({
     case "player": {
       const payload = tryDecodePayload(argumentsValue.id);
       if (payload?.provider === "quark") return playQuark(argumentsValue.id, credentials, fetchValue);
+      if (payload?.provider === "uc") return playQuark(argumentsValue.id, credentials, fetchValue, UC_CFG);
+      if (payload?.provider === "baidu") {
+        // Dynamic import: catvod-cloud-player imports this module.
+        const { playBaiduEpisode } = await import("./catvod-cloud-player.mjs");
+        return playBaiduEpisode(payload, credentials, fetchValue);
+      }
       if (argumentsValue.flag === "123网盘") return play123(argumentsValue.id, fetchValue);
       await initializeCloud();
       if (!cloud?.play) throw new Error("当前 CatVod 包没有提供云盘播放解析器");

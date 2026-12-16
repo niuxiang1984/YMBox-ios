@@ -1123,3 +1123,163 @@ test("engine local proxy URL port follows actual listen port", () => {
     normalizePlayerLocalProxy({ url: ["http://localhost:9988/proxy/u"] }, status),
     { url: ["http://127.0.0.1:9989/proxy/u"] });
 });
+
+test("Kuafu search parser keeps Baidu and UC links", () => {
+  const result = parseKuafuSearchHTML(`
+    <a class="search-item-title" href="https://pan.baidu.com/s/1demoShare?pwd=ab12" title="百度版">x</a>
+    <a class="search-item-title" href="https://drive.uc.cn/s/ucdemo?public=1" title="UC版">x</a>
+    <a class="search-item-title" href="https://fast.uc.cn/s/ucfast" title="UC快链">x</a>
+  `);
+  assert.equal(result.length, 3);
+  assert.equal(result[0].vod_remarks, "百度网盘");
+  assert.equal(cloudPanTestSupport.decodePayload(result[0].vod_id).provider, "baidu");
+  assert.equal(result[1].vod_remarks, "UC网盘");
+  assert.equal(cloudPanTestSupport.decodePayload(result[1].vod_id).provider, "uc");
+  assert.equal(cloudPanTestSupport.decodePayload(result[2].vod_id).provider, "uc");
+});
+
+test("UC detail and player reuse the clouddrive chain on pc-api.uc.cn", async () => {
+  const requests = [];
+  const fetchValue = async (url, options = {}) => {
+    const value = new URL(url);
+    requests.push({ url: value, options });
+    assert.equal(value.hostname, "pc-api.uc.cn");
+    assert.equal(value.searchParams.get("pr"), "UCBrowser");
+    if (value.pathname.endsWith("/share/sharepage/token")) {
+      assert.deepEqual(JSON.parse(options.body), { pwd_id: "ucdemo", passcode: "ab12" });
+      return jsonResponse({ code: 0, data: { stoken: "uc-token" } });
+    }
+    if (value.pathname.endsWith("/share/sharepage/detail")) {
+      return jsonResponse({ code: 0, data: { list: [{
+        file: true, fid: "uc-video", share_fid_token: "uc-file-token",
+        file_name: "正片.mkv", obj_category: "video", size: 300 * 1024 * 1024
+      }] }, metadata: { _total: 1 } });
+    }
+    if (value.pathname.endsWith("/file/sort")) {
+      return jsonResponse({ code: 0, data: { list: [] } });
+    }
+    if (value.pathname.endsWith("/file")) {
+      return jsonResponse({ code: 0, data: { fid: "uc-cache-dir" } });
+    }
+    if (value.pathname.endsWith("/share/sharepage/save")) {
+      const body = JSON.parse(options.body);
+      assert.deepEqual(body.fid_list, ["uc-video"]);
+      assert.equal(body.pwd_id, "ucdemo");
+      return jsonResponse({ code: 0, data: { task_id: "uc-task" } });
+    }
+    if (value.pathname.endsWith("/task")) {
+      return jsonResponse({ code: 0, data: { save_as: { save_as_top_fids: ["uc-saved"] } } });
+    }
+    if (value.pathname.endsWith("/file/v2/play")) {
+      return jsonResponse({ code: 0, data: { video_list: [
+        { resolution: "high", video_info: { url: "https://cdn.example/uc-high.mp4" } }
+      ] } });
+    }
+    throw new Error(`Unexpected UC request: ${value}`);
+  };
+  const id = cloudPanTestSupport.encodePayload({
+    provider: "uc", url: "https://drive.uc.cn/s/ucdemo?pwd=ab12",
+    password: "ab12", note: "示例剧", image: ""
+  });
+  const detail = await handleCloudPanAction({
+    action: "detail", argumentsValue: { ids: [id] },
+    credentials: {}, fetchValue
+  });
+  assert.equal(detail.list[0].vod_play_from, "UC网盘-普画");
+  const episodeID = detail.list[0].vod_play_url.split("$")[1];
+  assert.equal(cloudPanTestSupport.decodePayload(episodeID).provider, "uc");
+
+  const played = await handleCloudPanAction({
+    action: "player",
+    argumentsValue: { flag: "UC网盘-普画", id: episodeID },
+    credentials: { ucCookie: "__pus=session; __puus=rotated" },
+    fetchValue
+  });
+  assert.equal(played.url, "https://cdn.example/uc-high.mp4");
+  assert.equal(played.header.referer, "https://drive.uc.cn");
+  assert.ok(requests.every((entry) => entry.url.hostname === "pc-api.uc.cn"));
+});
+
+test("UC player reports a clear login requirement without a cookie", async () => {
+  const episodeID = cloudPanTestSupport.encodePayload({
+    provider: "uc", shareId: "ucdemo", stoken: "t",
+    fileId: "f", fileToken: "ft"
+  });
+  await assert.rejects(
+    handleCloudPanAction({
+      action: "player",
+      argumentsValue: { flag: "UC网盘-普画", id: episodeID },
+      credentials: {},
+      fetchValue: async () => { throw new Error("must not fetch"); }
+    }),
+    /UC网盘/
+  );
+});
+
+test("Baidu detail verifies the code, lists nested videos, player resolves a dlink", async () => {
+  const fetchValue = async (url, options = {}) => {
+    const value = new URL(url);
+    if (value.pathname === "/share/verify") {
+      assert.equal(value.searchParams.get("surl"), "demoShare");
+      return jsonResponse({ errno: 0, randsk: "sekey-value" });
+    }
+    if (value.pathname === "/share/list" && value.searchParams.get("root") === "1") {
+      assert.equal(value.searchParams.get("shorturl"), "demoShare");
+      assert.match(options.headers.cookie, /BDCLND=sekey-value/);
+      return jsonResponse({ errno: 0, shareid: 12345, uk: 67890, list: [
+        { isdir: 1, server_filename: "正片", path: "/正片", fs_id: 1 },
+        { isdir: 0, server_filename: "预告.mp4", path: "/预告.mp4",
+          fs_id: 2, category: 1, size: 1024 }
+      ] });
+    }
+    if (value.pathname === "/share/list") {
+      assert.equal(value.searchParams.get("shareid"), "12345");
+      assert.equal(value.searchParams.get("uk"), "67890");
+      assert.equal(value.searchParams.get("dir"), "/正片");
+      return jsonResponse({ errno: 0, list: [
+        { isdir: 0, server_filename: "第一集.mkv", path: "/正片/第一集.mkv",
+          fs_id: 99, category: 1, size: 500 * 1024 * 1024 }
+      ] });
+    }
+    if (value.pathname === "/share/tplconfig") {
+      return jsonResponse({ errno: 0, data: {
+        sign: "sign-value", timestamp: 1700000000, shareid: 12345, uk: 67890
+      } });
+    }
+    if (value.pathname === "/api/sharedownload") {
+      return jsonResponse({ errno: 0, list: [{ dlink: "https://d.pcs.example/movie.mkv" }] });
+    }
+    if (value.hostname === "d.pcs.example") {
+      return {
+        ok: true, status: 206,
+        headers: { get: (name) => name === "content-type" ? "video/x-matroska" : null },
+        body: { cancel: async () => {} }
+      };
+    }
+    throw new Error(`Unexpected Baidu request: ${value}`);
+  };
+  const id = cloudPanTestSupport.encodePayload({
+    provider: "baidu", url: "https://pan.baidu.com/s/1demoShare?pwd=ab12",
+    password: "ab12", note: "示例剧", image: ""
+  });
+  const detail = await handleCloudPanAction({
+    action: "detail", argumentsValue: { ids: [id] },
+    credentials: {}, fetchValue
+  });
+  assert.equal(detail.list[0].vod_play_from, "百度网盘");
+  assert.match(detail.list[0].vod_play_url, /正片\/第一集\.mkv\$/);
+  const episodeID = detail.list[0].vod_play_url.split("$")[1];
+  const episode = cloudPanTestSupport.decodePayload(episodeID);
+  assert.equal(episode.provider, "baidu");
+  assert.equal(episode.fsId, "99");
+  assert.equal(episode.surl, "demoShare");
+
+  const played = await handleCloudPanAction({
+    action: "player",
+    argumentsValue: { flag: "百度网盘", id: episodeID },
+    credentials: { baiduCookie: "BDUSS=session-value; STOKEN=token-value" },
+    fetchValue
+  });
+  assert.equal(played.url, "https://d.pcs.example/movie.mkv");
+  assert.equal(played.parse, 0);
+});

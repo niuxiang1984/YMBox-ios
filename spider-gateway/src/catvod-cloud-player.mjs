@@ -314,7 +314,7 @@ async function baiduTransferFallback({ file, shareid, uk, cookie, headers, fetch
   return { error: steps.join("，") };
 }
 
-async function playBaiduEpisode(file, credentials, fetchValue) {
+export async function playBaiduEpisode(file, credentials, fetchValue) {
   if (!credentials.baiduCookie) {
     throw new GatewayError("CLOUD_AUTH_REQUIRED",
       "请先在配置页或设置→网盘设置保存百度网盘 Cookie", 401);

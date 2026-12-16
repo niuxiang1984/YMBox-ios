@@ -38,6 +38,8 @@ function providerForURL(rawURL) {
   try {
     const hostname = new URL(rawURL).hostname.toLowerCase();
     if (hostname === "pan.quark.cn") return "quark";
+    if (hostname === "pan.baidu.com") return "baidu";
+    if (["drive.uc.cn", "fast.uc.cn", "drive.ucweb.com"].includes(hostname)) return "uc";
     if (hostname === "www.aliyundrive.com" || hostname === "www.alipan.com") return "aliyun";
     if (["123pan.com", "www.123pan.com", "123684.com", "www.123684.com", "123865.com", "www.123865.com"].includes(hostname)) {
       return "123";
