@@ -727,11 +727,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     actions.onInteract()
                     activePopup = .subtitle
                 } label: {
-                    Image(systemName: "captions.bubble")
-                        .font(.system(size: 22, weight: .medium))
-                        .foregroundStyle(.white)
-                        .frame(width: 48, height: 48)
-                        .contentShape(Rectangle())
+                    circleTextIcon("字", on: model.selectedSubtitleTrackID != nil)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("字幕")
@@ -746,11 +742,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     actions.onInteract()
                     onShowDanmakuSettings()
                 } label: {
-                    Image(systemName: model.danmakuOn ? "text.bubble.fill" : "text.bubble")
-                        .font(.system(size: 22, weight: .medium))
-                        .foregroundStyle(model.danmakuOn ? AppTheme.primary : .white)
-                        .frame(width: 48, height: 48)
-                        .contentShape(Rectangle())
+                    circleTextIcon("弹", on: model.danmakuOn)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("弹幕")
@@ -1043,7 +1035,11 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             actions.onInteract()
             activePopup = .skipMark
         } label: {
-            functionLabel("片头/片尾")
+            Image(systemName: "clapperboard")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: 48, height: 48)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("片头片尾标记")
@@ -1063,7 +1059,18 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             }
         }
         if isFullScreen, let onShowAudioMode = actions.onShowAudioMode {
-            functionButton("音频") { onShowAudioMode() }
+            Button {
+                actions.onInteract()
+                onShowAudioMode()
+            } label: {
+                Image(systemName: "headphones")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 48, height: 48)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("音频")
         }
         if model.screenshotAvailable, let onScreenshot = actions.onScreenshot {
             functionButton("截图") { onScreenshot() }
@@ -1106,6 +1113,29 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         if rate.rounded() == rate { return "\(Int(rate))x" }
         if (rate * 10).rounded() == rate * 10 { return String(format: "%.1fx", rate) }
         return String(format: "%.2fx", rate)
+    }
+
+    /// 圆圈汉字图标（对齐 Rex：弹幕「弹」/字幕「字」；
+    /// 关时灰色 + 右下禁止角标，用户 2026-12-16）。
+    private func circleTextIcon(_ text: String, on: Bool) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            ZStack {
+                Circle().strokeBorder(Color.white.opacity(on ? 1 : 0.45), lineWidth: 1.8)
+                Text(text)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(on ? 1 : 0.45))
+            }
+            .frame(width: 26, height: 26)
+            if !on {
+                Image(systemName: "nosign")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.7))
+                    .background(Circle().fill(Color.black.opacity(0.6)))
+                    .offset(x: 4, y: 4)
+            }
+        }
+        .frame(width: 48, height: 48)
+        .contentShape(Rectangle())
     }
 
     private func functionButton(_ title: String, action: @escaping () -> Void) -> some View {
