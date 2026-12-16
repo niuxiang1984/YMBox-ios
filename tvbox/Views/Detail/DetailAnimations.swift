@@ -485,13 +485,13 @@ struct DetailDiscTransitionOverlay: View {
     static let enterDuration: Double = 1.25
     /// 出场在全屏 cover 内的时长 DiscExitOutMs+DiscExitTailMs：
     /// 到点关 cover，reveal 覆盖层凭同一时钟继续后段。
-    static let exitDuration: Double = 0.53
+    static let exitDuration: Double = 0.47
     /// 出场全程：出碟 820ms + 交棒后真详情页放大
     /// 200ms（YMBox exitReveal 同式，真页缩放+裁切，
     /// 不再快照 morph 650ms，用户 2026-12-15 纠正）。
-    static let exitTotalDuration: Double = 0.83
+    static let exitTotalDuration: Double = 0.73
     /// 交棒时刻：光碟落到交棒点、reveal 开始。
-    static let handOverTime: Double = 0.53
+    static let handOverTime: Double = 0.47
 
     let posterURL: URL?
     let mode: DiscTransitionMode
@@ -665,18 +665,18 @@ struct DetailDiscTransitionOverlay: View {
         // 托盘同步回收拽不回去。
         let exitMachineAlpha = isExit
             ? clamp01(CGFloat(t / 0.06))
-                * (1 - clamp01(CGFloat((t - 0.35) / 0.18)))
+                * (1 - clamp01(CGFloat((t - 0.31) / 0.16)))
             : machineAlpha
         let exitTrayOut = isExit
             ? clamp01(CGFloat((t - 0.04) / 0.16))
-                * (1 - clamp01(CGFloat((t - 0.23) / 0.30)))
+                * (1 - clamp01(CGFloat((t - 0.20) / 0.27)))
             : trayOut
         let trayCenterY = lerp(trayInsideY, trayOutY, exitTrayOut)
 
         let discInCard = unit * 0.56
         let discInTray = unit * 0.36
         let fly = isExit
-            ? 1 - clamp01(CGFloat((t - 0.23) / 0.30))
+            ? 1 - clamp01(CGFloat((t - 0.20) / 0.27))
             : clamp01((q - 0.25) / 0.25)
         // 进场飞入中心二次加速；出场线性落交棒点（到位带速度）。
         let flyEase = isExit ? fly : fly * fly
@@ -695,7 +695,7 @@ struct DetailDiscTransitionOverlay: View {
         // 往回拽（回弹根源）。
         let exitAnchorY = lerp(
             trayOutY, trayCenterY,
-            clamp01(CGFloat((0.23 - t) / 0.04)))
+            clamp01(CGFloat((0.20 - t) / 0.04)))
         var discCenterY = isExit
             ? lerp(baseCenterY, exitAnchorY, flyEase)
             : lerp(baseCenterY, trayCenterY, flyEase)
