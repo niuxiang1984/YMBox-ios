@@ -485,13 +485,13 @@ struct DetailDiscTransitionOverlay: View {
     static let enterDuration: Double = 1.25
     /// 出场在全屏 cover 内的时长 DiscExitOutMs+DiscExitTailMs：
     /// 到点关 cover，reveal 覆盖层凭同一时钟继续后段。
-    static let exitDuration: Double = 0.82
+    static let exitDuration: Double = 0.68
     /// 出场全程：出碟 820ms + 交棒后真详情页放大
     /// 200ms（YMBox exitReveal 同式，真页缩放+裁切，
     /// 不再快照 morph 650ms，用户 2026-12-15 纠正）。
-    static let exitTotalDuration: Double = 1.27
+    static let exitTotalDuration: Double = 1.13
     /// 交棒时刻：光碟落到交棒点、reveal 开始。
-    static let handOverTime: Double = 0.82
+    static let handOverTime: Double = 0.68
 
     let posterURL: URL?
     let mode: DiscTransitionMode
