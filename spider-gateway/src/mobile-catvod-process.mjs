@@ -8,39 +8,12 @@ import { Worker } from 'node:worker_threads';
 export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, maxLineBytes, disableListen }) {
   const result = new EventEmitter();
   const control = new PassThrough();
-  // 大包启动读 app 容器内多级目录（douer/smdl
-  // 真机 allow-fs-read 受限，用户 2026-12-16）。
-  // 放行 runtime/bundle 祖先链到容器根，仍不出
-  // app 沙盒。
-  const ancestors = (p, levels) => {
-    const out = [];
-    let cur = p;
-    for (let i = 0; i < levels; i += 1) {
-      cur = path.dirname(cur);
-      if (cur === '/' || out.includes(cur)) break;
-      out.push(cur);
-    }
-    return out;
-  };
-  const permissions = [
-    '--permission',
-    `--allow-fs-read=${path.dirname(runnerPath)}`,
-    `--allow-fs-read=${bundlePath}`,
-    ...ancestors(bundlePath, 5)
-      .map((d) => `--allow-fs-read=${d}`),
-    ...ancestors(runtimeDir, 5)
-      .flatMap((d) => [`--allow-fs-read=${d}`,
-                       `--allow-fs-write=${d}`]),
-    `--allow-fs-read=${runtimeDir}`,
-    '--allow-fs-read=/tmp',
-    '--allow-fs-read=/private/tmp',
-    `--allow-fs-write=${runtimeDir}`,
-    '--allow-fs-write=/tmp',
-    '--allow-fs-write=/private/tmp'
-  ];
-  // Workers do not inherit the parent's permission model. Explicitly start
-  // them with their own file allowlist and no addons, subprocesses or workers.
-  if (process.allowedNodeEnvironmentFlags.has('--allow-net')) permissions.push('--allow-net');
+  // 参考 ReelFlow 跑法（用户 2026-12-16）：bundle
+  // 原样在 Node 里跑，不开 --permission 权限模型。
+  // 权限模型是 douer/smdl 真机 fs 受限的根源，
+  // 放行祖先链也堵不完。iOS app 沙盒本身就是
+  // 边界，worker 仍隔离崩溃面。
+  const permissions = [];
   const worker = new Worker(new URL('./mobile-catvod-worker.mjs', import.meta.url), {
     workerData: { bundlePath, runtimeDir, maxLineBytes, disableListen: disableListen === true },
     execArgv: permissions,
