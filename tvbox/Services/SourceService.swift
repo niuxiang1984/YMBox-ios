@@ -561,13 +561,13 @@ class SourceService {
     /// 保持 4 路滑动窗口，超时从真正开跑时起算。全局搜索已改全站搜
     /// （不再优先截断 12 个），靠限流+单站超时+流式 partial 保证
     /// 慢站只占自己那一路，不拖死整轮。
-    static let searchMaxConcurrency = 3
+    static let searchMaxConcurrency = 5
 
     /// 普通 HTTP 源（type 0/1/4，不走网关）单独车道上限：不与
     /// Spider 抢网关队列，CMS 配置全站搜不必被 4 路卡住；
     /// 8 路仍在 URLSession 常规并发量级内，不对单站形成压力
     /// （每站只发 1 个请求）。
-    static let searchHTTPMaxConcurrency = 6
+    static let searchHTTPMaxConcurrency = 10
 
     /// 整轮搜索看门狗时限：按最坏情况（全是 Spider 源、每波都
     /// 吃满 25 秒单站超时）推导，站数越多时限越长，全站搜不会被
