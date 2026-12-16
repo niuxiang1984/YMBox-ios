@@ -72,7 +72,7 @@ final class LiveEpgService {
 
     /// 匹配归一：小写、去空白与 -_. 分隔、去高清/HD/4K 后缀，
     /// 让 cctv1 / CCTV-1 / CCTV1高清 能互认。
-    static func normalizedKey(_ raw: String) -> String {
+    nonisolated static func normalizedKey(_ raw: String) -> String {
         var key = raw.lowercased()
             .filter { !$0.isWhitespace && $0 != "-" && $0 != "_" && $0 != "." }
         for suffix in ["高清", "hd", "4k", "uhd"] where key.hasSuffix(suffix) && key.count > suffix.count {
