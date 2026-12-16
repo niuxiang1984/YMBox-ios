@@ -764,7 +764,12 @@ final class AetherPlayerSessionController: ObservableObject {
         // 预缓存保证，AE 生产者不再按 2G 上限跑到 12-16 段
         // 提前转封装写段（耗电深查：Rex 同开缓存 5-7%/h，
         // 差在管线效率不在功能；段数越大 remux/写盘越靠前）。
-        options.forwardBufferSegments = 6
+        // 高倍速例外 10 段：2x 时 6 段只够约 12 墙钟秒，
+        // 生产者稍被预缓存突发拖慢视频段就断供、音频时钟
+        // 继续走成音画不同步（2026-12-16 诊断）；10 段
+        // 恢复约 20 墙钟秒余量，段落盘不常驻内存。
+        options.forwardBufferSegments =
+            playbackRate >= 1.5 ? 10 : 6
         options.generatesBackgroundScrubPreviews = false
         options.skipsContainerAttachments = true
         if profile.audioOnly { options.audioOnly = true }
@@ -1066,7 +1071,8 @@ final class AetherPlayerSessionController: ObservableObject {
         }
         SparseMediaCache.shared.updatePlaybackHealth(
             bufferAheadSeconds: ahead,
-            struggling: wantsPlay && cachePlaybackStruggling)
+            struggling: wantsPlay && cachePlaybackStruggling,
+            rate: Double(effectivePlaybackRate))
     }
 
     /// 连续预缓存：首帧后从当前播放点顺序全速落盘到
@@ -1305,6 +1311,9 @@ final class AetherPlayerSessionController: ObservableObject {
     func restorePlaybackRate() {
         isTransientRateActive = false
         transientRate = nil
+        // 长按临时档已直写引擎，恢复设定档必须真下发，
+        // 不能被去重标记吞掉。
+        lastAppliedRate = nil
         if isPlaying { applyPlaybackRate() }
     }
 
@@ -1313,8 +1322,18 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 只在 load 返回时 setRate 一次会被随后起播覆盖——
     /// 显示 2x 实际 1x 的根因；故每个起播跃迁点都重申。
     /// 长按临时档期间不覆盖。
+    /// 本段连续播放已下发的倍速：.playing 跃迁/state 与
+    /// phase 双路都会重申，同一段内重复 setRate(2) 可能
+    /// 扰动 AVPlayer 时间基（音画漂移嫌疑之一）；引擎
+    /// 内部 play() 重置速率发生在暂停/seek/卡顿恢复之后，
+    /// 那些跃迁处清零本标记（见 subscribe/seek），保证
+    /// 恢复播放仍重申一次、不丢倍速。
+    private var lastAppliedRate: Float?
+
     private func applyPlaybackRate() {
         guard isOwner, !isTransientRateActive else { return }
+        guard lastAppliedRate != playbackRate else { return }
+        lastAppliedRate = playbackRate
         engine?.setRate(playbackRate)
     }
 
@@ -1810,6 +1829,7 @@ final class AetherPlayerSessionController: ObservableObject {
                     self.isPlaying = false
                 case .loading, .seeking:
                     self.isPreparing = true
+                    self.lastAppliedRate = nil
                 case .playing:
                     self.isPlaying = true
                     self.isPreparing = false
@@ -1821,6 +1841,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 case .paused:
                     self.isPlaying = false
                     self.isPreparing = false
+                    self.lastAppliedRate = nil
                 case .ended:
                     self.isPlaying = false
                     self.isPreparing = false
@@ -1841,6 +1862,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 switch phase {
                 case .loading, .rebuffering, .stalled, .seeking:
                     self.isPreparing = true
+                    self.lastAppliedRate = nil
                     // 首帧后卡顿/重缓冲：连续预缓存让路降速，
                     // 不与正式播放抢带宽。
                     if self.firstFrameRecordedGeneration

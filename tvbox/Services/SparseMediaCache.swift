@@ -77,6 +77,10 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 卡顿/重缓冲，决定全速还是让路降速。
     private var playbackBufferAheadSeconds: Double?
     private var playbackStruggling = false
+    /// 当前倍速（播放器上报）：>=1.5x 时播放吃带宽/解码
+    /// 翻倍，预缓存让路阈值提前、全速档封顶（见
+    /// throttleModeLocked），防 2x 音画不同步。
+    private var playbackRate: Double = 1
     private var lastThrottleMode = "全速"
     /// 让路滞回：领先 <12 秒进让路、>20 秒才回全速。
     /// 旧版单阈值 10 秒，领先在 9.7↔11.7 间每 2 秒
@@ -1229,10 +1233,12 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 折算）与卡顿/重缓冲状态。模式变化记诊断，防刷屏
     /// 只在全速↔让路切换时记一行。
     func updatePlaybackHealth(bufferAheadSeconds: Double?,
-                              struggling: Bool) {
+                              struggling: Bool,
+                              rate: Double = 1) {
         lock.lock()
         playbackBufferAheadSeconds = bufferAheadSeconds
         playbackStruggling = struggling
+        playbackRate = rate.isFinite ? max(rate, 0.5) : 1
         let mode = throttleModeLocked()
         let changed = mode != lastThrottleMode
         if changed { lastThrottleMode = mode }
@@ -1261,14 +1267,25 @@ final class SparseMediaCache: @unchecked Sendable {
         // 先流畅、播一会卡帧几下（用户 2026-12-15）。
         if Date() < seekGraceUntil { return "seek宽限限速" }
         if playbackStruggling { return "卡顿让路降速" }
+        // 高倍速让路提前：2x 时缓冲领先墙钟秒减半、引擎
+        // 前向缓冲也只够约 12 墙钟秒，等跌破 12 才让路，
+        // 预缓存 4MB 全速突发已与播放抢同一上游十几秒，
+        // 画面跟不上声音（2026-12-16 百度原画 2x 诊断：
+        // 领先在 11.9~24.8 间横跳、全速突发均速 3~5MB/s
+        // 而播放本身只吃约 0.7MB/s）。>=1.5x 进让路
+        // <16、回全速 >24。
+        let highRate = playbackRate >= 1.5
         if let ahead = playbackBufferAheadSeconds {
             if throttleYielding {
-                if ahead > 20 { throttleYielding = false }
-            } else if ahead < 12 {
+                if ahead > (highRate ? 24 : 20) {
+                    throttleYielding = false
+                }
+            } else if ahead < (highRate ? 16 : 12) {
                 throttleYielding = true
             }
             if throttleYielding { return "缓冲不足让路降速" }
         }
+        if highRate { return "高倍速限速" }
         return "全速"
     }
 
@@ -1281,7 +1298,16 @@ final class SparseMediaCache: @unchecked Sendable {
             // 让路档旧值 2MB/s 仍抢上游，降到 1MB/s。
             return 1.0 * 1024 * 1024
         case "seek宽限限速":
-            return 4.0 * 1024 * 1024
+            // 高倍速 seek 后同样封顶 2.5MB/s：拖动后
+            // 好十几秒又不同步正是宽限期 4MB/s 突发抢
+            // 上游的窗口（2026-12-16 诊断）。
+            return (playbackRate >= 1.5 ? 2.5 : 4.0)
+                * 1024 * 1024
+        case "高倍速限速":
+            // 高倍速全速档封顶 2.5MB/s：块拉取是 4MB
+            // 全速突发后补睡，封顶后每块留出空闲间隙给
+            // 引擎段拉取，缓存仍远快于播放消耗。
+            return 2.5 * 1024 * 1024
         default:
             return nil
         }
