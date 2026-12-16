@@ -1190,9 +1190,6 @@ struct SettingsView: View {
                         isOn: $preloadNextEpisode
                     )
                     Divider().background(Color.primary.opacity(0.1))
-                    SettingsHelpRow(
-                        text: "剩余 3 分钟时提前解析下一集地址，HLS 预拉片头分片落盘；直链只备地址不预拉，避免消费一次性链接。默认关闭。"
-                    )
                 }
 
                 SectionCard(title: "进度预览") {
@@ -1214,9 +1211,6 @@ struct SettingsView: View {
                         showingPicker = .detailPreloadMode
                     }
                     Divider().background(Color.primary.opacity(0.1))
-                    SettingsHelpRow(
-                        text: "在详情页选定资源后提前解析地址，HLS 预拉片头分片；直链只备地址。预载地址 10 分钟过期自动重新解析。默认始终关闭。"
-                    )
                 }
 
             }
@@ -1250,9 +1244,6 @@ struct SettingsView: View {
                         showingPicker = .favoritesColumns
                     }
                     Divider().background(Color.primary.opacity(0.1))
-                    SettingsHelpRow(
-                        text: "语言跟随系统，暂不支持在应用内切换。"
-                    )
                 }
 
                 SectionCard(title: "隐私与交互") {
@@ -1340,9 +1331,6 @@ struct SettingsView: View {
                         isOn: $m3u8Purify
                     )
                     Divider().background(Color.primary.opacity(0.1))
-                    SettingsHelpRow(
-                        text: "弹幕按片名与集数自动匹配。开关与颜色/花式/图标/透明/字号/速度/行数在播放器内点按弹幕键弹出的设置弹窗中调整。API 优先级：此处手填 > 配置接口顶层 danmaku 字段 > 内置多源（逐个兜底）；手填/配置接口失败或无匹配时也会继续走内置源。站点配置 danmaku=0 时该站不显示弹幕。播放页会显示弹幕状态（无匹配/接口被拦截/HTTP 错误码等）。"
-                    )
                 }
 
                 BadgeSettingsSection()
