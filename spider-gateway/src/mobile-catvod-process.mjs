@@ -8,20 +8,32 @@ import { Worker } from 'node:worker_threads';
 export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, maxLineBytes, disableListen }) {
   const result = new EventEmitter();
   const control = new PassThrough();
+  // 大包启动读 app 容器内多级目录（douer/smdl
+  // 真机 allow-fs-read 受限，用户 2026-12-16）。
+  // 放行 runtime/bundle 祖先链到容器根，仍不出
+  // app 沙盒。
+  const ancestors = (p, levels) => {
+    const out = [];
+    let cur = p;
+    for (let i = 0; i < levels; i += 1) {
+      cur = path.dirname(cur);
+      if (cur === '/' || out.includes(cur)) break;
+      out.push(cur);
+    }
+    return out;
+  };
   const permissions = [
     '--permission',
     `--allow-fs-read=${path.dirname(runnerPath)}`,
-    `--allow-fs-read=${path.dirname(bundlePath)}`,
     `--allow-fs-read=${bundlePath}`,
-    // 部分大包启动时读 runtime 上级目录/临时目录，
-    // 只放 runtimeDir 会报 allow-fs-read 受限起不来
-    // （用户 2026-12-15 smdl 接口）。
-    `--allow-fs-read=${path.dirname(runtimeDir)}`,
-    `--allow-fs-read=${path.dirname(path.dirname(runtimeDir))}`,
+    ...ancestors(bundlePath, 5)
+      .map((d) => `--allow-fs-read=${d}`),
+    ...ancestors(runtimeDir, 5)
+      .flatMap((d) => [`--allow-fs-read=${d}`,
+                       `--allow-fs-write=${d}`]),
     `--allow-fs-read=${runtimeDir}`,
     '--allow-fs-read=/tmp',
     '--allow-fs-read=/private/tmp',
-    `--allow-fs-write=${path.dirname(runtimeDir)}`,
     `--allow-fs-write=${runtimeDir}`,
     '--allow-fs-write=/tmp',
     '--allow-fs-write=/private/tmp'

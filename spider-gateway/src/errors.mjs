@@ -17,7 +17,10 @@ export function describeError(error) {
     if (cursor.code && !codes.includes(cursor.code)) codes.push(cursor.code);
     cursor = cursor.cause;
   }
-  const base = error?.cause?.message || error?.message || String(error || "unknown error");
+  let base = error?.cause?.message || error?.message || String(error || "unknown error");
+  const resource = error?.cause?.resource || error?.resource
+    || error?.cause?.path || error?.path;
+  if (resource) base += ` @${resource}`;
   const raw = codes.length ? `${base} [${codes.join("/")}]` : base;
   // Keep diagnostics useful without leaking credential-bearing URLs.
   return raw
