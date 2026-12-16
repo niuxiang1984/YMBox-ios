@@ -1031,7 +1031,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             }
         }
         rateMenu
-            if let onShowEpisodes = context.onShowEpisodes {
+            if let onShowEpisodes = context?.onShowEpisodes {
                 functionButton("选集") { onShowEpisodes() }
             }
         if let context, isFullScreen {
