@@ -1062,8 +1062,6 @@ struct SettingsView: View {
                 SectionCard(title: "主题模式") {
                     AppearanceSettingsView()
                 }
-                SectionCard(title: "应用效果") {
-                }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
@@ -1177,9 +1175,7 @@ struct SettingsView: View {
                         isOn: $prebufferClearOnClose
                     )
                     Divider().background(Color.primary.opacity(0.1))
-                }
-
-                SectionCard(title: "下一集预加载") {
+                    Divider().background(Color.primary.opacity(0.1))
                     SettingsToggleRow(
                         icon: "forward.end.alt",
                         title: "预载下一集",
@@ -1187,18 +1183,14 @@ struct SettingsView: View {
                         isOn: $preloadNextEpisode
                     )
                     Divider().background(Color.primary.opacity(0.1))
-                }
-
-                SectionCard(title: "进度预览") {
+                    Divider().background(Color.primary.opacity(0.1))
                     SettingsToggleRow(
                         icon: "rectangle.on.rectangle",
                         title: "拖动时预览画面",
                         subtitle: "已播段缓存帧，未播段 HLS/MP4 抽帧",
                         isOn: $seekPreviewThumbnail
                     )
-                }
-
-                SectionCard(title: "提前准备播放") {
+                    Divider().background(Color.primary.opacity(0.1))
                     SettingsRow(
                         icon: "bolt",
                         title: "进入详情后预加载",
@@ -1210,6 +1202,7 @@ struct SettingsView: View {
                     Divider().background(Color.primary.opacity(0.1))
                 }
 
+                BadgeSettingsSection()
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
@@ -1232,7 +1225,7 @@ struct SettingsView: View {
     private var preferenceSettingsView: some View {
         ScrollView {
             VStack(spacing: 24) {
-                SectionCard(title: "语言与布局") {
+                SectionCard(title: "布局") {
                     SettingsRow(
                         icon: "square.grid.2x2",
                         title: "收藏页布局",
@@ -1243,7 +1236,7 @@ struct SettingsView: View {
                     Divider().background(Color.primary.opacity(0.1))
                 }
 
-                SectionCard(title: "隐私与交互") {
+                SectionCard(title: "交互") {
                     SettingsToggleRow(
                         icon: "eye.slash",
                         title: "无痕模式",
@@ -1266,7 +1259,7 @@ struct SettingsView: View {
                     )
                 }
 
-                SectionCard(title: "交互与弹幕") {
+                SectionCard(title: "弹幕与去广告") {
                     SettingsToggleRow(
                         icon: "forward.end",
                         title: "双击两侧快进快退",
@@ -1330,7 +1323,6 @@ struct SettingsView: View {
                     Divider().background(Color.primary.opacity(0.1))
                 }
 
-                BadgeSettingsSection()
 
             }
             .padding(.horizontal, 20)
