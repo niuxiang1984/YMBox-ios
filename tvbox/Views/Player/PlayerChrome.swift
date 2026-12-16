@@ -1035,7 +1035,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             actions.onInteract()
             activePopup = .skipMark
         } label: {
-            Image(systemName: "clapperboard")
+            Image(systemName: "movieclapper")
                 .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(.white)
                 .frame(width: 48, height: 48)
