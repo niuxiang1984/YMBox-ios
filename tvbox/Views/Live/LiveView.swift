@@ -54,9 +54,12 @@ struct LiveView: View {
 
     private var selectedEngine: PlayerEngine {
         let defaults = UserDefaults.standard
-        if PlayerEngine.isAetherAvailable,
-           !defaults.bool(forKey: HawkConfig.PLAY_KS_DEFAULT_MIGRATED) {
-            return .aether
+        // 直播默认系统内核：AE 直播 load 后 3 秒
+        // 异常退出多次（DVR/探针收紧均未解，用户
+        // 2026-12-16）；直播多为 HLS，AVPlayer
+        // 原生更稳。用户在直播设置显式选 AE 仍走 AE。
+        if defaults.object(forKey: HawkConfig.PLAY_TYPE_LIVE) == nil {
+            return .system
         }
         let rawValue: Int
         if defaults.object(forKey: HawkConfig.PLAY_TYPE_LIVE) != nil {
