@@ -28,7 +28,7 @@ struct SettingsView: View {
     @StateObject private var viewModel = SettingsViewModel()
     @StateObject private var apiConfig = ApiConfig.shared
     @ObservedObject private var sourceVerification = SourceVerificationStore.shared
-    @StateObject private var verificationProbe = SourceVerificationProbe()
+    @ObservedObject private var verificationProbe = SourceVerificationProbe.shared
     @EnvironmentObject var appState: AppState
     @Environment(\.modelContext) private var modelContext
     /// 默认启动页：0 点播 / 1 直播（ContentView 启动时读同一键）。
@@ -691,9 +691,9 @@ struct SettingsView: View {
             }
             .padding(.top, 8)
         }
-        .onDisappear { if verificationProbe.checkingConfigID != nil { verificationProbe.stop() } }
+        .onDisappear { if verificationProbe.isManualCheck { verificationProbe.stop() } }
         .onChange(of: apiConfig.configUrl) { _, _ in
-            if verificationProbe.checkingConfigID != nil { verificationProbe.stop() }
+            if verificationProbe.isManualCheck { verificationProbe.stop() }
         }
         .sheet(isPresented: $showLocalBundleImporter) {
             LocalBundleDocumentPicker { url in
@@ -1886,7 +1886,7 @@ struct SettingsView: View {
                         Button("停止检测") { verificationProbe.stop() }
                     } else {
                         Button("检测首页") {
-                            Task { await verificationProbe.check(configURL: config.url, sources: apiConfig.sourceBeanList) }
+                            Task { await verificationProbe.check(configURL: config.url, sources: apiConfig.sourceBeanList, manual: true) }
                         }
                         .disabled(verificationProbe.checkingConfigID != nil)
                     }
