@@ -31,6 +31,8 @@ export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, 
   });
   let closed = false;
   let stderrTail = '';
+  result.exitCode = null;
+  result.signalCode = null;
   worker.stdout?.resume();
   worker.stderr?.on('data', chunk => {
     stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2048);
@@ -47,6 +49,7 @@ export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, 
   worker.once('error', error => result.emit('error', error));
   worker.once('exit', code => {
     closed = true;
+    result.exitCode = code;
     control.end();
     result.emit('exit', code);
     result.emit('close', code);
@@ -60,6 +63,6 @@ export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, 
     final(callback) { worker.postMessage({ close: true }); callback(); }
   });
   result.stdio = [result.stdin, null, null, control];
-  result.kill = () => { void worker.terminate(); };
+  result.kill = () => worker.terminate();
   return result;
 }

@@ -143,6 +143,12 @@ class CatVodSession {
     this.consecutiveTimeouts = 0;
     this.degradedReason = "";
     this.listenStatus = null;
+    // Resolves when the worker/process has really exited. Switching
+    // interfaces must wait on this, not a fixed delay: terminating a
+    // 9-10MB bundle worker can outlast any guessed sleep, and the
+    // overlap of old+new workers is the memory peak that gets the
+    // app killed on device (切 douer/smdl 崩，2026-12-16).
+    this.exited = new Promise(resolve => { this.resolveExited = resolve; });
     this.lines = attachBoundedLineReader(processValue.stdio[3], {
       maximumBytes: options.maxLineBytes,
       onLine: (line) => this.#receive(line),
@@ -157,10 +163,12 @@ class CatVodSession {
     });
     processValue.once("error", (error) => {
       this.closed = true;
+      this.resolveExited();
       this.#fail(new GatewayError("CATVOD_START_FAILED", "Unable to start CatVod", 503, { cause: error }));
     });
     processValue.once("exit", () => {
       this.closed = true;
+      this.resolveExited();
       const tail = typeof processValue.stderrTail === "function"
         ? processValue.stderrTail() : "";
       this.#fail(new GatewayError("CATVOD_EXITED",
@@ -220,7 +228,7 @@ class CatVodSession {
   }
 
   close() {
-    if (this.closed) return;
+    if (this.closed) return this.exited;
     this.closed = true;
     this.#fail(new GatewayError("CATVOD_STOPPED", "CatVod stopped", 502));
     this.lines.close();
@@ -228,9 +236,10 @@ class CatVodSession {
     child.stdin.end();
     child.kill("SIGTERM");
     const forceKill = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      if (child.exitCode == null && child.signalCode == null) child.kill("SIGKILL");
     }, 1_000);
     forceKill.unref();
+    return this.exited;
   }
 }
 
@@ -244,6 +253,12 @@ export class CatVodManager {
     this.sessions = new Map();
     this.creating = new Map();
     this.startingSessions = new Set();
+    // Interface creations are serialized across digests and each new
+    // creation supersedes the previous one, so a switch during a
+    // slow/hung start aborts that start instead of running two
+    // bundle workers at once.
+    this.creationTail = Promise.resolve();
+    this.creationGeneration = 0;
     this.closed = false;
     this.responseCaches = new WeakMap();
     this.responseCacheOptions = options.responseCacheOptions;
@@ -419,23 +434,44 @@ export class CatVodManager {
     if (existing && !existing.closed) return existing;
     const inflight = this.creating.get(artifact.digest);
     if (inflight) return inflight;
-    const creation = this.#create(artifact).finally(() => this.creating.delete(artifact.digest));
+    const generation = ++this.creationGeneration;
+    // Abort a still-starting previous interface right away so the
+    // serialized chain below does not wait out its catalog timeout;
+    // its generation is superseded, so it will not retry degraded
+    // and resurrect the interface the user just switched away from.
+    for (const session of this.startingSessions) session.close();
+    const creation = this.creationTail
+      .catch(() => {})
+      .then(() => this.#create(artifact, generation))
+      .finally(() => this.creating.delete(artifact.digest));
+    this.creationTail = creation.catch(() => {});
     this.creating.set(artifact.digest, creation);
     return creation;
   }
 
-  async #create(artifact) {
-    // 切换接口：先关全部旧 session 并等 worker
-    // 退干净再起新，防双 worker 内存峰值被杀
-    // （用户 2026-12-16 切 douer/smdl 崩）。
-    if (this.sessions.size) {
-      for (const [key, session] of this.sessions) {
-        if (key !== artifact.digest) {
-          session.close();
-          this.sessions.delete(key);
-        }
+  async #create(artifact, generation) {
+    // 切换接口：先关全部旧 session（含还在启动、
+    // 没进 sessions 表的）并等 worker 真退出再起
+    // 新，防双 worker 内存峰值被杀（用户
+    // 2026-12-16 切 douer/smdl 崩）。固定 sleep
+    // 猜不准 terminate 时长，改等 exit 信号，
+    // 3 秒兜底防个别 worker 退不干净卡死切换。
+    const closing = [];
+    for (const [key, session] of this.sessions) {
+      if (key !== artifact.digest) {
+        closing.push(session.close());
+        this.sessions.delete(key);
       }
-      await new Promise(r => setTimeout(r, 600));
+    }
+    for (const session of this.startingSessions) closing.push(session.close());
+    if (closing.length) {
+      let timer;
+      const timedOut = await Promise.race([
+        Promise.all(closing).then(() => false),
+        new Promise(resolve => { timer = setTimeout(() => resolve(true), 3_000); })
+      ]);
+      clearTimeout(timer);
+      if (timedOut) console.error("CatVod old worker did not exit within 3s; starting new interface anyway");
     }
     if (this.sessions.size >= this.maxSessions) this.#evictOldest();
     try {
@@ -444,6 +480,11 @@ export class CatVodManager {
       });
     } catch (error) {
       if (this.closed) throw error;
+      if (generation !== undefined && generation !== this.creationGeneration) {
+        // Superseded by a newer interface switch while starting:
+        // do not retry degraded and bring the old interface back.
+        throw new GatewayError("CATVOD_STOPPED", "CatVod stopped", 502);
+      }
       // Never ship a dead catalog because of the config-center listener
       // or the persistent runtime directory: retry once with an
       // ephemeral runtime and no HTTP listener (injection only).
