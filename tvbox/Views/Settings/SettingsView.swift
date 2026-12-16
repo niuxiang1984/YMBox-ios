@@ -711,8 +711,10 @@ struct SettingsView: View {
             let support = try FileManager.default.url(
                 for: .applicationSupportDirectory,
                 in: .userDomainMask, appropriateFor: nil, create: true)
+            // 必须落在引擎已授权读写的 MobileSpiderConfig 目录内，
+            // 否则网关 --permission 读不到（ERR_ACCESS_DENIED 真机）。
             let dir = support.appendingPathComponent(
-                "LocalBundles", isDirectory: true)
+                "TVBox/MobileSpiderConfig/LocalBundles", isDirectory: true)
             try FileManager.default.createDirectory(
                 at: dir, withIntermediateDirectories: true)
             var name = picked.lastPathComponent
