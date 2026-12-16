@@ -26,7 +26,7 @@ export function createMobileCatVodProcess({ bundlePath, runtimeDir, runnerPath, 
     // 大包（9-10MB CatPaw）求值+Fastify 启动在
     // 160MB 堆下真机 abort 整 app（本地 Node 无此
     // 限额跑通，用户 2026-12-15 douer 接口闪退）。
-    resourceLimits: { maxOldGenerationSizeMb: 384, stackSizeMb: 8 },
+    resourceLimits: { maxOldGenerationSizeMb: 768, stackSizeMb: 16 },
     name: 'tvbox-catvod'
   });
   let closed = false;
