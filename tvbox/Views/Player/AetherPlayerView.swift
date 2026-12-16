@@ -851,8 +851,13 @@ final class AetherPlayerSessionController: ObservableObject {
                 note: "纯音频 probesize=2MiB analyze=2s")
         }
         if isLive {
+            // 直播探针收紧：AE 默认 50MiB/15s 进直播
+            // 4 秒异常退出疑似内存被杀（用户
+            // 2026-12-16 两次）。
             return StartupProfile(
-                note: "直播 probesize/analyze=AE默认(50MiB/15s)")
+                probesize: 2 * 1024 * 1024,
+                maxAnalyzeDurationMicroseconds: 2_000_000,
+                note: "直播 probesize=2MiB analyze=2s")
         }
         let lower = url.absoluteString.lowercased()
         let isHLS = ext == "m3u8" || ext == "m3u"
