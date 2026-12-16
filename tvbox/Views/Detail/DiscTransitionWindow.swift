@@ -202,12 +202,19 @@ final class DiscTransitionWindowController {
         // 淡出在途时状态 onChange 的撤窗请求让路，
         // 淡出完成回调再真撤。
         guard !isFadingOut else { return }
-        if !keepMainWindowBlack {
-            restoreMainWindowBackgrounds()
+        guard let window else {
+            if !keepMainWindowBlack { restoreMainWindowBackgrounds() }
+            return
         }
-        guard let window else { return }
         window.alpha = 1
         window.isHidden = true
+        // 先藏转场窗再恢复主窗底色，防露白一帧
+        // （用户 2026-12-16 出场偶露白底）。
+        if !keepMainWindowBlack {
+            DispatchQueue.main.async { [weak self] in
+                self?.restoreMainWindowBackgrounds()
+            }
+        }
         window.rootViewController = nil
         self.window = nil
         phaseKey = nil
