@@ -697,7 +697,7 @@ struct SettingsView: View {
         }
         .fileImporter(
             isPresented: $showLocalBundleImporter,
-            allowedContentTypes: [.item]
+            allowedContentTypes: [.data, .content, .plainText]
         ) { result in
             if case .success(let url) = result {
                 importLocalBundle(url)
