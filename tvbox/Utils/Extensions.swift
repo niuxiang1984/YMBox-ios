@@ -15,6 +15,11 @@ struct HawkConfig {
     static let PLAY_TYPE_LIVE = "play_type_live"
     /// KSPlayer 单内核一次性迁移标记（旧存值自动切 KSPlayer）。
     static let PLAY_KS_DEFAULT_MIGRATED = "play_ks_default_migrated"
+    /// 直播默认系统内核一次性迁移标记：旧迁移把直播内核
+    /// 写死 AetherEngine 且与用户选择无法区分，AE 直播
+    /// load 后异常退出未解（2026-12-16），统一切系统
+    /// 内核并落盘，之后直播设置里可手动切回 AE。
+    static let PLAY_LIVE_SYSTEM_MIGRATED = "play_live_system_migrated"
     static let SEARCH_VIEW = "search_view"
     static let LIVE_API_URL = "live_api_url"
     /// 直播跟随点播源开关（默认开，对齐 Android 跟随点播源卡）：

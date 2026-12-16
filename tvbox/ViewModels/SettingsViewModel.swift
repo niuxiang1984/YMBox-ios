@@ -128,6 +128,17 @@ class SettingsViewModel: ObservableObject {
             defaults.set(PlayerEngine.aether.rawValue, forKey: HawkConfig.PLAY_TYPE_VOD)
             defaults.set(PlayerEngine.aether.rawValue, forKey: HawkConfig.PLAY_TYPE_LIVE)
         }
+        // 直播默认系统内核一次性迁移：上面的迁移把直播内核
+        // 写死 AetherEngine，LiveView 的无存值判断永远走不到，
+        // 且 fromStoredValue 会把 system 存值迁回 AE。AE 直播
+        // load 后 3 秒异常退出（DVR/探针收紧均未解，用户
+        // 2026-12-16），统一切系统内核落盘；之后用户在直播
+        // 设置显式选 AE 不再被覆盖。
+        if PlayerEngine.isAetherAvailable,
+           !defaults.bool(forKey: HawkConfig.PLAY_LIVE_SYSTEM_MIGRATED) {
+            defaults.set(true, forKey: HawkConfig.PLAY_LIVE_SYSTEM_MIGRATED)
+            defaults.set(PlayerEngine.system.rawValue, forKey: HawkConfig.PLAY_TYPE_LIVE)
+        }
         if defaults.object(forKey: HawkConfig.PLAY_TYPE_VOD) == nil {
             defaults.set(hasLegacyPlayer ? legacyPlayerRaw : defaultVodRaw, forKey: HawkConfig.PLAY_TYPE_VOD)
         }
@@ -137,9 +148,11 @@ class SettingsViewModel: ObservableObject {
         vodPlayerEngine = PlayerEngine.fromStoredValue(
             defaults.integer(forKey: HawkConfig.PLAY_TYPE_VOD)
         )
-        livePlayerEngine = PlayerEngine.fromStoredValue(
-            defaults.integer(forKey: HawkConfig.PLAY_TYPE_LIVE)
-        )
+        // 直播内核存值直读：system 是直播合法选项，
+        // fromStoredValue 会按点播可用列表把它迁回 AE。
+        livePlayerEngine = PlayerEngine(
+            rawValue: defaults.integer(forKey: HawkConfig.PLAY_TYPE_LIVE)
+        ) ?? .system
         decodeMode = VideoDecodeMode.fromStoredValue(
             defaults.integer(forKey: HawkConfig.PLAY_DECODE_MODE)
         )
@@ -806,7 +819,8 @@ class SettingsViewModel: ObservableObject {
     
     /// 设置直播播放器内核
     func setLivePlayerEngine(_ engine: PlayerEngine) {
-        guard playerEngineOptions.contains(engine) else { return }
+        // 直播可选系统内核（默认）与 AE，点播可用列表不含 system。
+        guard engine == .system || playerEngineOptions.contains(engine) else { return }
         livePlayerEngine = engine
         UserDefaults.standard.set(engine.rawValue, forKey: HawkConfig.PLAY_TYPE_LIVE)
     }

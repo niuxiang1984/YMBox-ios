@@ -14,7 +14,6 @@ struct LiveView: View {
     @EnvironmentObject var appState: AppState
     @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
     @AppStorage(HawkConfig.PLAY_TYPE_LIVE) private var livePlayTypeRaw = -1
-    @AppStorage(HawkConfig.PLAY_TYPE) private var legacyPlayTypeRaw = PlayerEngine.system.rawValue
     @AppStorage(HawkConfig.LIVE_SHOW_TIME) private var showTime = false
     @AppStorage(HawkConfig.LIVE_SHOW_SPEED) private var showSpeed = false
     @AppStorage(HawkConfig.LIVE_REVERSE) private var reverseChannel = false
@@ -53,23 +52,18 @@ struct LiveView: View {
     #endif
 
     private var selectedEngine: PlayerEngine {
-        let defaults = UserDefaults.standard
         // 直播默认系统内核：AE 直播 load 后 3 秒
         // 异常退出多次（DVR/探针收紧均未解，用户
         // 2026-12-16）；直播多为 HLS，AVPlayer
-        // 原生更稳。用户在直播设置显式选 AE 仍走 AE。
-        if defaults.object(forKey: HawkConfig.PLAY_TYPE_LIVE) == nil {
-            return .system
+        // 原生更稳。存值由 SettingsViewModel 一次性
+        // 迁移落盘 system，这里直读存值——不能走
+        // fromStoredValue，它按点播可用列表把 system
+        // 迁回 AE。用户在直播设置显式选 AE 仍走 AE。
+        if PlayerEngine.isAetherAvailable {
+            return livePlayTypeRaw == PlayerEngine.aether.rawValue
+                ? .aether : .system
         }
-        let rawValue: Int
-        if defaults.object(forKey: HawkConfig.PLAY_TYPE_LIVE) != nil {
-            rawValue = livePlayTypeRaw
-        } else if defaults.object(forKey: HawkConfig.PLAY_TYPE) != nil {
-            rawValue = legacyPlayTypeRaw
-        } else {
-            rawValue = PlayerEngine.defaultEngine.rawValue
-        }
-        return PlayerEngine.fromStoredValue(rawValue)
+        return PlayerEngine.fromStoredValue(livePlayTypeRaw)
     }
 
     var body: some View {
@@ -675,8 +669,11 @@ struct LiveView: View {
                     }
                 }
                 Section("播放内核") {
-                    // iOS 单内核 AetherEngine（只剩一行）；macOS 系统/mpv。
-                    ForEach(PlayerEngine.availableEngines) { engine in
+                    // 直播 iOS 可选系统内核（默认）/AE；
+                    // macOS 系统/mpv。
+                    ForEach(PlayerEngine.isAetherAvailable
+                        ? [PlayerEngine.system, .aether]
+                        : PlayerEngine.availableEngines) { engine in
                         settingRow(title: engine.title, selected: selectedEngine == engine) {
                             livePlayTypeRaw = engine.rawValue
                         }
@@ -762,6 +759,7 @@ struct LiveView: View {
             return
         }
         cleanupPlayer()
+        CrashLogStore.breadcrumb("直播系统内核play")
         let headers: [String: String] = [
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         ]
