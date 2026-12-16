@@ -2556,7 +2556,7 @@ struct DetailView: View {
         // 真页在底下静止，收尾交叉淡出。无快照
         // 走下面真页逐帧兜底。
         if DiscTransitionWindowController.shared
-            .revealSnapshot(duration: 0.45) {
+            .revealSnapshot(duration: 0.30) {
             discRevealProgress = 1
             return
         }
@@ -2572,7 +2572,7 @@ struct DetailView: View {
             // 0.45s + easeInOut：0.28s easeOut 起步
             // 太猛，详情页像跳上来（用户 2026-12-16
             // 录屏）。两端慢、中间匀。
-            let t = min(Date().timeIntervalSince(start) / 0.45, 1)
+            let t = min(Date().timeIntervalSince(start) / 0.30, 1)
             discRevealProgress = CGFloat(
                 t < 0.5 ? 4 * t * t * t
                         : 1 - pow(-2 * t + 2, 3) / 2)
