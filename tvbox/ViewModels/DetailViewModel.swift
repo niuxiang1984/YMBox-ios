@@ -20,6 +20,16 @@ struct PlaybackQualityOption: Identifiable, Hashable {
     }
 }
 
+/// 「下一集已就绪」提示信号独立模型：token 若挂在
+/// DetailViewModel 的 @Published 上，递增会让整个
+/// DetailView（含播放层/hostContext）同帧重算，播放中
+/// 卡画面（用户 2026-12-17）。独立小模型只让提示层
+/// 子视图重绘。
+@MainActor
+final class PreloadReadyToastModel: ObservableObject {
+    @Published var token = 0
+}
+
 /// 详情页 ViewModel
 @MainActor
 class DetailViewModel: ObservableObject {
@@ -41,7 +51,7 @@ class DetailViewModel: ObservableObject {
     /// 播放层上弹提示。只预拉落盘不算（2026-12-15
     /// 诊断：采集 HLS 预拉 20MB 备机仍未就绪，切集
     /// 正式 load 仍缓冲约 8 秒，报就绪是误报）。
-    @Published var preloadReadyToastToken = 0
+    let preloadReadyToast = PreloadReadyToastModel()
     /// 本集自动换线已试线路（每线只试一次防循环；
     /// 切集/手动换线/重新起播时重置）。
     private var autoSwitchTriedFlags: Set<String> = []
@@ -852,14 +862,14 @@ class DetailViewModel: ObservableObject {
         }
     }
 
-    /// 预载下一集：剩余时长进入阈值（240 秒，2 倍速下
-    /// 只有 120 秒墙钟，备机解析+load 需提前量）且本集已在播
+    /// 预载下一集：剩余时长进入阈值（300 秒即 5 分钟，
+    /// 2 倍速下有 150 秒墙钟，备机解析+load 需提前量）且本集已在播
     /// 时后台预备下一集（地址解析+净化+片头落盘），切集/
     /// 自动连播直接消费。蜂窝限量减半。
     private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
         guard AppSettings.preloadNextEpisode, isPlaying,
               duration > 0, seconds > 0,
-              duration - seconds <= 240,
+              duration - seconds <= 300,
               let info = vodInfo else { return }
         let episodes = info.playUrlMap[selectedFlag] ?? []
         let nextIndex = selectedEpisodeIndex + 1
@@ -914,11 +924,22 @@ class DetailViewModel: ObservableObject {
                   let prepared = preparedPlaybacks[key] else { return }
             if AetherPlayerSessionController.standbyReady(
                     for: prepared.playURL) {
-                preloadReadyToastToken += 1
+                // 延后 0.8 秒再弹：备机刚 pause 待命、闸门
+                // 刚释放的同一刻弹提示，提示重绘与备机
+                // 生产者涨缓冲/正式播放抢主线程和上游，
+                // 画面卡一下（用户 2026-12-17）。延后后
+                // 复查仍在播同集才弹，不串集误报。
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                guard !Task.isCancelled, isPlaying,
+                      selectedEpisodeIndex == nextIndex - 1,
+                      preparedPlaybacks[key] != nil,
+                      AetherPlayerSessionController.standbyReady(
+                        for: prepared.playURL) else { return }
+                preloadReadyToast.token += 1
                 AppDiagnosticStore.shared.appendPreloadNote(
                     "预载下一集就绪提示 第\(nextIndex + 1)集 "
                     + "预拉\(prepared.fetchedBytes / 1024)KB "
-                    + "备机就绪\(AetherPlayerSessionController.standbyReady(for: prepared.playURL))")
+                    + "备机就绪true")
                 return
             }
             guard Date() < deadline else {

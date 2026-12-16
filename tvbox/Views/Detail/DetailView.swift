@@ -83,17 +83,15 @@ struct DetailView: View {
     /// 四键行过屏幕中线）靠它们算，原生 toolbar 亦共用。
     @State private var detailContainerHeight: CGFloat = 0
     @State private var detailScreenHeight: CGFloat = 0
+    /// GeometryReader 实测容器宽：光碟封面按详情 Hero 同宽选图
+    /// （iPad 横宽档 Hero 本身用 backdrop，光碟跟随同一张）。
+    @State private var detailContainerWidth: CGFloat = 0
     /// 下拉位移（停顶 0，下拉为正），驱动海报放大盖顶。
     private var detailPullDistance: CGFloat { max(0, -scrollOffset) }
     /// 历史续播状态（恢复线路/集/进度与「继续播放」填充百分比用）。
     @State private var restoredState: VodPlaybackState?
     @State private var toastMessage: String?
     @State private var toastGeneration = 0
-    /// 预载下一集就绪提示（对齐 YMBox「下一集已就绪」
-    /// toast）：播放层之上底部居中白字投影，1.8 秒消失；
-    /// 详情 toast 在播放 overlay 之下看不见，故单独一层。
-    @State private var preloadReadyToastVisible = false
-    @State private var preloadReadyToastGeneration = 0
     /// 收藏/追剧加入时的票根动画（Android FollowTicket 同口径）。
     @State private var ticketData: FollowTicketData?
     @State private var ticketToken = 0
@@ -142,6 +140,12 @@ struct DetailView: View {
     private var discPosterHeight: CGFloat? {
         detailContainerHeight > 0
             ? min(700, max(460, detailContainerHeight * 0.71)) : nil
+    }
+    /// 光碟进出场封面：与详情页 Hero 显示同一张图（同选图口径，
+    /// 含轮播当前张；iPad 横宽/横向背景档 Hero 本身即 backdrop），
+    /// 不再单独优先 TMDB backdrop（用户 2026-12-17）。
+    private var discPosterURL: URL? {
+        detailHeroPosterURL(width: detailContainerWidth)
     }
     /// TMDB 匹配（背景/Logo/评分/演职员头像增强，失败回退站点数据）。
     @State private var tmdbMatch: TmdbMatch?
@@ -452,13 +456,17 @@ struct DetailView: View {
                     Color.black.ignoresSafeArea()
                 }
             }
-            .onChange(of: [containerSize.height, screenHeight],
-                      initial: true) { _, heights in
-                if detailContainerHeight != heights[0] {
-                    detailContainerHeight = heights[0]
+            .onChange(of: [containerSize.width, containerSize.height,
+                           screenHeight],
+                      initial: true) { _, sizes in
+                if detailContainerWidth != sizes[0] {
+                    detailContainerWidth = sizes[0]
                 }
-                if detailScreenHeight != heights[1] {
-                    detailScreenHeight = heights[1]
+                if detailContainerHeight != sizes[1] {
+                    detailContainerHeight = sizes[1]
+                }
+                if detailScreenHeight != sizes[2] {
+                    detailScreenHeight = sizes[2]
                 }
             }
         }
@@ -800,9 +808,6 @@ struct DetailView: View {
         .onChange(of: showFullScreen) { _, presented in
             handleFullScreenPresentedChange(presented)
         }
-        .onChange(of: viewModel.preloadReadyToastToken) { _, token in
-            handlePreloadReadyToast(token: token)
-        }
         #endif
     }
 
@@ -813,50 +818,18 @@ struct DetailView: View {
         if !presented {
             isFullScreenDismissing = false
             discExiting = false
-            preloadReadyToastVisible = false
         }
     }
 
-    /// 预载下一集就绪提示层：对齐 YMBox YimiToast
-    /// （底部居中、距底 120、白字 15 投影无胶囊、
-    /// 1.8 秒消失），压在播放层之上不吃触摸。独立
-    /// 计算属性防 fullScreenCoverContent 表达式过长。
-    @ViewBuilder
+    /// 预载下一集就绪提示层：独立子视图观察独立信号
+    /// 模型，提示显隐只重绘这一层，不触发 DetailView
+    /// 整页（含播放层）重算——旧版 token 挂 VM @Published
+    /// + 全屏层淡入动画，提示出现同帧卡画面（用户
+    /// 2026-12-17）。文案/位置/时长不变。
     private var preloadReadyToastLayer: some View {
-        if preloadReadyToastVisible {
-            VStack {
-                Spacer()
-                Text("下一集已就绪")
-                    .font(.system(size: 15))
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.7),
-                            radius: 6, y: 2)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 7)
-                    .padding(.bottom, 120)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .allowsHitTesting(false)
-            .transition(.opacity)
-        }
-    }
-
-    /// 预载下一集真就绪才弹（备机待命判定）；不在播放
-    /// 层时不弹，1.8 秒消失对齐 YMBox YimiToast SHORT。
-    private func handlePreloadReadyToast(token: Int) {
-        guard token > 0, showFullScreen, !discExiting else { return }
-        preloadReadyToastGeneration += 1
-        let generation = preloadReadyToastGeneration
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-            preloadReadyToastVisible = true
-        }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
-            guard preloadReadyToastGeneration == generation else { return }
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                preloadReadyToastVisible = false
-            }
-        }
+        PreloadReadyToastLayer(
+            model: viewModel.preloadReadyToast,
+            isActive: showFullScreen && !discExiting)
     }
     #endif
 
@@ -880,7 +853,7 @@ struct DetailView: View {
                 Color.black.ignoresSafeArea()
             } else {
                 DetailDiscTransitionOverlay(
-                    posterURL: URL.posterURL(from: displayPic),
+                    posterURL: discPosterURL,
                     mode: .enter,
                     posterHeight: discPosterHeight
                 ) {
@@ -896,7 +869,7 @@ struct DetailView: View {
                 Color.black.ignoresSafeArea()
             } else {
                 DetailDiscTransitionOverlay(
-                    posterURL: URL.posterURL(from: displayPic),
+                    posterURL: discPosterURL,
                     mode: .exit,
                     posterHeight: discPosterHeight,
                     startDate: discExitStartDate,
@@ -1712,13 +1685,49 @@ struct DetailView: View {
         .frame(height: 48)
     }
 
-    /// 播放胶囊第二行：「第1季·1集 4:48」（季集取 TMDB 映射，
+    /// 资源集名解析的 (季,集)（S01E01→(1,1)）：列表可乱序
+    /// （28,29,30,1,2…，用户 2026-12-17），显示集号统一用
+    /// 解析值，列表序号仅内部定位；解析不到/明显不合理
+    /// （>集数+50，综艺日期名等）返回 nil 走序位映射兜底。
+    private func parsedEpisodeRef(index: Int,
+                                  fallbackSeason: Int? = nil) -> (season: Int, episode: Int)? {
+        guard viewModel.currentEpisodes.indices.contains(index) else { return nil }
+        let name = viewModel.currentEpisodes[index].name
+        guard let episode = DetailEpisodeSheet.extractEpisodeNumber(from: name),
+              episode > 0,
+              episode <= viewModel.currentEpisodes.count + 50 else { return nil }
+        var season = fallbackSeason
+            ?? (episodeRefs.indices.contains(index)
+                ? episodeRefs[index].season : 1)
+        for pattern in [#"(?i)S(\d{1,2})\s*E\d{1,4}"#, #"第\s*(\d+)\s*季"#] {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(
+                   in: name, range: NSRange(name.startIndex..., in: name)),
+               match.numberOfRanges > 1,
+               let range = Range(match.range(at: 1), in: name),
+               let parsed = Int(name[range]), parsed > 0 {
+                season = parsed
+                break
+            }
+        }
+        return (season, episode)
+    }
+
+    /// 显示集号：解析集号优先，序位映射/序号兜底。
+    private func displayEpisodeNumber(index: Int) -> Int {
+        if let parsed = parsedEpisodeRef(index: index) { return parsed.episode }
+        if episodeRefs.indices.contains(index) { return episodeRefs[index].episode }
+        return index + 1
+    }
+
+    /// 播放胶囊第二行：「第1季·1集 4:48」（季集取解析集号，
     /// 时间为续播进度；无进度只显季集）。
     private var playSubtitle: String {
         let index = viewModel.selectedEpisodeIndex
+        let parsed = parsedEpisodeRef(index: index)
         let ref = episodeRefs.indices.contains(index) ? episodeRefs[index] : nil
-        let season = ref?.season ?? 1
-        let episode = ref?.episode ?? (index + 1)
+        let season = parsed?.season ?? ref?.season ?? 1
+        let episode = parsed?.episode ?? ref?.episode ?? (index + 1)
         var text = "第\(season)季·\(episode)集"
         let progress = max(restoredState?.progressSeconds ?? 0, viewModel.resumeSeconds)
         if hasProgress, progress > 0 {
@@ -2071,7 +2080,7 @@ struct DetailView: View {
 
     private func episodeTitleLine(index: Int, meta: TmdbEpisodeInfo?,
                                   ref: (season: Int, episode: Int)?) -> String {
-        var text = "第\(ref?.episode ?? (index + 1))集"
+        var text = "第\(displayEpisodeNumber(index: index))集"
         if let runtime = meta?.runtimeMinutes ?? tmdbMatch?.runtimeMinutes, runtime > 0 {
             text += " · \(runtime)分钟"
         }
@@ -2916,7 +2925,7 @@ struct DetailView: View {
         return FullScreenHostContext(
             title: displayName,
             episodeName: episodeName.isEmpty
-                ? "第\(viewModel.selectedEpisodeIndex + 1)集" : episodeName,
+                ? "第\(displayEpisodeNumber(index: viewModel.selectedEpisodeIndex))集" : episodeName,
             danmakuCorrectedTitle: tmdbMatch?.title ?? "",
             danmakuSeason: tmdbEpisodeByIndex[viewModel.selectedEpisodeIndex]?
                 .seasonNumber ?? 0,
@@ -3007,7 +3016,7 @@ struct DetailView: View {
 
     private func saveHistoryForCurrentEpisode(progressOverride: Double? = nil) {
         let episodeName = viewModel.vodInfo?.currentEpisode?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let episodeLabel = episodeName.isEmpty ? "第\(viewModel.selectedEpisodeIndex + 1)集" : episodeName
+        let episodeLabel = episodeName.isEmpty ? "第\(displayEpisodeNumber(index: viewModel.selectedEpisodeIndex))集" : episodeName
         let progress = max(progressOverride ?? viewModel.currentPlaybackSeconds(), 0)
         let timeLabel = progress > 0 ? Int(progress).durationString : ""
         let playNote = timeLabel.isEmpty ? episodeLabel : "\(episodeLabel) \(timeLabel)"
@@ -3015,11 +3024,18 @@ struct DetailView: View {
         let duration = viewModel.lastKnownDurationSeconds > 0
             ? viewModel.lastKnownDurationSeconds
             : restoredState?.durationSeconds
+        let parsedRef = parsedEpisodeRef(index: viewModel.selectedEpisodeIndex)
         let playbackState = VodPlaybackState(
             flag: viewModel.selectedFlag,
             episodeIndex: viewModel.selectedEpisodeIndex,
             progressSeconds: progress,
-            durationSeconds: duration
+            durationSeconds: duration,
+            episodeNumber: displayEpisodeNumber(
+                index: viewModel.selectedEpisodeIndex),
+            seasonNumber: parsedRef?.season
+                ?? (episodeRefs.indices.contains(viewModel.selectedEpisodeIndex)
+                    ? episodeRefs[viewModel.selectedEpisodeIndex].season : 1),
+            episodeName: episodeName.isEmpty ? nil : episodeName
         )
         restoredState = playbackState
 
@@ -3704,14 +3720,27 @@ extension DetailView {
             calendarEpisodes = []
             return
         }
-        episodeRefs = refs
+        // 列表乱序（28,29,30,1,2…）时序位映射集号全错位：
+        // 解析集号在该季集数内则以解析值为准，剧照/简介/
+        // 弹幕集号随之对齐；绝对编号（多季连续数）超该季
+        // 集数时保留序位映射，不拿错季元数据凑数。
+        let adjustedRefs = refs.enumerated().map { index, ref in
+            guard let parsed = parsedEpisodeRef(index: index,
+                                                fallbackSeason: ref.season),
+                  let seasonInfo = (match.seasons ?? []).first(where: {
+                      $0.seasonNumber == parsed.season
+                  }),
+                  parsed.episode <= seasonInfo.episodeCount else { return ref }
+            return parsed
+        }
+        episodeRefs = adjustedRefs
         var byIndex: [Int: TmdbEpisodeInfo] = [:]
         var calendar: [TmdbEpisodeInfo] = []
-        for season in Set(refs.map(\.season)).sorted() {
+        for season in Set(adjustedRefs.map(\.season)).sorted() {
             let episodes = await TmdbService.shared.seasonEpisodes(match: match, season: season)
             calendar.append(contentsOf: episodes)
             let byNumber = Dictionary(uniqueKeysWithValues: episodes.map { ($0.episodeNumber, $0) })
-            for (index, ref) in refs.enumerated() where ref.season == season {
+            for (index, ref) in adjustedRefs.enumerated() where ref.season == season {
                 if let info = byNumber[ref.episode] { byIndex[index] = info }
             }
         }
@@ -4292,6 +4321,53 @@ extension View {
                 .navigationBarBackButtonHidden(true)
         } else {
             self.toolbar(.hidden, for: .navigationBar)
+        }
+    }
+}
+
+/// 「下一集已就绪」提示层（对齐 YMBox YimiToast：底部
+/// 居中、距底 120、白字 15 投影无胶囊、1.8 秒消失），
+/// 压在播放层之上不吃触摸。独立子视图+独立信号模型，
+/// 显隐只重绘本层；无淡入动画——全屏层 opacity 动画
+/// 压在 4K 视频+弹幕上逐帧合成是卡帧来源之一，改瞬时
+/// 显隐，文案/位置不变。
+private struct PreloadReadyToastLayer: View {
+    @ObservedObject var model: PreloadReadyToastModel
+    let isActive: Bool
+    @State private var visible = false
+    @State private var generation = 0
+
+    var body: some View {
+        Group {
+            if visible {
+                VStack {
+                    Spacer()
+                    Text("下一集已就绪")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.7),
+                                radius: 6, y: 2)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 7)
+                        .padding(.bottom, 120)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: model.token) { _, token in
+            guard token > 0, isActive else { return }
+            generation += 1
+            let current = generation
+            visible = true
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                guard generation == current else { return }
+                visible = false
+            }
+        }
+        .onChange(of: isActive) { _, active in
+            if !active { visible = false }
         }
     }
 }

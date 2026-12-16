@@ -69,9 +69,10 @@ struct ContinueWatchingRow: View {
         for item in records.prefix(12) where stillURLs[item.vodId] == nil {
             guard let match = await TmdbService.shared.match(
                 name: item.vodName, year: "") else { continue }
-            let episode = (playbackState(from: item)?.episodeIndex ?? 0) + 1
+            let state = playbackState(from: item)
+            let episode = displayEpisodeNumber(item, state: state)
             let episodes = await TmdbService.shared.seasonEpisodes(
-                match: match, season: 1)
+                match: match, season: state?.seasonNumber ?? 1)
             if let still = episodes.first(where: {
                 $0.episodeNumber == episode
             })?.stillPath,
@@ -133,10 +134,32 @@ struct ContinueWatchingRow: View {
 
     private func subtitle(_ item: VodRecord, state: VodPlaybackState?) -> String {
         let ago = Self.relativeText(item.updateTime)
-        if let state {
-            return "第\(state.episodeIndex + 1)集 · \(ago)"
+        if state != nil {
+            return "第\(displayEpisodeNumber(item, state: state))集 · \(ago)"
         }
         return ago
+    }
+
+    /// 显示集号用解析集号（S01E01→第1集），不用列表序号：
+    /// 资源列表可乱序（28,29,30,1,2…，第1集在列表第4个
+    /// 曾误显第4集，用户 2026-12-17）。新记录存有
+    /// episodeNumber；旧记录从集名/playNote 再解析
+    /// （playNote 尾部进度时间先剥掉防数字拼接误解析）。
+    private func displayEpisodeNumber(_ item: VodRecord,
+                                      state: VodPlaybackState?) -> Int {
+        if let number = state?.episodeNumber, number > 0 { return number }
+        for source in [state?.episodeName, item.playNote] {
+            guard var text = source?.trimmingCharacters(in: .whitespaces),
+                  !text.isEmpty else { continue }
+            text = text.replacingOccurrences(
+                of: #"\s+\d+:\d{2}(:\d{2})?$"#,
+                with: "", options: .regularExpression)
+            if let number = DetailEpisodeSheet.extractEpisodeNumber(from: text),
+               number > 0 {
+                return number
+            }
+        }
+        return (state?.episodeIndex ?? 0) + 1
     }
 
     private func playbackState(from item: VodRecord) -> VodPlaybackState? {

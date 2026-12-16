@@ -21,6 +21,14 @@ struct VodPlaybackState: Codable {
     /// 剧集总时长（秒），播放器回报后写入；旧记录无此字段，详情页
     /// 「继续播放」填充百分比取不到时只变文案不填充。
     var durationSeconds: Double? = nil
+    /// 解析集号（S01E01→1）：列表顺序可乱序（28,29,30,1,2…），
+    /// 首页继续观看显示集号用它，不用 episodeIndex 序号；
+    /// 旧记录无此字段，显示时从 playNote 集名再解析。
+    var episodeNumber: Int? = nil
+    /// 解析季号（S01E01→1），继续观看剧照对齐用。
+    var seasonNumber: Int? = nil
+    /// 资源集名原文，集号解析的兜底来源。
+    var episodeName: String? = nil
 }
 
 /// 视频收藏
