@@ -425,6 +425,18 @@ export class CatVodManager {
   }
 
   async #create(artifact) {
+    // 切换接口：先关全部旧 session 并等 worker
+    // 退干净再起新，防双 worker 内存峰值被杀
+    // （用户 2026-12-16 切 douer/smdl 崩）。
+    if (this.sessions.size) {
+      for (const [key, session] of this.sessions) {
+        if (key !== artifact.digest) {
+          session.close();
+          this.sessions.delete(key);
+        }
+      }
+      await new Promise(r => setTimeout(r, 600));
+    }
     if (this.sessions.size >= this.maxSessions) this.#evictOldest();
     try {
       return await this.#createAttempt(artifact, {
