@@ -78,11 +78,13 @@ final class SparseMediaCache: @unchecked Sendable {
     private var playbackBufferAheadSeconds: Double?
     private var playbackStruggling = false
     /// 当前倍速（播放器上报）：>=1.5x 时播放吃带宽/解码
-    /// 翻倍，预缓存让路阈值提前、全速档封顶（见
-    /// throttleModeLocked），防 2x 音画不同步。
+    /// 翻倍，预缓存改自适应全速——领先充足不限速、掉到
+    /// 阈值下立即让路（见 throttleModeLocked），防 2x
+    /// 音画不同步又不牺牲源快时的缓存速度。
     private var playbackRate: Double = 1
     private var lastThrottleMode = "全速"
-    /// 让路滞回：领先 <12 秒进让路、>20 秒才回全速。
+    /// 让路滞回：1x 领先 <12 秒进让路、>20 秒回全速；
+    /// >=1.5x 提前到 <16 进、>24 回（自适应全速）。
     /// 旧版单阈值 10 秒，领先在 9.7↔11.7 间每 2 秒
     /// 全速/让路横跳（2026-12-15 诊断），全速突发抢
     /// spider 上游致播放卡帧几下再恢复。
@@ -1252,29 +1254,41 @@ final class SparseMediaCache: @unchecked Sendable {
         }
     }
 
-    /// 当前限速档：全速 / 让路降速约 2MB/s（缓冲领先
-    /// <10 墙钟秒）/ 卡顿让路约 0.5MB/s / 低电量播放
-    /// 约 0.5MB/s。暂停恒全速（低电量暂停亦全速，
+    /// 当前限速档：全速不限速 / 缓冲不足让路 1MB/s /
+    /// 卡顿让路与低电量播放 256KB/s。暂停恒全速
+    /// （低电量暂停亦全速，
     /// 拉完即停、射频闲置）。须持 lock 调用。
     private func throttleModeLocked() -> String {
         guard prefetchPlaying else { return "全速" }
         if ProcessInfo.processInfo.isLowPowerModeEnabled {
             return "低电量限速"
         }
-        // seek 宽限：seek 瞬间健康度必假报卡顿/零缓冲，
-        // 宽限内不进让路档，但封顶 4MB/s——旧版宽限
-        // 全速突发与播放抢同一 spider 上游，seek 后
-        // 先流畅、播一会卡帧几下（用户 2026-12-15）。
-        if Date() < seekGraceUntil { return "seek宽限限速" }
-        if playbackStruggling { return "卡顿让路降速" }
+        // 自适应全速（用户 2026-12-16）：不再固定封顶。
         // 高倍速让路提前：2x 时缓冲领先墙钟秒减半、引擎
         // 前向缓冲也只够约 12 墙钟秒，等跌破 12 才让路，
         // 预缓存 4MB 全速突发已与播放抢同一上游十几秒，
         // 画面跟不上声音（2026-12-16 百度原画 2x 诊断：
         // 领先在 11.9~24.8 间横跳、全速突发均速 3~5MB/s
-        // 而播放本身只吃约 0.7MB/s）。>=1.5x 进让路
-        // <16、回全速 >24。
+        // 而播放本身只吃约 0.7MB/s）。>=1.5x：领先
+        // >=24 且健康全速不限速，<16 立即让路 1MB/s，
+        // 恢复 >24 才回全速；16~24 维持上一档（迟滞防
+        // 横跳）。1x 阈值不变（<12 进、>20 回）。
         let highRate = playbackRate >= 1.5
+        // seek 宽限同样按领先判断：领先已达回全速线
+        // （>=24/20）立即全速不限速；领先不足/未知/假报
+        // 零缓冲时维持宽限封顶兜底，且不锁让路档——
+        // seek 瞬间健康度必假报卡顿/零领先，据此锁进
+        // 1MB/s 会重演滑到新位置缓存很慢（2026-12-15）。
+        // 宽限过后领先仍 <16/12 才正式进让路档。
+        if Date() < seekGraceUntil {
+            if let ahead = playbackBufferAheadSeconds,
+               ahead >= (highRate ? 24 : 20) {
+                throttleYielding = false
+                return "全速"
+            }
+            return "seek宽限限速"
+        }
+        if playbackStruggling { return "卡顿让路降速" }
         if let ahead = playbackBufferAheadSeconds {
             if throttleYielding {
                 if ahead > (highRate ? 24 : 20) {
@@ -1284,8 +1298,11 @@ final class SparseMediaCache: @unchecked Sendable {
                 throttleYielding = true
             }
             if throttleYielding { return "缓冲不足让路降速" }
+            return "全速"
         }
-        if highRate { return "高倍速限速" }
+        // 领先未知：已在让路档就维持让路，不因一帧无
+        // 数据跳回全速突发。
+        if throttleYielding { return "缓冲不足让路降速" }
         return "全速"
     }
 
@@ -1298,16 +1315,11 @@ final class SparseMediaCache: @unchecked Sendable {
             // 让路档旧值 2MB/s 仍抢上游，降到 1MB/s。
             return 1.0 * 1024 * 1024
         case "seek宽限限速":
-            // 高倍速 seek 后同样封顶 2.5MB/s：拖动后
-            // 好十几秒又不同步正是宽限期 4MB/s 突发抢
-            // 上游的窗口（2026-12-16 诊断）。
+            // 仅领先不足/未知时封顶兜底（高倍速 2.5、
+            // 1x 4MB/s）；领先达线已在 throttleModeLocked
+            // 直接判全速不限速，不进此档。
             return (playbackRate >= 1.5 ? 2.5 : 4.0)
                 * 1024 * 1024
-        case "高倍速限速":
-            // 高倍速全速档封顶 2.5MB/s：块拉取是 4MB
-            // 全速突发后补睡，封顶后每块留出空闲间隙给
-            // 引擎段拉取，缓存仍远快于播放消耗。
-            return 2.5 * 1024 * 1024
         default:
             return nil
         }
