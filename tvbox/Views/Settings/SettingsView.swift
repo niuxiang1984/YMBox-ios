@@ -1152,7 +1152,7 @@ struct SettingsView: View {
                     Divider().background(Color.primary.opacity(0.1))
                 }
 
-                SectionCard(title: "视频缓存") {
+                SectionCard(title: "缓存与预载") {
                     SettingsToggleRow(
                         icon: "internaldrive",
                         title: "预缓冲到本地文件（Beta）",
@@ -1288,7 +1288,7 @@ struct SettingsView: View {
                     )
                 }
 
-                SectionCard(title: "播放与搜索") {
+                SectionCard(title: "交互与弹幕") {
                     SettingsToggleRow(
                         icon: "forward.end",
                         title: "双击两侧快进快退",
