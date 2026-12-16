@@ -794,7 +794,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 actions.onInteract()
                 activePopup = .video
             } label: {
-                Image(systemName: "film")
+                Image(systemName: "arrow.down.right.and.arrow.up.left.circle")
                     .font(.system(size: 22, weight: .medium))
                     .foregroundStyle(.white)
                     .frame(width: 48, height: 48)
@@ -1036,7 +1036,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             activePopup = .skipMark
         } label: {
             Image(systemName: "clapperboard")
-                .font(.system(size: 20, weight: .medium))
+                .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(.white)
                 .frame(width: 48, height: 48)
                 .contentShape(Rectangle())
@@ -1064,7 +1064,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 onShowAudioMode()
             } label: {
                 Image(systemName: "headphones")
-                    .font(.system(size: 20, weight: .medium))
+                    .font(.system(size: 22, weight: .medium))
                     .foregroundStyle(.white)
                     .frame(width: 48, height: 48)
                     .contentShape(Rectangle())
