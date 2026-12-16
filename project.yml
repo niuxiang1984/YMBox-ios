@@ -65,7 +65,7 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         GENERATE_INFOPLIST_FILE: YES
         CURRENT_PROJECT_VERSION: "29"
-        MARKETING_VERSION: "1.2.0"
+        MARKETING_VERSION: "1.0.0"
         PRODUCT_NAME: YMBox
         INFOPLIST_KEY_CFBundleDisplayName: "壹米影视"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -136,7 +136,7 @@ targets:
         INFOPLIST_FILE: tvbox/Info.plist
         GENERATE_INFOPLIST_FILE: YES
         CURRENT_PROJECT_VERSION: "29"
-        MARKETING_VERSION: "1.2.0"
+        MARKETING_VERSION: "1.0.0"
         PRODUCT_NAME: YMBox
         INFOPLIST_KEY_CFBundleDisplayName: "壹米影视"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
