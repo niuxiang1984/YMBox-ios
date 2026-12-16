@@ -74,6 +74,9 @@ struct SpiderPlaybackResult: Equatable {
     /// 解析侧要求本地代理转发（百度探活全拒：AE 直连被拒，
     /// 改 127.0.0.1 代理带头+Range 转发）。
     var localProxy: Bool = false
+    /// playerContent 返回的当前集/当前歌封面（如聚合音乐
+    /// artwork）；音频模式与锁屏优先于详情 vod_pic。
+    var artworkURL: URL? = nil
 }
 
 /// type=3 的远程执行客户端。响应体使用 Spider 标准 JSON。
@@ -275,8 +278,30 @@ final class SpiderGatewayService {
                                             mediaHeaders: headers),
             notice: Self.playbackNotice(from: object),
             diagnostic: Self.playbackDiagnostic(from: object),
-            localProxy: Self.playbackLocalProxy(from: object)
+            localProxy: Self.playbackLocalProxy(from: object),
+            artworkURL: Self.playbackArtworkURL(from: object)
         )
+    }
+
+    /// 当前集封面：artwork 字符串，或 {url/pic/image} 对象；
+    /// 只认 http(s)，空/相对地址视为无（回退详情海报）。
+    static func playbackArtworkURL(from object: [String: Any]) -> URL? {
+        func url(_ raw: String?) -> URL? {
+            guard var value = raw?.trimmingCharacters(
+                in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+            if value.hasPrefix("//") { value = "https:" + value }
+            guard let parsed = URL(string: value),
+                  ["http", "https"].contains(parsed.scheme?.lowercased() ?? "")
+            else { return nil }
+            return parsed
+        }
+        if let string = object["artwork"] as? String { return url(string) }
+        if let dict = object["artwork"] as? [String: Any] {
+            for key in ["url", "pic", "image", "src"] {
+                if let found = url(dict[key] as? String) { return found }
+            }
+        }
+        return nil
     }
 
     /// 播放地址规范化（对齐 Android normalizePlayerResult）：

@@ -680,6 +680,11 @@ struct AVPlayerContentView: View {
             // 切集/换线不 wake：保持切集前显隐，自动切集
             // 后不弹控制栏，点击屏幕才出（toggleControls）。
         }
+        .onChange(of: audioInfo?.posterURL) { _, url in
+            // 切歌封面跟随锁屏（前台 owner 已清时内部忽略）。
+            PlayerNowPlaying.shared.updateArtwork(
+                owner: sleepPreventionOwner, artworkURL: url)
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 // 回前台不清音频会话（同 Aether 路径）。

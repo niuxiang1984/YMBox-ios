@@ -547,6 +547,27 @@ final class PlayerNowPlaying {
         #endif
     }
 
+    /// 切集/切歌封面更新（后台连播时锁屏跟随）：先清旧图，
+    /// 新图加载完再写；无图保持无封面不残留上一首。
+    func updateArtwork(owner: UUID, artworkURL: URL?) {
+        guard self.owner == owner else { return }
+        #if os(iOS)
+        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        info.removeValue(forKey: MPMediaItemPropertyArtwork)
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        guard let artworkURL else { return }
+        Task { @MainActor [weak self] in
+            guard let image = try? await ImageLoader.shared.load(
+                url: artworkURL, maxPixelSize: 600),
+                  self?.owner == owner else { return }
+            var current = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+            current[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(
+                boundsSize: image.size) { _ in image }
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = current
+        }
+        #endif
+    }
+
     func update(owner: UUID, isPlaying: Bool, elapsed: Double, duration: Double, rate: Float) {
         guard self.owner == owner else { return }
         #if os(iOS)

@@ -89,6 +89,9 @@ class DetailViewModel: ObservableObject {
     /// Spider playerContent 返回的播放请求头，供播放器适配层使用。
     @Published var playbackHeaders: [String: String] = [:]
     @Published var sourceSubtitles: [SourceSubtitle] = []
+    /// 当前集 playerContent artwork（当前歌封面）；无则 nil
+    /// 回退详情海报。切集解析开始即清，防上一首残留。
+    @Published var playbackArtworkURL: URL? = nil
     /// 续播起始位置（秒）。
     @Published var resumeSeconds: Double = 0
     /// 当前可选清晰度列表。
@@ -160,6 +163,7 @@ class DetailViewModel: ObservableObject {
         var spiderQualityOptions: [SpiderPlaybackQualityOption]
         var qualityBaseURL: String
         var diagnostic: String?
+        var artworkURL: URL? = nil
         var fetchedBytes: Int = 0
         var preparedAt = Date()
     }
@@ -215,6 +219,7 @@ class DetailViewModel: ObservableObject {
         playUrl = nil
         playbackHeaders = [:]
         sourceSubtitles = []
+        playbackArtworkURL = nil
         autoSwitchTriedFlags = []
         resumeSeconds = 0
         realtimeProgressSeconds = 0
@@ -974,6 +979,7 @@ class DetailViewModel: ObservableObject {
         var notice: SpiderPlaybackNotice?
         var spiderQuality: [SpiderPlaybackQualityOption] = []
         var diagnostic: String?
+        var artworkURL: URL? = nil
         var localProxy = false
         if let sourceKey = vodInfo?.sourceKey,
            let bean = ApiConfig.shared.getSource(key: sourceKey),
@@ -991,6 +997,7 @@ class DetailViewModel: ObservableObject {
             notice = result.notice
             spiderQuality = result.qualityOptions
             diagnostic = result.diagnostic
+            artworkURL = result.artworkURL
             localProxy = result.localProxy
         }
         var finalURL = resolvedURL
@@ -1116,7 +1123,7 @@ class DetailViewModel: ObservableObject {
             playURL: finalURL, headers: headers, subtitles: subtitles,
             notice: notice, spiderQualityOptions: spiderQuality,
             qualityBaseURL: resolvedURL, diagnostic: diagnostic,
-            fetchedBytes: fetched)
+            artworkURL: artworkURL, fetchedBytes: fetched)
         if preparedPlaybacks.count > 4 {
             preparedPlaybacks.removeValue(
                 forKey: preparedPlaybacks.keys.sorted().first ?? key)
@@ -1189,6 +1196,7 @@ class DetailViewModel: ObservableObject {
         let token = UUID()
         playbackResolveToken = token
         sourceSubtitles = []
+        playbackArtworkURL = nil
         errorMessage = nil
         playbackNotice = nil
         AppDiagnosticStore.shared.resolveNote = ""
@@ -1265,6 +1273,7 @@ class DetailViewModel: ObservableObject {
         lastPreloadHitAt = Date()
         playbackHeaders = prepared.headers
         sourceSubtitles = prepared.subtitles
+        playbackArtworkURL = prepared.artworkURL
         playbackNotice = prepared.notice
         if prepared.spiderQualityOptions.count > 1 {
             applySpiderQualityOptions(prepared.spiderQualityOptions,
@@ -1323,6 +1332,7 @@ class DetailViewModel: ObservableObject {
                     Date().timeIntervalSince(resolveStartedAt) * 1000)
                 playbackHeaders = result.headers
                 sourceSubtitles = result.subtitles
+                playbackArtworkURL = result.artworkURL
                 playbackNotice = result.notice
                 if result.qualityOptions.count > 1 {
                     applySpiderQualityOptions(result.qualityOptions, automaticURL: result.url)

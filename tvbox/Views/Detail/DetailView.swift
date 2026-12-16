@@ -2937,7 +2937,10 @@ struct DetailView: View {
             qualityOptions: viewModel.qualityOptions,
             selectedQualityId: viewModel.selectedQualityId,
             primary: primary,
-            posterURL: tmdbMatch?.selectedPosterURL(name: displayName, size: "w500")
+            // 当前歌 artwork 优先于 TMDB/详情海报（歌单合集
+            // 切歌封面随歌变）；无 artwork 回退原海报。
+            posterURL: viewModel.playbackArtworkURL
+                ?? tmdbMatch?.selectedPosterURL(name: displayName, size: "w500")
                 ?? URL.posterURL(from: displayPic),
             playerTitle: playerTitle,
             logoURL: tmdbMatch?.logoURL,

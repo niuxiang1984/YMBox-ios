@@ -2847,6 +2847,11 @@ struct AetherPlayerContentView: View {
                 show: danmakuTitle.isEmpty ? (chromeContext?.showName ?? "") : danmakuTitle,
                 rate: Double(rate))
         }
+        .onChange(of: audioInfo?.posterURL) { _, url in
+            // 切歌封面跟随锁屏（前台 owner 已清时内部忽略）。
+            PlayerNowPlaying.shared.updateArtwork(
+                owner: sleepPreventionOwner, artworkURL: url)
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 CrashLogStore.breadcrumb("回前台播放恢复")
