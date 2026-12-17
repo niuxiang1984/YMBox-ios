@@ -395,6 +395,8 @@ struct PlayerChromeModel {
     var screenshotAvailable = false
     /// 拖动预览画面（对齐 Rex）；nil 只显时间气泡。
     var seekPreviewImage: PlatformImage? = nil
+    /// 拖动预览开关：关时进度条拖动连预览小窗一起不显。
+    var seekPreviewEnabled = true
 }
 
 /// 双内核统一的动作回调；nil 的动作不渲染对应按钮（降级不做假 UI）。
@@ -902,6 +904,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     bufferedSeconds: model.bufferedSeconds,
                     cachedFractions: model.cachedFractions,
                     previewImage: model.seekPreviewImage,
+                    previewEnabled: model.seekPreviewEnabled,
                     onScrubbing: { seconds in
                         actions.onInteract()
                         actions.onScrubbing?(seconds)
@@ -1718,6 +1721,8 @@ struct PlayerSeekBar: View {
     var cachedFractions: [ClosedRange<Double>] = []
     /// 拖动预览画面；nil 只显时间气泡。
     var previewImage: PlatformImage? = nil
+    /// 拖动预览开关：关时连预览小窗一起不显。
+    var previewEnabled: Bool = true
     var onScrubbing: (Double?) -> Void
     var onCommit: (Double) -> Void
 
@@ -1769,9 +1774,10 @@ struct PlayerSeekBar: View {
                     .frame(width: thumbRadius * 2, height: thumbRadius * 2)
                     .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 2))
                     .offset(x: width * progress - thumbRadius)
-                if dragging {
-                    // 预览窗口恒显（时间恒在，有图显图无图占位），
-                    // 不因取帧未命中连窗口一起消失。
+                if dragging, previewEnabled {
+                    // 开关开时预览窗口恒显（时间恒在，有图显图
+                    // 无图占位），不因取帧未命中连窗口一起消失；
+                    // 开关关时小窗不渲染。
                     SeekPreviewThumbnailView(
                         image: previewImage, seconds: dragSeconds)
                         .offset(x: bubbleOffset(width: width, bubbleWidth: 160),

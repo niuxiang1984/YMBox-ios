@@ -277,6 +277,9 @@ final class EmbeddedSpiderGateway {
         environment["SPIDER_GATEWAY_CACHE_DIR"] = cacheRoot.appendingPathComponent("jars").path
         environment["CATVOD_BUNDLE_CACHE_DIR"] = cacheRoot.appendingPathComponent("bundles").path
         environment["CATVOD_RUNTIME_DIR"] = cacheRoot.appendingPathComponent("runtime").path
+        // 本地导入相对标识按持久目录拼路径，与 Swift 侧
+        // LocalBundleStore 同一目录（含 .sha256 副本）。
+        environment["CATVOD_LOCAL_BUNDLE_DIR"] = LocalBundleStore.directory.path
         environment["CATVOD_BUNDLE_ALLOW_HTTP"] = allowedBundleURLs.contains {
             $0.lowercased().hasPrefix("http://")
         } ? "true" : "false"

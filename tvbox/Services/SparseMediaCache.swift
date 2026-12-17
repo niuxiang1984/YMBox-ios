@@ -14,8 +14,9 @@ import UIKit
 /// fail-open 原样转发不缓存，绝不为缓存拖垮播放。
 /// HLS 仍走分片落盘（segments/），本类负责其暂停预拉与
 /// 进度条缓存区间统计。缓存上限 = 预缓冲设置（Wi-Fi/蜂窝），
-/// 超限按最旧集/文件淘汰，当前播放集不淘汰；写块前查
-/// 全局占用与磁盘余量，超限只转发不落盘。
+/// 超限滚动淘汰：最旧集/散文件先删，当前集只删播放点
+/// 后方最早块/分片、整集永不删，腾位继续往前拉；写块
+/// 前查全局占用与磁盘余量，腾不出只转发不落盘。
 final class SparseMediaCache: @unchecked Sendable {
     static let shared = SparseMediaCache()
 
@@ -50,6 +51,22 @@ final class SparseMediaCache: @unchecked Sendable {
     private var currentKey: String?
     private var approxTotalBytes: Int64 = -1
     private var lastEvictScanAt = Date.distantPast
+    /// 上次淘汰扫描实际释放字节：只有「扫了却删不掉」
+    /// 才节流复扫，删得掉时不许节流挡住滚动淘汰。
+    private var lastEvictFreedBytes: Int64 = -1
+    /// 播放器最近上报的播放点（5 秒轮询更新）：滚动
+    /// 淘汰只删播放点后方最早块/分片，永不删当前集
+    /// 整集、永不删播放点前方。
+    private var lastReportedFraction: [String: Double] = [:]
+    /// 暂停且达上限停住的记录：暂停期间轮询不反复
+    /// 空转重启（旧版缓存满后每十几秒启动一次刷日志/
+    /// 抢连接），恢复播放或播放点明显推进才重启。
+    private var capStoppedKey: String?
+    private var capStoppedFraction: Double = 0
+    /// 滚动淘汰保留播放点后方余量：直链 16 块=64MB、
+    /// HLS 20 个分片，小回拖/引擎回读不至于立刻重拉。
+    private static let rollingKeepBehindBlocks: Int64 = 16
+    private static let rollingKeepBehindSegments = 20
     private var hitBytes: Int64 = 0
     private var missBytes: Int64 = 0
     private var prefetchTask: Task<Void, Never>?
@@ -66,12 +83,15 @@ final class SparseMediaCache: @unchecked Sendable {
     private var lastPrefetchRequest: (proxyURL: String?, fraction: Double,
                                       playing: Bool)?
     /// 连续预缓存（用户 2026-12-14：从播放点一直往前连续
-    /// 缓存，不是一段一段）：单流顺序拉取。2026-12-15 改
+    /// 缓存，不是一段一段）：滑动窗口并发拉取（远程 4 路、
+    /// spider 回环 2 路护 Node 上游），最近块优先派发。
     /// 全速策略：首帧后立即网速拉满到上限/集尾，拉完即停
-    /// （射频突发后闲置，比全程限速慢拉更省电）；仅播放
-    /// 缓冲不足/卡顿时自动让路降速，暂停全速，低电量
-    /// 播放限速。anchor 为本轮连续起点，缓存条只画
-    /// anchor 起的连续区间，散段不画，条连贯增长。
+    /// （射频突发后闲置，比全程限速慢拉更省电）；全速档
+    /// 不让路不限速，仅播放缓冲不足/卡顿时收至 1 路并
+    /// 全局限速让路，暂停全速，低电量播放限速。上游
+    /// 403/429 并发减半冷却、成功后逐步恢复。anchor 为
+    /// 本轮连续起点，缓存条只画 anchor 起的连续区间，
+    /// 并发乱序完成只推进连续段，散段不画，条连贯增长。
     private var prefetchPlaying = false
     /// 播放健康度（播放器上报）：缓冲领先墙钟秒数与是否
     /// 卡顿/重缓冲，决定全速还是让路降速。
@@ -96,6 +116,22 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 很慢（用户 2026-12-15）。宽限内忽略让路判定全速
     /// 拉，缓冲真跟不上宽限过后自然回到让路档。
     private var seekGraceUntil = Date.distantPast
+    /// 预缓存自适应并发上限：远程 4 路起步，403/429
+    /// 减半（最低 1 路）并冷却 60 秒，连续成功 32 块/
+    /// 片且冷却过后 +1 逐步恢复，防网盘同链并发风控
+    /// 时反复撞墙。spider 回环另有 2 路硬顶（见
+    /// prefetchConcurrencyCap），本值只向下收。
+    private var prefetchConcurrencyLimit = 4
+    private var prefetchConcurrencyCooldownUntil = Date.distantPast
+    private var prefetchSuccessStreak = 0
+    /// 在途预缓存预留字节：派发前预留、写盘后释放，
+    /// 并发写块不超上限（旧版串行假设下 4 路同时
+    /// canWrite 会超 (N-1)×4MB 且白拉被拒块）。
+    private var prefetchReservedBytes: Int64 = 0
+    /// 让路限速全局虚拟完成时刻：并发完成按字节在
+    /// 同一时间轴排队补睡，聚合速率=档位速率（旧版
+    /// 每路各睡各的，N 路聚合变 N 倍档位、让路失效）。
+    private var throttleVirtualFinish = Date.distantPast
     private var prefetchGeneration = 0
     private var continuousAnchor: [String: Double] = [:]
     private var continuousFrontier: Double = 0
@@ -606,6 +642,15 @@ final class SparseMediaCache: @unchecked Sendable {
                            expected: expected)
                 return last
             }
+            // 403/429 是上游拒绝（签名失效/并发风控）：
+            // 同地址立即重试只会再撞一次、并发下放大
+            // 请求量。直接返回，预缓存调度降并发后
+            // 退避重试一次，正式播放则更快 fail-open
+            // 重解析拿新鲜地址，保起播/解析速度。
+            if last.http?.statusCode == 403
+                || last.http?.statusCode == 429 {
+                break
+            }
         }
         lock.lock(); blockFailureCount += 1; lock.unlock()
         return last
@@ -678,7 +723,11 @@ final class SparseMediaCache: @unchecked Sendable {
         if limit > 0 {
             var total = totalCachedBytes()
             if total + bytes > limit {
-                evict(limitBytes: limit, protecting: key)
+                // 淘汰必须腾到「上限-待写块」以下：旧版只
+                // 淘汰到上限本身，腾完仍装不下这一块，
+                // 预缓存一满就停、再被轮询空转重启。
+                evict(limitBytes: limit, protecting: key,
+                      targetBytes: limit - bytes)
                 total = totalCachedBytes()
             }
             if total + bytes > limit { return false }
@@ -720,41 +769,80 @@ final class SparseMediaCache: @unchecked Sendable {
 
     // MARK: - 淘汰 / 删除
 
-    /// 超上限按最旧淘汰：先整集（非当前集）后散文件
-    /// （HLS 分片/片头），当前集块永不淘汰。
-    func evict(limitBytes: Int64, protecting key: String?) {
+    /// 超上限滚动淘汰（用户 2026-12-17：上限满了删
+    /// 最早、继续往前拉，永不删当前集）：依次删最旧
+    /// 整集（非当前/非预载集）→最旧散文件（分片/片
+    /// 头，跳过当前集的）→当前集播放点后方最早块/
+    /// 分片（保留后方余量与首块）。当前集整集与播放
+    /// 点前方永不删。targetBytes 为腾位目标（上限减
+    /// 待写块），只淘汰到上限本身装不下新块。
+    func evict(limitBytes: Int64, protecting key: String?,
+               targetBytes: Int64? = nil) {
         guard limitBytes > 0 else { return }
-        // 耗电：达上限且当前集占满时淘汰删不掉任何东西，
-        // 旧版每写一块都全目录扫描。30s 内只扫一次。
+        let target = max(min(targetBytes ?? limitBytes, limitBytes), 0)
+        // 耗电节流只挡「扫了却删不掉」的复扫：旧版
+        // 达上限 30s 内一律不扫，恰把能删的最旧集/
+        // 最早块也挡住，预缓存满后停摆再空转重启。
         lock.lock()
         let sinceScan = Date().timeIntervalSince(lastEvictScanAt)
-        if sinceScan < 30, approxTotalBytes > limitBytes {
+        if sinceScan < 10, lastEvictFreedBytes == 0,
+           approxTotalBytes > target {
             lock.unlock()
             return
         }
         lastEvictScanAt = Date()
-        lock.unlock()
-        lock.lock()
-        let key = key ?? currentKey
+        // 保护集：调用方指定集 + 当前登记集 + 正在预
+        // 缓存集 + 最近申报播放集（预载下一集登记后
+        // currentKey 会变成下一集，只护一个会把正在
+        // 播的集整集删掉）。
+        var protected: Set<String> = []
+        if let key { protected.insert(key) }
+        if let currentKey { protected.insert(currentKey) }
+        if let prefetchKey { protected.insert(prefetchKey) }
+        if let last = lastPrefetchRequest,
+           let lastKey = Self.cacheKey(fromProxyURL: last.proxyURL) {
+            protected.insert(lastKey)
+        }
+        if let suspended = suspendedPrefetch,
+           let suspendedKey = Self.cacheKey(
+               fromProxyURL: suspended.proxyURL) {
+            protected.insert(suspendedKey)
+        }
+        let reported = lastReportedFraction
+        let anchors = continuousAnchor
+        let protectedSegments: Set<String> = Set(
+            protected.flatMap { hlsSegments[$0] ?? [] }.map {
+                PrebufferCacheService.cacheKey(for: $0) + ".seg"
+            })
+        let protectedHeads: Set<String> = Set(
+            protected.compactMap { contexts[$0]?.upstream }.flatMap {
+                let headKey = PrebufferCacheService.cacheKey(for: $0)
+                return [headKey + ".head", headKey + ".tail",
+                        headKey + ".headmeta"]
+            })
         lock.unlock()
         var total = Self.directorySize(PrebufferCacheService.cacheDirectory)
-        guard total > limitBytes else {
-            lock.lock(); approxTotalBytes = total; lock.unlock()
+        let initialTotal = total
+        guard total > target else {
+            lock.lock()
+            approxTotalBytes = total
+            lastEvictFreedBytes = 0
+            lock.unlock()
             return
         }
         let fm = FileManager.default
-        // 整集按 meta 最近使用升序。
+        // 整集按 meta 最近使用升序（保护集除外）。
         let sparse = Self.sparseDirectory
         let episodeDirs = (try? fm.contentsOfDirectory(
             at: sparse, includingPropertiesForKeys: nil)) ?? []
         let sorted = episodeDirs
-            .filter { $0.lastPathComponent != key }
+            .filter { !protected.contains($0.lastPathComponent) }
             .sorted {
                 (loadMeta($0.lastPathComponent)?.lastAccess ?? 0)
                     < (loadMeta($1.lastPathComponent)?.lastAccess ?? 0)
             }
         for dir in sorted {
-            if total <= limitBytes { break }
+            if total <= target { break }
             let size = Self.directorySize(dir)
             try? fm.removeItem(at: dir)
             total -= size
@@ -762,8 +850,10 @@ final class SparseMediaCache: @unchecked Sendable {
             validatedUpstream.removeValue(forKey: dir.lastPathComponent)
             lock.unlock()
         }
-        // 散文件（分片/片头）按 mtime 升序。
-        if total > limitBytes {
+        // 散文件（分片/片头）按 mtime 升序，跳过保护
+        // 集自己的分片/片头（其最早部分走下面滚动段
+        // 按播放点顺序删，不按 mtime 误删前方）。
+        if total > target {
             var files: [(URL, Int64, Date)] = []
             for dir in [PrebufferCacheService.segmentsDirectory,
                         PrebufferCacheService.headsDirectory] {
@@ -772,6 +862,11 @@ final class SparseMediaCache: @unchecked Sendable {
                     includingPropertiesForKeys: [.fileSizeKey,
                                                  .contentModificationDateKey]))
                     ?? [] {
+                    if protectedSegments.contains(item.lastPathComponent)
+                        || protectedHeads.contains(
+                            item.lastPathComponent) {
+                        continue
+                    }
                     let values = try? item.resourceValues(
                         forKeys: [.fileSizeKey, .contentModificationDateKey])
                     files.append((item, Int64(values?.fileSize ?? 0),
@@ -780,13 +875,91 @@ final class SparseMediaCache: @unchecked Sendable {
                 }
             }
             for file in files.sorted(by: { $0.2 < $1.2 }) {
-                if total <= limitBytes { break }
+                if total <= target { break }
                 try? fm.removeItem(at: file.0)
                 total -= file.1
             }
         }
-        lock.lock(); approxTotalBytes = max(total, 0); lock.unlock()
-        log("缓存淘汰至\(total / 1024 / 1024)MB 上限\(limitBytes / 1024 / 1024)MB")
+        // 滚动段：保护集（当前集）只删播放点后方最早
+        // 块/分片，腾位继续往前拉；整集与前方永不删。
+        // 播放点取最近上报与 anchor 的较小值，seek 回
+        // 退未重启时不误删即将播到的块。
+        if total > target {
+            for protectedKey in protected {
+                if total <= target { break }
+                let fraction = min(reported[protectedKey] ?? 0,
+                                   anchors[protectedKey]
+                                       ?? reported[protectedKey] ?? 0)
+                guard fraction > 0 else { continue }
+                // 直链稀疏块：删 [1, 播放块-余量) 最早块，
+                // 首块保留（预览物化/起播探针要头部）。
+                if let meta = loadMeta(protectedKey), meta.total > 0 {
+                    let playBlock = Int64(fraction * Double(meta.total))
+                        / Self.blockSize
+                    let deletableBefore = playBlock
+                        - Self.rollingKeepBehindBlocks
+                    if deletableBefore > 1 {
+                        let dir = episodeDirectory(protectedKey)
+                        let items = (try? fm.contentsOfDirectory(
+                            at: dir,
+                            includingPropertiesForKeys: [.fileSizeKey]))
+                            ?? []
+                        var blocks: [(Int64, URL, Int64)] = []
+                        for item in items
+                        where item.pathExtension == "bin" {
+                            let name = item.deletingPathExtension()
+                                .lastPathComponent
+                            guard name.hasPrefix("block-"),
+                                  let index = Int64(name.dropFirst(6)),
+                                  index >= 1,
+                                  index < deletableBefore else { continue }
+                            let size = Int64((try? item.resourceValues(
+                                forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+                            blocks.append((index, item, size))
+                        }
+                        for block in blocks.sorted(by: { $0.0 < $1.0 }) {
+                            if total <= target { break }
+                            try? fm.removeItem(at: block.1)
+                            total -= block.2
+                        }
+                    }
+                }
+                // HLS 分片：删播放分片-余量之前的最早分片。
+                lock.lock()
+                let segments = hlsSegments[protectedKey] ?? []
+                lock.unlock()
+                if total > target, !segments.isEmpty {
+                    let playIndex = Int(fraction
+                        * Double(segments.count))
+                    let deletableBefore = min(
+                        playIndex - Self.rollingKeepBehindSegments,
+                        segments.count)
+                    if deletableBefore > 0 {
+                        for segment in segments[..<deletableBefore] {
+                            if total <= target { break }
+                            let file = PrebufferCacheService
+                                .segmentsDirectory.appendingPathComponent(
+                                    PrebufferCacheService.cacheKey(
+                                        for: segment) + ".seg")
+                            let size = Int64((try? file.resourceValues(
+                                forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+                            if size > 0 {
+                                try? fm.removeItem(at: file)
+                                total -= size
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let freed = max(initialTotal - total, 0)
+        lock.lock()
+        approxTotalBytes = max(total, 0)
+        lastEvictFreedBytes = freed
+        lock.unlock()
+        if freed > 0 {
+            log("缓存滚动淘汰释放\(freed / 1024 / 1024)MB 至\(total / 1024 / 1024)MB 上限\(limitBytes / 1024 / 1024)MB")
+        }
     }
 
     private func purgeEpisodeFiles(_ key: String) {
@@ -850,6 +1023,8 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.lock()
         materializedBlocks.removeValue(forKey: key)
         continuousAnchor.removeValue(forKey: key)
+        lastReportedFraction.removeValue(forKey: key)
+        if capStoppedKey == key { capStoppedKey = nil }
         lock.unlock()
         log("删除本集影视缓存 \(reason) 释放\(removed / 1024 / 1024)MB")
     }
@@ -890,6 +1065,9 @@ final class SparseMediaCache: @unchecked Sendable {
         contextOrder.removeAll()
         materializedBlocks.removeAll()
         continuousAnchor.removeAll()
+        lastReportedFraction.removeAll()
+        capStoppedKey = nil
+        lastEvictFreedBytes = -1
         prefetchCompletedKey = nil
         suspendedPrefetch = nil
         lastPrefetchRequest = nil
@@ -1079,9 +1257,10 @@ final class SparseMediaCache: @unchecked Sendable {
 
     // MARK: - 连续预缓存
 
-    /// 连续预缓存：首帧后从播放点单流顺序全速向前拉到
-    /// 上限/集尾，播放/暂停都继续（缓冲不足自动让路
-    /// 降速、暂停全速）；seek 后 forceRestart 从新位置重新连续
+    /// 连续预缓存：首帧后从播放点滑动窗口并发全速向前
+    /// 拉到上限/集尾，播放/暂停都继续（全速档不让路，
+    /// 缓冲不足收 1 路全局限速、暂停全速）；seek 后
+    /// forceRestart 从新位置重新连续
     /// 拉，已缓存块跳过不重拉。预载下一集期间闸门挂起
     /// 让路。开关关不拉。切后台申请有限后台时间，系统
     /// 回收即停，回前台由播放器再次调用续拉。
@@ -1106,6 +1285,9 @@ final class SparseMediaCache: @unchecked Sendable {
         let fraction = min(max(positionFraction, 0), 1)
         lock.lock()
         lastPrefetchRequest = (proxyURL, fraction, playing)
+        // 滚动淘汰的播放点依据：轮询每次都更新，预缓
+        // 存满等待期间靠它判断哪些最早块已可删。
+        lastReportedFraction[key] = fraction
         if preloadPriorityCount > 0 {
             // 预载进行中：挂起待闸门归零恢复，不抢连接。
             suspendedPrefetch = (proxyURL, fraction, playing)
@@ -1135,8 +1317,18 @@ final class SparseMediaCache: @unchecked Sendable {
         if prefetchTask == nil, prefetchCompletedKey == key,
            !forceRestart,
            fraction <= continuousFrontier + 0.01 {
-            // 本轮已完成/达上限且播放点没越过前沿：播放器
+            // 本轮已拉到集尾且播放点没越过前沿：播放器
             // 5 秒自愈轮询不反复重启刷日志。
+            lock.unlock()
+            return
+        }
+        if prefetchTask == nil, capStoppedKey == key,
+           !forceRestart, !playing,
+           fraction - capStoppedFraction < 0.005 {
+            // 暂停且缓存达上限、播放点没推进：最早块还
+            // 删不掉（都在保留余量内），轮询不空转重启；
+            // 恢复播放（playing）或推进 0.5% 后再重启
+            // 滚动淘汰继续往前拉。
             lock.unlock()
             return
         }
@@ -1149,8 +1341,17 @@ final class SparseMediaCache: @unchecked Sendable {
         continuousFrontier = fraction
         prefetchFetchedBytes = 0
         prefetchCompletedKey = nil
+        if capStoppedKey == key { capStoppedKey = nil }
         prefetchStartedAt = Date()
         prefetchState = "连续预缓存中"
+        // 新一轮并发恢复满档：上一集的 403 降级不带到
+        // 新集/新锚点（同集同轮内降级靠 success streak
+        // 自恢复）。预留字节不重置——旧在途块写盘后
+        // 自行释放，重置会让释放扣成负数。
+        prefetchConcurrencyLimit = 4
+        prefetchConcurrencyCooldownUntil = .distantPast
+        prefetchSuccessStreak = 0
+        throttleVirtualFinish = .distantPast
         // (重)启动即全速宽限 15 秒：seek 后立即全速，不被
         // seek 瞬间的假卡顿/零缓冲健康度压到让路档；5 秒
         // 自愈轮询在跑时不重启，宽限不会被无限续命。
@@ -1177,7 +1378,7 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.unlock()
         staleFlights.forEach { $0.cancel() }
         beginBackgroundTaskIfNeeded()
-        log("连续预缓存启动 \(ctx.isHLS ? "HLS" : "直链") 起点\(Int(fraction * 100))% \(playing ? "播放全速" : "暂停全速")\(forceRestart ? " seek宽限全速15s" : "") 上限\(ctx.limitBytes / 1024 / 1024)MB")
+        log("连续预缓存启动 \(ctx.isHLS ? "HLS" : "直链") 起点\(Int(fraction * 100))% \(playing ? "播放全速" : "暂停全速")\(forceRestart ? " seek宽限全速15s" : "") 并发\(prefetchConcurrencyCap(upstream: URL(string: ctx.upstream)))路 上限\(ctx.limitBytes / 1024 / 1024)MB")
         prefetchTask = Task { [weak self] in
             guard let self else { return }
             if ctx.isHLS {
@@ -1217,10 +1418,13 @@ final class SparseMediaCache: @unchecked Sendable {
             prefetchTask = nil
             prefetchKey = nil
             if prefetchState == "连续预缓存中" {
-                prefetchState = "连续预缓存完成/达上限"
+                // 循环自然跑完=拉到集尾。达上限不再走这
+                // 里：播放中滚动淘汰等待、暂停达上限有
+                // 专门状态，旧版把达上限也标完成，播放
+                // 点没越过前沿前永不续拉/或反复空转。
+                prefetchState = "连续预缓存完成"
             }
-            if prefetchState.contains("完成")
-                || prefetchState.contains("达上限") {
+            if prefetchState.contains("完成") {
                 prefetchCompletedKey = key
             }
         }
@@ -1330,40 +1534,246 @@ final class SparseMediaCache: @unchecked Sendable {
         }
     }
 
-    /// 全速策略（用户 2026-12-15）：缓冲健康不睡、网速
-    /// 拉满，缓存完即停；缓冲不足/卡顿/低电量才按档
-    /// 补睡让路正式播放。按本块实际拉取耗时补睡到
-    /// 字节/档位速率，拉取本身慢则不额外睡。
-    private func throttleIfPlaying(fetchedBytes: Int64,
-                                   startedAt: Date) async {
-        guard fetchedBytes > 0 else { return }
-        // 分片补睡并复查档位：旧版整段睡满（卡顿档一块
-        // 睡 8 秒），期间 seek 全速宽限/缓冲恢复也醒不
-        // 过来，缓存条长时间不动。档位变全速立即结束
-        // 补睡；变档按新速率重算剩余。
-        while !Task.isCancelled {
-            lock.lock()
-            let rate = throttleRateLocked()
-            lock.unlock()
-            guard let rate else { return }
-            let target = Double(fetchedBytes) / rate
-            let elapsed = Date().timeIntervalSince(startedAt)
-            guard target > elapsed else { return }
-            let slice = min(target - elapsed, 0.25)
-            try? await Task.sleep(
-                nanoseconds: UInt64(slice * 1_000_000_000))
+    /// 并发硬顶：远程直链/HLS 4 路；spider 回环每路
+    /// Range 都变成 Node bundle 一次上游 fetch，bundle
+    /// 是否串行化/令牌是否单次未知，先 2 路护引擎，
+    /// 连接池 6 路里给正式播放留位。
+    func prefetchConcurrencyCap(upstream: URL?) -> Int {
+        guard let upstream,
+              PrebufferCacheService.isLoopbackHost(upstream.host)
+        else { return 4 }
+        return 2
+    }
+
+    /// 403/429 降级纯函数：有效并发减半、最低 1 路。
+    static func degradedConcurrency(current: Int, cap: Int) -> Int {
+        max(1, min(current, cap) / 2)
+    }
+
+    /// 期望并发纯函数：暂停/全速档满档不让路；seek
+    /// 宽限收 2 路护起播；让路档（缓冲不足/卡顿/
+    /// 低电量）收 1 路，聚合限速由全局令牌桶兜底。
+    static func desiredConcurrency(cap: Int, limit: Int,
+                                   playing: Bool,
+                                   mode: String) -> Int {
+        let effective = max(1, min(cap, limit))
+        guard playing else { return effective }
+        switch mode {
+        case "全速":
+            return effective
+        case "seek宽限限速":
+            return min(effective, 2)
+        default:
+            return 1
         }
     }
 
-    private func noteContinuousProgress(frontier: Double,
-                                        fetchedBytes: Int64) {
+    private func desiredPrefetchConcurrency(upstream: URL?) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return Self.desiredConcurrency(
+            cap: prefetchConcurrencyCap(upstream: upstream),
+            limit: prefetchConcurrencyLimit,
+            playing: prefetchPlaying,
+            mode: throttleModeLocked())
+    }
+
+    /// 上游拒绝（403/429，HLS 经代理表现为 502）：
+    /// 并发减半 + 冷却 60 秒，成功 streak 清零。
+    /// 只降预缓存，正式播放连接不受影响。
+    private func notePrefetchUpstreamRejection(status: Int,
+                                               cap: Int) {
         lock.lock()
-        continuousFrontier = max(continuousFrontier, frontier)
-        prefetchFetchedBytes += fetchedBytes
-        cumulativeContinuousFetchedBytes += fetchedBytes
+        let old = min(prefetchConcurrencyLimit, cap)
+        let new = Self.degradedConcurrency(
+            current: prefetchConcurrencyLimit, cap: cap)
+        prefetchConcurrencyLimit = new
+        prefetchSuccessStreak = 0
+        prefetchConcurrencyCooldownUntil =
+            Date().addingTimeInterval(60)
+        lock.unlock()
+        if new < old {
+            log("连续预缓存上游拒绝\(status) 并发\(old)→\(new)路 冷却60s")
+        }
+    }
+
+    /// 成功恢复：连续成功 32 块/片且冷却过后并发 +1，
+    /// 直到硬顶。降级后单路成功不立刻弹回满档，
+    /// 防 403 源在满档/降档间反复撞墙耗电。
+    private func notePrefetchSuccess(cap: Int) {
+        lock.lock()
+        prefetchSuccessStreak += 1
+        var restored: Int?
+        if prefetchSuccessStreak >= 32,
+           Date() >= prefetchConcurrencyCooldownUntil,
+           prefetchConcurrencyLimit < cap {
+            prefetchConcurrencyLimit += 1
+            prefetchSuccessStreak = 0
+            restored = prefetchConcurrencyLimit
+        }
+        lock.unlock()
+        if let restored {
+            log("连续预缓存并发恢复→\(restored)路")
+        }
+    }
+
+    /// 全速策略：缓冲健康（全速档）不睡、并发网速拉满，
+    /// 缓存完即停；缓冲不足/卡顿/低电量才让路。让路
+    /// 补睡走全局虚拟时间轴：每块字节在同一时间轴
+    /// 排队，聚合速率=档位速率，并发不放大。拉取
+    /// 本身慢（耗时已超字节/速率）不额外睡。
+    private func throttleIfPlaying(fetchedBytes: Int64,
+                                   startedAt: Date) async {
+        guard fetchedBytes > 0 else { return }
+        lock.lock()
+        guard let rate = throttleRateLocked() else {
+            throttleVirtualFinish = .distantPast
+            lock.unlock()
+            return
+        }
+        // 基准取拉取开始与虚拟队尾较晚者：并行拉的
+        // 几块在时间轴上依次排开，补睡错峰结束、
+        // 补位派发聚合不超档位速率。
+        let base = max(startedAt, throttleVirtualFinish)
+        var deadline = base.addingTimeInterval(
+            Double(fetchedBytes) / rate)
+        throttleVirtualFinish = deadline
+        var appliedRate = rate
+        lock.unlock()
+        // 分片补睡并复查档位：档位变全速立即结束补睡
+        // （不被旧让路档拖住缓存条）；变档按新速率
+        // 缩放剩余等待。
+        while !Task.isCancelled {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return }
+            try? await Task.sleep(nanoseconds: UInt64(
+                min(remaining, 0.25) * 1_000_000_000))
+            lock.lock()
+            guard let newRate = throttleRateLocked() else {
+                throttleVirtualFinish = .distantPast
+                lock.unlock()
+                return
+            }
+            if newRate != appliedRate {
+                let scaled = max(
+                    deadline.timeIntervalSinceNow, 0)
+                    * appliedRate / newRate
+                deadline = Date().addingTimeInterval(scaled)
+                if throttleVirtualFinish < deadline {
+                    throttleVirtualFinish = deadline
+                }
+                appliedRate = newRate
+            }
+            lock.unlock()
+        }
+    }
+
+    /// 已拉字节记账（耗电诊断均速口径），与前沿分离：
+    /// 并发乱序完成先记字节，前沿只推进连续段。
+    private func notePrefetchFetched(bytes: Int64) {
+        guard bytes > 0 else { return }
+        lock.lock()
+        prefetchFetchedBytes += bytes
+        cumulativeContinuousFetchedBytes += bytes
         lock.unlock()
     }
 
+    private func noteContinuousFrontier(_ frontier: Double) {
+        lock.lock()
+        continuousFrontier = max(continuousFrontier, frontier)
+        lock.unlock()
+    }
+
+    /// 派发前预留缓存空间：占用+在途预留+待写块
+    /// 不超上限才派发，达上限先滚动淘汰（最旧集/
+    /// 散文件/当前集播放点后方最早块分片）腾位；
+    /// 播放中仍腾不出静默等播放推进、周期复查，
+    /// 任务不退出空转重启。暂停达上限退出并记
+    /// capStopped，恢复播放再续拉。返回 false=
+    /// 本轮应停（暂停达上限/取消/预载优先）。
+    /// 预留由在途子任务写盘后释放（见
+    /// releasePrefetchReservation），调度器等预留时
+    /// 子任务仍能完成释放，不死锁。
+    private func reservePrefetchRoom(ctx: Context,
+                                     neededBytes: Int64) async -> Bool {
+        if ctx.limitBytes > 0 { _ = totalCachedBytes() }
+        var loggedWaiting = false
+        while !Task.isCancelled {
+            if tryReservePrefetchRoom(ctx: ctx,
+                                      neededBytes: neededBytes) {
+                return true
+            }
+            lock.lock()
+            let reserved = prefetchReservedBytes
+            let approx = approxTotalBytes
+            lock.unlock()
+            let target = max(
+                ctx.limitBytes - reserved - neededBytes, 0)
+            // 占用本身未超腾位目标、只是被在途预留挡住
+            // 时不扫盘淘汰（在途写完预留转占用，总量
+            // 不变，扫了也腾不出），等播放推进再复查，
+            // 防缓存满时每 5 秒全目录扫描耗电。
+            if approx > target {
+                evict(limitBytes: ctx.limitBytes,
+                      protecting: ctx.key, targetBytes: target)
+            }
+            if tryReservePrefetchRoom(ctx: ctx,
+                                      neededBytes: neededBytes) {
+                return true
+            }
+            lock.lock()
+            let playing = prefetchPlaying
+            lock.unlock()
+            if !playing || isPreloadPriorityActive {
+                lock.lock()
+                prefetchState = "连续预缓存达上限（滚动淘汰待播放推进）"
+                capStoppedKey = ctx.key
+                capStoppedFraction = lastReportedFraction[ctx.key]
+                    ?? continuousAnchor[ctx.key] ?? 0
+                lock.unlock()
+                return false
+            }
+            if !loggedWaiting {
+                loggedWaiting = true
+                log("预缓存达上限 滚动淘汰等待播放推进删最早块 上限\(ctx.limitBytes / 1024 / 1024)MB")
+            }
+            // 在途预留未释放时短轮询：在途块写完预留
+            // 转占用即可补位派发，睡满 5 秒会让缓存满
+            // 时并发塌陷成每 5 秒一路。无在途预留才是
+            // 真等播放推进，5 秒复查淘汰即可。
+            try? await Task.sleep(nanoseconds: reserved > 0
+                ? 250_000_000 : 5_000_000_000)
+        }
+        return false
+    }
+
+    private func tryReservePrefetchRoom(ctx: Context,
+                                        neededBytes: Int64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if ctx.limitBytes <= 0 {
+            prefetchReservedBytes += neededBytes
+            return true
+        }
+        guard approxTotalBytes >= 0,
+              approxTotalBytes + prefetchReservedBytes
+                + neededBytes <= ctx.limitBytes else {
+            return false
+        }
+        prefetchReservedBytes += neededBytes
+        return true
+    }
+
+    private func releasePrefetchReservation(bytes: Int64) {
+        lock.lock()
+        prefetchReservedBytes = max(
+            prefetchReservedBytes - bytes, 0)
+        lock.unlock()
+    }
+
+    /// 直链滑动窗口并发：最近块优先派发，远程 4 路 /
+    /// spider 回环 2 路，全速档不让路；让路档收 1 路
+    /// + 全局限速。乱序完成只推进连续前沿（缓存条
+    /// 不画假连续），派发前预留空间防并发超上限。
+    /// 403/429 降并发退避重试一次，仍拒绝才停本轮。
     private func prefetchDirect(ctx: Context,
                                 positionFraction: Double) async {
         guard let upstream = URL(string: ctx.upstream),
@@ -1378,49 +1788,158 @@ final class SparseMediaCache: @unchecked Sendable {
         let startBlock = max(
             Int64(positionFraction * Double(total)) / Self.blockSize, 0)
         let blockCount = (total + Self.blockSize - 1) / Self.blockSize
-        var index = startBlock
-        while index < blockCount, !Task.isCancelled {
-            let blockStart = index * Self.blockSize
-            let expected = min(Self.blockSize, total - blockStart)
-            if hasBlock(key: ctx.key, index: index, expected: expected) {
-                // 已缓存块跳过不重拉，连续前沿照常推进。
-                noteContinuousProgress(
-                    frontier: Double(blockStart + expected)
-                        / Double(total), fetchedBytes: 0)
-                index += 1
-                continue
-            }
-            if ctx.limitBytes > 0,
-               totalCachedBytes() + expected > ctx.limitBytes {
-                evict(limitBytes: ctx.limitBytes, protecting: ctx.key)
-                if totalCachedBytes() + expected > ctx.limitBytes {
-                    lock.lock(); prefetchState = "连续预缓存达上限"
-                    lock.unlock()
-                    return
-                }
-            }
-            // 单飞拉取：与引擎正式播放同块合并，不互相断流；
-            // 取消（恢复播放/预载优先/退出）静默停，不记失败。
-            let fetchStartedAt = Date()
-            let (outcome, _) = await fetchBlock(
-                key: ctx.key, index: index, expected: expected,
-                upstream: upstream, headers: ctx.headers)
-            if outcome.cancelled || Task.isCancelled { return }
-            guard Int64(outcome.data.count) == expected else {
-                lock.lock(); prefetchState = "连续预缓存中断（上游失败）"
-                lock.unlock()
-                return
-            }
-            noteContinuousProgress(
-                frontier: Double(blockStart + expected)
-                    / Double(total), fetchedBytes: expected)
-            index += 1
-            await throttleIfPlaying(fetchedBytes: expected,
-                                    startedAt: fetchStartedAt)
+        let cap = prefetchConcurrencyCap(upstream: upstream)
+        var nextIndex = startBlock
+        var frontierIndex = startBlock
+        var completed: Set<Int64> = []
+        var retryQueue: [Int64] = []
+        var attempts: [Int64: Int] = [:]
+        var stopped = false
+
+        func expectedBytes(_ index: Int64) -> Int64 {
+            min(Self.blockSize, total - index * Self.blockSize)
         }
-        touchMeta(ctx.key)
+        func markCompleted(_ index: Int64) {
+            completed.insert(index)
+            while completed.contains(frontierIndex) {
+                completed.remove(frontierIndex)
+                frontierIndex += 1
+                let end = min(frontierIndex * Self.blockSize, total)
+                noteContinuousFrontier(Double(end) / Double(total))
+            }
+        }
+
+        await withTaskGroup(
+            of: (index: Int64, expected: Int64, status: Int?,
+                 byteCount: Int64, cancelled: Bool,
+                 attempt: Int).self
+        ) { group in
+            var inFlight = 0
+            while true {
+                while !stopped, !Task.isCancelled,
+                      !isPreloadPriorityActive,
+                      inFlight < desiredPrefetchConcurrency(
+                        upstream: upstream) {
+                    var candidate: Int64?
+                    if !retryQueue.isEmpty {
+                        candidate = retryQueue.removeFirst()
+                    } else {
+                        // 派发窗口只领先连续前沿 64 块：
+                        // 前沿块慢时不无限扫已缓存区/派远块，
+                        // 保证播放点前方连续性优先。
+                        while nextIndex < blockCount,
+                              nextIndex < frontierIndex + 64 {
+                            let index = nextIndex
+                            nextIndex += 1
+                            if hasBlock(
+                                key: ctx.key, index: index,
+                                expected: expectedBytes(index)) {
+                                markCompleted(index)
+                                continue
+                            }
+                            candidate = index
+                            break
+                        }
+                    }
+                    guard let index = candidate else { break }
+                    let expected = expectedBytes(index)
+                    guard await reservePrefetchRoom(
+                        ctx: ctx, neededBytes: expected)
+                    else {
+                        stopped = true
+                        break
+                    }
+                    if Task.isCancelled || isPreloadPriorityActive {
+                        releasePrefetchReservation(bytes: expected)
+                        stopped = true
+                        break
+                    }
+                    let attempt = (attempts[index] ?? 0) + 1
+                    attempts[index] = attempt
+                    inFlight += 1
+                    group.addTask { [weak self] in
+                        guard let self else {
+                            return (index, expected, nil, 0, true,
+                                    attempt)
+                        }
+                        let startedAt = Date()
+                        // 单飞拉取：与引擎正式播放同块合并，
+                        // 不互相断流；写盘在 fetchBlock 内。
+                        let (outcome, _) = await self.fetchBlock(
+                            key: ctx.key, index: index,
+                            expected: expected, upstream: upstream,
+                            headers: ctx.headers)
+                        self.releasePrefetchReservation(
+                            bytes: expected)
+                        if outcome.http != nil,
+                           Int64(outcome.data.count) == expected {
+                            await self.throttleIfPlaying(
+                                fetchedBytes: expected,
+                                startedAt: startedAt)
+                        }
+                        return (index, expected,
+                                outcome.http?.statusCode,
+                                Int64(outcome.data.count),
+                                outcome.cancelled, attempt)
+                    }
+                }
+                guard inFlight > 0,
+                      let result = await group.next() else { break }
+                inFlight -= 1
+                if Task.isCancelled {
+                    stopped = true
+                    continue
+                }
+                let index = result.index
+                let success = result.byteCount == result.expected
+                    && (result.status == nil || result.status == 206)
+                if success {
+                    attempts.removeValue(forKey: index)
+                    // status nil = 落盘命中（引擎抢先拉过），
+                    // 不计网络字节，均速口径不虚高。
+                    notePrefetchFetched(
+                        bytes: result.status == nil
+                            ? 0 : result.expected)
+                    notePrefetchSuccess(cap: cap)
+                    markCompleted(index)
+                    continue
+                }
+                if result.cancelled {
+                    stopped = true
+                    continue
+                }
+                if result.status == 403 || result.status == 429 {
+                    notePrefetchUpstreamRejection(
+                        status: result.status!, cap: cap)
+                    if result.attempt < 2, !stopped {
+                        // 降并发后退避重试一次：其余在途块
+                        // 先排空，期望并发已减半，重试近
+                        // 单路验证上游是否还拒绝。
+                        retryQueue.append(index)
+                        try? await Task.sleep(
+                            nanoseconds: 500_000_000)
+                        continue
+                    }
+                }
+                attempts.removeValue(forKey: index)
+                if !stopped {
+                    lock.lock()
+                    prefetchState = "连续预缓存中断（上游失败）"
+                    lock.unlock()
+                }
+                stopped = true
+            }
+        }
+        if frontierIndex >= blockCount {
+            touchMeta(ctx.key)
+        }
     }
 
+    /// HLS 滑动窗口并发：分片经代理 /seg 落盘（单飞
+    /// 去重），远程 4 路 / 回环上游 2 路，全速档不
+    /// 让路；乱序完成只推进连续前沿。失败重试一次，
+    /// 403/429/502（代理转上游拒绝）降并发，连续
+    /// 3 片最终失败停本轮。
     private func prefetchHLS(ctx: Context,
                              positionFraction: Double) async {
         guard let playlist = ctx.playlistProxyURL else { return }
@@ -1438,61 +1957,177 @@ final class SparseMediaCache: @unchecked Sendable {
         let start = min(
             max(Int(positionFraction * Double(segmentURLs.count)), 0),
             segmentURLs.count - 1)
+        var representativeUpstream: URL?
+        for segment in segmentURLs[start...] {
+            if let upstream = Self.upstreamFromProxySegment(segment),
+               let url = URL(string: upstream) {
+                representativeUpstream = url
+                break
+            }
+        }
+        let cap = prefetchConcurrencyCap(
+            upstream: representativeUpstream)
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 120
+        config.httpMaximumConnectionsPerHost = 6
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
+        var nextIndex = start
+        var frontierIndex = start
+        var completed: Set<Int> = []
+        var retryQueue: [Int] = []
+        var attempts: [Int: Int] = [:]
         var consecutiveFailures = 0
-        for (offset, urlString) in segmentURLs[start...].enumerated() {
-            if Task.isCancelled || isPreloadPriorityActive { return }
-            if ctx.limitBytes > 0,
-               totalCachedBytes() > ctx.limitBytes {
-                evict(limitBytes: ctx.limitBytes, protecting: ctx.key)
-                if totalCachedBytes() > ctx.limitBytes {
-                    lock.lock(); prefetchState = "连续预缓存达上限"
-                    lock.unlock()
-                    return
-                }
+        var stopped = false
+
+        func markCompleted(_ index: Int) {
+            completed.insert(index)
+            while completed.contains(frontierIndex) {
+                completed.remove(frontierIndex)
+                frontierIndex += 1
+                noteContinuousFrontier(
+                    Double(frontierIndex)
+                        / Double(segmentURLs.count))
             }
-            guard let url = URL(string: urlString) else { continue }
-            // 已落盘分片代理直接命中返回，不重复拉上游；
-            // 字节数只计新增（命中时文件已在占用统计内）。
-            let upstreamSegment = Self.upstreamFromProxySegment(urlString)
-            let alreadyCached = upstreamSegment.map {
-                FileManager.default.fileExists(
-                    atPath: PrebufferCacheService.segmentsDirectory
-                        .appendingPathComponent(
-                            PrebufferCacheService.cacheKey(for: $0)
-                                + ".seg").path)
-            } ?? false
-            var fetched: Int64 = 0
-            let fetchStartedAt = Date()
-            let result = try? await session.data(from: url)
-            if result == nil, !alreadyCached {
-                // 拉取失败不许推进前沿报完成：连续失败
-                // 3 次停本轮并标不可用，5 秒自愈轮询重试。
+        }
+        func alreadyCached(_ index: Int) -> Bool {
+            Self.upstreamFromProxySegment(segmentURLs[index])
+                .map {
+                    FileManager.default.fileExists(
+                        atPath: PrebufferCacheService
+                            .segmentsDirectory
+                            .appendingPathComponent(
+                                PrebufferCacheService
+                                    .cacheKey(for: $0) + ".seg")
+                            .path)
+                } ?? false
+        }
+
+        await withTaskGroup(
+            of: (index: Int, fetched: Int64, status: Int?,
+                 success: Bool, attempt: Int).self
+        ) { group in
+            var inFlight = 0
+            while true {
+                while !stopped, !Task.isCancelled,
+                      !isPreloadPriorityActive,
+                      inFlight < desiredPrefetchConcurrency(
+                        upstream: representativeUpstream) {
+                    var candidate: Int?
+                    if !retryQueue.isEmpty {
+                        candidate = retryQueue.removeFirst()
+                    } else {
+                        while nextIndex < segmentURLs.count,
+                              nextIndex < frontierIndex + 64 {
+                            let index = nextIndex
+                            nextIndex += 1
+                            if alreadyCached(index) {
+                                markCompleted(index)
+                                continue
+                            }
+                            if URL(string: segmentURLs[index])
+                                == nil {
+                                markCompleted(index)
+                                continue
+                            }
+                            candidate = index
+                            break
+                        }
+                    }
+                    guard let index = candidate,
+                          let url = URL(
+                            string: segmentURLs[index])
+                    else { break }
+                    // 分片大小未知，按 8MB 预留腾位；
+                    // 已落盘分片上面已跳过，不占新空间。
+                    guard await reservePrefetchRoom(
+                        ctx: ctx, neededBytes: 8 * 1024 * 1024)
+                    else {
+                        stopped = true
+                        break
+                    }
+                    if Task.isCancelled || isPreloadPriorityActive {
+                        releasePrefetchReservation(
+                            bytes: 8 * 1024 * 1024)
+                        stopped = true
+                        break
+                    }
+                    let attempt = (attempts[index] ?? 0) + 1
+                    attempts[index] = attempt
+                    inFlight += 1
+                    group.addTask { [weak self] in
+                        let startedAt = Date()
+                        let result = try? await session.data(
+                            from: url)
+                        self?.releasePrefetchReservation(
+                            bytes: 8 * 1024 * 1024)
+                        guard let self, let (data, response)
+                                = result,
+                              let http = response
+                                as? HTTPURLResponse else {
+                            return (index, 0, nil, false, attempt)
+                        }
+                        let success = (200..<300)
+                            .contains(http.statusCode)
+                            && !data.isEmpty
+                        let fetched = success
+                            ? Int64(data.count) : 0
+                        if fetched > 0 {
+                            await self.throttleIfPlaying(
+                                fetchedBytes: fetched,
+                                startedAt: startedAt)
+                        }
+                        return (index, fetched, http.statusCode,
+                                success, attempt)
+                    }
+                }
+                guard inFlight > 0,
+                      let result = await group.next() else { break }
+                inFlight -= 1
+                if Task.isCancelled {
+                    stopped = true
+                    continue
+                }
+                if result.success {
+                    attempts.removeValue(forKey: result.index)
+                    consecutiveFailures = 0
+                    // 占用记账由代理 /seg 写盘时
+                    // noteExternalWrite 做，调度器不再
+                    // 重复记（旧版双记，占用虚高提前
+                    // 触发淘汰）。这里只记拉取均速口径。
+                    notePrefetchFetched(bytes: result.fetched)
+                    notePrefetchSuccess(cap: cap)
+                    markCompleted(result.index)
+                    continue
+                }
+                let rejected = result.status == 403
+                    || result.status == 429
+                    || result.status == 502
+                if rejected, let status = result.status {
+                    notePrefetchUpstreamRejection(
+                        status: status, cap: cap)
+                }
+                if result.attempt < 2, !stopped {
+                    retryQueue.append(result.index)
+                    if rejected {
+                        try? await Task.sleep(
+                            nanoseconds: 500_000_000)
+                    }
+                    continue
+                }
+                attempts.removeValue(forKey: result.index)
                 consecutiveFailures += 1
+                // 最终失败片按旧口径跳过保前沿推进，
+                // 播放到该片时引擎经代理现拉；连续
+                // 3 片失败判定源不可用停本轮。
+                markCompleted(result.index)
                 if consecutiveFailures >= 3 {
                     lock.lock()
                     prefetchState = "连续预缓存不可用（分片拉取失败）"
                     lock.unlock()
-                    return
+                    stopped = true
                 }
-                continue
-            }
-            consecutiveFailures = 0
-            if let (data, _) = result, !alreadyCached {
-                fetched = Int64(data.count)
-                noteExternalWrite(bytes: fetched)
-            }
-            noteContinuousProgress(
-                frontier: Double(start + offset + 1)
-                    / Double(segmentURLs.count),
-                fetchedBytes: fetched)
-            if fetched > 0 {
-                await throttleIfPlaying(fetchedBytes: fetched,
-                                        startedAt: fetchStartedAt)
             }
         }
     }
@@ -1723,9 +2358,13 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 300
+        // 连接池 6 路：预缓存最多占 4 路（回环 2 路），
+        // 给引擎正式播放 miss 留 2 路不排队。delegate
+        // 队列扩到 8：4 路预缓存回调 + 播放边收边喂
+        // 的 sendBlocking 背压互不堵队列。
         config.httpMaximumConnectionsPerHost = 6
         let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 4
+        queue.maxConcurrentOperationCount = 8
         return URLSession(configuration: config,
                           delegate: RangeBlockRouter.shared,
                           delegateQueue: queue)

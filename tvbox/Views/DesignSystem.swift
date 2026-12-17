@@ -187,6 +187,27 @@ struct AnimatedMistBackground: View, Equatable {
 
     @ViewBuilder
     private func mistLayer(size: CGSize) -> some View {
+        #if os(iOS)
+        // 原生图层（2026-12-17）：雾团预渲染羽化纹理，
+        // 轨迹采样成 CAKeyframeAnimation 交合成器逐帧，
+        // 主线程不再 20fps 重建渐变层。轨迹/周期/alpha
+        // 与旧 TimelineView 公式逐项一致。
+        if let heroColor {
+            let rgb = Self.components(of: heroColor)
+            NativeMistView(
+                kind: .hero(red: rgb.0, green: rgb.1, blue: rgb.2,
+                            dark: colorScheme == .dark),
+                alphaScale: (colorScheme == .dark ? 1.0 : 0.55)
+                    * (1 - heroProgress),
+                paused: mistPaused, reduceMotion: reduceMotion)
+                .frame(width: size.width, height: size.height)
+        } else {
+            NativeMistView(kind: .theme(dark: colorScheme == .dark),
+                           alphaScale: 1, paused: mistPaused,
+                           reduceMotion: reduceMotion)
+                .frame(width: size.width, height: size.height)
+        }
+        #else
         let period = heroColor == nil ? Self.mistPeriod : Self.heroGlowPeriod
         if reduceMotion {
             mistContent(size: size, phase: 0.18)
@@ -198,6 +219,7 @@ struct AnimatedMistBackground: View, Equatable {
                 mistContent(size: size, phase: phase)
             }
         }
+        #endif
     }
 
     @ViewBuilder
@@ -328,6 +350,20 @@ struct FlowingLightMists: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        #if os(iOS)
+        // 原生图层（2026-12-17）：两团雾预渲染羽化纹理，
+        // 含互斥推开的轨迹采样成 CAKeyframeAnimation 交
+        // 合成器逐帧，主线程不再 30fps 重算位置/重建渐变。
+        // rasterized 不再需要（纹理本身即离屏栅格）。
+        GeometryReader { geo in
+            NativeMistView(kind: .flowing(dark: (scheme ?? colorScheme) == .dark),
+                           alphaScale: 1, paused: paused,
+                           reduceMotion: reduceMotion)
+                .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        #else
         TimelineView(.animation(minimumInterval: 1.0 / 30.0,
                                 paused: reduceMotion || paused)) { context in
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
@@ -356,6 +392,7 @@ struct FlowingLightMists: View {
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        #endif
     }
 
     private struct Glow {
@@ -741,6 +778,14 @@ struct VodCardSkeleton: View {
     @ViewBuilder
     private var shimmer: some View {
         if !reduceMotion {
+            #if os(iOS)
+            // 原生图层（2026-12-17）：扫光带是 CAGradientLayer
+            // 的 position 关键帧，合成器逐帧；一屏 18 张骨架
+            // 不再是 18 个 30fps TimelineView。周期 1.4s、
+            // 带宽 0.6×宽、行程与旧公式一致，全屏同相位。
+            NativeShimmerView()
+                .allowsHitTesting(false)
+            #else
             TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
                 GeometryReader { geometry in
                     let period: Double = 1.4
@@ -756,6 +801,7 @@ struct VodCardSkeleton: View {
                 }
             }
             .allowsHitTesting(false)
+            #endif
         }
     }
 }
@@ -791,6 +837,16 @@ struct YimiPetalLoadingView: View {
 
     var body: some View {
         VStack(spacing: 10) {
+            #if os(iOS)
+            // 原生图层（2026-12-17）：花瓣形变采样成
+            // CAShapeLayer path 关键帧作蒙版，彩虹 conic
+            // 渐变层与团块旋转各走 transform 关键帧，全部
+            // 合成器逐帧，主线程不再 60fps Canvas 画 360 点。
+            // 形变/呼吸/旋转/色相周期与旧公式逐项一致。
+            NativePetalView(size: size, progress: progress,
+                            reduceMotion: reduceMotion)
+                .frame(width: size, height: size)
+            #else
             TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { timeline in
                 // 四叶峰值半径 = 0.5·size·0.80·(1+0.34+0.05)
                 // ≈ 0.556·size，超出 size 画布半宽，SwiftUI
@@ -806,6 +862,7 @@ struct YimiPetalLoadingView: View {
                 .frame(width: size * 1.18, height: size * 1.18)
                 .frame(width: size, height: size)
             }
+            #endif
             if let label {
                 Text(label)
                     .font(.system(size: 13))
@@ -866,3 +923,651 @@ struct YimiPetalLoadingView: View {
         return sin(raw * Double.pi / 2)
     }
 }
+
+// MARK: - 原生图层动画（雾效 / 花瓣 / 骨架扫光，2026-12-17）
+//
+// 三处旧实现都是 SwiftUI TimelineView 在主线程逐帧重算
+// （雾 20/30fps、花瓣 60fps Canvas、骨架每卡一个 30fps），
+// 主线程一忙就掉帧且常驻耗电。照光碟 Rex 路线搬原生：
+// 羽化纹理/花瓣路径预渲染预采样，轨迹/形变/旋转全部
+// CAKeyframeAnimation 交合成器逐帧，主线程只在组装时
+// 算一次。外观公式与周期与旧实现逐项一致；macOS 保留
+// 旧 TimelineView 路径。
+
+#if os(iOS)
+
+/// 雾效种类：普通页单团红雾 / Hero 三团柔光 / 红绿两团雾。
+enum NativeMistKind: Equatable {
+    case theme(dark: Bool)
+    case hero(red: Double, green: Double, blue: Double, dark: Bool)
+    case flowing(dark: Bool)
+}
+
+struct NativeMistView: UIViewRepresentable {
+    let kind: NativeMistKind
+    var alphaScale: Double
+    var paused: Bool
+    var reduceMotion: Bool
+
+    func makeUIView(context: Context) -> NativeMistUIView {
+        NativeMistUIView()
+    }
+
+    func updateUIView(_ view: NativeMistUIView, context: Context) {
+        view.configure(kind: kind, alphaScale: alphaScale,
+                       paused: paused, reduceMotion: reduceMotion)
+    }
+}
+
+final class NativeMistUIView: UIView {
+    private var configKey = ""
+    private var pending: (kind: NativeMistKind, alphaScale: Double,
+                          paused: Bool, reduceMotion: Bool)?
+    private var blobLayers: [(layer: CALayer, baseOpacity: Float)] = []
+    private var isPaused = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:)") }
+
+    func configure(kind: NativeMistKind, alphaScale: Double,
+                   paused: Bool, reduceMotion: Bool) {
+        pending = (kind, alphaScale, paused, reduceMotion)
+        let key = "\(kind)-\(reduceMotion)-\(bounds.width)x\(bounds.height)"
+        if key != configKey, bounds.width > 0, bounds.height > 0 {
+            configKey = key
+            build()
+        }
+        // Hero 上滑淡出只改图层 opacity，不重组装。
+        for blob in blobLayers where blob.baseOpacity >= 0 {
+            blob.layer.opacity = blob.baseOpacity * Float(alphaScale)
+        }
+        if paused != isPaused {
+            isPaused = paused
+            if paused {
+                layer.speed = 0
+                layer.timeOffset = layer.convertTime(
+                    CACurrentMediaTime(), from: nil)
+            } else {
+                // 恢复时按绝对时钟重组装，相位前进暂停时长
+                // （与旧 TimelineView paused 口径一致）。
+                layer.speed = 1
+                layer.timeOffset = 0
+                layer.beginTime = 0
+                configKey = ""
+                if let pending {
+                    configure(kind: pending.kind,
+                              alphaScale: pending.alphaScale,
+                              paused: false,
+                              reduceMotion: pending.reduceMotion)
+                }
+            }
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if let pending {
+            configure(kind: pending.kind, alphaScale: pending.alphaScale,
+                      paused: pending.paused,
+                      reduceMotion: pending.reduceMotion)
+        }
+    }
+
+    // MARK: 纹理（羽化径向渐变预渲染，缓存复用）
+
+    private static let textureCache = NSCache<NSString, UIImage>()
+
+    private static func mistTexture(
+        red: Double, green: Double, blue: Double,
+        stops: [(location: CGFloat, alpha: CGFloat)]) -> CGImage? {
+        let key = "\(red),\(green),\(blue)-"
+            + stops.map { "\($0.location):\($0.alpha)" }.joined(separator: ",")
+        if let cached = textureCache.object(forKey: key as NSString) {
+            return cached.cgImage
+        }
+        let side: CGFloat = 256
+        let image = UIGraphicsImageRenderer(
+            size: CGSize(width: side, height: side)).image { ctx in
+            let colors = stops.map {
+                UIColor(red: CGFloat(red), green: CGFloat(green),
+                        blue: CGFloat(blue), alpha: $0.alpha).cgColor
+            } as CFArray
+            let locations = stops.map { $0.location }
+            guard let gradient = CGGradient(
+                colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                colors: colors, locations: locations) else { return }
+            ctx.cgContext.drawRadialGradient(
+                gradient,
+                startCenter: CGPoint(x: side / 2, y: side / 2),
+                startRadius: 0,
+                endCenter: CGPoint(x: side / 2, y: side / 2),
+                endRadius: side / 2, options: [])
+        }
+        textureCache.setObject(image, forKey: key as NSString)
+        return image.cgImage
+    }
+
+    // MARK: 组装
+
+    private func keyframes(_ keyPath: String, _ values: [Any],
+                           duration: Double, phaseOffset: Double,
+                           cubic: Bool = true) -> CAKeyframeAnimation {
+        let anim = CAKeyframeAnimation(keyPath: keyPath)
+        anim.values = values
+        let count = max(values.count - 1, 1)
+        anim.keyTimes = (0...count).map {
+            NSNumber(value: Double($0) / Double(count))
+        }
+        anim.duration = duration
+        anim.beginTime = CACurrentMediaTime() - phaseOffset
+        anim.repeatCount = .infinity
+        anim.calculationMode = cubic ? .cubic : .linear
+        anim.fillMode = .both
+        anim.isRemovedOnCompletion = false
+        return anim
+    }
+
+    private func addBlob(diameter: CGFloat, texture: CGImage?,
+                         positions: [CGPoint], scales: [CGFloat]?,
+                         opacities: [CGFloat]?, baseOpacity: Float,
+                         duration: Double, phaseOffset: Double,
+                         cubic: Bool = true) {
+        let blob = CALayer()
+        blob.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+        blob.position = positions.first ?? .zero
+        blob.contents = texture
+        blob.contentsGravity = .resize
+        blob.opacity = baseOpacity >= 0 ? baseOpacity : Float(opacities?.first ?? 1)
+        blob.add(keyframes("position",
+                           positions.map { NSValue(cgPoint: $0) },
+                           duration: duration, phaseOffset: phaseOffset,
+                           cubic: cubic),
+                 forKey: "position")
+        if let scales {
+            blob.add(keyframes("transform.scale",
+                               scales.map { NSNumber(value: Double($0)) },
+                               duration: duration, phaseOffset: phaseOffset,
+                               cubic: cubic),
+                     forKey: "scale")
+        }
+        if let opacities {
+            blob.add(keyframes("opacity",
+                               opacities.map { NSNumber(value: Double($0)) },
+                               duration: duration, phaseOffset: phaseOffset,
+                               cubic: cubic),
+                     forKey: "opacity")
+        }
+        layer.addSublayer(blob)
+        blobLayers.append((blob, baseOpacity))
+    }
+
+    private func build() {
+        guard let cfg = pending else { return }
+        layer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        blobLayers = []
+        let size = bounds.size
+        let now = Date().timeIntervalSinceReferenceDate
+
+        switch cfg.kind {
+        case .theme(let dark):
+            // 单团红雾：18s 周期，正弦轨迹/半径/呼吸照旧公式采样。
+            let period = 18.0
+            let steps = 216
+            let hex: UInt32 = dark ? 0x8E2A3E : 0xEF6C74
+            let texture = Self.mistTexture(
+                red: Double((hex >> 16) & 0xFF) / 255,
+                green: Double((hex >> 8) & 0xFF) / 255,
+                blue: Double(hex & 0xFF) / 255,
+                stops: [(0, 0.85), (0.22, 0.66), (0.45, 0.40),
+                        (0.68, 0.20), (0.86, 0.07), (1, 0)])
+            let unit = min(size.width, size.height)
+            var positions: [CGPoint] = []
+            var scales: [CGFloat] = []
+            var opacities: [CGFloat] = []
+            for i in 0...steps {
+                let phase = Double(i) / Double(steps)
+                let t = phase * 2 * Double.pi
+                let nx = 0.60 * sin(t) + 0.28 * sin(2 * t + 0.9)
+                    + 0.12 * sin(3 * t + 2.2)
+                let ny = 0.55 * sin(t + 1.4) + 0.30 * sin(3 * t + 0.3)
+                    + 0.15 * sin(2 * t + 2.5)
+                positions.append(CGPoint(
+                    x: size.width * (0.5 + 0.30 * nx),
+                    y: size.height * (0.5 + 0.30 * ny)))
+                scales.append(CGFloat((0.78 + 0.06 * sin(2 * t + 0.6)) / 0.84))
+                let breathe = 0.78 + 0.22 * sin(t + 0.2)
+                opacities.append(CGFloat((dark ? 0.26 : 0.14) * breathe))
+            }
+            let offset = cfg.reduceMotion
+                ? period * 0.18
+                : now.truncatingRemainder(dividingBy: period)
+            addBlob(diameter: unit * 1.68, texture: texture,
+                    positions: positions, scales: scales,
+                    opacities: cfg.reduceMotion ? nil : opacities,
+                    baseOpacity: cfg.reduceMotion
+                        ? Float(opacities[Int(0.18 * Double(steps))]) : -1,
+                    duration: period, phaseOffset: offset)
+            if cfg.reduceMotion {
+                // 静止在 phase 0.18（旧口径）：去掉动画钉死该帧。
+                let idx = Int(0.18 * Double(steps))
+                blobLayers.first?.layer.removeAllAnimations()
+                blobLayers.first?.layer.position = positions[idx]
+                blobLayers.first?.layer.transform = CATransform3DMakeScale(
+                    scales[idx], scales[idx], 1)
+            }
+
+        case .hero(let red, let green, let blue, _):
+            // 三团柔光：90s 线性漂移，alpha 随上滑由
+            // alphaScale 外部改 opacity（不重组装）。
+            let period = 90.0
+            let texture = Self.mistTexture(
+                red: red, green: green, blue: blue,
+                stops: [(0, 1), (1, 0)])
+            let d = max(size.width, size.height)
+            let blobs: [(alpha: Float, radius: CGFloat,
+                         from: CGPoint, to: CGPoint)] = [
+                (0.22, d * 0.62,
+                 CGPoint(x: size.width * 0.22, y: size.height * 0.06),
+                 CGPoint(x: size.width * 0.40, y: size.height * 0.16)),
+                (0.16, d * 0.55,
+                 CGPoint(x: size.width * 0.86, y: size.height * 0.28),
+                 CGPoint(x: size.width * 0.70, y: size.height * 0.42)),
+                (0.12, d * 0.45,
+                 CGPoint(x: size.width * 0.50, y: size.height * 0.55),
+                 CGPoint(x: size.width * 0.60, y: size.height * 0.47)),
+            ]
+            let offset = cfg.reduceMotion
+                ? period * 0.18
+                : now.truncatingRemainder(dividingBy: period)
+            for blob in blobs {
+                addBlob(diameter: blob.radius * 2, texture: texture,
+                        positions: [blob.from, blob.to], scales: nil,
+                        opacities: nil, baseOpacity: blob.alpha,
+                        duration: period, phaseOffset: offset,
+                        cubic: false)
+                if cfg.reduceMotion {
+                    let layer = blobLayers.last?.layer
+                    layer?.removeAllAnimations()
+                    layer?.position = CGPoint(
+                        x: blob.from.x + (blob.to.x - blob.from.x) * 0.18,
+                        y: blob.from.y + (blob.to.y - blob.from.y) * 0.18)
+                }
+            }
+
+        case .flowing(let dark):
+            // 红绿两团：含互斥推开的轨迹采样 600s 一循环
+            // （频率不可公约，长循环把回跳推到 10 分钟外，
+            // 雾速慢回跳位置差小）；采样 0.5s 一帧 cubic 插值。
+            struct Glow {
+                let speed: Double, phase: Double
+                let speed2: Double, phase2: Double
+                let opacity: Float
+                let red: Double, green: Double, blue: Double
+            }
+            let glows: [Glow] = dark ? [
+                Glow(speed: 0.17, phase: 0.0, speed2: 0.29, phase2: 1.9,
+                     opacity: 0.16, red: 0.96, green: 0.34, blue: 0.38),
+                Glow(speed: 0.15, phase: 2.4, speed2: 0.26, phase2: 4.1,
+                     opacity: 0.15, red: 0.58, green: 0.94, blue: 0.74),
+            ] : [
+                Glow(speed: 0.17, phase: 0.0, speed2: 0.29, phase2: 1.9,
+                     opacity: 0.22, red: 1.00, green: 0.42, blue: 0.45),
+                Glow(speed: 0.15, phase: 2.4, speed2: 0.26, phase2: 4.1,
+                     opacity: 0.20, red: 0.68, green: 0.95, blue: 0.80),
+            ]
+            let diameter = size.width * 1.4
+            func positions(t: Double) -> [CGPoint] {
+                var points = glows.map { glow in
+                    CGPoint(
+                        x: size.width * (0.5 + 0.40 * (
+                            0.7 * sin(t * glow.speed + glow.phase)
+                            + 0.3 * sin(t * glow.speed2 + glow.phase2))),
+                        y: size.height * (0.5 + 0.40 * (
+                            0.7 * cos(t * glow.speed * 0.83 + glow.phase)
+                            + 0.3 * cos(t * glow.speed2 * 1.13 + glow.phase2))))
+                }
+                let dx = points[1].x - points[0].x
+                let dy = points[1].y - points[0].y
+                let distance = hypot(dx, dy)
+                if distance < diameter {
+                    let ux = distance > 0.001 ? dx / distance : 1
+                    let uy = distance > 0.001 ? dy / distance : 0
+                    let push = (diameter - distance) / 2
+                    points[0].x -= ux * push
+                    points[0].y -= uy * push
+                    points[1].x += ux * push
+                    points[1].y += uy * push
+                    for index in points.indices {
+                        points[index].x = min(max(points[index].x, 0), size.width)
+                        points[index].y = min(max(points[index].y, 0), size.height)
+                    }
+                }
+                return points
+            }
+            if cfg.reduceMotion {
+                let points = positions(t: 0)
+                for (index, glow) in glows.enumerated() {
+                    addBlob(diameter: diameter,
+                            texture: Self.mistTexture(
+                                red: glow.red, green: glow.green,
+                                blue: glow.blue,
+                                stops: [(0, 1), (0.5, 0.55), (1, 0)]),
+                            positions: [points[index], points[index]],
+                            scales: nil, opacities: nil,
+                            baseOpacity: glow.opacity,
+                            duration: 1, phaseOffset: 0)
+                    blobLayers.last?.layer.removeAllAnimations()
+                }
+            } else {
+                let period = 600.0
+                let steps = 1200
+                let offset = now.truncatingRemainder(dividingBy: period)
+                let base = now - offset
+                var tracks: [[CGPoint]] = [[], []]
+                for i in 0...steps {
+                    let points = positions(
+                        t: base + period * Double(i) / Double(steps))
+                    tracks[0].append(points[0])
+                    tracks[1].append(points[1])
+                }
+                for (index, glow) in glows.enumerated() {
+                    addBlob(diameter: diameter,
+                            texture: Self.mistTexture(
+                                red: glow.red, green: glow.green,
+                                blue: glow.blue,
+                                stops: [(0, 1), (0.5, 0.55), (1, 0)]),
+                            positions: tracks[index],
+                            scales: nil, opacities: nil,
+                            baseOpacity: glow.opacity,
+                            duration: period, phaseOffset: offset)
+                }
+            }
+        }
+        // 组装后立即套用当前 alphaScale / 暂停态。
+        for blob in blobLayers where blob.baseOpacity >= 0 {
+            blob.layer.opacity = blob.baseOpacity * Float(cfg.alphaScale)
+        }
+        if cfg.paused, !isPaused {
+            isPaused = true
+            layer.speed = 0
+            layer.timeOffset = layer.convertTime(CACurrentMediaTime(), from: nil)
+        }
+    }
+}
+
+// MARK: 骨架扫光原生层
+
+struct NativeShimmerView: UIViewRepresentable {
+    func makeUIView(context: Context) -> NativeShimmerUIView {
+        NativeShimmerUIView()
+    }
+
+    func updateUIView(_ view: NativeShimmerUIView, context: Context) {
+        view.rebuildIfNeeded()
+    }
+}
+
+final class NativeShimmerUIView: UIView {
+    private let band = CAGradientLayer()
+    private var builtSize = CGSize.zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        layer.masksToBounds = true
+        band.colors = [UIColor.clear.cgColor,
+                       UIColor.white.withAlphaComponent(0.35).cgColor,
+                       UIColor.clear.cgColor]
+        band.startPoint = CGPoint(x: 0, y: 0.5)
+        band.endPoint = CGPoint(x: 1, y: 0.5)
+        layer.addSublayer(band)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:)") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        rebuildIfNeeded()
+    }
+
+    func rebuildIfNeeded() {
+        guard bounds.width > 0, bounds.height > 0,
+              bounds.size != builtSize else { return }
+        builtSize = bounds.size
+        let width = bounds.width
+        band.bounds = CGRect(x: 0, y: 0, width: width * 0.6,
+                             height: bounds.height)
+        band.position = CGPoint(x: -width * 0.3, y: bounds.height / 2)
+        let period = 1.4
+        let offset = Date().timeIntervalSinceReferenceDate
+            .truncatingRemainder(dividingBy: period)
+        let anim = CAKeyframeAnimation(keyPath: "position.x")
+        anim.values = [NSNumber(value: Double(-width * 0.3)),
+                       NSNumber(value: Double(width * 1.3))]
+        anim.keyTimes = [0, 1]
+        anim.duration = period
+        anim.beginTime = CACurrentMediaTime() - offset
+        anim.repeatCount = .infinity
+        anim.calculationMode = .linear
+        anim.fillMode = .both
+        anim.isRemovedOnCompletion = false
+        band.add(anim, forKey: "shimmer")
+    }
+}
+
+// MARK: 花瓣加载原生层
+
+struct NativePetalView: UIViewRepresentable {
+    let size: CGFloat
+    var progress: Double?
+    var reduceMotion: Bool
+
+    func makeUIView(context: Context) -> NativePetalUIView {
+        NativePetalUIView()
+    }
+
+    func updateUIView(_ view: NativePetalUIView, context: Context) {
+        view.configure(size: size, progress: progress,
+                       reduceMotion: reduceMotion)
+    }
+}
+
+final class NativePetalUIView: UIView {
+    private var configKey = ""
+    private var pending: (size: CGFloat, progress: Double?,
+                          reduceMotion: Bool)?
+    private var outerLayer: CALayer?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:)") }
+
+    func configure(size: CGFloat, progress: Double?, reduceMotion: Bool) {
+        pending = (size, progress, reduceMotion)
+        let key = "\(size)-\(reduceMotion)-\(bounds.width)x\(bounds.height)"
+        if key != configKey, bounds.width > 0 {
+            configKey = key
+            build()
+        }
+        // 下拉进度逐帧变化只改外层 transform，不重组装。
+        if let outerLayer {
+            let fraction = progress ?? 1
+            let scale = CGFloat(0.72 + 0.28 * min(max(fraction, 0), 1))
+                * size / 100
+            let extraSpin = fraction > 1 ? (fraction - 1) * Double.pi : 0
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            outerLayer.transform = CATransform3DConcat(
+                CATransform3DMakeScale(scale, scale, 1),
+                CATransform3DMakeRotation(CGFloat(extraSpin), 0, 0, 1))
+            CATransaction.commit()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if let pending {
+            configure(size: pending.size, progress: pending.progress,
+                      reduceMotion: pending.reduceMotion)
+        }
+    }
+
+    /// 形变路径缓存：呼吸 3.4s 与 morph 8.4s 的公倍周期
+    /// 142.8s，0.12s 一帧采样 1190 条归一化路径（名义
+    /// size=100、画布 118），全 App 共用一份，合成器
+    /// 在 path 关键帧间插值。点数 120（旧 Canvas 360，
+    /// 团块曲线 120 点已光滑）。
+    private static var cachedPaths: [CGPath]?
+    private static let morphPeriod = 142.8
+
+    private static func petalPaths() -> [CGPath] {
+        if let cachedPaths { return cachedPaths }
+        func triangle(time: Double, period: Double) -> Double {
+            let phase = time.truncatingRemainder(dividingBy: period) / period
+            let raw = phase < 0.5 ? phase * 4 - 1 : 3 - phase * 4
+            return sin(raw * Double.pi / 2)
+        }
+        let steps = 1190
+        let points = 120
+        var paths: [CGPath] = []
+        paths.reserveCapacity(steps + 1)
+        for i in 0...steps {
+            let time = morphPeriod * Double(i) / Double(steps)
+            let breath = 0.27 + 0.07 * triangle(time: time, period: 3.4)
+            let morph = 0.5 + 0.5 * triangle(time: time, period: 8.4)
+            let baseRadius = 40.0 * (1 + 0.03 * morph)
+            let path = CGMutablePath()
+            for step in 0...points {
+                let angle = Double(step) / Double(points) * 2 * Double.pi
+                let radius = baseRadius * (
+                    1 + (1 - morph) * breath * cos(4 * angle)
+                        + (0.05 * (1 - morph) + 0.115 * morph) * cos(8 * angle))
+                let point = CGPoint(x: 59 + radius * cos(angle),
+                                    y: 59 + radius * sin(angle))
+                if step == 0 {
+                    path.move(to: point)
+                } else {
+                    path.addLine(to: point)
+                }
+            }
+            path.closeSubpath()
+            paths.append(path)
+        }
+        cachedPaths = paths
+        return paths
+    }
+
+    private func rotation(period: Double, phaseOffset: Double)
+        -> CAKeyframeAnimation {
+        let anim = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+        anim.values = [NSNumber(value: 0), NSNumber(value: 2 * Double.pi)]
+        anim.keyTimes = [0, 1]
+        anim.duration = period
+        anim.beginTime = CACurrentMediaTime() - phaseOffset
+        anim.repeatCount = .infinity
+        anim.calculationMode = .linear
+        anim.fillMode = .both
+        anim.isRemovedOnCompletion = false
+        return anim
+    }
+
+    private func build() {
+        guard let cfg = pending else { return }
+        layer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        let size = cfg.size
+        let center = CGPoint(x: bounds.width / 2, y: bounds.height / 2)
+        let fraction = cfg.progress ?? 1
+        let scale = CGFloat(0.72 + 0.28 * min(max(fraction, 0), 1))
+            * size / 100
+        let extraSpin = fraction > 1 ? (fraction - 1) * Double.pi : 0
+        let now = Date().timeIntervalSinceReferenceDate
+
+        // 外层：下拉进度缩放 + 超额旋转（静态 transform）。
+        let outer = CALayer()
+        outer.bounds = CGRect(x: 0, y: 0, width: 118, height: 118)
+        outer.position = center
+        outer.transform = CATransform3DConcat(
+            CATransform3DMakeScale(scale, scale, 1),
+            CATransform3DMakeRotation(CGFloat(extraSpin), 0, 0, 1))
+        layer.addSublayer(outer)
+        outerLayer = outer
+
+        // 彩虹 conic 渐变层：整层旋转 = 色相旋转 3.6s/圈。
+        // 方形层半宽 59 > 花瓣峰值半径 55.6，旋转全程
+        // 覆盖蒙版区域不露边。
+        let gradient = CAGradientLayer()
+        gradient.type = .conic
+        gradient.colors = [
+            UIColor(red: 0x2F / 255, green: 0x6B / 255, blue: 1, alpha: 1),
+            UIColor(red: 0, green: 0xC2 / 255, blue: 1, alpha: 1),
+            UIColor(red: 0x21 / 255, green: 0xD0 / 255, blue: 0x7A / 255, alpha: 1),
+            UIColor(red: 0xB8 / 255, green: 0xE6 / 255, blue: 0x3C / 255, alpha: 1),
+            UIColor(red: 1, green: 0xD2 / 255, blue: 0x3F / 255, alpha: 1),
+            UIColor(red: 1, green: 0x7A / 255, blue: 0x3D / 255, alpha: 1),
+            UIColor(red: 1, green: 0x3D / 255, blue: 0x6E / 255, alpha: 1),
+            UIColor(red: 0xB4 / 255, green: 0x4D / 255, blue: 1, alpha: 1),
+            UIColor(red: 0x2F / 255, green: 0x6B / 255, blue: 1, alpha: 1),
+        ].map { $0.cgColor }
+        gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
+        gradient.endPoint = CGPoint(x: 1, y: 0.5)
+        gradient.bounds = CGRect(x: 0, y: 0, width: 118, height: 118)
+        gradient.position = CGPoint(x: 59, y: 59)
+        outer.addSublayer(gradient)
+
+        // 蒙版：形变 path 关键帧 + 团块旋转 7.2s/圈
+        // （嵌套层分别承载，互不抢 transform）。
+        let maskOuter = CALayer()
+        maskOuter.bounds = CGRect(x: 0, y: 0, width: 118, height: 118)
+        maskOuter.position = CGPoint(x: 59, y: 59)
+        let spinLayer = CALayer()
+        spinLayer.bounds = maskOuter.bounds
+        spinLayer.position = CGPoint(x: 59, y: 59)
+        let shape = CAShapeLayer()
+        shape.bounds = maskOuter.bounds
+        shape.position = CGPoint(x: 59, y: 59)
+        shape.fillColor = UIColor.black.cgColor
+        let paths = Self.petalPaths()
+        shape.path = paths.first
+        spinLayer.addSublayer(shape)
+        maskOuter.addSublayer(spinLayer)
+        outer.mask = maskOuter
+
+        guard !cfg.reduceMotion else { return }
+        let pathAnim = CAKeyframeAnimation(keyPath: "path")
+        pathAnim.values = paths
+        pathAnim.keyTimes = (0..<paths.count).map {
+            NSNumber(value: Double($0) / Double(paths.count - 1))
+        }
+        pathAnim.duration = Self.morphPeriod
+        pathAnim.beginTime = CACurrentMediaTime()
+            - now.truncatingRemainder(dividingBy: Self.morphPeriod)
+        pathAnim.repeatCount = .infinity
+        pathAnim.calculationMode = .linear
+        pathAnim.fillMode = .both
+        pathAnim.isRemovedOnCompletion = false
+        shape.add(pathAnim, forKey: "morph")
+        spinLayer.add(rotation(
+            period: 7.2,
+            phaseOffset: now.truncatingRemainder(dividingBy: 7.2)),
+            forKey: "spin")
+        gradient.add(rotation(
+            period: 3.6,
+            phaseOffset: now.truncatingRemainder(dividingBy: 3.6)),
+            forKey: "hue")
+    }
+}
+
+#endif

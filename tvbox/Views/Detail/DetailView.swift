@@ -731,8 +731,13 @@ struct DetailView: View {
             // 解析失败自动换线（常开）：全屏播放中才换，
             // 换不了保留原错误态（重试/关闭）。
             guard showFullScreen else { return }
-            if viewModel.autoSwitchLine() {
-                showToast("线路切换至\(viewModel.selectedFlag)")
+            // 解析失败时 playUrl 可能是上一集尾帧，禁止
+            // 同地址缓存重试误重载旧集，直接重解析/换线。
+            let beforeFlag = viewModel.selectedFlag
+            if viewModel.autoSwitchLine(allowSameAddressRetry: false) {
+                showToast(viewModel.selectedFlag == beforeFlag
+                    ? "重试中"
+                    : "线路切换至\(viewModel.selectedFlag)")
             }
         }
         .onChange(of: viewModel.playUrl) { _, url in
@@ -792,6 +797,7 @@ struct DetailView: View {
                     urlString: url,
                     headers: viewModel.playbackHeaders,
                     sourceSubtitles: viewModel.sourceSubtitles,
+                    reloadToken: viewModel.playReloadToken,
                     startPosition: viewModel.resumeSeconds,
                     onProgressChanged: { seconds, duration in
                         handlePlaybackProgress(url: url, seconds, duration)
@@ -1007,6 +1013,7 @@ struct DetailView: View {
                     urlString: url,
                     headers: viewModel.playbackHeaders,
                     sourceSubtitles: viewModel.sourceSubtitles,
+                    reloadToken: viewModel.playReloadToken,
                     startPosition: viewModel.resumeSeconds,
                     onProgressChanged: { seconds, duration in
                         handlePlaybackProgress(url: url, seconds, duration)
@@ -3028,9 +3035,10 @@ struct DetailView: View {
                 let beforeFlag = viewModel.selectedFlag
                 let switched = viewModel.autoSwitchLine()
                 if switched {
-                    // fail-open 直连重试不换线，文案区分便于截图定位。
+                    // 同地址缓存重试/重解析重试不换线，文案
+                    // 区分便于截图定位（诊断段有具体一级）。
                     showToast(viewModel.selectedFlag == beforeFlag
-                        ? "直连重试中"
+                        ? "重试中"
                         : "线路切换至\(viewModel.selectedFlag)")
                 }
                 return switched
@@ -3590,6 +3598,9 @@ struct FullScreenPlayerView: View {
     let urlString: String
     var headers: [String: String] = [:]
     var sourceSubtitles: [SourceSubtitle] = []
+    /// 同地址强制重载信号（同地址经缓存重试）：递增时
+    /// 播放器重建引擎 load 同一地址，不重新解析。
+    var reloadToken: Int = 0
     var startPosition: Double = 0
     var onProgressChanged: ((Double, Double?) -> Void)? = nil
     var onPlaybackEnded: (() -> Void)? = nil
@@ -3715,6 +3726,7 @@ struct FullScreenPlayerView: View {
                 urlString: urlString,
                 headers: headers,
                 sourceSubtitles: sourceSubtitles,
+                hostReloadToken: reloadToken,
                 startPosition: startPosition,
                 onProgressChanged: onProgressChanged,
                 onPlaybackEnded: onPlaybackEnded,

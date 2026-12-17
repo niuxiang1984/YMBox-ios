@@ -44,7 +44,10 @@ final class SpiderGatewayTests: XCTestCase {
             )
         )
         XCTAssertFalse(SpiderGatewayService.isCatVodBundleURL("https://example.com/config.json"))
-        XCTAssertFalse(SpiderGatewayService.isCatVodBundleURL("file:///tmp/index.js"))
+        // 本地导入包：相对标识与旧绝对 file 路径都认。
+        XCTAssertTrue(SpiderGatewayService.isCatVodBundleURL("file:///tmp/index.js"))
+        XCTAssertTrue(SpiderGatewayService.isCatVodBundleURL(
+            "local-bundle://index.js?sha256=" + String(repeating: "a", count: 64)))
     }
 
     func testRecommendationCatalogIsBrowsableWithoutAdvertisingResourceSearch() {

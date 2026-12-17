@@ -92,6 +92,9 @@ export function loadConfig(overrides = {}) {
     nodeBundleMaxBytes: integer("CATVOD_BUNDLE_MAX_BYTES", 16 * 1024 * 1024),
     nodeBundleDownloadTimeoutMs: integer("CATVOD_BUNDLE_DOWNLOAD_TIMEOUT_MS", 30_000),
     nodeBundleRuntimeDir: path.resolve(process.env.CATVOD_RUNTIME_DIR || "spider-gateway/data/runtime"),
+    localBundleDir: process.env.CATVOD_LOCAL_BUNDLE_DIR
+      ? path.resolve(process.env.CATVOD_LOCAL_BUNDLE_DIR)
+      : undefined,
     jarAllowedHosts: (process.env.SPIDER_JAR_ALLOWED_HOSTS || "")
       .split(",")
       .map((value) => value.trim().toLowerCase())

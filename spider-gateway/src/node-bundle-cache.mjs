@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import dns from "node:dns/promises";
 import { createReadStream } from "node:fs";
-import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
+import { copyFile, mkdir, open, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { GatewayError } from "./errors.mjs";
 import { isPrivateAddress } from "./jar-reference.mjs";
@@ -76,11 +76,50 @@ async function validateBundleDestination(url, allowPrivateNetwork) {
   }
 }
 
+// 本地导入相对标识 local-bundle://<文件名>?sha256=<摘要>：
+// 订阅只存标识，加载时按当前容器 LocalBundles 拼路径；
+// 命名文件缺失/被覆盖时用 .sha256/<摘要>.js 持久副本恢复
+// （2026-12-17，旧绝对路径带容器 UUID 换容器即失效）。
+function parseLocalBundleReference(value) {
+  if (!value.toLowerCase().startsWith("local-bundle://")) return null;
+  const rest = value.slice("local-bundle://".length);
+  const [encodedName, query = ""] = rest.split("?", 2);
+  let fileName;
+  try {
+    fileName = decodeURIComponent(encodedName);
+  } catch {
+    return null;
+  }
+  if (!fileName || fileName.startsWith(".") || fileName.includes("/")
+      || !fileName.toLowerCase().endsWith(".js") || fileName.length <= 3) {
+    return null;
+  }
+  const sha = new URLSearchParams(query).get("sha256")?.toLowerCase();
+  return {
+    fileName,
+    sha256: sha && /^[0-9a-f]{64}$/.test(sha) ? sha : null
+  };
+}
+
+async function copyOver(source, destination) {
+  await mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
+  const temporary = path.join(
+    path.dirname(destination), `.tmp-${randomUUID()}.js`);
+  try {
+    await copyFile(source, temporary);
+    await rename(temporary, destination);
+  } catch (error) {
+    await unlink(temporary).catch(() => {});
+    throw error;
+  }
+}
+
 export class NodeBundleCache {
   constructor(options) {
     this.cacheDir = options.nodeBundleCacheDir;
     this.allowedURLs = options.nodeBundleAllowedURLs
-      .filter((value) => !value.trim().startsWith("file://"))
+      .filter((value) => !value.trim().startsWith("file://")
+        && !value.trim().toLowerCase().startsWith("local-bundle://"))
       .map((value) => parseBundleURL(value, true).url.toString());
     this.allowHTTP = options.nodeBundleAllowHTTP === true;
     this.allowChecksumRedirects = options.nodeBundleAllowChecksumRedirects === true;
@@ -90,14 +129,94 @@ export class NodeBundleCache {
     this.timeoutMs = options.nodeBundleDownloadTimeoutMs;
     this.inflight = new Map();
     this.completed = new Map();
+    // iOS runtimeDir=configRoot/runtime，兄弟目录即
+    // LocalBundles；显式配置优先（macOS 持久目录不同根）。
+    this.localBundleDir = options.localBundleDir
+      || (options.nodeBundleRuntimeDir
+        ? path.join(path.dirname(options.nodeBundleRuntimeDir), "LocalBundles")
+        : null);
     this.artifactCacheTTLms = options.artifactCacheTTLms || 30_000;
     this.artifactCacheEntries = options.artifactCacheEntries || 32;
   }
 
+  async #localArtifact(filePath, sourceURL) {
+    let info;
+    try {
+      info = await stat(filePath);
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    }
+    if (!info.isFile() || info.size === 0 || info.size > this.maxBytes) {
+      throw new GatewayError("INVALID_BUNDLE_URL",
+        "Local CatVod bundle is empty or too large", 400);
+    }
+    const digests = await fileDigests(filePath);
+    return { path: filePath, digest: digests.sha256, sourceURL };
+  }
+
+  async #seedSHACopy(artifact) {
+    if (!this.localBundleDir) return;
+    const destination = path.join(
+      this.localBundleDir, ".sha256", `${artifact.digest}.js`);
+    if (path.resolve(destination) === path.resolve(artifact.path)) return;
+    try {
+      await stat(destination);
+    } catch {
+      await copyOver(artifact.path, destination).catch(() => {});
+    }
+  }
+
+  async #resolveLocal(reference, sourceURL) {
+    if (!this.localBundleDir) {
+      throw new GatewayError("LOCAL_BUNDLE_MISSING",
+        "本地接口文件不存在，请重新导入该 .js 文件", 400);
+    }
+    const namedPath = path.join(this.localBundleDir, reference.fileName);
+    const shaPath = reference.sha256
+      ? path.join(this.localBundleDir, ".sha256", `${reference.sha256}.js`)
+      : null;
+    const named = await this.#localArtifact(namedPath, sourceURL);
+    if (named) {
+      if (reference.sha256 && named.digest !== reference.sha256 && shaPath) {
+        const saved = await this.#localArtifact(shaPath, sourceURL)
+          .catch(() => null);
+        if (saved && saved.digest === reference.sha256) {
+          // 命名文件被同名新包覆盖/损坏，以保存版本为准恢复。
+          try {
+            await copyOver(shaPath, namedPath);
+            return { ...saved, path: namedPath };
+          } catch {
+            return saved;
+          }
+        }
+      }
+      await this.#seedSHACopy(named);
+      return named;
+    }
+    if (shaPath) {
+      const saved = await this.#localArtifact(shaPath, sourceURL)
+        .catch(() => null);
+      if (saved && saved.digest === reference.sha256) {
+        try {
+          await copyOver(shaPath, namedPath);
+          return { ...saved, path: namedPath };
+        } catch {
+          return saved;
+        }
+      }
+    }
+    throw new GatewayError("LOCAL_BUNDLE_MISSING",
+      "本地接口文件不存在，请重新导入该 .js 文件", 400);
+  }
+
   async resolve(reference) {
-    // 本地猫源包（用户 2026-12-15，参考 ReelFlow）：
-    // file:// 路径直接读，摘要照算，会话按 digest 隔离。
     const trimmed = reference.trim();
+    const local = parseLocalBundleReference(trimmed);
+    if (local) return this.#resolveLocal(local, trimmed);
+    // 本地猫源包旧形态 file:// 绝对路径（用户 2026-12-15）：
+    // 路径还在直接读；容器已换导致 ENOENT 时按文件名到
+    // 当前容器 LocalBundles 找（旧 jar/旧记录未迁移兜底）。
     if (trimmed.startsWith("file://")) {
       const filePath = decodeURIComponent(
         new URL(trimmed).pathname);
@@ -105,29 +224,19 @@ export class NodeBundleCache {
         throw new GatewayError("INVALID_BUNDLE_URL",
           "Local CatVod bundle must end with .js", 400);
       }
-      let info;
-      try {
-        info = await stat(filePath);
-      } catch (error) {
-        // Saved local-bundle path whose file is gone (container
-        // changed with Bundle ID, file deleted): raw ENOENT stat
-        // told the user nothing (2026-12-17). Name the remedy.
-        if (error.code === "ENOENT") {
-          throw new GatewayError("LOCAL_BUNDLE_MISSING",
-            "本地接口文件不存在，请重新导入该 .js 文件", 400);
-        }
-        throw error;
+      const artifact = await this.#localArtifact(filePath, trimmed);
+      if (artifact) {
+        await this.#seedSHACopy(artifact);
+        return artifact;
       }
-      if (!info.isFile() || info.size === 0
-          || info.size > this.maxBytes) {
-        throw new GatewayError("INVALID_BUNDLE_URL",
-          "Local CatVod bundle is empty or too large", 400);
+      const segments = filePath.split("/");
+      if (segments[segments.length - 2] === "LocalBundles") {
+        return this.#resolveLocal(
+          { fileName: segments[segments.length - 1], sha256: null },
+          trimmed);
       }
-      const digests = await fileDigests(filePath);
-      return {
-        path: filePath, digest: digests.sha256,
-        sourceURL: trimmed
-      };
+      throw new GatewayError("LOCAL_BUNDLE_MISSING",
+        "本地接口文件不存在，请重新导入该 .js 文件", 400);
     }
     const parsed = parseBundleURL(trimmed, true);
     assertAllowedURL(parsed.url, this.allowedURLs, this.allowHTTP);

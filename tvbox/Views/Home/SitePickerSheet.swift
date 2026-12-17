@@ -10,7 +10,7 @@ struct SitePickerSheet: View {
     /// 打开配置管理（设置页）。
     let onOpenConfigManagement: () -> Void
 
-    @StateObject private var settingsVM = SettingsViewModel()
+    @StateObject private var settingsVM = SettingsViewModel.shared
     @StateObject private var apiConfig = ApiConfig.shared
     @State private var searchText = ""
     @Environment(\.dismiss) private var dismiss

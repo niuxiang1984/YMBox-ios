@@ -4,6 +4,11 @@ import SwiftUI
 /// 设置 ViewModel
 @MainActor
 class SettingsViewModel: ObservableObject {
+    /// 全 App 共用同一实例：首页站点弹层、设置页、ContentView
+    /// 此前各建一份，首页切换接口后设置页开关仍显示旧接口，
+    /// 重启才同步。共用后任一处切换各处即时刷新。
+    static let shared = SettingsViewModel()
+
     /// 当输入地址是“多仓库入口”时，先弹出候选仓库供用户确认。
     struct PendingMultiRepoSelection: Identifiable {
         /// 当前待选择的是点播仓库还是直播仓库。
@@ -84,15 +89,28 @@ class SettingsViewModel: ObservableObject {
     /// 3) 回填播放/缓存相关设置
     init() {
         let defaults = UserDefaults.standard
-        let savedVod = PrivateSettingsStore.value(
+        // 本地导入旧记录绝对路径迁移成相对标识并回写，
+        // 容器变化后当前接口不再指向旧 UUID 目录。
+        let storedVod = PrivateSettingsStore.value(
             for: .vodURL,
             migratingLegacyKey: HawkConfig.API_URL
         )
+        let savedVod = LocalBundleStore.migratedReference(storedVod)
         vodApiUrl = savedVod
-        liveApiUrl = PrivateSettingsStore.value(
+        let storedLive = PrivateSettingsStore.value(
             for: .liveURL,
             migratingLegacyKey: HawkConfig.LIVE_API_URL
         )
+        liveApiUrl = LocalBundleStore.migratedReference(storedLive)
+        if savedVod != storedVod {
+            try? PrivateSettingsStore.save(
+                savedVod, for: .vodURL, legacyKey: HawkConfig.API_URL)
+        }
+        if liveApiUrl != storedLive {
+            try? PrivateSettingsStore.save(
+                liveApiUrl, for: .liveURL,
+                legacyKey: HawkConfig.LIVE_API_URL)
+        }
         // 跟随开关迁移：无存值时直播地址为空=跟随、有地址=不跟随。
         if defaults.object(forKey: HawkConfig.LIVE_FOLLOW_VOD) == nil {
             liveFollowVod = liveApiUrl.trimmingCharacters(
@@ -151,8 +169,10 @@ class SettingsViewModel: ObservableObject {
     func loadConfig(presentInspection: Bool = false) async {
         guard !isLoadingConfig else { return }
         configInspectionResult = nil
-        let trimmedVod = vodApiUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedLive = liveApiUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 编辑表单/旧记录里粘的绝对本地路径也迁移，保存的
+        // 当前接口与订阅列表只留相对标识。
+        let trimmedVod = LocalBundleStore.migratedReference(vodApiUrl)
+        let trimmedLive = LocalBundleStore.migratedReference(liveApiUrl)
         guard !trimmedVod.isEmpty else {
             configError = "请输入点播接口地址"
             return
@@ -410,13 +430,30 @@ class SettingsViewModel: ObservableObject {
     /// 读取用户配置列表，并把升级前已经保存的当前点播地址纳入列表。
     private func loadSavedVodConfigs(migratingCurrentURL currentURL: String) {
         let stored = PrivateSettingsStore.value(for: .savedVodConfigs)
-        savedVodConfigs = SavedVodConfig.decode(from: stored)
+        var decoded = SavedVodConfig.decode(from: stored)
             .sorted { $0.lastUsedAt > $1.lastUsedAt }
-
-        let trimmedURL = currentURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedURL.isEmpty else { return }
+        let decodedCount = decoded.count
 
         var needsPersistence = false
+        // 本地导入旧记录绝对路径 → 相对标识；迁移后同名
+        // 重复（旧路径一条、新标识一条）按身份去重留最近。
+        for index in decoded.indices {
+            let migrated = LocalBundleStore.migratedReference(decoded[index].url)
+            if migrated != decoded[index].url {
+                decoded[index].url = migrated
+                needsPersistence = true
+            }
+        }
+        var seenIdentities = Set<String>()
+        decoded = decoded.filter {
+            seenIdentities.insert(
+                ApiConfig.normalizeConfigUrl($0.url)).inserted
+        }
+        savedVodConfigs = decoded
+        if savedVodConfigs.count != decodedCount {
+            needsPersistence = true
+        }
+
         for index in savedVodConfigs.indices
         where ["待检测", "待重新加载检测"].contains(
             savedVodConfigs[index].configurationProtocol
@@ -427,7 +464,9 @@ class SettingsViewModel: ObservableObject {
             needsPersistence = true
         }
 
-        if Self.matchingSavedConfig(for: trimmedURL, in: savedVodConfigs) == nil {
+        let trimmedURL = LocalBundleStore.migratedReference(currentURL)
+        if !trimmedURL.isEmpty,
+           Self.matchingSavedConfig(for: trimmedURL, in: savedVodConfigs) == nil {
             savedVodConfigs.insert(
                 SavedVodConfig(
                     name: SavedVodConfig.displayName(for: trimmedURL),
@@ -447,10 +486,11 @@ class SettingsViewModel: ObservableObject {
 
     /// 新增或更新配置检测信息，并将最近使用项放到列表首位。
     private func saveLoadedVodConfig(
-        url: String,
+        url rawURL: String,
         inspection: VodConfigInspectionResult,
         nameOverride: String = ""
     ) throws {
+        let url = LocalBundleStore.migratedReference(rawURL)
         let existing = Self.matchingSavedConfig(for: url, in: savedVodConfigs)
         let trimmedName = nameOverride.trimmingCharacters(
             in: .whitespacesAndNewlines)
@@ -484,14 +524,35 @@ class SettingsViewModel: ObservableObject {
 
     private func loadSavedLiveConfigs(migratingCurrentURL currentURL: String) {
         let stored = PrivateSettingsStore.value(for: .savedLiveConfigs)
-        savedLiveConfigs = SavedLiveConfig.decode(from: stored)
+        var decoded = SavedLiveConfig.decode(from: stored)
             .sorted { $0.lastUsedAt > $1.lastUsedAt }
-        let trimmed = currentURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let decodedCount = decoded.count
+        var needsPersistence = false
+        for index in decoded.indices {
+            let migrated = LocalBundleStore.migratedReference(decoded[index].url)
+            if migrated != decoded[index].url {
+                decoded[index].url = migrated
+                needsPersistence = true
+            }
+        }
+        var seenIdentities = Set<String>()
+        decoded = decoded.filter {
+            seenIdentities.insert(
+                ApiConfig.normalizeConfigUrl($0.url)).inserted
+        }
+        savedLiveConfigs = decoded
+        if savedLiveConfigs.count != decodedCount {
+            needsPersistence = true
+        }
+        let trimmed = LocalBundleStore.migratedReference(currentURL)
         guard !trimmed.isEmpty,
               !savedLiveConfigs.contains(where: {
                   ApiConfig.normalizeConfigUrl($0.url)
                       == ApiConfig.normalizeConfigUrl(trimmed)
-              }) else { return }
+              }) else {
+            if needsPersistence { try? persistSavedLiveConfigs() }
+            return
+        }
         savedLiveConfigs.insert(
             SavedLiveConfig(
                 name: SavedVodConfig.displayName(for: trimmed),
@@ -504,8 +565,7 @@ class SettingsViewModel: ObservableObject {
 
     /// 直播地址单独填写且加载成功时加入直播订阅列表（名称取表单草稿）。
     private func saveLoadedLiveConfigIfNeeded(resolvedLive: String) throws {
-        let trimmedLive = liveApiUrl.trimmingCharacters(
-            in: .whitespacesAndNewlines)
+        let trimmedLive = LocalBundleStore.migratedReference(liveApiUrl)
         guard !liveFollowVod, !trimmedLive.isEmpty else { return }
         let existing = savedLiveConfigs.first {
             ApiConfig.normalizeConfigUrl($0.url)
@@ -573,7 +633,7 @@ class SettingsViewModel: ObservableObject {
     func updateSavedVodConfig(
         _ config: SavedVodConfig, name: String, url: String
     ) async {
-        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = LocalBundleStore.migratedReference(url)
         guard !trimmedURL.isEmpty,
               let index = savedVodConfigs.firstIndex(where: { $0.id == config.id })
         else { return }
@@ -603,7 +663,7 @@ class SettingsViewModel: ObservableObject {
     func updateSavedLiveConfig(
         _ config: SavedLiveConfig, name: String, url: String
     ) async {
-        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = LocalBundleStore.migratedReference(url)
         guard !trimmedURL.isEmpty,
               let index = savedLiveConfigs.firstIndex(where: { $0.id == config.id })
         else { return }
@@ -736,7 +796,11 @@ class SettingsViewModel: ObservableObject {
     private func loadApiHistory() {
         let defaults = UserDefaults.standard
         let stored = defaults.stringArray(forKey: "api_history") ?? []
-        apiHistory = stored.filter { !SensitiveURLRedactor.containsSensitiveData($0) }
+        var seen = Set<String>()
+        apiHistory = stored
+            .map { LocalBundleStore.migratedReference($0) }
+            .filter { !SensitiveURLRedactor.containsSensitiveData($0) }
+            .filter { seen.insert($0).inserted }
         // 升级时主动移除旧版留下的带凭据历史。
         if apiHistory != stored {
             defaults.set(apiHistory, forKey: "api_history")

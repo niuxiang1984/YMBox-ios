@@ -15,6 +15,7 @@ export async function startMobileGateway(bridge, dependencies = {}) {
     cacheDir: path.join(initial.cacheRoot, 'jars'),
     nodeBundleCacheDir: path.join(initial.cacheRoot, 'bundles'),
     nodeBundleRuntimeDir: path.join(initial.configRoot || initial.cacheRoot, 'runtime'),
+    localBundleDir: path.join(initial.configRoot || initial.cacheRoot, 'LocalBundles'),
     nodeBundleAllowHTTP: initial.nodeBundleAllowedURLs.some(url => url.startsWith('http://')),
     // Resident session: the engine's own /website config center listens
     // on 9988 and must stay reachable (browser/WebView) while the app is

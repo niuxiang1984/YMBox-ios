@@ -44,7 +44,7 @@ final class MobileSpiderGateway {
         // LocalBundles 随网关启动建好，本地导入/已保存本地接口
         // 不因目录不存在 ENOENT（2026-12-17）。
         try FileManager.default.createDirectory(
-            at: configDirectory.appendingPathComponent("LocalBundles", isDirectory: true),
+            at: configDirectory.appendingPathComponent("LocalBundles/.sha256", isDirectory: true),
             withIntermediateDirectories: true)
         let config = try JSONSerialization.data(withJSONObject: [
             "token": authenticationToken,

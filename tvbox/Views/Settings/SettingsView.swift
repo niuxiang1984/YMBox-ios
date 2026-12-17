@@ -25,7 +25,7 @@ struct SettingsView: View {
         }
     }
     
-    @StateObject private var viewModel = SettingsViewModel()
+    @StateObject private var viewModel = SettingsViewModel.shared
     @StateObject private var apiConfig = ApiConfig.shared
     @ObservedObject private var sourceVerification = SourceVerificationStore.shared
     @ObservedObject private var verificationProbe = SourceVerificationProbe.shared
@@ -698,25 +698,10 @@ struct SettingsView: View {
         let scoped = picked.startAccessingSecurityScopedResource()
         defer { if scoped { picked.stopAccessingSecurityScopedResource() } }
         do {
-            let support = try FileManager.default.url(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask, appropriateFor: nil, create: true)
-            // 落在 MobileSpiderConfig 目录内与凭据 runtime 同根，
-            // 备份/迁移按同一棵目录走。
-            let dir = support.appendingPathComponent(
-                "TVBox/MobileSpiderConfig/LocalBundles", isDirectory: true)
-            try FileManager.default.createDirectory(
-                at: dir, withIntermediateDirectories: true)
-            var name = picked.lastPathComponent
-            if !name.lowercased().hasSuffix(".js") {
-                name += ".js"
-            }
-            let destination = dir.appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: destination.path) {
-                try FileManager.default.removeItem(at: destination)
-            }
-            try FileManager.default.copyItem(at: picked, to: destination)
-            viewModel.vodApiUrl = destination.absoluteString
+            // 落在 MobileSpiderConfig/LocalBundles 与凭据
+            // runtime 同根，并留 SHA 副本；只存相对标识，
+            // 容器 UUID 变化不再让已保存接口失效。
+            viewModel.vodApiUrl = try LocalBundleStore.importFile(at: picked)
             viewModel.configNameInput =
                 picked.deletingPathExtension().lastPathComponent
             Task {

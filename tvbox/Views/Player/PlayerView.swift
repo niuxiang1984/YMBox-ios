@@ -130,6 +130,9 @@ struct PlayerView: View {
     let urlString: String
     var headers: [String: String] = [:]
     var sourceSubtitles: [SourceSubtitle] = []
+    /// 宿主同地址强制重载信号（同地址经缓存重试）：url
+    /// 不变时递增触发引擎重 load，续播当前位置。
+    var hostReloadToken: Int = 0
     var startPosition: Double = 0
     var onProgressChanged: ((Double, Double?) -> Void)? = nil
     var onPlaybackEnded: (() -> Void)? = nil
@@ -283,6 +286,9 @@ struct PlayerView: View {
         playbackStarted = false
         allEnginesFailed = false
         triedEngines = []
+        // 重载后再失败须能再次请求宿主下一级重试/换线，
+        // 不被同地址只请求一次的守卫挡死。
+        autoLineRequestedURL = nil
         reloadToken += 1
     }
 
@@ -363,6 +369,13 @@ struct PlayerView: View {
             lastKnownPosition = 0
             outroTriggeredURL = nil
             autoLineRequestedURL = nil
+        }
+        .onChange(of: hostReloadToken) { _, token in
+            // 同地址经缓存重试：url 不变，强制重建引擎
+            // load 同一（缓存代理）地址，childStartPosition
+            // 以 lastKnownPosition 续播，不回片头。
+            guard token != 0 else { return }
+            retryCurrentEngine()
         }
         .task(id: "\(selectedEngine.rawValue)-\(urlString)-\(reloadToken)") {
             // 起播看门狗：25 秒进度没推进（无限缓冲/黑屏卡死）
@@ -538,7 +551,9 @@ struct AVPlayerContentView: View {
                 onLongPressStart: startBoost,
                 onLongPressEnd: endBoost,
                 isLocked: chrome.locked,
-                seekPreviewImage: seekPreview.image,
+                seekPreviewImage: seekPreviewThumbnail
+                    ? seekPreview.image : nil,
+                seekPreviewEnabled: seekPreviewThumbnail,
                 controlsVisible: chrome.showControls,
                 popupPresented: chrome.popupPresented,
                 isFullScreen: isFullScreen,
@@ -750,7 +765,9 @@ struct AVPlayerContentView: View {
         #if os(iOS)
         model.screenshotAvailable = isFullScreen
         #endif
-        model.seekPreviewImage = seekPreview.image
+        model.seekPreviewEnabled = seekPreviewThumbnail
+        model.seekPreviewImage = seekPreviewThumbnail
+            ? seekPreview.image : nil
         return model
     }
 

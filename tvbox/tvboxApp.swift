@@ -180,8 +180,10 @@ class AppState: ObservableObject {
             PrivateSettingsStore.value(for: .vodURL, migratingLegacyKey: HawkConfig.API_URL),
             PrivateSettingsStore.value(for: .liveURL, migratingLegacyKey: HawkConfig.LIVE_API_URL)
         )
-        let trimmedVod = saved.0.trimmingCharacters(in: .whitespacesAndNewlines)
-        var trimmedLive = saved.1.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 冷启动恢复先迁移本地导入旧绝对路径，首帧加载
+        // 就走相对标识拼当前容器，不等设置页初始化。
+        let trimmedVod = LocalBundleStore.migratedReference(saved.0)
+        var trimmedLive = LocalBundleStore.migratedReference(saved.1)
         // 直播跟随点播源（默认开）：开时直播用点播配置，单独
         // 保存的直播地址不参与启动加载。旧数据无开关存值时按
         // 直播地址空否迁移（空=跟随）。

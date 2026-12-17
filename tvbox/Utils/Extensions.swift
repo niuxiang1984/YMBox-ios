@@ -385,6 +385,11 @@ enum SensitiveURLRedactor {
 
     static func redact(_ value: String) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 本地导入标识展示文件名即可，摘要不进界面/诊断；
+        // containsSensitiveData 据此把本地标识挡在历史外。
+        if let reference = LocalBundleStore.parse(trimmed) {
+            return "本地文件：\(reference.fileName)"
+        }
         let authorityRedacted = redactAuthority(in: trimmed)
         guard var components = URLComponents(string: authorityRedacted) else {
             return authorityRedacted

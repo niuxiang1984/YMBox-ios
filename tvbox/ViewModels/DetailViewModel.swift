@@ -67,6 +67,11 @@ class DetailViewModel: ObservableObject {
     /// 自动切集黑屏花瓣「正在解析播放地址」约 3 秒）。
     /// 新地址发布时整体替换，播放器 onChange 接管/正式 load。
     @Published var playUrl: String?
+    /// 同地址强制重载信号：同地址经缓存重试时 playUrl
+    /// 字符串不变，SwiftUI 不会重载播放器，靠递增此
+    /// token 通知宿主重建引擎 load（缓存块原地复用，
+    /// 不重新解析）。新地址发布不递增（url 变化自带重载）。
+    @Published var playReloadToken = 0
     /// 新集地址解析中（预载未命中等待在途/正式解析/净化代理）。
     /// 宿主据此在尾帧上叠加宽限后花瓣，不挂全屏占位。
     @Published var isResolvingPlayback = false
@@ -132,16 +137,25 @@ class DetailViewModel: ObservableObject {
     /// M3U8 净化任务/令牌（切集换线取消旧净化防串地址）。
     private var purifyTask: Task<Void, Never>?
     private var purifyToken = UUID()
-    /// 未净化/未代理改写的原始播放地址（fail-open 回退用）：
-    /// 引擎打开改写地址失败时先以原地址直连重试一次，
-    /// 再自动换线，绝不让净化/代理拖垮全部播放。
+    /// 未净化/未代理改写的原始播放地址（同地址缓存重试/
+    /// fail-open 重解析用）：失败链为同地址经缓存代理
+    /// 重载一次 → 重解析新鲜地址（仍经缓存代理，复用
+    /// 已落盘块）→ 自动换线。旧版 fail-open 直连跳过
+    /// 净化/代理/落盘缓存，缓存条再多也用不上、观感
+    /// 即「明明有缓存还要重新解析重新缓冲」（用户
+    /// 2026-12-17 两次），故重试全程保留缓存代理路径。
     private var rawPlayURL: String?
+    /// 当前地址是否带本地直链代理要求（百度探活全拒）：
+    /// 同地址重试重新发布时原样带回，不丢代理。
+    private var lastLocalProxy = false
+    /// 同地址经缓存重试已试（每集每线一次）。
+    private var cacheRetryTried = false
+    /// fail-open 重解析已试（每集每线一次）。
     private var rawRetryTried = false
     /// fail-open 新鲜地址重试进行中：publishPlayUrl 不重置
-    /// rawRetryTried，防新地址与旧不同导致无限重试。
+    /// cacheRetryTried/rawRetryTried，防新地址与旧不同
+    /// 导致无限重试。
     private var failOpenRetryInFlight = false
-    /// fail-open 直连重试跳过净化/代理改写（一次性消费）。
-    private var bypassRewriteOnce = false
     /// 起播分段计时：beginPlayback 起点与解析段耗时，
     /// publishPlayUrl 补净化/代理段写入诊断（探活耗时在
     /// 解析诊断内，load/首帧段由播放器补）。
@@ -175,6 +189,7 @@ class DetailViewModel: ObservableObject {
         var diagnostic: String?
         var artworkURL: URL? = nil
         var fetchedBytes: Int = 0
+        var localProxy = false
         var preparedAt = Date()
     }
     private var preparedPlaybacks: [String: PreparedPlayback] = [:]
@@ -327,6 +342,9 @@ class DetailViewModel: ObservableObject {
         if !isAutoSwitch {
             autoSwitchTriedFlags = []
         }
+        // 换线（含自动换线）新线自带一轮缓存重试/重解析。
+        cacheRetryTried = false
+        rawRetryTried = false
 
         selectedFlag = flag
         vodInfo?.playFlag = flag
@@ -380,6 +398,8 @@ class DetailViewModel: ObservableObject {
                    episodeID: vodInfo?.currentEpisode?.url ?? "")]
             : []
         autoSwitchTriedFlags = []
+        cacheRetryTried = false
+        rawRetryTried = false
         selectedEpisodeIndex = index
         vodInfo?.playIndex = index
         resumeSeconds = 0
@@ -461,6 +481,8 @@ class DetailViewModel: ObservableObject {
         guard let episode = vodInfo?.currentEpisode else { return false }
         guard !isPlaying else { return true }
         autoSwitchTriedFlags = []
+        cacheRetryTried = false
+        rawRetryTried = false
         isPlaying = true
         beginPlayback(episodeID: episode.url, flag: selectedFlag,
                       reason: "点播当前集")
@@ -495,9 +517,23 @@ class DetailViewModel: ObservableObject {
         SparseMediaCache.shared.clearAll(reason: "返回退出播放器")
     }
 
+    /// 发布地址到播放器：与当前地址相同（同地址缓存重试
+    /// 改写回退原址/预备结果同址再消费）时递增重载
+    /// token 强制引擎重 load，否则字符串不变播放器
+    /// 不动、失败态无人再触发下一级重试而卡死。
+    private func assignPlayUrl(_ url: String) {
+        if playUrl == url {
+            playReloadToken += 1
+        }
+        playUrl = url
+    }
+
     /// 发布播放地址：m3u8 且去广告开时先净化（短超时，
     /// 失败回退原地址），其余直连零开销。净化期间 playUrl
     /// 保持 nil 全屏占位，净化每跳 1.5 秒封顶不阻塞更久。
+    /// fail-open 重解析的新鲜地址也走本路径：净化/缓存
+    /// 代理全保留，同集 cacheIdentity 不变，已落盘块
+    /// 经总长/ETag 校验后复用，不再直连弃缓存。
     private func publishPlayUrl(_ url: String,
                                 localProxy: Bool = false,
                                 diagnostic: String? = nil) {
@@ -505,27 +541,25 @@ class DetailViewModel: ObservableObject {
             AppDiagnosticStore.shared.resolveNote = diagnostic
         }
         if rawPlayURL != url, !failOpenRetryInFlight {
+            cacheRetryTried = false
             rawRetryTried = false
         }
         failOpenRetryInFlight = false
         rawPlayURL = url
+        lastLocalProxy = localProxy
         purifyTask?.cancel()
         let token = UUID()
         purifyToken = token
-        let bypass = bypassRewriteOnce
-        bypassRewriteOnce = false
-        let needsPurify = !bypass
-            && M3u8Purifier.shouldPurify(url, flag: selectedFlag)
-        let needsProxy = !bypass && AppSettings.prebufferToFile
+        let needsPurify = M3u8Purifier.shouldPurify(url, flag: selectedFlag)
+        let needsProxy = AppSettings.prebufferToFile
             && PrebufferCacheService.isHLS(url)
-        // 百度探活全拒的本地直链代理不随 fail-open bypass 跳过：
-        // 直连已被探活+真机双证被拒，跳过等于必失败。
+        // 百度探活全拒的本地直链代理不可跳过：直连已被
+        // 探活+真机双证被拒，跳过等于必失败。
         let needsDirectProxy = localProxy
             && !PrebufferCacheService.isHLS(url)
         // 全资源落盘：预缓冲开时直链/网盘/远程直链统一走
-        // 本机代理稀疏落盘缓存（fail-open bypass 时直连
-        // 重试不经代理，保一次性地址退路）。
-        let needsDirectCache = !bypass && AppSettings.prebufferToFile
+        // 本机代理稀疏落盘缓存。
+        let needsDirectCache = AppSettings.prebufferToFile
             && !PrebufferCacheService.isHLS(url)
             && PrebufferCacheService.validatedHTTPURL(url) != nil
             && !PrebufferCacheService.isOwnProxyURL(url)
@@ -533,11 +567,11 @@ class DetailViewModel: ObservableObject {
         guard needsPurify || needsProxy || needsDirectProxy
             || needsDirectCache else {
             playbackDiagnostic = Self.diagnostic(
-                stage: bypass ? "直连重试" : "直连", urlString: url)
+                stage: "直连", urlString: url)
             AppDiagnosticStore.shared.startupTimingNote =
                 "解析\(resolveElapsedMs.map { "\($0)ms" } ?? "—")"
                 + " · 净化/代理0ms（直连）"
-            playUrl = url
+            assignPlayUrl(url)
             endResolveTracking(outcome: "地址发布")
             return
         }
@@ -606,7 +640,7 @@ class DetailViewModel: ObservableObject {
             AppDiagnosticStore.shared.startupTimingNote =
                 "解析\(resolveMs.map { "\($0)ms" } ?? "—")"
                 + " · 净化/代理\(Int(Date().timeIntervalSince(rewriteStartedAt) * 1000))ms（\(stage)）"
-            self.playUrl = finalURL
+            self.assignPlayUrl(finalURL)
             self.endResolveTracking(outcome: "地址发布")
             PrebufferCacheService.shared.evictIfNeeded()
         }
@@ -629,18 +663,71 @@ class DetailViewModel: ObservableObject {
         isPlaying = false
     }
 
-    /// 自动换线（常开无开关，对齐 YMBox）：播放失败时按线路
-    /// 展示顺序从当前线往后找第一条未试过且有集的线路，
-    /// 同集保留进度切换；全部试完返回 false 显错误态。
+    /// 同地址经缓存重试一次（失败链第一级）：不重新解析，
+    /// 当前地址已是自家缓存代理则同址强制重载（已落盘
+    /// 块本地应答，未缓存段才回源同地址）；当前是直连
+    /// 且预缓冲开则把原始地址重新发布经缓存代理改写
+    /// （同集 cacheIdentity 复用已落盘块）。无缓存路径
+    /// （预缓冲关直连/本地文件）返回 false 直接进重解析。
+    /// 地址真失效（签名过期）时本级再失败，由下一级
+    /// 重解析新鲜地址兜底，不循环（每集每线只试一次）。
+    private func retrySameAddressViaCache(progress: Double) -> Bool {
+        guard !cacheRetryTried, !isResolvingPlayback,
+              let current = playUrl, !current.isEmpty else {
+            return false
+        }
+        if PrebufferCacheService.isOwnProxyURL(current) {
+            cacheRetryTried = true
+            resumeSeconds = progress
+            realtimeProgressSeconds = progress
+            isPlaying = true
+            playbackDiagnostic = Self.diagnostic(
+                stage: "缓存重试", urlString: current)
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "同地址缓存重试 第\(selectedEpisodeIndex + 1)集 "
+                + "经缓存代理同址重载不重解析 保进度\(Int(progress))s")
+            playReloadToken += 1
+            return true
+        }
+        guard AppSettings.prebufferToFile,
+              let raw = rawPlayURL, !raw.isEmpty,
+              PrebufferCacheService.isHLS(raw)
+                || (PrebufferCacheService.validatedHTTPURL(raw) != nil
+                    && !PrebufferCacheService.isOwnProxyURL(raw))
+        else { return false }
+        cacheRetryTried = true
+        resumeSeconds = progress
+        realtimeProgressSeconds = progress
+        isPlaying = true
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "同地址缓存重试 第\(selectedEpisodeIndex + 1)集 "
+            + "直连改经缓存代理不重解析 保进度\(Int(progress))s")
+        // 重新发布走净化/缓存代理改写；改写回退原址时
+        // assignPlayUrl 递增重载 token，不卡失败态。
+        publishPlayUrl(raw, localProxy: lastLocalProxy)
+        return true
+    }
+
+    /// 自动换线（常开无开关，对齐 YMBox）：失败链依次为
+    /// 同地址经缓存重试 → fail-open 重解析新鲜地址（保留
+    /// 缓存代理路径）→ 按线路展示顺序换下一条未试线路，
+    /// 全程同集保留进度；全部试完返回 false 显错误态。
     /// 每集每轮各线只试一次，不回绕。
+    /// `allowSameAddressRetry`：解析失败触发时 playUrl 可能
+    /// 是上一集尾帧地址，禁止同地址重试误重载旧集，
+    /// 调用方传 false 直接进重解析/换线。
     @discardableResult
-    func autoSwitchLine() -> Bool {
+    func autoSwitchLine(allowSameAddressRetry: Bool = true) -> Bool {
         guard isPlaying || playUrl != nil || playbackResolveFailedCount > 0,
               let info = vodInfo else { return false }
-        // fail-open 第一级：重新解析新鲜地址直连重试（跳过
-        // 预载消费/净化/代理）。旧版复用 rawPlayURL 同一地址，
-        // 该地址已被详情预加载的净化拉取+片头预拉提前消费，
-        // 一次性 token/时效签名源站上回退必然再失败。
+        if allowSameAddressRetry,
+           retrySameAddressViaCache(
+               progress: max(currentPlaybackSeconds(), 0)) {
+            return true
+        }
+        // fail-open 第二级：重新解析新鲜地址重试，跳过预载
+        // 消费（预备地址可能已死），但净化/缓存代理全保留
+        // （publishPlayUrl 正常改写，同集已落盘块复用）。
         if !rawRetryTried, let episode = info.currentEpisode {
             // fail-open 同集重载必须保当前进度：宿主起播点
             // 只读 resumeSeconds，实时进度在 realtime 里，
@@ -651,7 +738,6 @@ class DetailViewModel: ObservableObject {
             realtimeProgressSeconds = progress
             rawRetryTried = true
             failOpenRetryInFlight = true
-            bypassRewriteOnce = true
             purifyTask?.cancel()
             purifyToken = UUID()
             preparedPlaybacks.removeValue(
@@ -659,7 +745,7 @@ class DetailViewModel: ObservableObject {
                                     index: selectedEpisodeIndex,
                                     episodeID: episode.url))
             playbackDiagnostic = Self.diagnostic(
-                stage: "直连重试", urlString: rawPlayURL ?? episode.url)
+                stage: "重解析重试", urlString: rawPlayURL ?? episode.url)
             isPlaying = true
             // fail-open 重解析保留当前帧，不挂黑屏占位。
             // 二次触发定性：刚消费预载命中又失败走 fail-open，
@@ -675,7 +761,7 @@ class DetailViewModel: ObservableObject {
                 "fail-open重解析 第\(selectedEpisodeIndex + 1)集 "
                 + (sinceHit.map { "预载命中\($0)s后load失败触发" }
                    ?? "非预载命中失败触发")
-                + " 保进度\(Int(progress))s")
+                + " 保留缓存代理复用已落盘块 保进度\(Int(progress))s")
             beginPlayback(episodeID: episode.url, flag: selectedFlag,
                           reason: "fail-open重解析")
             return true
@@ -1144,7 +1230,8 @@ class DetailViewModel: ObservableObject {
             playURL: finalURL, headers: headers, subtitles: subtitles,
             notice: notice, spiderQualityOptions: spiderQuality,
             qualityBaseURL: resolvedURL, diagnostic: diagnostic,
-            artworkURL: artworkURL, fetchedBytes: fetched)
+            artworkURL: artworkURL, fetchedBytes: fetched,
+            localProxy: localProxy)
         if preparedPlaybacks.count > 4 {
             preparedPlaybacks.removeValue(
                 forKey: preparedPlaybacks.keys.sorted().first ?? key)
@@ -1305,15 +1392,19 @@ class DetailViewModel: ObservableObject {
         }
         purifyTask?.cancel()
         purifyToken = UUID()
-        if rawPlayURL != prepared.qualityBaseURL { rawRetryTried = false }
+        if rawPlayURL != prepared.qualityBaseURL {
+            cacheRetryTried = false
+            rawRetryTried = false
+        }
         rawPlayURL = prepared.qualityBaseURL
+        lastLocalProxy = prepared.localProxy
         AppDiagnosticStore.shared.resolveNote =
             prepared.diagnostic ?? ""
         playbackDiagnostic = Self.diagnostic(
             stage: "预载", urlString: prepared.playURL)
         AppDiagnosticStore.shared.startupTimingNote =
             "预载命中 解析0ms · 净化/代理0ms（预载期完成）"
-        playUrl = prepared.playURL
+        assignPlayUrl(prepared.playURL)
         endResolveTracking(outcome: "预载命中不挂占位")
         return true
     }

@@ -16,8 +16,6 @@ struct TmdbSettingsView: View {
     @State private var imageBaseDraft = ""
     @AppStorage(TmdbSettings.homeCoverStyleKey) private var homeCoverStyle = 0
     @AppStorage(TmdbSettings.detailCoverStyleKey) private var detailCoverStyle = 0
-    @AppStorage(TmdbSettings.logoLanguageKey) private var logoLanguage = 0
-    @AppStorage(TmdbSettings.posterLanguageKey) private var posterLanguage = ""
     @State private var cacheCleared = false
 
     @State private var endpointsOpen = false
@@ -62,39 +60,13 @@ struct TmdbSettingsView: View {
                 }
 
                 // 封面取图（Rex 对齐）：首页/详情封面样式、
-                // Logo/海报语言、图片缓存清理，全部真接通选图逻辑。
+                // 图片缓存清理，全部真接通选图逻辑。Logo/海报语言固定默认。
                 SectionCard(title: "") {
                     pickerRow(icon: "photo", title: "首页封面样式",
                               titles: ["海报", "横向背景图"], selection: $homeCoverStyle)
                     Divider().background(Color.primary.opacity(0.1))
                     pickerRow(icon: "rectangle.on.rectangle", title: "详情封面样式",
                               titles: ["海报", "横向背景图"], selection: $detailCoverStyle)
-                    Divider().background(Color.primary.opacity(0.1))
-                    pickerRow(icon: "character.bubble", title: "Logo 语言",
-                              titles: ["跟随元数据语言", "影片原语言"], selection: $logoLanguage)
-                    Divider().background(Color.primary.opacity(0.1))
-                    HStack(spacing: 16) {
-                        Image(systemName: "globe")
-                            .font(.system(size: 16))
-                            .foregroundColor(AppTheme.primary)
-                            .frame(width: 24)
-                        Text("海报语言")
-                            .font(.body)
-                            .foregroundColor(.primary)
-                        Spacer()
-                        Picker("海报语言", selection: $posterLanguage) {
-                            Text("跟随默认").tag("")
-                            Text("中文").tag("zh")
-                            Text("英文").tag("en")
-                            Text("日文").tag("ja")
-                            Text("韩文").tag("ko")
-                            Text("无字").tag("null")
-                        }
-                        .pickerStyle(.menu)
-                        .tint(AppTheme.primary)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsRow(
                         icon: "trash",

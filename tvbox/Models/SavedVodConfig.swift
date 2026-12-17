@@ -61,6 +61,10 @@ struct SavedVodConfig: Identifiable, Codable, Hashable {
     }
 
     static func displayName(for urlString: String) -> String {
+        if let reference = LocalBundleStore.parse(urlString) {
+            return (reference.fileName as NSString)
+                .deletingPathExtension
+        }
         guard let host = URLComponents(string: urlString)?.host, !host.isEmpty else {
             return "点播配置"
         }

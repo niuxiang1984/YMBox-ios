@@ -58,8 +58,10 @@ class ApiConfig: ObservableObject {
     
     /// 分别加载点播配置和直播配置
     func loadConfigs(vodApiUrl: String, liveApiUrl: String) async throws {
-        let trimmedVod = vodApiUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedLive = liveApiUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 本地导入旧记录是带容器 UUID 的绝对 file:// 路径，
+        // 加载入口统一迁移成相对标识，configUrl 不再存绝对路径。
+        let trimmedVod = LocalBundleStore.migratedReference(vodApiUrl)
+        let trimmedLive = LocalBundleStore.migratedReference(liveApiUrl)
         guard !trimmedVod.isEmpty else {
             throw ConfigError.parseError("点播接口地址不能为空")
         }
@@ -157,8 +159,12 @@ class ApiConfig: ObservableObject {
         nextVisited.insert(visitKey)
 
         if SpiderGatewayService.isCatVodBundleURL(normalizedUrl) {
-            let config = try await SpiderGatewayService.shared.catalog(bundleURL: normalizedUrl)
-            return (config, normalizedUrl)
+            // normalizedUrl 对本地包只是文件名身份（丢摘要），
+            // 真正加载用带摘要的相对标识，网关据此拼当前
+            // 容器并在命名文件缺失时用 SHA 副本恢复。
+            let bundleReference = LocalBundleStore.migratedReference(apiUrl)
+            let config = try await SpiderGatewayService.shared.catalog(bundleURL: bundleReference)
+            return (config, bundleReference)
         }
         
         let jsonStr = try await fetchConfigText(from: normalizedUrl)
@@ -413,7 +419,11 @@ class ApiConfig: ObservableObject {
     static func normalizeConfigUrl(_ rawUrl: String) -> String {
         let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
-        
+        // 本地包身份只看文件名：旧绝对路径与相对标识同源。
+        if let identity = LocalBundleStore.identity(for: trimmed) {
+            return identity
+        }
+
         let fixedScheme = fixMalformedSchemeIfNeeded(trimmed)
         
         if let normalizedProxy = normalizeGhProxyWrappedUrl(fixedScheme) {

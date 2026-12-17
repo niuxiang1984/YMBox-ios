@@ -114,10 +114,14 @@ final class SpiderGatewayService {
     }
 
     static func isCatVodBundleURL(_ value: String) -> Bool {
+        // 本地导入相对标识 local-bundle://<名>.js?sha256=…，
+        // 加载时按当前容器拼路径，不存绝对路径。文件名在
+        // authority 位，URL 解析口径不稳，先按标识解析。
+        if LocalBundleStore.isLocalReference(value) { return true }
         guard let url = URL(string: value) else { return false }
         let scheme = url.scheme?.lowercased() ?? ""
         let path = url.path.lowercased()
-        // 本地猫源包 file://...js（参考 ReelFlow）。
+        // 本地猫源包 file://...js（参考 ReelFlow，旧记录形态）。
         if scheme == "file" { return path.hasSuffix(".js") }
         guard ["http", "https"].contains(scheme) else {
             return false
@@ -127,6 +131,9 @@ final class SpiderGatewayService {
 
     func catalog(bundleURL: String) async throws -> AppConfigData {
         CrashLogStore.breadcrumb("猫源目录开始")
+        // 本地包相对标识先落当前容器（命名文件缺失时 SHA
+        // 副本恢复）；请求仍传相对标识，站点 jar 不带绝对路径。
+        LocalBundleStore.prepareForLoading(bundleURL)
         try await prepareGatewayIfNeeded(
             bundleURL: bundleURL,
             replacingBundleAllowlist: true
@@ -169,6 +176,7 @@ final class SpiderGatewayService {
     /// 进配置页前确保引擎 /website 真正监听：降级会话（监听被关）
     /// 会带监听重启，监听失败带具体错误返回供页面显示。
     func ensureConfigCenterListening(bundleURL: String) async throws -> ConfigCenterStatus {
+        LocalBundleStore.prepareForLoading(bundleURL)
         try await prepareGatewayIfNeeded(bundleURL: bundleURL)
         guard SpiderGatewaySettings.isConfigured else { throw SpiderGatewayError.notConfigured }
         let connection = SpiderGatewaySettings.connection
@@ -450,6 +458,7 @@ final class SpiderGatewayService {
             throw SpiderGatewayError.unsupportedAPI(source.api)
         }
         guard let jar = source.jar, !jar.isEmpty else { throw SpiderGatewayError.missingJar }
+        LocalBundleStore.prepareForLoading(jar)
 #if os(iOS)
         let connection: (baseURL: String, token: String)
         if source.api.hasPrefix("csp_") {

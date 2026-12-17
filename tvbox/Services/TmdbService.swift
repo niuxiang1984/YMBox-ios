@@ -16,8 +16,6 @@ static let apiBaseKey = "tmdb_api_base"
 static let imageBaseKey = "tmdb_image_base"
 static let homeCoverStyleKey = "tmdb_home_cover_style"
 static let detailCoverStyleKey = "tmdb_detail_cover_style"
-static let logoLanguageKey = "tmdb_logo_language"
-static let posterLanguageKey = "tmdb_poster_language"
 
 static let defaultApiBase = "https://api.tmdb.org"
 static let defaultImageBase = "https://images.tmdb.org/t/p"
@@ -44,19 +42,11 @@ min(max(UserDefaults.standard.integer(forKey: detailCoverStyleKey), 0), 1)
 /// 优先高清无字海报：选项已删除，固定默认开（忽略旧存值），
 /// 海报本身无字，片名靠 Logo 叠加。
 static var preferTextlessPoster: Bool { true }
-/// Logo 语言：0 跟随元数据语言（中文优先）/ 1 影片原语言。
-static var logoLanguage: Int {
-min(max(UserDefaults.standard.integer(forKey: logoLanguageKey), 0), 1)
-}
-/// 海报语言：空=跟随默认；zh/en/ja/ko 指定语言；null=无字海报。
-static var posterLanguage: String {
-UserDefaults.standard.string(forKey: posterLanguageKey) ?? ""
-}
-/// 选图设置签名：进匹配缓存键，改设置即重选并落盘缓存重选结果
-/// （Rex：海报语言非默认时额外请求重新选图并本地缓存）。
-static var selectionSignature: String {
-"sel|\(preferTextlessPoster ? 1 : 0)|\(logoLanguage)|\(posterLanguage)"
-}
+/// Logo/海报语言选项已删除，固定默认：Logo 中文优先，
+/// 海报跟随默认（无字优先），忽略旧版本存值。
+/// 选图签名保留旧默认口径，已按默认选图的缓存继续命中；
+/// 旧版本改过语言的用户会因签名不同而自动重选。
+static var selectionSignature: String { "sel|1|0|" }
 
 static var customApiKey: String {
 (UserDefaults.standard.string(forKey: apiKeyKey) ?? "")
@@ -155,13 +145,11 @@ var id: String { name + "|" + character}
 
 /// 首页/详情同图保证：固定/轮播取选图首张，随机按片名 hash 稳定取，
 /// 首页 Hero 与详情头图共用此口径（详情轮播档从此张起轮换）。
-/// 选图池：优先无字开关开（默认）且未指定带字海报语言时，
-/// 有无字海报就只在无字组内选（固定/随机/轮播同口径，对齐安卓
-/// 详情轮播只用无字海报）；无无字或开关关才退回全部海报组。
+/// 选图池：固定无字优先，有无字海报就只在无字组内选
+/// （固定/随机/轮播同口径，对齐安卓详情轮播只用无字海报）；
+/// 无无字才退回全部海报组。
 var preferredPosterPaths: [String] {
-let language = TmdbSettings.posterLanguage
 if TmdbSettings.preferTextlessPoster,
-language.isEmpty || language == "null",
 let textless = textlessPosterPaths, !textless.isEmpty {
 return textless
 }
@@ -854,7 +842,7 @@ return match
 private func fetchLogoPath(mediaType: String, id: Int) async -> String?? {
 guard let images = await fetchImages(mediaType: mediaType, id: id),
 let logos = images["logos"] as? [[String: Any]] else { return nil}
-return .some(Self.pickLogoPath(logos, originalLanguage: nil))
+return .some(Self.pickLogoPath(logos))
 }
 
 private func fetchImagesIfNeeded(mediaType: String, id: Int,
@@ -874,7 +862,7 @@ else { return nil }
 return json
 }
 
-/// 按选图设置重选：海报组排序（指定海报语言/无字优先）+ Logo 语言。
+/// 按固定默认重选：海报无字优先 + Logo 中文优先。
 static func applyImageSelection(_ base: TmdbMatch, _ images: [String: Any]) -> TmdbMatch {
 var match = base
 if let posters = images["posters"] as? [[String: Any]], !posters.isEmpty {
@@ -884,7 +872,7 @@ match.textlessPosterPaths = Array(
 textlessPaths(posters).prefix(10))
 }
 if let logos = images["logos"] as? [[String: Any]] {
-match.logoPath = pickLogoPath(logos, originalLanguage: match.originalLanguage)
+match.logoPath = pickLogoPath(logos)
 }
 if let backdrops = images["backdrops"] as? [[String: Any]], !backdrops.isEmpty {
 let paths = sortBackdrops(backdrops)
@@ -897,21 +885,11 @@ match.backdropPath = paths.first
 return match
 }
 
-/// 海报组排序：海报语言指定档优先；优先无字开关开时无字（iso 为空）
-/// 海报排前（指定语言时该语言内无字不存在，退化为语言优先）；
+/// 海报组排序：固定默认无字（iso 为空）海报排前；
 /// 同档 vote 降序、宽度降序（高清优先）。
 static func sortPosters(_ posters: [[String: Any]]) -> [[String: Any]] {
-let language = TmdbSettings.posterLanguage
-let preferTextless = TmdbSettings.preferTextlessPoster || language == "null"
 func rank(_ item: [String: Any]) -> Int {
-let iso = (item["iso_639_1"] as? String)?.lowercased()
-if !language.isEmpty, language != "null" {
-if iso == language { return 0 }
-if iso == nil { return preferTextless ? 1 : 2 }
-return 3
-}
-if preferTextless { return iso == nil ? 0 : 1 }
-return 0
+(item["iso_639_1"] as? String) == nil ? 0 : 1
 }
 return posters.sorted { a, b in
 let ra = rank(a), rb = rank(b)
@@ -1100,7 +1078,7 @@ if !paths.isEmpty { match.posterPaths = Array(paths.prefix(10))}
 match.textlessPosterPaths = Array(textlessPaths(posters).prefix(10))
 }
 if let logos = images["logos"] as? [[String: Any]] {
-match.logoPath = pickLogoPath(logos, originalLanguage: json["original_language"] as? String)
+match.logoPath = pickLogoPath(logos)
 }
 }
 if let credits = json["credits"] as? [String: Any],
@@ -1199,17 +1177,13 @@ return youtube.sorted { rank($0) < rank($1) }.first?["key"] as? String
 
 /// Logo 选图（同 Android TmdbApi.parseLogoPaths）：zh 优先，无语言与 en
 /// 次之，其它语言兜底，同档 vote_average 降序。iOS 解码不支持 svg，跳过。
-private static func pickLogoPath(_ logos: [[String: Any]], originalLanguage: String?) -> String? {
-// Logo 语言=影片原语言时原语言优先，无图按元数据语言（中文优先）兜底（Rex 口径）。
-let original = TmdbSettings.logoLanguage == 1
-? originalLanguage?.lowercased() : nil
+private static func pickLogoPath(_ logos: [[String: Any]]) -> String? {
 func rank(_ iso: String?) -> Int {
 let lower = iso?.lowercased()
-if let original, !original.isEmpty, lower == original { return 0 }
-guard let lower else { return 2 }
-if lower.hasPrefix("zh") { return 1 }
-if lower.hasPrefix("en") { return 2 }
-return 3
+guard let lower else { return 1 }
+if lower.hasPrefix("zh") { return 0 }
+if lower.hasPrefix("en") { return 1 }
+return 2
 }
 return logos
 .filter { !(($0["file_path"] as? String) ?? "").hasSuffix(".svg")}

@@ -16,7 +16,7 @@ struct ContentView: View {
     /// 网络连接状态。
     @EnvironmentObject var networkMonitor: NetworkMonitor
     /// 设置页 ViewModel。根视图复用它处理首次配置与多仓库选择。
-    @StateObject private var settingsVM = SettingsViewModel()
+    @StateObject private var settingsVM = SettingsViewModel.shared
     /// 当前主标签索引。初值按设置页「默认启动页」：点播=首页(0)，直播 iOS=2 / macOS=1。
     @State private var selectedTab = ContentView.initialTab()
     /// 子页面（详情等全屏页）经 preference 请求隐藏悬浮 dock。
