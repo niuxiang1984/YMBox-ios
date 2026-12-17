@@ -113,6 +113,22 @@ struct HeroCarouselView: View {
     static let bottomBlockHeight: CGFloat = 178
     /// 总高 = 海报盒 + 底部块，羽化带贯穿到盒底与下方分区同色衔接。
     private var height: CGFloat { heroHeight + Self.bottomBlockHeight }
+    /// iPad 竖屏（容器短边≥600 且高>宽，排除 iPhone 竖屏与
+    /// 分屏窄窗，同详情页口径，用户 2026-12-17）：取竖海报，
+    /// 羽化拉大并从 Logo 顶部开始、向下延展 160 到 Hero 盒
+    /// 以下（同竖屏详情页）；横屏不变（横 backdrop + 旧羽化）。
+    /// 此前只改了详情页，首页仍宽≥700 一律 backdrop：横图
+    /// fit 后图底在 Logo 上方约 150pt，羽化带落在纯取色底
+    /// 上，Logo 与海报之间空一截棕底（用户截图红框）。
+    private var isPadPortrait: Bool {
+        #if os(iOS)
+        return min(containerWidth, containerHeight) >= 600
+            && containerHeight > containerWidth
+        #else
+        return false
+        #endif
+    }
+    private var featherExtension: CGFloat { isPadPortrait ? 160 : 0 }
     /// 上滑过渡进度（Rex 双主题，用户 2026-12-12 选定第 6/12 条）：
     /// 整页底色、海报淡出、dock tint 共用同一进度连续渐变；文字/
     /// 图标色不随进度插值（用户 2026-12-13：Rex 到一定位置直接
@@ -241,6 +257,7 @@ struct HeroCarouselView: View {
                         pullDistance: pullDistance,
                         pullSafety: pullSafety,
                         clipExtra: clipExtra,
+                        featherExtension: featherExtension,
                         reduceMotion: reduceMotion,
                         dragGate: dragGate,
                         loadHD: Self.isNearCurrent(
@@ -263,13 +280,15 @@ struct HeroCarouselView: View {
             // 滚动/吸附仍全原生，海报不裁剪。
             .background(HeroPagingClipProbe())
             #endif
-            .clipShape(TopExtendedClip(extra: clipExtra))
+            .clipShape(TopExtendedClip(extra: clipExtra,
+                                       bottomExtra: featherExtension))
             .contentShape(Rectangle())
             .onAppear { pageWidth = geometry.size.width }
             .onChange(of: geometry.size.width) { _, width in pageWidth = width }
         }
         .frame(height: height)
-        .clipShape(TopExtendedClip(extra: clipExtra))
+        .clipShape(TopExtendedClip(extra: clipExtra,
+                                   bottomExtra: featherExtension))
         .overlay(alignment: .bottom) {
             if videos.count > 1 {
                 // Rex 圆点：10 个等大圆点直径 5、圆心距约 14，
@@ -345,6 +364,7 @@ struct HeroCarouselView: View {
         }
         .onChange(of: tmdbCache) { _, _ in refreshPageData() }
         .onChange(of: containerWidth) { _, _ in refreshPageData() }
+        .onChange(of: containerHeight) { _, _ in refreshPageData() }
         .onChange(of: [homeCoverStyle, posterStyle]) { _, _ in refreshPageData() }
         .task { loadTmdb() }
         // 16s 自动轮播（滑动过渡同手动）；切张/松手都重启计时。
@@ -419,13 +439,18 @@ struct HeroCarouselView: View {
     }
 
     /// Hero 图源（Rex 封面样式）：iPhone 按首页封面样式（海报/横向
-    /// 背景图），iPad 横宽（宽 ≥700）用横向背景图适配宽屏；海报取
-    /// 与详情同图口径的选图（selectedPosterPath），无 TMDB 回退站点图。
+    /// 背景图）；iPad 按方向取图（同详情页，用户 2026-12-17）——
+    /// 竖屏竖海报、横屏横 backdrop，优先于首页封面样式设置，
+    /// 不再因 iPad 竖屏宽≥700 一律 backdrop；海报取与详情同图
+    /// 口径的选图（selectedPosterPath），无 TMDB 回退站点图。
     private func heroImageURL(_ video: Movie.Video, width: CGFloat) -> URL? {
         let match = tmdbCache[video.resourceID]
         // w1280 足够屏宽像素（约 1206），original 原图数 MB 是
         // 大海报出图慢的主因之一；解码仍 1600 上限不糊。
         let poster = match?.selectedPosterURL(name: video.name, size: "w1280")
+        if isPadPortrait {
+            return poster ?? match?.backdropURL ?? URL.posterURL(from: video.pic)
+        }
         if width >= 700 || TmdbSettings.homeCoverStyle == 1 {
             return match?.backdropURL ?? poster ?? URL.posterURL(from: video.pic)
         }
@@ -1054,6 +1079,9 @@ private struct HeroPageView: View, Equatable {
     let pullDistance: CGFloat
     let pullSafety: CGFloat
     let clipExtra: CGFloat
+    /// iPad 竖屏羽化延展量（160，其余 0）：羽化自 Logo 顶部
+    /// 起、延展到 Hero 盒以下，见 posterLayer。
+    let featherExtension: CGFloat
     let reduceMotion: Bool
     let dragGate: HeroDragGate
     /// 当前±1 才下高清，远页只用低清预览垫底。
@@ -1076,6 +1104,7 @@ private struct HeroPageView: View, Equatable {
             && lhs.pullDistance == rhs.pullDistance
             && lhs.pullSafety == rhs.pullSafety
             && lhs.clipExtra == rhs.clipExtra
+            && lhs.featherExtension == rhs.featherExtension
             && lhs.reduceMotion == rhs.reduceMotion
             && lhs.loadHD == rhs.loadHD
     }
@@ -1113,6 +1142,16 @@ private struct HeroPageView: View, Equatable {
         .buttonStyle(.plain)
     }
 
+    /// Logo 框顶在 Hero 盒内的 y：caption 底锚，块高
+    /// 151（Logo110+年份行24+评分行17）+ 底距。
+    private var logoTopY: CGFloat { height - bottomPadding - 151 }
+    /// iPad 竖屏羽化带长：Logo 顶部起、延展到盒下
+    /// featherExtension，同竖屏详情页（带长约 176+160）。
+    private var featherBandLength: CGFloat {
+        (height - logoTopY) + featherExtension
+    }
+    private var posterFrameHeight: CGFloat { height + featherExtension }
+
     private var posterLayer: some View {
         ZStack {
             // Android 口径：竖屏 Hero 用竖版海报 FULL(original)，横屏才用
@@ -1135,12 +1174,33 @@ private struct HeroPageView: View, Equatable {
             // 海报图比盒高 80 且上移 40，旧写法蒙版按图高
             // 铺，盒底处海报仍约 15% 不透明被盒底裁切，
             // 就是首页羽化硬边；详情图高等于盒高故无此边。
-            // 定框后羽化带 380 在盒内走完，盒底完全透明。
-            .frame(width: width, height: height)
+            // 定框后羽化带在盒内走完，盒底完全透明。
+            // iPad 竖屏定框高 = 盒高+延展 160：竖海报 fit 后
+            // 图高远超盒高，延展段就是同一张图在盒下的真实
+            // 续接（不镜像、无接缝，详情镜像条的横线不在此
+            // 重演），内/外双蒙版按整带坐标自 Logo 顶部起
+            // 算（同竖屏详情页），带尾在盒下 160 处归零，
+            // 垫在继续观看分区之后淡入取色底（分区后绘制
+            // 压在其上，布局高不变、内容不下移）。
+            .frame(width: width, height: posterFrameHeight)
             .clipped()
-            // 长羽化蒙版：海报细节自盒高约 40–46% 起缓入缓出淡进取色底，
-            // 盒底完全透明，下方分区与羽化尾部同色，不露硬边（Android vc117）。
-            .mask(HeroCarouselView.featherMask(height: height))
+            .mask(featherExtension > 0
+                  ? HeroCarouselView.featherSegmentMask(
+                        startY: logoTopY,
+                        bandLength: featherBandLength,
+                        frameHeight: posterFrameHeight, exponent: nil)
+                  : LinearGradient(colors: [.white, .white],
+                                   startPoint: .top, endPoint: .bottom))
+            // 长羽化蒙版：其余尺寸海报细节自盒高约 40–46% 起
+            // 缓入缓出淡进取色底，盒底完全透明，下方分区与
+            // 羽化尾部同色，不露硬边（Android vc117）；iPad
+            // 竖屏外层同整带坐标曲线，与内层同起点。
+            .mask(featherExtension > 0
+                  ? HeroCarouselView.featherSegmentMask(
+                        startY: logoTopY,
+                        bandLength: featherBandLength,
+                        frameHeight: posterFrameHeight)
+                  : HeroCarouselView.featherMask(height: height))
             // 羽化蒙版/模糊先合成一层，之后放大/位移只做图层
             // 变换由 GPU 完成，不逐帧重栅格蒙版海报（回弹卡顿）。
             .compositingGroup()
@@ -1156,6 +1216,11 @@ private struct HeroPageView: View, Equatable {
             // 多上移 pullSafety 盖上报滞后：海报顶全程在屏幕顶之上，
             // 下拉不露取色带（fit 顶对齐无顶部余量，旧注释口径已失效）。
             .offset(y: -(pullDistance + pullSafety))
+            // 布局高仍为 Hero 盒高（延展段溢出盒下不占位、
+            // 不推下方分区），顶对齐保海报顶位置不变。
+            .frame(width: width, height: height, alignment: .top)
+            // 延展段溢出区不抢下方分区的点按。
+            .allowsHitTesting(featherExtension == 0)
 
             // 顶栏可读性：仅顶部一层极淡暗渐变，不压海报主体。
             // 同长羽化缓动曲线（原单段线性尾端有拐点横线）。
@@ -1174,7 +1239,8 @@ private struct HeroPageView: View, Equatable {
                 .allowsHitTesting(false)
         }
         .frame(width: width, height: height)
-        .clipShape(TopExtendedClip(extra: clipExtra))
+        .clipShape(TopExtendedClip(extra: clipExtra,
+                                   bottomExtra: featherExtension))
         .contentShape(Rectangle())
     }
 
@@ -1182,7 +1248,8 @@ private struct HeroPageView: View, Equatable {
         HeroPosterImageView(url: loadHD ? data.url
                                 : data.previewURLs.first,
                             previewURLs: data.previewURLs,
-                            width: width, height: height)
+                            width: width, height: posterFrameHeight,
+                            segmentFeather: featherExtension > 0)
         .equatable()
         .offset(y: parallax)
     }
@@ -1256,6 +1323,11 @@ private struct HeroPosterImageView: View, Equatable {
     let previewURLs: [URL]
     let width: CGFloat
     let height: CGFloat
+    /// iPad 竖屏分段羽化：内层蒙版改由外层按整带坐标
+    /// 挂（见 HeroPageView.posterLayer），图内不再按图片
+    /// 自身高度 0.55 起淡（竖海报 fit 图高远超盒高，
+    /// 图内淡出点落在盒下、与整带坐标对不齐）。
+    var segmentFeather: Bool = false
 
     var body: some View {
         CachedAsyncImage(url: url, maxPixelSize: 1280,
@@ -1264,14 +1336,18 @@ private struct HeroPosterImageView: View, Equatable {
             // Rex 口径：海报完整适配（fit 顶对齐），不 fill
             // 撑满高盒过度裁剪（人物头被切）；盒内剩余区域
             // 露整页取色底 + 羽化衔接。
-            image.resizable().aspectRatio(contentMode: .fit)
-                // 预取/占位图与正式图同羽化：按图片自身高度
-                // 底部渐隐，fit 图底不再硬边（外层羽化按盒高，
-                // 图底在羽化带上方时盖不住）。
-                .mask(LinearGradient(
-                    stops: [.init(color: .black, location: 0.55),
-                            .init(color: .clear, location: 1)],
-                    startPoint: .top, endPoint: .bottom))
+            if segmentFeather {
+                image.resizable().aspectRatio(contentMode: .fit)
+            } else {
+                image.resizable().aspectRatio(contentMode: .fit)
+                    // 预取/占位图与正式图同羽化：按图片自身高度
+                    // 底部渐隐，fit 图底不再硬边（外层羽化按盒高，
+                    // 图底在羽化带上方时盖不住）。
+                    .mask(LinearGradient(
+                        stops: [.init(color: .black, location: 0.55),
+                                .init(color: .clear, location: 1)],
+                        startPoint: .top, endPoint: .bottom))
+            }
         } placeholder: {
             // 无本片缓存图就空着，只露整页取色底，
             // 不放图标不借图，文字信息照常显示本片。

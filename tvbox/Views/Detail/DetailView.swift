@@ -90,8 +90,8 @@ struct DetailView: View {
     /// 四键行过屏幕中线）靠它们算，原生 toolbar 亦共用。
     @State private var detailContainerHeight: CGFloat = 0
     @State private var detailScreenHeight: CGFloat = 0
-    /// GeometryReader 实测容器宽：光碟封面按详情 Hero 同宽选图
-    /// （iPad 横宽档 Hero 本身用 backdrop，光碟跟随同一张）。
+    /// GeometryReader 实测容器宽：光碟封面按详情 Hero 同容器
+    /// 选图（iPad 竖屏竖海报/横屏 backdrop，光碟跟随同一张）。
     @State private var detailContainerWidth: CGFloat = 0
     /// 下拉位移（停顶 0，下拉为正），驱动海报放大盖顶。
     private var detailPullDistance: CGFloat { max(0, -scrollOffset) }
@@ -158,10 +158,14 @@ struct DetailView: View {
             ? min(700, max(460, detailContainerHeight * 0.71)) : nil
     }
     /// 光碟进出场封面：与详情页 Hero 显示同一张图（同选图口径，
-    /// 含轮播当前张；iPad 横宽/横向背景档 Hero 本身即 backdrop），
+    /// 含轮播当前张；iPad 竖屏竖海报/横屏 backdrop），
     /// 不再单独优先 TMDB backdrop（用户 2026-12-17）。
     private var discPosterURL: URL? {
-        detailHeroPosterURL(width: detailContainerWidth)
+        detailHeroPosterURL(size: detailContainerSize)
+    }
+    /// GeometryReader 实测容器尺寸（头图按横竖屏选图用）。
+    private var detailContainerSize: CGSize {
+        CGSize(width: detailContainerWidth, height: detailContainerHeight)
     }
     /// TMDB 匹配（背景/Logo/评分/演职员头像增强，失败回退站点数据）。
     @State private var tmdbMatch: TmdbMatch?
@@ -271,16 +275,30 @@ struct DetailView: View {
                 ? context.danmakuEpisodeNumber + 1 : 0)
     }
 
+    /// 头图取竖海报还是横 backdrop：iPad（容器短边≥600，排除
+    /// iPhone 横屏与分屏窄窗）按方向取图——竖屏竖海报、横屏
+    /// 横 backdrop（用户 2026-12-17），不再因 iPad 竖屏宽≥700
+    /// 一律 backdrop，此规则在 iPad 上优先于详情封面样式设置；
+    /// 其余尺寸维持旧口径（宽≥700 或横向背景图档用 backdrop）。
+    private func detailHeroUsesVerticalPoster(size: CGSize) -> Bool {
+        #if os(iOS)
+        if min(size.width, size.height) >= 600 {
+            return size.height >= size.width
+        }
+        #endif
+        return size.width < 700 && TmdbSettings.detailCoverStyle != 1
+    }
+
     /// 头图当前海报 URL：按海报展示样式取 TMDB 海报组——固定取首张、
     /// 随机按片名稳定取一张、轮播按 4 秒轮换下标取（仅详情页）；
     /// 无 TMDB 海报组回退背景图/站点海报。
-    private func detailHeroPosterURL(width: CGFloat) -> URL? {
+    private func detailHeroPosterURL(size: CGSize) -> URL? {
         guard let match = tmdbMatch, !match.posterPaths.isEmpty else {
             return tmdbMatch?.backdropURL ?? URL.posterURL(from: displayPic)
         }
-        // Rex 详情封面样式：横向背景图档或 iPad 横宽用 backdrop；
-        // 海报档与首页同图（selectedPosterPath 口径），轮播档从同图起轮换。
-        if width >= 700 || TmdbSettings.detailCoverStyle == 1 {
+        // 横 backdrop 档；iPad 竖屏走下方竖海报（同首页选图
+        // selectedPosterPath 口径），轮播档从同图起轮换。
+        if !detailHeroUsesVerticalPoster(size: size) {
             return match.backdropURL
                 ?? match.selectedPosterURL(name: displayName, size: "w1280")
                 ?? URL.posterURL(from: displayPic)
@@ -306,6 +324,7 @@ struct DetailView: View {
     /// 改与首页同口径共用长羽化曲线：羽化带拉长到约 300
     /// （原约 150），24 段采样缓动、起止斜率归零消拐点。
     private func heroPoster(width: CGFloat, height: CGFloat,
+                            containerSize: CGSize,
                             featherExtension: CGFloat = 0) -> some View {
         // iPad 竖屏（featherExtension>0，用户 2026-12-17 更正为
         // 竖屏）：羽化拉大并从 Logo 上沿开始。Logo 上沿约在
@@ -318,7 +337,9 @@ struct DetailView: View {
         let logoTopY = height - 144
         let bandLength = 144 + featherExtension
         let featherStart = min(max(1 - 210 / max(height, 1), 0.42), 0.66)
-        let posterURL = detailHeroPosterURL(width: width)
+        // 按容器横竖屏选图（iPad 竖屏竖海报/横屏 backdrop）；
+        // height 是海报头高（钳 700），不能拿它判方向。
+        let posterURL = detailHeroPosterURL(size: containerSize)
         // 内层蒙版与外层羽化同起点：旧 0.55 起点在 iPad 竖屏
         // Logo 上方约 170 就开始淡图，Logo 区海报已淡大半。
         let innerMask: LinearGradient = featherExtension > 0
@@ -707,7 +728,7 @@ struct DetailView: View {
             CrashLogStore.breadcrumb(
                 "详情加载完成 集数\(viewModel.currentEpisodes.count)")
         }
-        .task(id: detailHeroPosterURL(width: 0)?.absoluteString ?? displayPic) {
+        .task(id: detailHeroPosterURL(size: detailContainerSize)?.absoluteString ?? displayPic) {
             await extractPosterColor()
         }
         // 光碟转场预备（2026-12-17 原生化）：详情页空闲时
@@ -733,9 +754,12 @@ struct DetailView: View {
         }
         // 海报样式=轮播：仅详情头图 10 秒交叉淡入轮换 TMDB 海报组（交叉淡入淡出）；
         // 固定/随机档不启动。Reduce Motion 不自动轮换。
-        .task(id: "posterRoll|\(tmdbMatch?.id ?? 0)|\(TmdbSettings.posterStyle)") {
+        .task(id: "posterRoll|\(tmdbMatch?.id ?? 0)|\(TmdbSettings.posterStyle)|\(detailHeroUsesVerticalPoster(size: detailContainerSize))") {
             detailPosterRollIndex = 0
+            // 只在头图实际显示竖海报时轮播（iPad 横屏 backdrop
+            // 不轮、旋转切回竖屏时 task 重启从首张起）。
             guard TmdbSettings.posterStyle == 2, !reduceMotion,
+                  detailHeroUsesVerticalPoster(size: detailContainerSize),
                   let match = tmdbMatch,
                   match.preferredPosterPaths.count > 1 else { return }
             let count = match.preferredPosterPaths.count
@@ -1412,6 +1436,7 @@ struct DetailView: View {
         return VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
                 heroPoster(width: size.width, height: posterHeight,
+                           containerSize: size,
                            // iPad 竖屏：高>宽且宽≥600（排除 iPhone
                            // 竖屏宽≤430），羽化延展 160 拉大。
                            featherExtension: size.height > size.width
@@ -3517,7 +3542,7 @@ struct DetailView: View {
 
     private func extractPosterColor() async {
         // 取色源 = 当前展示的头图本身（Rex 口径），不再取 backdrop 色。
-        guard let url = detailHeroPosterURL(width: 0)
+        guard let url = detailHeroPosterURL(size: detailContainerSize)
             ?? URL.posterURL(from: displayPic) else {
             posterColor = nil
             return

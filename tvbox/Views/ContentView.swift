@@ -237,6 +237,15 @@ struct ContentView: View {
         // 行）；iPad 设置页改走下滑隐藏系统栏 + 内容底部
         // 留白，见 settingsDockAutoHide / DockLayout。
         .tabBarMinimizeBehavior(.onScrollDown)
+        // 隐藏底部 scroll edge 材质（用户 2026-12-17 iPad
+        // 截图：开 App 时没有，进详情/其它页再回首页，
+        // dock 底下贴底多出一条白色长条）。详情/分类/直播
+        // 页各自 .toolbar(.hidden, for: .tabBar) 隐藏系统栏，
+        // 返回恢复时系统给底栏补上 scroll edge 渐变材质，
+        // 整条压在取色底上成白条；首页底色本就整页铺满、
+        // dock 玻璃自带折射，不需要这层边缘材质。只关底部
+        // 一边，dock 本体玻璃/收缩不变。
+        .scrollEdgeEffectHidden(true, for: .bottom)
         .tint(AppTheme.primary)
         .onChange(of: selectedTab) { _, _ in
             HapticManager.shared.selection()
