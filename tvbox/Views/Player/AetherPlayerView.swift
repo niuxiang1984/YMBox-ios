@@ -48,6 +48,8 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published var selectedSubtitleTrackID: Int?
     @Published private(set) var subtitleCues: [SubtitleCue] = []
     @Published var isAudioOnly = false
+    /// 当前 load 已出首帧的地址（详情页据此确认播放成功才写继续观看）。
+    @Published private(set) var firstFrameURLString: String?
     @Published var videoSize: CGSize = .zero
     @Published var netSpeedText = "0B/s"
     @Published var badgeRuntimeSources: [String] = []
@@ -691,6 +693,7 @@ final class AetherPlayerSessionController: ObservableObject {
         guard let engine else { return }
         loadGeneration += 1
         let generation = loadGeneration
+        firstFrameURLString = nil
         didReportFailure = false
         didReportEnded = false
         playbackError = nil
@@ -961,6 +964,7 @@ final class AetherPlayerSessionController: ObservableObject {
             Self.activeController = nil
         }
         currentURLString = nil
+        firstFrameURLString = nil
         currentHeaders = [:]
         currentSubtitles = []
         currentIsLive = false
@@ -2305,6 +2309,7 @@ final class AetherPlayerSessionController: ObservableObject {
         guard let loadStartedAt,
               firstFrameRecordedGeneration != loadGeneration else { return }
         firstFrameRecordedGeneration = loadGeneration
+        firstFrameURLString = currentURLString
         let now = Date()
         let elapsedMs = Int(now.timeIntervalSince(loadStartedAt) * 1000)
         let loadMs = loadReturnedAt.map {
@@ -2450,6 +2455,7 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published var subtitleTracks: [PlayerTrackChoice] = []
     @Published var selectedSubtitleTrackID: Int?
     @Published var isAudioOnly = false
+    @Published private(set) var firstFrameURLString: String?
     @Published var videoSize: CGSize = .zero
     @Published var netSpeedText = "0B/s"
     @Published var badgeRuntimeSources: [String] = []
