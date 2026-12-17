@@ -710,12 +710,16 @@ struct VinylArtworkView: View {
             ZStack {
                 // 阴影（用户 2026-12-15 两轮）：原 0.8 太浅、
                 // 0.95 太重，取中间 0.88，模糊/大小/下移
-                // 同步回调一半。
+                // 同步回调一半。2026-12-17 改只向左下偏移
+                // （左 0.025、下 0.05 倍盘径），露出比原来
+                // 只下移 0.045 稍微大一点点，与 YimiMusic
+                // 同参数；右上不压暗，悬浮感更明确。
                 Ellipse()
                     .fill(Color.black.opacity(0.88))
                     .frame(width: discSize * 0.95, height: discSize * 0.95)
                     .blur(radius: discSize * 0.04)
-                    .position(x: center.x, y: center.y + discSize * 0.045)
+                    .position(x: center.x - discSize * 0.025,
+                              y: center.y + discSize * 0.05)
                 Image("VinylDisc")
                     .resizable()
                     .scaledToFit()
