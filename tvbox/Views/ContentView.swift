@@ -21,10 +21,11 @@ struct ContentView: View {
     @State private var selectedTab = ContentView.initialTab()
     /// 子页面（详情等全屏页）经 preference 请求隐藏悬浮 dock。
     @State private var dockHiddenByPage = false
-    /// 上滑收缩（用户 2026-12-13）：首页上滑过阈值 dock 缩到
-    /// 左边圆钮，点按展开；回顶自动展开。
-    @State private var dockMinimized = false
-    @State private var dockExpandOverride = false
+    /// 上滑收缩（用户 2026-12-13 首页、2026-12-17 设置页）：
+    /// 上滑过阈值 dock 缩到左边圆钮，点按展开；回顶自动
+    /// 展开。按 tab 分开记，首页滚下去切到设置不串状态。
+    @State private var dockMinimizedTabs: Set<Int> = []
+    @State private var dockExpandOverrideTabs: Set<Int> = []
     @ObservedObject private var dockVisibility = DockVisibilityStore.shared
     /// 真实主题（App 外观设置解析后）：dock 玻璃强制深色环境会把
     /// 内部 Color.primary 恒解析为白，未选中图标/文字须在根视图
@@ -231,6 +232,10 @@ struct ContentView: View {
         }
         // 上滑收缩：滚动时 dock 缩到左边成一个圆钮（系统
         // minimize，YimiMusic 同口径），回顶/点按恢复展开。
+        // 注意 minimize 只支持 iPhone，iPad 上系统忽略此行
+        // （用户 2026-12-17 实测设置页 dock 不收、挡最后一
+        // 行）；iPad 设置页改走下滑隐藏系统栏 + 内容底部
+        // 留白，见 settingsDockAutoHide / DockLayout。
         .tabBarMinimizeBehavior(.onScrollDown)
         .tint(AppTheme.primary)
         .onChange(of: selectedTab) { _, _ in
@@ -274,27 +279,19 @@ struct ContentView: View {
             dockHiddenByPage = hidden
         }
         .onReceive(dockVisibility.$homeScrolledPast) { past in
-            if !past {
-                dockExpandOverride = false
-                if dockMinimized {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                        dockMinimized = false
-                    }
-                }
-            } else if !dockExpandOverride && !dockMinimized {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                    dockMinimized = true
-                }
-            }
+            updateDockMinimized(tab: 0, scrolledPast: past)
+        }
+        .onReceive(dockVisibility.$settingsScrolledPast) { past in
+            updateDockMinimized(tab: 4, scrolledPast: past)
         }
         .overlay(alignment: .bottom) {
             if selectedTab != 2 && !dockHiddenByPage && !dockVisibility.isHidden {
                 HStack(spacing: 8) {
-                    if dockMinimized && selectedTab == 0 {
+                    if dockMinimizedTabs.contains(selectedTab) {
                         Button {
-                            dockExpandOverride = true
+                            dockExpandOverrideTabs.insert(selectedTab)
                             withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                                dockMinimized = false
+                                dockMinimizedTabs.remove(selectedTab)
                             }
                         } label: {
                             Image(systemName: dockItems.first(where: { $0.tab == selectedTab })?.icon ?? "house")
@@ -322,6 +319,24 @@ struct ContentView: View {
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: selectedTab)
         .onChange(of: selectedTab) { _, _ in
             HapticManager.shared.selection()
+        }
+    }
+
+    /// 某 tab 滚动过阈值/回顶时更新其 dock 收缩态；点按圆钮
+    /// 手动展开后（override），回顶前不再自动收缩。
+    private func updateDockMinimized(tab: Int, scrolledPast past: Bool) {
+        if !past {
+            dockExpandOverrideTabs.remove(tab)
+            if dockMinimizedTabs.contains(tab) {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                    dockMinimizedTabs.remove(tab)
+                }
+            }
+        } else if !dockExpandOverrideTabs.contains(tab),
+                  !dockMinimizedTabs.contains(tab) {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                dockMinimizedTabs.insert(tab)
+            }
         }
     }
 
@@ -828,6 +843,14 @@ final class DockVisibilityStore: ObservableObject {
     @Published private(set) var homeScrolledPast = false
     func setHomeScrolledPast(_ past: Bool) {
         if homeScrolledPast != past { homeScrolledPast = past }
+    }
+    /// 设置页（根页+各子页）是否下滑过收缩阈值，用户
+    /// 2026-12-17：iPad 设置 dock 不随滑动收起、最后一行
+    /// 被挡。低版本自绘 dock 据此缩圆钮；iOS 26 iPad 系统
+    /// 栏不收缩（minimize 只支持 iPhone），据此隐藏/恢复。
+    @Published private(set) var settingsScrolledPast = false
+    func setSettingsScrolledPast(_ past: Bool) {
+        if settingsScrolledPast != past { settingsScrolledPast = past }
     }
     var isHidden: Bool { !hiddenTokens.isEmpty }
     func hide(_ token: UUID) { hiddenTokens.insert(token) }

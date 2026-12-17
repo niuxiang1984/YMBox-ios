@@ -536,6 +536,37 @@ struct HeroCarouselView: View {
         return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
     }
 
+    /// 羽化带分段蒙版（详情 iPad 竖屏延展段用）：羽化带自
+    /// startY 起、长 bandLength，可跨出本框底边；本框在带内
+    /// 的位置由 offsetY（本框顶在整带坐标中的 y）决定，框内
+    /// 逐点按同长羽化曲线算不透明度，框底不强制归零——主框
+    /// 与延展条拼起来是一条连续羽化带。exponent 为 nil 时
+    /// 线性淡出（内层蒙版口径），否则 smoothstep^exponent。
+    static func featherSegmentMask(startY: CGFloat,
+                                   bandLength: CGFloat,
+                                   frameHeight: CGFloat,
+                                   offsetY: CGFloat = 0,
+                                   exponent: Double? = 1.5) -> LinearGradient {
+        let samples = 24
+        var stops: [Gradient.Stop] = []
+        for index in 0...samples {
+            let position = CGFloat(index) / CGFloat(samples)
+            let y = offsetY + frameHeight * position
+            let t = min(max((y - startY) / max(bandLength, 1), 0), 1)
+            let cover: Double
+            if let exponent {
+                let tt = min(Double(t) / 0.96, 1)
+                let smooth = tt * tt * (3 - 2 * tt)
+                cover = pow(smooth, exponent)
+            } else {
+                cover = Double(t)
+            }
+            stops.append(Gradient.Stop(color: .white.opacity(1 - cover),
+                                       location: position))
+        }
+        return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
+    }
+
     /// 年份文案：优先 vod_year 首个四位年份，空时取 TMDB
     /// 上映日期（yyyy-MM-dd）年份兜底，都无则留空占位。
     private static let yearRegex = try? NSRegularExpression(
@@ -1434,12 +1465,15 @@ private struct HeroPagingClipProbe: UIViewRepresentable {
 /// extra pt，避免海报被 Hero 盒顶切掉露出取色底；其余三边不变。
 struct TopExtendedClip: Shape {
     var extra: CGFloat
+    /// 底部延展（详情 iPad 竖屏羽化带向下延展用），默认不延。
+    var bottomExtra: CGFloat = 0
     var animatableData: CGFloat {
         get { extra }
         set { extra = newValue }
     }
     func path(in rect: CGRect) -> Path {
         Path(CGRect(x: rect.minX, y: rect.minY - extra,
-                    width: rect.width, height: rect.height + extra))
+                    width: rect.width,
+                    height: rect.height + extra + bottomExtra))
     }
 }

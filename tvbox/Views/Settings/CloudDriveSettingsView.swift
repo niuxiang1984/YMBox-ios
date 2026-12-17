@@ -68,8 +68,11 @@ struct CloudDriveSettingsView: View {
                 .tint(AppTheme.primary)
             }
             .padding(24)
+            .padding(.bottom, DockLayout.settingsContentBottomPadding)
+            .settingsDockScroll()
         }
         .themedPageBackground()
+        .settingsDockAutoHide()
         .navigationTitle("网盘设置")
         .onAppear { loadValues() }
         .sheet(isPresented: $showConfigCenter) {

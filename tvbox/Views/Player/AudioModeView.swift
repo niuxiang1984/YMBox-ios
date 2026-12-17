@@ -53,6 +53,11 @@ struct AudioModeView: View {
     @State private var scrubSeconds: Double?
     @State private var skipIntroSeconds = 0
     @State private var skipOutroSeconds = 0
+    /// 控制栏（进度条+五键）显隐（用户 2026-12-17）：
+    /// 横竖屏 5 秒无动作自动隐藏，点任意处唤回并重新计时；
+    /// 横屏隐藏时歌词由 6 行扩到 8 行。返回钮不随之隐藏。
+    @State private var controlsVisible = true
+    @State private var interactionToken = 0
 
     private enum LyricStatus {
         case searching
@@ -133,6 +138,20 @@ struct AudioModeView: View {
                     markPopup(insets: insets)
                 }
             }
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { showControls() })
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.35),
+                   value: controlsVisible)
+        .task(id: interactionToken) { await autoHideControls() }
+        .onChange(of: showMarkPopup) { _, shown in
+            if !shown { showControls() }
+        }
+        .onChange(of: showLyricSearch) { _, shown in
+            if !shown { showControls() }
+        }
+        .onChange(of: scrubSeconds) { _, scrubbing in
+            if scrubbing == nil { showControls() }
         }
         .environment(\.colorScheme, .dark)
         .task(id: info.posterURL) { await loadArtwork() }
@@ -248,81 +267,223 @@ struct AudioModeView: View {
         return size.height >= size.width ? 59 : 0
     }
 
-    // MARK: 竖屏布局（Yimi Music：唱片弹性区→标题→三行歌词→进度→五键）
+    /// 点任意处/操作控件：唤回控制栏并重置 5 秒计时。
+    private func showControls() {
+        if !controlsVisible { controlsVisible = true }
+        interactionToken += 1
+    }
+
+    /// 5 秒无动作隐藏控制栏；片头片尾弹窗、歌词搜索、
+    /// 拖进度期间不隐藏，顺延到下一轮计时。
+    private func autoHideControls() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            if Task.isCancelled { return }
+            if showMarkPopup || showLyricSearch || scrubSeconds != nil {
+                continue
+            }
+            controlsVisible = false
+            return
+        }
+    }
+
+    /// 歌词块高度：行高 22·倍率、行距 6·倍率+额外行距。
+    private static func lyricBlockHeight(lineCount: Int, scale: CGFloat,
+                                         extraSpacing: CGFloat = 0) -> CGFloat {
+        CGFloat(lineCount) * 22 * scale
+            + CGFloat(max(lineCount - 1, 0)) * (6 * scale + extraSpacing)
+    }
+
+    // MARK: 竖屏布局（唱片→歌名/歌手/六行歌词→进度→五键）
+    //
+    // 文字三块（用户 2026-12-17）：整体上移到距唱片下沿一行
+    // 歌词行高处，字号按「唱片下沿到进度条」的可用高度等比
+    // 放大填满——旧块高 218（标题 56+歌词 162）+一行行高 22
+    // 为基准倍率 1，iPad 竖屏唱片缩小后空档大、倍率约 1.5，
+    // iPhone 约 1.1；上限 1.75 防超大屏字过大，余量留作
+    // 末行歌词与进度条间距。iPad 控制栏隐藏时布局不回缩，
+    // 仍六行、位置不变；手机隐藏时文字随之放大填满到
+    // 原控制栏底距处（用户 2026-12-17），仍六行、距唱片
+    // 仍一行歌词行高，唤回时缩回显示倍率。
 
     private func portraitLayout(size: CGSize, insets: EdgeInsets) -> some View {
         let width = min(size.width - 48, 960)
         let controlsWidth = min(width - 16, 420)
-        let scale = min(1.15, max(0.95, controlsWidth / 356))
-        let controlsHeight = (52 + 12 + 82 + 16) * scale
-        let discBox = max(min(width, size.height - insets.top - insets.bottom
+        let controlScale = min(1.15, max(0.95, controlsWidth / 356))
+        let controlsHeight = (52 + 12 + 82 + 16) * controlScale
+        let portraitDiscBox = max(min(width, size.height - insets.top - insets.bottom
                               - controlsHeight - 56 - 162 - 40 - 27), 160)
-        return VStack(spacing: 0) {
-            Spacer(minLength: insets.top + 52)
-            VinylArtworkView(image: artwork, isPlaying: playback.isPlaying,
-                             progressFraction: progressFraction)
-                .frame(width: discBox, height: discBox)
-            Spacer(minLength: 0)
-            titleBlock
-            lyricPreview(lineCount: 6)
-                .frame(width: controlsWidth, height: 162)
-            // 标题歌词整体上移一行，离进度条远一点。
-            Color.clear.frame(height: 27)
-            progressRow(width: controlsWidth, scale: scale)
-            Color.clear.frame(height: 12 * scale)
-            transportRow(width: controlsWidth, scale: scale)
-            Color.clear.frame(height: insets.bottom + 16)
+        // iPad 竖屏（宽≥600，同详情页判定）唱片改与横屏一样大
+        // （用户 2026-12-17）：把横屏公式的宽高互换代入——
+        // 横屏宽=竖屏高、横屏高=竖屏宽，iPad 上下安全区旋转
+        // 不变。iPhone 竖屏维持原尺寸。
+        let landscapeDiscBox = max(min(size.height * 0.44,
+                                       size.width - insets.top - insets.bottom - 16), 160)
+        let discBox = size.width >= 600
+            ? min(portraitDiscBox, landscapeDiscBox) : portraitDiscBox
+        // 唱片上沿钉在原位置：框内唱片顶距框顶 0.16·框
+        // （圆心 0.56·框 − 半径 0.40·框，见 VinylArtworkView），
+        // 框缩小后下移 0.16·(原框−新框) 补回。
+        let discTopOffset = (portraitDiscBox - discBox) * 0.16
+        let topPad = insets.top + 52
+        // 唱片下沿（圆心 0.56·框+半径 0.40·框=0.96·框）与
+        // 进度条顶（底锚定：底距+五键+间隔+进度高）的绝对位置，
+        // 两者之间即文字三块可用高度。
+        let discBottomY = topPad + discTopOffset + discBox * 0.96
+        let progressTopY = size.height - (insets.bottom + 16)
+            - (82 + 12 + 52) * controlScale
+        let visibleTextScale = min(max((progressTopY - discBottomY) / (218 + 22),
+                                       0.95), 1.75)
+        // 手机（宽<600）隐藏倍率：可用高度延到原控制栏
+        // 底边（底距 insets.bottom+16 与显示时一致），
+        // 同公式填满、上限同 1.75。iPhone 16 Pro Max
+        // 约 1.10→1.75，歌名约 22→35、歌词约 19/17→30/26。
+        let hiddenBottomY = size.height - (insets.bottom + 16)
+        let hiddenTextScale = min(max((hiddenBottomY - discBottomY) / (218 + 22),
+                                      visibleTextScale), 1.75)
+        let textScale = size.width < 600 && !controlsVisible
+            ? hiddenTextScale : visibleTextScale
+        let discGap = 22 * textScale
+        return ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                Color.clear.frame(height: topPad)
+                VinylArtworkView(image: artwork, isPlaying: playback.isPlaying,
+                                 progressFraction: progressFraction)
+                    .frame(width: discBox, height: discBox)
+                    .offset(y: discTopOffset)
+                    // 占位只到唱片下沿，文字随即上移贴近；
+                    // 唱臂/阴影溢出框外不裁剪。
+                    .frame(width: portraitDiscBox,
+                           height: discTopOffset + discBox * 0.96,
+                           alignment: .top)
+                Color.clear.frame(height: discGap)
+                titleBlock(scale: textScale, horizontalPadding: 48)
+                lyricPreview(lineCount: 6, scale: textScale)
+                    .frame(width: controlsWidth,
+                           height: Self.lyricBlockHeight(lineCount: 6,
+                                                         scale: textScale))
+                Spacer(minLength: 0)
+            }
+            .frame(width: size.width, height: size.height)
+            controlsBar(width: controlsWidth, scale: controlScale)
+                .padding(.bottom, insets.bottom + 16)
         }
-        .frame(width: size.width)
+        .frame(width: size.width, height: size.height)
     }
 
-    // MARK: 横屏布局（左唱片、右标题/歌词/进度/五键）
+    /// 控制栏：进度条+五键，5 秒无动作淡出（占位保留、
+    /// 隐藏时不拦截点按，点任意处唤回）。
+    private func controlsBar(width: CGFloat, scale: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            progressRow(width: width, scale: scale)
+            Color.clear.frame(height: 12 * scale)
+            transportRow(width: width, scale: scale)
+        }
+        .opacity(controlsVisible ? 1 : 0)
+        .allowsHitTesting(controlsVisible)
+    }
+
+    // MARK: 横屏布局（左唱片、右歌名/歌手/歌词，控制栏底锚定）
+    //
+    // 文字三块（用户 2026-12-17）：整体放大，歌名到屏顶距离
+    // 比旧布局（上下 Spacer 平分余量）缩小 1/3；倍率取
+    // 「控制栏显示时六行不压进度条」与「隐藏时八行填满
+    // 歌名顶距—屏底同距」两约束的小者，上限 1.6
+    // （iPad 约 1.6、iPhone 约 1.05）。隐藏时歌词扩到八行、
+    // 行距撑开使第八行下沿到屏底距离=歌名到屏顶距离，
+    // iPad 歌名位置与字号不变，只多两行、行距变宽；
+    // 手机隐藏时字号随之放大到八行约束倍率（用户
+    // 2026-12-17，iPhone 16 Pro Max 约 1.07→1.39，
+    // 歌名约 21→28、歌词约 18/16→24/21），歌名顶距
+    // 不变、第八行下沿仍与歌名顶距对称，余量摊行距。
 
     private func landscapeLayout(size: CGSize, insets: EdgeInsets) -> some View {
         let discBox = max(min(size.width * 0.44, size.height - insets.top - insets.bottom - 16), 160)
         let rightWidth = max(size.width - discBox - insets.leading - insets.trailing - 72, 280)
         let controlsWidth = min(rightWidth, 460)
-        let scale = min(1.0, max(0.72, size.height * 0.62 / 280))
+        let controlScale = min(1.0, max(0.72, size.height * 0.62 / 280))
+        // 唱片圆心对齐屏幕高度中心（用户 2026-12-17）：框在
+        // 上下 padding 区内居中，框心比屏心偏 (top−bottom)/2；
+        // 框内圆心又下移 0.06·框（见 VinylArtworkView），
+        // 两项一并上移抵消。唱臂/阴影随整框同移，右侧不动。
+        let discCenterOffsetY = -(discBox * 0.06
+                                  + (insets.top - insets.bottom) / 2)
+        let topPad = insets.top + 8
+        let bottomPad = insets.bottom + 8
+        // 旧布局歌名顶距：内容区内上下 Spacer 平分余量
+        // （旧固定高=标题56+间隔18+歌词150+控制栏146·倍率）。
+        let contentHeight = size.height - topPad - bottomPad
+        let oldFixed = 56 + 18 + 150 + 146 * controlScale
+        let oldTitleTopY = topPad + max((contentHeight - oldFixed) / 2, 0)
+        let titleTopY = oldTitleTopY * 2 / 3
+        let progressTopY = size.height - bottomPad - 146 * controlScale
+        // 旧文字块高：标题56+间隔18+歌词（六行162/八行218）。
+        let visibleScale = (progressTopY - titleTopY) / (56 + 18 + 162)
+        let hiddenScale = (size.height - 2 * titleTopY) / (56 + 18 + 218)
+        let sharedScale = min(max(min(visibleScale, hiddenScale), 0.95), 1.6)
+        // 手机（高<600，iPad 横屏高≥744）显隐两档倍率；
+        // iPad 维持显隐同倍率。隐藏倍率不低于显示倍率。
+        let phoneVisibleScale = min(max(visibleScale, 0.95), 1.6)
+        let phoneHiddenScale = min(max(hiddenScale, phoneVisibleScale), 1.6)
+        let textScale = size.height < 600
+            ? (controlsVisible ? phoneVisibleScale : phoneHiddenScale)
+            : sharedScale
+        let lineCount = controlsVisible ? 6 : 8
+        // 隐藏时把余量摊进七道行距，第八行下沿落到
+        // 距屏底 titleTopY 处；显示时行距保持基准。
+        let hiddenBlock = (56 + 18) * textScale
+            + Self.lyricBlockHeight(lineCount: 8, scale: textScale)
+        let extraSpacing = controlsVisible ? 0
+            : max((size.height - 2 * titleTopY - hiddenBlock) / 7, 0)
         return HStack(spacing: 24) {
             VinylArtworkView(image: artwork, isPlaying: playback.isPlaying,
                              progressFraction: progressFraction)
                 .frame(width: discBox, height: discBox)
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                titleBlock
-                lyricPreview(lineCount: 6)
-                    .frame(width: controlsWidth, height: 150)
-                    .padding(.top, 18)
-                Spacer(minLength: 0)
-                progressRow(width: controlsWidth, scale: scale)
-                Color.clear.frame(height: 12 * scale)
-                transportRow(width: controlsWidth, scale: scale)
+                .offset(y: discCenterOffsetY)
+            ZStack(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: max(titleTopY - topPad, 0))
+                    titleBlock(scale: textScale, horizontalPadding: 0)
+                        .frame(width: controlsWidth)
+                    Color.clear.frame(height: 18 * textScale)
+                    lyricPreview(lineCount: lineCount, scale: textScale,
+                                 extraSpacing: extraSpacing)
+                        .frame(width: controlsWidth,
+                               height: Self.lyricBlockHeight(
+                                   lineCount: lineCount, scale: textScale,
+                                   extraSpacing: extraSpacing))
+                    Spacer(minLength: 0)
+                }
+                controlsBar(width: controlsWidth, scale: controlScale)
             }
-            .frame(width: rightWidth)
+            .frame(width: rightWidth, height: contentHeight)
         }
         .padding(.leading, insets.leading + 24)
         .padding(.trailing, insets.trailing + 24)
-        .padding(.top, insets.top + 8)
-        .padding(.bottom, insets.bottom + 8)
+        .padding(.top, topPad)
+        .padding(.bottom, bottomPad)
         .frame(width: size.width, height: size.height)
     }
 
-    private var titleBlock: some View {
-        VStack(spacing: 2) {
+    /// 歌名+歌手：基准歌名 20 semibold、歌手 15、块高 56，
+    /// 按横竖屏算出的倍率整体放大。
+    private func titleBlock(scale: CGFloat,
+                            horizontalPadding: CGFloat) -> some View {
+        VStack(spacing: 2 * scale) {
             Text(info.title.isEmpty ? "正在播放" : info.title)
-                .font(.title3.weight(.semibold))
+                .font(.system(size: 20 * scale, weight: .semibold))
                 .foregroundStyle(.white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Text(info.episode)
-                .font(.system(size: 15))
+                .font(.system(size: 15 * scale))
                 .foregroundStyle(.white.opacity(0.62))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
-        .frame(minHeight: 56)
-        .padding(.horizontal, 48)
-        .padding(.bottom, 2)
+        .frame(minHeight: 56 * scale)
+        .padding(.horizontal, horizontalPadding)
+        .padding(.bottom, 2 * scale)
     }
 
     // MARK: 歌词预览（当前行居中高亮，上下行淡显）
@@ -337,7 +498,8 @@ struct AudioModeView: View {
     }
 
     @ViewBuilder
-    private func lyricPreview(lineCount: Int) -> some View {
+    private func lyricPreview(lineCount: Int, scale: CGFloat,
+                              extraSpacing: CGFloat = 0) -> some View {
         if lyricLines.isEmpty {
             VStack {
                 Spacer()
@@ -345,12 +507,12 @@ struct AudioModeView: View {
                     HStack(spacing: 8) {
                         YimiPetalLoadingView(size: 18)
                         Text("正在搜索歌词…")
-                            .font(.system(size: 15))
+                            .font(.system(size: 15 * scale))
                             .foregroundStyle(.white.opacity(0.55))
                     }
                 } else {
                     Text("暂无歌词")
-                        .font(.system(size: 15))
+                        .font(.system(size: 15 * scale))
                         .foregroundStyle(.white.opacity(0.55))
                 }
                 Spacer()
@@ -359,16 +521,16 @@ struct AudioModeView: View {
             let active = max(activeLyricIndex, 0)
             let start = min(max(active - lineCount / 2, 0),
                             max(lyricLines.count - lineCount, 0))
-            VStack(spacing: 6) {
+            VStack(spacing: 6 * scale + extraSpacing) {
                 ForEach(start..<min(start + lineCount, lyricLines.count), id: \.self) { index in
                     Text(lyricLines[index].text)
                         .font(index == active
-                              ? .system(size: 17, weight: .semibold)
-                              : .system(size: 15))
+                              ? .system(size: 17 * scale, weight: .semibold)
+                              : .system(size: 15 * scale))
                         .foregroundStyle(.white.opacity(index == active ? 1 : 0.55))
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
-                        .frame(minHeight: 22)
+                        .frame(minHeight: 22 * scale)
                         .animation(reduceMotion ? nil : .easeInOut(duration: 0.25),
                                    value: active)
                 }
@@ -710,16 +872,12 @@ struct VinylArtworkView: View {
             ZStack {
                 // 阴影（用户 2026-12-15 两轮）：原 0.8 太浅、
                 // 0.95 太重，取中间 0.88，模糊/大小/下移
-                // 同步回调一半。2026-12-17 改只向左下偏移
-                // （左 0.025、下 0.05 倍盘径），露出比原来
-                // 只下移 0.045 稍微大一点点，与 YimiMusic
-                // 同参数；右上不压暗，悬浮感更明确。
+                // 同步回调一半。
                 Ellipse()
                     .fill(Color.black.opacity(0.88))
                     .frame(width: discSize * 0.95, height: discSize * 0.95)
                     .blur(radius: discSize * 0.04)
-                    .position(x: center.x - discSize * 0.025,
-                              y: center.y + discSize * 0.05)
+                    .position(x: center.x, y: center.y + discSize * 0.045)
                 Image("VinylDisc")
                     .resizable()
                     .scaledToFit()

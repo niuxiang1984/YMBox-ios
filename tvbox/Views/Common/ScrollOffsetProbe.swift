@@ -195,4 +195,52 @@ extension View {
         self
         #endif
     }
+
+    /// 设置页滚动驱动 dock 收缩（用户 2026-12-17：iPad 设置
+    /// dock 不随滑动收起、最后一行点不到）。挂在设置各页
+    /// ScrollView 内容上：下滑过 24pt 记 scrolledPast（低版本
+    /// 自绘 dock 据此缩成左下圆钮、iOS 26 iPad 系统栏据此
+    /// 隐藏，见 settingsDockAutoHide），回近顶部自动放开。
+    /// 阈值取小：iPad 设置内容常只比一屏高一点，首页 240
+    /// 的阈值根本滚不到。页面消失（pop/切 tab）复位，避免
+    /// 子页滚到底返回后根页 dock 还缩着。
+    func settingsDockScroll() -> some View {
+        trackScrollOffset { offset in
+            DockVisibilityStore.shared.setSettingsScrolledPast(offset > 24)
+        }
+        .onDisappear {
+            DockVisibilityStore.shared.setSettingsScrolledPast(false)
+        }
+    }
+
+    /// iOS 26 iPad：系统 tabBarMinimizeBehavior 只支持
+    /// iPhone，iPad 上 dock 不会随滑动收缩（用户 2026-12-17
+    /// 实测）。设置页下滑过阈值直接隐藏系统栏、回顶恢复，
+    /// 效果同收缩放开；最后一行另有内容底部留白兜底
+    /// （DockLayout.settingsContentBottomPadding），不滚也
+    /// 能滚出来点。iPhone 走系统收缩不干预；低版本自绘
+    /// dock 走 ContentView 的圆钮收缩，这里不碰系统栏
+    /// 显隐，免把已隐藏的系统 tabBar 误放出来。
+    func settingsDockAutoHide() -> some View {
+        modifier(SettingsDockAutoHideModifier())
+    }
+}
+
+private struct SettingsDockAutoHideModifier: ViewModifier {
+    @ObservedObject private var store = DockVisibilityStore.shared
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 26.0, *),
+           UIDevice.current.userInterfaceIdiom == .pad {
+            content.toolbar(store.settingsScrolledPast ? .hidden : .visible,
+                            for: .tabBar)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
 }

@@ -255,8 +255,11 @@ struct SettingsView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 24)
+                .padding(.bottom, DockLayout.settingsContentBottomPadding)
+                .settingsDockScroll()
             }
             .themedPageBackground()
+            .settingsDockAutoHide()
             .enableSwipeBack()
             .navigationTitle(settingsHomeTitle)
             #if os(iOS)
@@ -364,8 +367,11 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
+            .padding(.bottom, DockLayout.settingsContentBottomPadding)
+            .settingsDockScroll()
         }
         .themedPageBackground()
+        .settingsDockAutoHide()
         .navigationTitle("配置管理")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -1035,8 +1041,11 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
+            .padding(.bottom, DockLayout.settingsContentBottomPadding)
+            .settingsDockScroll()
         }
         .themedPageBackground()
+        .settingsDockAutoHide()
         .navigationTitle("主题设置")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -1164,8 +1173,11 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
+            .padding(.bottom, DockLayout.settingsContentBottomPadding)
+            .settingsDockScroll()
         }
         .themedPageBackground()
+        .settingsDockAutoHide()
         .navigationTitle("播放设置")
         .onAppear {
             skipIntroDraft = Double(skipIntroSeconds)
@@ -1309,8 +1321,11 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
+            .padding(.bottom, DockLayout.settingsContentBottomPadding)
+            .settingsDockScroll()
         }
         .themedPageBackground()
+        .settingsDockAutoHide()
         .navigationTitle("偏好设置")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -2014,10 +2029,12 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.horizontal, 20)
-                .padding(.bottom, 24)
+                .padding(.bottom, 24 + DockLayout.settingsContentBottomPadding)
+                .settingsDockScroll()
             }
         }
         .themedPageBackground()
+        .settingsDockAutoHide()
         .navigationTitle("选择数据源")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

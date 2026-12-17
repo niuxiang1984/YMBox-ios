@@ -305,44 +305,37 @@ struct DetailView: View {
     /// 亮海报上就是一条横直线（真机 2026-12-12 截图红框）。
     /// 改与首页同口径共用长羽化曲线：羽化带拉长到约 300
     /// （原约 150），24 段采样缓动、起止斜率归零消拐点。
-    private func heroPoster(width: CGFloat, height: CGFloat) -> some View {
+    private func heroPoster(width: CGFloat, height: CGFloat,
+                            featherExtension: CGFloat = 0) -> some View {
+        // iPad 竖屏（featherExtension>0，用户 2026-12-17 更正为
+        // 竖屏）：羽化拉大并从 Logo 上沿开始。Logo 上沿约在
+        // 海报底上方 144（Logo110+间距10+元信息约16+底距8），
+        // 羽化带自此向下延展到海报底以下 featherExtension，
+        // 带长约 144+160=304（旧约 238、起点在 Logo 上方约
+        // 94）；延展条镜像续接同一张图底部（构图/裁剪不变），
+        // 垫在评分/简介/播放行之后淡入取色底，内容行后绘制、
+        // 压在延展条之上。其它尺寸走旧公式、无延展条。
+        let logoTopY = height - 144
+        let bandLength = 144 + featherExtension
         let featherStart = min(max(1 - 210 / max(height, 1), 0.42), 0.66)
         let posterURL = detailHeroPosterURL(width: width)
-        // 轮播淡入淡出：按 URL 给身份，旧图淡出新图淡入交叉
-        // （旧版同身份换图 loadedImage 直接替换是硬切，.transition
-        // 不触发）；轮播池已预取，新图首帧命中缓存不闪占位。
+        // 内层蒙版与外层羽化同起点：旧 0.55 起点在 iPad 竖屏
+        // Logo 上方约 170 就开始淡图，Logo 区海报已淡大半。
+        let innerMask: LinearGradient = featherExtension > 0
+            ? HeroCarouselView.featherSegmentMask(
+                startY: logoTopY, bandLength: bandLength,
+                frameHeight: height, exponent: nil)
+            : LinearGradient(
+                stops: [.init(color: .black, location: 0.55),
+                        .init(color: .clear, location: 1)],
+                startPoint: .top, endPoint: .bottom)
+        let outerMask: LinearGradient = featherExtension > 0
+            ? HeroCarouselView.featherSegmentMask(
+                startY: logoTopY, bandLength: bandLength,
+                frameHeight: height)
+            : HeroCarouselView.longFeatherMask(start: featherStart)
         return ZStack {
-            CachedAsyncImage(
-            url: posterURL,
-            maxPixelSize: 1600,
-            keepPreviousOnURLChange: true
-        ) { image in
-            image.resizable().aspectRatio(contentMode: .fill)
-                .mask(LinearGradient(
-                    stops: [.init(color: .black, location: 0.55),
-                            .init(color: .clear, location: 1)],
-                    startPoint: .top, endPoint: .bottom))
-        } placeholder: {
-            // 首帧先顶卡片小图缓存（540 档同步命中），大图就绪替换。
-            if let seed = CachedAsyncImage<AnyView, AnyView>.cachedImage(
-                url: URL.posterURL(from: effectiveVideo.pic), maxPixelSize: 540) {
-                #if os(macOS)
-                Image(nsImage: seed).resizable().aspectRatio(contentMode: .fill)
-                .mask(LinearGradient(
-                    stops: [.init(color: .black, location: 0.55),
-                            .init(color: .clear, location: 1)],
-                    startPoint: .top, endPoint: .bottom))
-                #else
-                Image(uiImage: seed).resizable().aspectRatio(contentMode: .fill)
-                .mask(LinearGradient(
-                    stops: [.init(color: .black, location: 0.55),
-                            .init(color: .clear, location: 1)],
-                    startPoint: .top, endPoint: .bottom))
-                #endif
-            } else {
-                Rectangle().fill(backdropTintColor)
-            }
-        }
+            heroPosterContent(posterURL: posterURL, innerMask: innerMask)
             .id(posterURL?.absoluteString ?? "")
             .transition(.opacity)
         }
@@ -352,15 +345,77 @@ struct DetailView: View {
         .saturation(1.08)
         .frame(width: width, height: height)
         .clipped()
-        .mask(HeroCarouselView.longFeatherMask(start: featherStart))
+        .mask(outerMask)
+        // 羽化延展条：同图底部一段镜像续接（海报图在框底以下
+        // 无内容，镜像保证接缝连续、构图/裁剪不变），内/外
+        // 蒙版在镜像后按整带坐标续算，与主框拼成一条连续
+        // 羽化带；不拦截点按。
+        .overlay(alignment: .bottom) {
+            if featherExtension > 0 {
+                heroPosterContent(
+                    posterURL: posterURL,
+                    innerMask: LinearGradient(
+                        colors: [.white, .white],
+                        startPoint: .top, endPoint: .bottom))
+                .brightness(0.03)
+                .saturation(1.08)
+                .frame(width: width, height: height)
+                .offset(y: -(height - featherExtension))
+                .frame(width: width, height: featherExtension,
+                       alignment: .top)
+                .clipped()
+                .scaleEffect(x: 1, y: -1)
+                .mask(HeroCarouselView.featherSegmentMask(
+                    startY: logoTopY, bandLength: bandLength,
+                    frameHeight: featherExtension,
+                    offsetY: height, exponent: nil))
+                .mask(HeroCarouselView.featherSegmentMask(
+                    startY: logoTopY, bandLength: bandLength,
+                    frameHeight: featherExtension, offsetY: height))
+                .offset(y: featherExtension)
+                .allowsHitTesting(false)
+            }
+        }
         // Rex 下拉（同首页，用户 2026-12-12）：只放大海报并
         // 上移抵消下拉位移盖住屏幕顶，不露取色底；Logo/信息/
         // 按钮/以下内容不放大只随滚动下移，松手随回弹还原。
-        // 详情无刷新机制，不加震动触发。
+        // 详情无刷新机制，不加震动触发。延展条同变换跟随。
         .scaleEffect(reduceMotion ? 1 : 1 + min(detailPullDistance, 160) / 640,
                      anchor: .top)
         .offset(y: -detailPullDistance)
-        .clipShape(TopExtendedClip(extra: detailPullDistance + 2))
+        .clipShape(TopExtendedClip(extra: detailPullDistance + 2,
+                                   bottomExtra: featherExtension))
+    }
+
+    /// 头图内容（主框与羽化延展条共用同一张图/占位，内层
+    /// 蒙版由调用方按整带坐标传入）。轮播淡入淡出：按 URL
+    /// 给身份，旧图淡出新图淡入交叉（旧版同身份换图
+    /// loadedImage 直接替换是硬切，.transition 不触发）；
+    /// 轮播池已预取，新图首帧命中缓存不闪占位。
+    private func heroPosterContent(posterURL: URL?,
+                                   innerMask: LinearGradient) -> some View {
+        CachedAsyncImage(
+            url: posterURL,
+            maxPixelSize: 1600,
+            keepPreviousOnURLChange: true
+        ) { image in
+            image.resizable().aspectRatio(contentMode: .fill)
+                .mask(innerMask)
+        } placeholder: {
+            // 首帧先顶卡片小图缓存（540 档同步命中），大图就绪替换。
+            if let seed = CachedAsyncImage<AnyView, AnyView>.cachedImage(
+                url: URL.posterURL(from: effectiveVideo.pic), maxPixelSize: 540) {
+                #if os(macOS)
+                Image(nsImage: seed).resizable().aspectRatio(contentMode: .fill)
+                .mask(innerMask)
+                #else
+                Image(uiImage: seed).resizable().aspectRatio(contentMode: .fill)
+                .mask(innerMask)
+                #endif
+            } else {
+                Rectangle().fill(backdropTintColor)
+            }
+        }
     }
 
     private var displayYear: String {
@@ -1356,7 +1411,11 @@ struct DetailView: View {
         let posterHeight = detailPosterHeight(size: size)
         return VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
-                heroPoster(width: size.width, height: posterHeight)
+                heroPoster(width: size.width, height: posterHeight,
+                           // iPad 竖屏：高>宽且宽≥600（排除 iPhone
+                           // 竖屏宽≤430），羽化延展 160 拉大。
+                           featherExtension: size.height > size.width
+                               && size.width >= 600 ? 160 : 0)
                     .opacity(1 - scrollProgress(size: size) * 0.85)
                     .blur(radius: (scrollProgress(size: size) * 5).rounded() * 2)
 

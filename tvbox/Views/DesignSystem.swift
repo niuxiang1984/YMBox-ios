@@ -656,6 +656,23 @@ enum DockLayout {
         #endif
         return legacy
     }
+
+    /// 设置页滚动内容底部额外留白（iPad 专属，用户
+    /// 2026-12-17：播放设置最后一行被 dock 挡住点不到）。
+    /// 系统 tabBarMinimizeBehavior 只在 iPhone 生效，iPad
+    /// 上 dock 不随滑动收缩；且 iPad 屏高、设置内容常刚好
+    /// 铺满一屏、滚不动，最后一行正落在 dock 下。内容内
+    /// 加一截 dock 高度留白后，最后一行必然能滚到 dock
+    /// 上方（低版本自绘 dock 另有随滑动收缩，见
+    /// DockVisibilityStore.settingsScrolledPast）。iPhone
+    /// 靠系统收缩 + 安全区已够，不加，免底部多一截空滚。
+    static var settingsContentBottomPadding: CGFloat {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad ? 96 : 0
+        #else
+        return 0
+        #endif
+    }
 }
 
 // MARK: - YMMusic dock 玻璃表面（整套搬运，用户 2026-12-12）
