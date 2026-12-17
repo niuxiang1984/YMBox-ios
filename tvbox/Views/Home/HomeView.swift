@@ -417,11 +417,15 @@ struct HomeView: View {
                     // 44×44 纯圆、图标居中；展开只在槽右侧
                     // 长出站名，图标中心全程不动，收放同锚点，
                     // 不再有收回时图标从屏外左侧飞入。
-                    // App 内用透明底壹米图标（桌面图标为白底版）。
+                    // App 内用透明底电视图标（桌面图标为俏皮大眼睛）。
+                    // 对齐 YimiMusic 首页左上平台图标口径（40 图标
+                    // /48 圆钮、四边约 4 空隙）：本站点圆钮 44，
+                    // 图标框 38，电视本体高约 35.5，与圆钮上下
+                    // 各留约 4 空隙（旧 24 太小，用户 2026-12-17）。
                     Image("YMBoxIcon")
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 24, height: 24)
+                        .frame(width: 38, height: 38)
                         .frame(width: 44, height: 44)
                     if siteCapsuleExpanded {
                         // 胶囊按内容宽：站名多宽胶囊多宽（上限

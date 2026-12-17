@@ -63,7 +63,7 @@ targets:
         CURRENT_PROJECT_VERSION: "29"
         MARKETING_VERSION: "1.0.0"
         PRODUCT_NAME: YMBox
-        INFOPLIST_KEY_CFBundleDisplayName: "壹米影视"
+        INFOPLIST_KEY_CFBundleDisplayName: "Yimi Box"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         SWIFT_EMIT_LOC_STRINGS: YES
@@ -129,7 +129,7 @@ targets:
         CURRENT_PROJECT_VERSION: "29"
         MARKETING_VERSION: "1.0.0"
         PRODUCT_NAME: YMBox
-        INFOPLIST_KEY_CFBundleDisplayName: "壹米影视"
+        INFOPLIST_KEY_CFBundleDisplayName: "Yimi Box"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         SWIFT_EMIT_LOC_STRINGS: YES

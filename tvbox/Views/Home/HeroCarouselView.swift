@@ -90,7 +90,6 @@ struct HeroCarouselView: View {
     /// 选图设置变化时刷新派生数据（设置页改完回首页即生效）。
     @AppStorage(TmdbSettings.homeCoverStyleKey) private var homeCoverStyle = 0
     @AppStorage(TmdbSettings.posterStyleKey) private var posterStyle = 0
-    @AppStorage(TmdbSettings.preferTextlessPosterKey) private var preferTextlessPoster = true
     @AppStorage(TmdbSettings.posterLanguageKey) private var posterLanguage = ""
     /// TMDB 匹配缓存（resourceID → 结果），背景/Logo/评分增强，失败回退站点数据。
     @State private var tmdbCache: [String: TmdbMatch] = [:]
@@ -348,7 +347,6 @@ struct HeroCarouselView: View {
         .onChange(of: tmdbCache) { _, _ in refreshPageData() }
         .onChange(of: containerWidth) { _, _ in refreshPageData() }
         .onChange(of: [homeCoverStyle, posterStyle]) { _, _ in refreshPageData() }
-        .onChange(of: preferTextlessPoster) { _, _ in refreshPageData() }
         .onChange(of: posterLanguage) { _, _ in refreshPageData() }
         .task { loadTmdb() }
         // 16s 自动轮播（滑动过渡同手动）；切张/松手都重启计时。

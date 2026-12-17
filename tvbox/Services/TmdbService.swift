@@ -16,7 +16,6 @@ static let apiBaseKey = "tmdb_api_base"
 static let imageBaseKey = "tmdb_image_base"
 static let homeCoverStyleKey = "tmdb_home_cover_style"
 static let detailCoverStyleKey = "tmdb_detail_cover_style"
-static let preferTextlessPosterKey = "tmdb_prefer_textless_poster"
 static let logoLanguageKey = "tmdb_logo_language"
 static let posterLanguageKey = "tmdb_poster_language"
 
@@ -42,10 +41,9 @@ min(max(UserDefaults.standard.integer(forKey: homeCoverStyleKey), 0), 1)
 static var detailCoverStyle: Int {
 min(max(UserDefaults.standard.integer(forKey: detailCoverStyleKey), 0), 1)
 }
-/// 优先高清无字海报（Rex 同名开关），默认开：海报本身无字，片名靠 Logo 叠加。
-static var preferTextlessPoster: Bool {
-UserDefaults.standard.object(forKey: preferTextlessPosterKey) as? Bool ?? true
-}
+/// 优先高清无字海报：选项已删除，固定默认开（忽略旧存值），
+/// 海报本身无字，片名靠 Logo 叠加。
+static var preferTextlessPoster: Bool { true }
 /// Logo 语言：0 跟随元数据语言（中文优先）/ 1 影片原语言。
 static var logoLanguage: Int {
 min(max(UserDefaults.standard.integer(forKey: logoLanguageKey), 0), 1)

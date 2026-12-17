@@ -65,6 +65,13 @@ struct DetailView: View {
     @State private var pendingMacWindowFullScreen = false
     #endif
     @State private var lastPersistedProgress: Double = 0
+    /// 已确认播放成功（出首帧/进度真推进）的集身份
+    /// （影片|线路|集序号）：只有它匹配当前集时才写
+    /// 继续观看，解析失败/load 失败不写（用户 2026-12-17）。
+    @State private var confirmedHistoryEpisodeKey: String?
+    /// 进度真推进确认的上一采样（地址+秒数），音频/系统核兜底。
+    @State private var confirmationSampleURL: String?
+    @State private var confirmationSampleSeconds: Double = 0
     @State private var isCollected = false
     @State private var showDownloadSelection = false
     @State private var showEpisodeSheet = false
@@ -135,6 +142,15 @@ struct DetailView: View {
     /// 覆盖层同传此值，关 cover 交棒逐帧同几何（见
     /// DetailDiscTransitionOverlay）。
     @State private var discExitStartDate = Date()
+    /// 进场旋转并行（2026-12-17 原生化）：黑底全满
+    /// （约 0.55s）即请求横屏，旋转与光碟后段在钉死
+    /// 容器下并行，碟机段播完多半已落定，黑屏等待
+    /// 只补未落定的尾巴，不再串行等满。
+    @State private var discEnterRotationRequestedAt: Date?
+    #if os(iOS)
+    /// reveal 兜底 CADisplayLink 驱动（vsync 对齐）。
+    @State private var discRevealLink = DiscRevealDisplayLink()
+    #endif
     /// 光碟转场海报头高：与详情海报头同口径（容器高
     /// 0.71 钳 460~700），容器未量到时传 nil 走估算。
     private var discPosterHeight: CGFloat? {
@@ -639,6 +655,21 @@ struct DetailView: View {
         .task(id: detailHeroPosterURL(width: 0)?.absoluteString ?? displayPic) {
             await extractPosterColor()
         }
+        // 光碟转场预备（2026-12-17 原生化）：详情页空闲时
+        // 预解码封面 + 提前拍详情快照，进场首帧不做同步
+        // 整屏捕获/图片解码。海报换张（轮播/TMDB 到达）
+        // 时 key 变化自动重备；播放/转场中不拍（会拍到
+        // 播放层）。出场回详情后由 showFullScreen 变化再备。
+        .task(id: "discPrep|\(discPosterURL?.absoluteString ?? "")") {
+            #if os(iOS)
+            DiscNativeTransitionView.prewarm(posterURL: discPosterURL)
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled, !showFullScreen,
+                  !discEntering, !discExiting else { return }
+            DiscTransitionWindowController.shared
+                .captureDetailSnapshot()
+            #endif
+        }
         .task(id: displayName + "|" + displayYear) {
             guard TmdbSettings.isActive else { tmdbMatch = nil; return }
             tmdbMatch = await TmdbService.shared.match(name: displayName, year: displayYear)
@@ -722,6 +753,14 @@ struct DetailView: View {
             if audioOnly {
                 maybeAutoOpenAudioMode(url: viewModel.playUrl)
             }
+        }
+        .onChange(of: sharedAetherController.firstFrameURLString) { _, url in
+            // 出首帧即播放成功：确认当前集并立即写继续观看，
+            // 不等进度节流落盘。
+            guard let url, url == viewModel.playUrl,
+                  viewModel.isPlaying, !viewModel.isResolvingPlayback
+            else { return }
+            confirmHistoryEpisode()
         }
         .onDisappear { handleDetailDisappear() }
         .onChange(of: showFullScreen) { _, presented in
@@ -818,6 +857,16 @@ struct DetailView: View {
         if !presented {
             isFullScreenDismissing = false
             discExiting = false
+            // 回详情空闲后刷新转场快照/封面（进度文字
+            // 已变），下次进场首帧零同步重活。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                guard !showFullScreen, !discEntering,
+                      !discExiting else { return }
+                DiscNativeTransitionView.prewarm(
+                    posterURL: discPosterURL)
+                DiscTransitionWindowController.shared
+                    .captureDetailSnapshot()
+            }
         }
     }
 
@@ -861,11 +910,22 @@ struct DetailView: View {
                 }
             }
         } else if discExiting {
-            if discExitBlackWait || discRevealing {
+            if discExitBlackWait {
                 // 点返回先黑屏：横转竖藏在黑屏里，落定后
-                // 碟机从竖屏顶（灵动岛一侧）出现。交棒后
-                // 窗口只剩黑底并快速淡出，真详情页在主层
-                // 放大长开（YMBox 同式）。
+                // 碟机从竖屏顶（灵动岛一侧）出现。黑屏段
+                // 原生场景已暂停预组装（纹理/封面并行备好），
+                // 落定换 phase 即起播，首帧不卡。
+                DetailDiscTransitionOverlay(
+                    posterURL: discPosterURL,
+                    mode: .exit,
+                    posterHeight: discPosterHeight,
+                    startDate: discExitStartDate,
+                    suspended: true,
+                    finishAfter: DetailDiscTransitionOverlay.exitDuration
+                ) {}
+            } else if discRevealing {
+                // 交棒后窗口只剩黑底并快速淡出，真详情页
+                // 在主层放大长开（YMBox 同式）。
                 Color.black.ignoresSafeArea()
             } else {
                 DetailDiscTransitionOverlay(
@@ -2566,26 +2626,16 @@ struct DetailView: View {
         }
         DiscTransitionWindowController.shared
             .fadeOutAndDismiss(duration: 0.08)
-        // 手动逐帧驱动 reveal（0.28 秒，Rex 同量级）：
-        // withAnimation 驱动 AnimatableModifier 真机
-        // 根本没插值、详情直接最大（用户 2026-12-15
-        // 两次录屏）。逐帧改 progress 必动。
-        let start = Date()
-        func step() {
-            guard discRevealing else { return }
-            // 0.45s + easeInOut：0.28s easeOut 起步
-            // 太猛，详情页像跳上来（用户 2026-12-16
-            // 录屏）。两端慢、中间匀。
-            let t = min(Date().timeIntervalSince(start) / 0.26, 1)
-            discRevealProgress = CGFloat(
-                t < 0.5 ? 4 * t * t * t
-                        : 1 - pow(-2 * t + 2, 3) / 2)
-            if t < 1 {
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 1.0 / 120.0) { step() }
-            }
+        // CADisplayLink 逐帧驱动 reveal（0.26 秒，
+        // easeInOut 两端慢中间匀）：withAnimation 驱动
+        // AnimatableModifier 真机不插值（用户
+        // 2026-12-15 录屏），asyncAfter 手动步进帧
+        // 间隔不均，改 vsync 对齐 80–120Hz。
+        discRevealLink.start(duration: 0.26) { progress in
+            guard discRevealing else { return false }
+            discRevealProgress = progress
+            return true
         }
-        step()
     }
     #endif
 
@@ -3041,6 +3091,11 @@ struct DetailView: View {
 
         // 无痕模式（偏好设置）：不写播放历史，内存续播状态照常更新。
         guard !AppSettings.incognitoMode else { return }
+        // 只有播放成功（出首帧）才出现在继续观看：点播/切集/
+        // 重试时先调的 save 只更新内存续播状态，确认成功后
+        // confirmHistoryEpisode 会补写；解析/load 失败不写，
+        // 已有记录也不被失败的集覆盖。
+        guard confirmedHistoryEpisodeKey == historyEpisodeKey else { return }
         let target = effectiveVideo
         Task { @MainActor in
             CacheStore.shared.addRecord(
@@ -3052,6 +3107,20 @@ struct DetailView: View {
         }
     }
 
+    /// 当前集的历史身份键（影片|线路|集序号）。
+    private var historyEpisodeKey: String {
+        "\(effectiveVideo.resourceID)|\(viewModel.selectedFlag)|\(viewModel.selectedEpisodeIndex)"
+    }
+
+    /// 播放成功确认：标记当前集可写继续观看并立即补写一笔
+    /// （点播时被门控拦下的那笔在此落地）。
+    private func confirmHistoryEpisode() {
+        let key = historyEpisodeKey
+        guard confirmedHistoryEpisodeKey != key else { return }
+        confirmedHistoryEpisodeKey = key
+        saveHistoryForCurrentEpisode()
+    }
+
     /// 进度回调带地址身份：切集解析期间旧集单例引擎仍在
     /// tick，旧进度写进新集会让下一集起播跳到片尾（设片尾
     /// 后自动切集失效/下一集跳片尾根源）。地址不符直接丢。
@@ -3059,6 +3128,20 @@ struct DetailView: View {
         // 切集解析期保留旧地址尾帧：旧集进度不回写新集。
         guard viewModel.playUrl == url,
               !viewModel.isResolvingPlayback else { return }
+        // 播放成功确认兜底：AE 首帧地址对上，或真播放中进度
+        // 真推进（音频无首帧/系统核）；只报进度不推进不算成功。
+        let actuallyPlaying = sharedSystemController.isActuallyPlaying
+            || sharedAetherController.isActuallyPlaying
+        if actuallyPlaying {
+            if sharedAetherController.firstFrameURLString == url {
+                confirmHistoryEpisode()
+            } else if confirmationSampleURL == url,
+                      seconds > confirmationSampleSeconds + 0.3 {
+                confirmHistoryEpisode()
+            }
+            confirmationSampleURL = url
+            confirmationSampleSeconds = seconds
+        }
         viewModel.observePlaybackEvidence(seconds: seconds, playing: sharedSystemController.isActuallyPlaying || sharedAetherController.isActuallyPlaying)
         viewModel.updatePlaybackProgress(seconds: seconds, duration: duration)
         persistHistoryIfNeeded(force: false, currentProgress: seconds)
@@ -3197,14 +3280,33 @@ struct DetailView: View {
     private func startDiscEnter() {
         guard !discEntering, !showFullScreen else { return }
         #if os(iOS)
-        DiscTransitionWindowController.shared
-            .captureDetailSnapshot()
+        // 快照已在详情空闲时提前拍好；缺失才同步补拍
+        // （首帧卡顿只剩兜底路径）。
+        if !DiscTransitionWindowController.shared
+            .hasDetailSnapshot {
+            DiscTransitionWindowController.shared
+                .captureDetailSnapshot()
+        }
         #endif
         discEntering = true
+        discEnterRotationRequestedAt = nil
         // 独立窗口先盖上（隐藏状态栏、压住返回/收藏），
         // 碟机段在钉死的竖屏几何里播。
         #if os(iOS)
         syncDiscTransitionWindow()
+        // 旋转与动画并行：黑底全满（约 0.55s）即请求
+        // 横屏，光碟后段在钉死容器里继续播，旋转藏在
+        // 黑底下与动画重叠；播完多半已落定，黑屏等待
+        // 只补尾巴（旧版串行：播完才转、再等 0.35s+）。
+        if UIDevice.current.userInterfaceIdiom == .phone,
+           !PlayerOrientation.isPhoneLandscape {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+                guard discEntering, !discEnterBlackWait,
+                      discEnterRotationRequestedAt == nil else { return }
+                discEnterRotationRequestedAt = Date()
+                PlayerOrientation.allowLandscape()
+            }
+        }
         #endif
         DispatchQueue.main.asyncAfter(
             deadline: .now() + DetailDiscTransitionOverlay.enterDuration
@@ -3219,23 +3321,27 @@ struct DetailView: View {
     private func finishDiscEnter() {
         guard discEntering, !discEnterBlackWait else { return }
         #if os(iOS)
-        // 碟机段全程竖屏播完（光碟进碟机、碟机消失），
-        // 随后独立层黑屏固定 0.7 秒：黑屏内请求横屏
-        // 完成竖转横、看不到旋转；0.7 秒到挂播放器，
-        // 直接出缓冲花瓣（用户 2026-12-15 时序）。
+        // 碟机段播完（光碟进碟机、碟机消失）：旋转已在
+        // 黑底全满时并行请求（见 startDiscEnter），多半
+        // 已落定直接挂播放器出花瓣；未落定才黑屏补等，
+        // 下限 0.35 秒从请求时刻算、上限 1.5 秒兜底。
         if UIDevice.current.userInterfaceIdiom == .phone,
-           !PlayerOrientation.isPhoneLandscape {
+           !PlayerOrientation.isPhoneLandscape
+            || !DiscTransitionWindowController.shared
+                .isRotationSettled {
             discEnterBlackWait = true
-            // 黑屏先盖满独立窗口再请求横屏：按钮/状态栏
-            // 已被窗口压住，竖转横看不见。
             syncDiscTransitionWindow()
-            PlayerOrientation.allowLandscape()
-            // 黑屏按转屏落定走（用户 2026-12-15）：横屏
-            // 稳定就结束，下限 0.35 秒盖住系统动画，
-            // 上限 1.5 秒兜底，不再固定 0.7 秒。
+            if discEnterRotationRequestedAt == nil {
+                discEnterRotationRequestedAt = Date()
+                PlayerOrientation.allowLandscape()
+            }
             waitForLandscapeThenFinishDiscEnter(
-                started: Date(), attempt: 0)
+                started: discEnterRotationRequestedAt ?? Date(),
+                attempt: 0)
             return
+        }
+        if discEnterRotationRequestedAt != nil {
+            discEnterPetalImmediate = true
         }
         discEnterBlackWait = false
         var transaction = Transaction()

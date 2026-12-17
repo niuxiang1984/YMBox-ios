@@ -527,10 +527,24 @@ struct DetailDiscTransitionOverlay: View {
 
     var body: some View {
         GeometryReader { geometry in
-            // suspended 期间暂停时钟：旧版仍逐帧重建黑底，
-            // 与 cover 内覆盖层双份抢帧。出场全程纯黑底
-            // （用户 2026-12-13：中间过程底色一直黑屏，
-            // 底下不预置详情页），不透明黑层铺满全屏。
+            #if os(iOS)
+            // Rex 原生路线（2026-12-17）：UIKit+CALayer
+            // 预渲染纹理+CA 关键帧，合成器逐帧，主线程
+            // 不再逐帧重建 SwiftUI 场景。suspended 时原生层
+            // 暂停在首帧黑底并预组装（出场转屏等待期间
+            // 并行备好，落定起播无首帧卡）。
+            DiscNativeTransitionView(
+                posterURL: posterURL,
+                mode: mode,
+                detailSnapshot: detailSnapshot,
+                posterHeight: posterHeight,
+                startDate: effectiveStartDate,
+                suspended: suspended,
+                duration: duration
+            )
+            .frame(width: geometry.size.width,
+                   height: geometry.size.height)
+            #else
             TimelineView(.animation(minimumInterval: 1.0 / 120.0,
                                     paused: suspended)) { context in
                 if suspended {
@@ -547,14 +561,10 @@ struct DetailDiscTransitionOverlay: View {
                             Color.black
                         }
                         scene(size: geometry.size, time: elapsed)
-                            // 反向旋转补偿：系统转屏动画期间
-                            // 整窗 presentation transform 带转角，
-                            // 覆盖层反向转回，碟机视觉上静止
-                            // 竖屏几何（对齐 Rex），零黑屏等待。
-                            // 稳态转角 0，无副作用。
                     }
                 }
             }
+            #endif
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)

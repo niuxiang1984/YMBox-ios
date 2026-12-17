@@ -43,12 +43,6 @@ struct AppearanceSettingsView: View {
             .labelsHidden()
             .accessibilityIdentifier("appearancePicker")
 
-
-            Text("跟随系统会自动切换日间与夜间外观，视频播放区域始终保持深色。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
             Divider()
                 .padding(.vertical, 4)
 
@@ -98,10 +92,6 @@ struct AppearanceSettingsView: View {
                     .accessibilityLabel("主题色亮度")
             }
 
-            Text("主题色会应用到首页背景、筛选胶囊与强调按钮。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(16)
     }

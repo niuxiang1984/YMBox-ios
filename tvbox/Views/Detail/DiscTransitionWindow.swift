@@ -36,14 +36,23 @@ final class DiscTransitionWindowController {
     private var detailSnapshot: UIImage?
     private(set) var snapshotRevealActive = false
 
+    var hasDetailSnapshot: Bool { detailSnapshot != nil }
+
+    /// 提前拍：详情页空闲时调用（见 DetailView 预备任务），
+    /// 进场首帧不再同步 drawHierarchy 整屏卡顿。渲染
+    /// 封顶 2x（旧版默认 3x 整屏约 1206×2622，捕获与
+    /// reveal 合成双份重）；终帧交叉淡出吞掉清晰度差。
     func captureDetailSnapshot() {
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first,
               let main = scene.windows.first(where: {
                   $0.windowLevel == .normal && !$0.isHidden
               }) else { return }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = min(main.screen.scale, 2)
+        format.opaque = true
         let renderer = UIGraphicsImageRenderer(
-            size: main.bounds.size)
+            size: main.bounds.size, format: format)
         detailSnapshot = renderer.image { _ in
             main.drawHierarchy(in: main.bounds,
                                afterScreenUpdates: false)
@@ -227,6 +236,47 @@ final class DiscTransitionWindowController {
             main.makeKey()
         }
         previousKeyWindow = nil
+    }
+}
+
+/// reveal 兜底逐帧驱动：CADisplayLink 与 vsync 对齐
+/// 并请求 80–120Hz（旧版 asyncAfter(1/120) 手动步进
+/// 帧间隔不均）。onTick 返回 false 即停。只在主线程
+/// start/stop（CADisplayLink 挂主 runloop），不标
+/// @MainActor 以便 @State 默认值构造。
+final class DiscRevealDisplayLink {
+    private var link: CADisplayLink?
+    private var startTime: CFTimeInterval = 0
+    private var duration: TimeInterval = 0.26
+    private var onTick: ((CGFloat) -> Bool)?
+
+    func start(duration: TimeInterval,
+               onTick: @escaping (CGFloat) -> Bool) {
+        stop()
+        self.duration = duration
+        self.onTick = onTick
+        startTime = CACurrentMediaTime()
+        let link = CADisplayLink(target: self,
+                                 selector: #selector(tick))
+        link.preferredFrameRateRange = CAFrameRateRange(
+            minimum: 80, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+        onTick = nil
+    }
+
+    @objc private func tick() {
+        let t = min((CACurrentMediaTime() - startTime) / duration, 1)
+        let eased = t < 0.5 ? 4 * t * t * t
+            : 1 - pow(-2 * t + 2, 3) / 2
+        if onTick?(CGFloat(eased)) != true || t >= 1 {
+            stop()
+        }
     }
 }
 

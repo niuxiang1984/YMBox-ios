@@ -164,7 +164,6 @@ struct SettingsView: View {
                             SettingsRow(
                                 icon: "server.rack",
                                 title: "配置管理",
-                                subtitle: "导入或删除订阅源",
                                 value: viewModel.currentVodConfigLabel,
                                 action: nil
                             )
@@ -178,7 +177,6 @@ struct SettingsView: View {
                             SettingsRow(
                                 icon: "paintpalette",
                                 title: "主题设置",
-                                subtitle: "修改应用的配色和效果",
                                 value: "",
                                 action: nil
                             )
@@ -192,7 +190,6 @@ struct SettingsView: View {
                             SettingsRow(
                                 icon: "play.rectangle",
                                 title: "播放设置",
-                                subtitle: "画面、倍速与播放行为",
                                 value: "",
                                 action: nil
                             )
@@ -206,7 +203,6 @@ struct SettingsView: View {
                             SettingsRow(
                                 icon: "slider.horizontal.3",
                                 title: "偏好设置",
-                                subtitle: "修改应用的使用偏好",
                                 value: "",
                                 action: nil
                             )
@@ -243,7 +239,6 @@ struct SettingsView: View {
                         SettingsRow(
                             icon: "stethoscope",
                             title: "诊断导出",
-                            subtitle: "复制播放/弹幕/徽章诊断发给开发者",
                             value: ""
                         ) {
                             showDiagnostic = true
@@ -252,7 +247,6 @@ struct SettingsView: View {
                         SettingsRow(
                             icon: "info.circle",
                             title: "关于",
-                            subtitle: "查看详细信息",
                             value: appVersionText
                         ) {
                             showAbout = true
@@ -604,9 +598,6 @@ struct SettingsView: View {
                         Text("本地导入")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.primary)
-                        Text("选择本地 .js 文件，直接读取运行")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
                     }
                     Spacer()
                 }
@@ -883,12 +874,6 @@ struct SettingsView: View {
                     Text("跟随点播源")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(.primary)
-                    Text(viewModel.vodApiUrl.isEmpty
-                        ? "未配置点播源"
-                        : "当前点播源：\(viewModel.currentVodConfigLabel)")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
                 }
                 Spacer()
                 Toggle("", isOn: Binding(
@@ -1109,13 +1094,12 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "forward.end",
                         title: "自动连播",
-                        subtitle: "播完自动播放下一集，关闭则停住",
                         isOn: $autoPlayNext
                     )
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsToggleRow(
                         icon: "music.note",
-                        title: "音乐播放页",
+                        title: "音乐模式",
                         subtitle: "识别为纯音频时自动打开",
                         isOn: $musicAutoOpenPage
                     )
@@ -1137,7 +1121,6 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "internaldrive",
                         title: "预缓冲到本地文件（Beta）",
-                        subtitle: "所有资源落盘缓存（采集/网盘/直链），暂停继续预拉",
                         isOn: $prebufferToFile
                     )
                     Divider().background(Color.primary.opacity(0.1))
@@ -1164,7 +1147,6 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "trash",
                         title: "关闭播放器时清空视频缓存",
-                        subtitle: "返回退出或彻底关闭 App 时删除全部影视缓存（不含 TMDB/弹幕/图片），切后台不删；切集自动删上一集",
                         isOn: $prebufferClearOnClose
                     )
                     Divider().background(Color.primary.opacity(0.1))
@@ -1172,7 +1154,6 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "forward.end.alt",
                         title: "预载下一集",
-                        subtitle: "剩余 3 分钟时提前解析下一集并预拉片头",
                         isOn: $preloadNextEpisode
                     )
                     Divider().background(Color.primary.opacity(0.1))
@@ -1180,7 +1161,6 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "rectangle.on.rectangle",
                         title: "拖动时预览画面",
-                        subtitle: "已播段缓存帧，未播段 HLS/MP4 抽帧",
                         isOn: $seekPreviewThumbnail
                     )
                     Divider().background(Color.primary.opacity(0.1))
@@ -1235,21 +1215,18 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "eye.slash",
                         title: "无痕模式",
-                        subtitle: "开启后不写入播放历史",
                         isOn: $incognitoMode
                     )
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsToggleRow(
                         icon: "hand.raised",
                         title: "禁用手势控制",
-                        subtitle: "播放时亮度/音量竖滑失效，横滑进度保留",
                         isOn: $disableGestures
                     )
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsToggleRow(
                         icon: "tv.slash",
                         title: "导航栏隐藏直播",
-                        subtitle: "隐藏底栏直播入口",
                         isOn: $hideLiveTab
                     )
                     Divider().background(Color.primary.opacity(0.1))
@@ -1263,9 +1240,6 @@ struct SettingsView: View {
                                 Text("全局 EPG 兜底地址")
                                     .font(.body)
                                     .foregroundColor(.primary)
-                                Text("直播源自带节目单优先，无结果时用它（XMLTV .xml/.xml.gz 或含 {name} 模板）")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
                             }
                             Spacer()
                         }
@@ -1289,7 +1263,6 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "forward.end",
                         title: "双击两侧快进快退",
-                        subtitle: "关闭后双击任意位置暂停/播放",
                         isOn: $doubleTapSeek
                     )
                     Divider().background(Color.primary.opacity(0.1))
@@ -1310,7 +1283,6 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "text.bubble",
                         title: "弹幕开关",
-                        subtitle: "与播放器内弹幕开关同步",
                         isOn: $danmakuOn
                     )
                     Divider().background(Color.primary.opacity(0.1))
@@ -1343,7 +1315,6 @@ struct SettingsView: View {
                     SettingsToggleRow(
                         icon: "shield.lefthalf.filled",
                         title: "去广告",
-                        subtitle: "M3U8 净化：播放前剔除广告分片，失败自动直连原地址",
                         isOn: $m3u8Purify
                     )
                     Divider().background(Color.primary.opacity(0.1))

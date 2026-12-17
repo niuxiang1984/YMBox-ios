@@ -90,9 +90,6 @@ struct CloudDriveSettingsView: View {
     private var configCenterEntry: some View {
         SectionCard(title: "站源配置") {
             VStack(alignment: .leading, spacing: 12) {
-                Text("打开接口的配置中心（网盘登录、站源设置、综合设置、备份数据）。需先在首页加载过该接口，引擎服务才会常驻。")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
                 Button {
                     showConfigCenter = true
                 } label: {

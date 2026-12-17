@@ -40,9 +40,6 @@ struct BadgeSettingsSection: View {
             SettingsRow(
                 icon: "square.and.arrow.down",
                 title: "添加徽章",
-                subtitle: store.count <= 0
-                    ? "从链接或本地文件导入徽章包"
-                    : "当前共 \(store.count) 枚，可重新导入",
                 value: ""
             ) {
                 showImport = true

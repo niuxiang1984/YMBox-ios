@@ -16,7 +16,6 @@ struct TmdbSettingsView: View {
     @State private var imageBaseDraft = ""
     @AppStorage(TmdbSettings.homeCoverStyleKey) private var homeCoverStyle = 0
     @AppStorage(TmdbSettings.detailCoverStyleKey) private var detailCoverStyle = 0
-    @AppStorage(TmdbSettings.preferTextlessPosterKey) private var preferTextlessPoster = true
     @AppStorage(TmdbSettings.logoLanguageKey) private var logoLanguage = 0
     @AppStorage(TmdbSettings.posterLanguageKey) private var posterLanguage = ""
     @State private var cacheCleared = false
@@ -38,7 +37,6 @@ struct TmdbSettingsView: View {
                     SettingsToggleRow(
                         icon: enabled ? "sparkles.tv.fill" : "sparkles.tv",
                         title: "启用 TMDB",
-                        subtitle: "海报、评分、Logo 与演职员增强",
                         isOn: $enabled
                     )
                     Divider().background(Color.primary.opacity(0.1))
@@ -63,7 +61,7 @@ struct TmdbSettingsView: View {
                     .padding(.vertical, 10)
                 }
 
-                // 封面取图（Rex 对齐）：首页/详情封面样式、无字海报、
+                // 封面取图（Rex 对齐）：首页/详情封面样式、
                 // Logo/海报语言、图片缓存清理，全部真接通选图逻辑。
                 SectionCard(title: "") {
                     pickerRow(icon: "photo", title: "首页封面样式",
@@ -71,13 +69,6 @@ struct TmdbSettingsView: View {
                     Divider().background(Color.primary.opacity(0.1))
                     pickerRow(icon: "rectangle.on.rectangle", title: "详情封面样式",
                               titles: ["海报", "横向背景图"], selection: $detailCoverStyle)
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsToggleRow(
-                        icon: "textformat",
-                        title: "优先使用 TMDB 高清无字海报",
-                        subtitle: "海报本身无字，片名以 Logo 叠加",
-                        isOn: $preferTextlessPoster
-                    )
                     Divider().background(Color.primary.opacity(0.1))
                     pickerRow(icon: "character.bubble", title: "Logo 语言",
                               titles: ["跟随元数据语言", "影片原语言"], selection: $logoLanguage)
@@ -108,7 +99,6 @@ struct TmdbSettingsView: View {
                     SettingsRow(
                         icon: "trash",
                         title: "清理图片缓存",
-                        subtitle: "含海报/Logo 选图缓存，清理后重新选图",
                         value: cacheCleared ? "已清理" : ""
                     ) {
                         TmdbService.clearImageCache()
