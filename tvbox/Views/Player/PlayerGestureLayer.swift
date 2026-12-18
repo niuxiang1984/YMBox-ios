@@ -25,7 +25,16 @@ enum PlayerDoubleTapZone {
 /// - 横滑进度预览（松开落地）；左半竖滑真写 UIScreen.brightness，
 ///   右半竖滑真改系统音量（MPVolumeView 滑杆，见 PlayerSystemVolume）
 /// - 捏合缩放 1~3；锁定态只响应单击（闪现解锁钮）
-struct PlayerGestureLayer: View {
+///
+/// 挂载方式（2026-12-18 iPad 手势全灭修复）：不再作独立
+/// overlay 层压在控制栏之下——控制栏可见时其覆盖层
+/// （GeometryReader/VStack 全屏容器）在 iPad 上拦截命中，
+/// 单击隐藏/双击/滑动全无反应，隐藏时关命中又能呼出。
+/// 改 ViewModifier 以 simultaneousGesture 挂播放器根容器：
+/// 无论命中落在哪个子层手势都识别，按钮区靠
+/// isInChromeZone 守卫让给按钮，中间播放圆钮靠
+/// centerPlayButtonVisible 守卫让给圆钮。
+struct PlayerGestureLayer: ViewModifier {
     // MARK: - Callbacks
     /// 横滑预览目标秒数；nil 表示预览结束。
     var onSeekPreview: (Double?) -> Void = { _ in }
@@ -53,6 +62,15 @@ struct PlayerGestureLayer: View {
     /// 图里下层手势的竞争，必须显式停用。
     var popupPresented: Bool = false
     var isFullScreen: Bool = false
+    /// 整层开关（音频模式/不可交互时关）：关时手势全停用、
+    /// 指示器不显。修饰器常驻挂载，靠此开关而非条件挂载，
+    /// 避免切音频模式重建手势状态。
+    var enabled: Bool = true
+    /// 暂停常驻中间播放圆钮可见：圆钮区点按让给圆钮，
+    /// 根容器 simultaneous 手势不抢（旧 overlay 层级下
+    /// 圆钮在手势层之上天然消费点按，改挂根容器后
+    /// 必须显式守卫，否则点圆钮续播同时切控制栏）。
+    var centerPlayButtonVisible: Bool = false
 
     // MARK: - Properties
     let currentTime: Double
@@ -75,6 +93,11 @@ struct PlayerGestureLayer: View {
     /// 音量指示值：outputVolume 异步更新，指示器用拖动目标值。
     @State private var volumeValue: CGFloat = 0.5
     @State private var dragMoved = false
+    /// 根容器尺寸/安全区（background GeometryReader 量取，
+    /// 手势回调里算 chrome 区与双击分区；首帧为零时
+    /// 守卫按无 chrome 区处理，不误吞点按）。
+    @State private var containerSize: CGSize = .zero
+    @State private var containerInsets: EdgeInsets = EdgeInsets()
 
     // MARK: - Pure Computation Functions（既有单测覆盖，勿改签名）
 
@@ -139,37 +162,52 @@ struct PlayerGestureLayer: View {
 
     // MARK: - Body
 
-    var body: some View {
-        GeometryReader { geometry in
-            Color.clear
-                .contentShape(Rectangle())
-                .gesture(tapGestures(in: geometry),
-                         including: popupPresented ? .none : .all)
-                // 拖动（横滑进度/左亮度/右音量）控制栏显隐都可用：
-                // minimumDistance 12，按钮点按无位移不识别、不吞点；
-                // 起手在按钮区由 isInChromeZone 守卫让给按钮。
-                // 旧版控制栏可见整体停用拖动，表现为调出控制栏后
-                // 左右竖滑失效（用户 2026-12-13 报告）。
-                // 长按串联 DragGesture(minimumDistance: 0) 落指即识别，
-                // 会取消按钮按压，控制栏可见时仍停用。
-                // 弹窗打开时全部停用（见 popupPresented）。
-                .simultaneousGesture(dragGesture(in: geometry),
-                                     including: popupPresented ? .none : .all)
-                .simultaneousGesture(longPressGesture(in: geometry),
-                                     including: controlsVisible || popupPresented ? .none : .all)
-                .simultaneousGesture(pinchGesture,
-                                     including: popupPresented ? .none : .all)
-                .overlay { gestureIndicatorOverlay }
-                .allowsHitTesting(!popupPresented)
-        }
-        .onDisappear {
-            // 按住倍速时切集/退页：手势层消失也要恢复倍速，
-            // 不能把倍速带进下一集。
-            if longPressing {
-                longPressing = false
-                onLongPressEnd()
+    func body(content: Content) -> some View {
+        content
+            // 单击/双击：.gesture 挂根容器，控制栏覆盖层
+            // 拦截命中也不影响识别（祖先手势在识别链上）；
+            // 按钮子视图手势优先消费，按钮区另有
+            // isInChromeZone 守卫让行。弹窗/停用时全停。
+            .gesture(tapGestures,
+                     including: enabled && !popupPresented ? .all : .none)
+            // 拖动（横滑进度/左亮度/右音量）控制栏显隐都可用：
+            // minimumDistance 12，按钮点按无位移不识别、不吞点；
+            // 起手在按钮区由 isInChromeZone 守卫让给按钮。
+            .simultaneousGesture(dragGesture,
+                                 including: enabled && !popupPresented ? .all : .none)
+            // 长按串联 DragGesture(minimumDistance: 0) 落指即识别，
+            // 会取消按钮按压，控制栏可见时仍停用。
+            .simultaneousGesture(longPressGesture,
+                                 including: enabled && !controlsVisible && !popupPresented ? .all : .none)
+            .simultaneousGesture(pinchGesture,
+                                 including: enabled && !popupPresented ? .all : .none)
+            .overlay {
+                if enabled {
+                    gestureIndicatorOverlay
+                }
             }
-        }
+            .background {
+                GeometryReader { geometry in
+                    Color.clear
+                        .onAppear {
+                            containerSize = geometry.size
+                            containerInsets = geometry.safeAreaInsets
+                        }
+                        .onChange(of: geometry.size) { _, size in
+                            containerSize = size
+                            containerInsets = geometry.safeAreaInsets
+                        }
+                }
+                .allowsHitTesting(false)
+            }
+            .onDisappear {
+                // 按住倍速时切集/退页：手势层消失也要恢复倍速，
+                // 不能把倍速带进下一集。
+                if longPressing {
+                    longPressing = false
+                    onLongPressEnd()
+                }
+            }
     }
 
     /// 控制栏按钮区判定（顶栏/底栏/侧边旋转锁钮），区内手势让给按钮。
@@ -177,15 +215,22 @@ struct PlayerGestureLayer: View {
     /// Logo/徽章行右侧空白也算按钮区，控制栏显示时点下半屏
     /// 空白不隐藏、只有点上半屏才隐藏（用户 2026-12-14 报告）。
     /// 拖动/长按保留宽避让，起手在底栏区不抢进度条与按钮。
-    private func isInChromeZone(_ location: CGPoint, in geometry: GeometryProxy,
+    private func isInChromeZone(_ location: CGPoint,
                                 forTap: Bool = false) -> Bool {
+        // 中间播放圆钮（76pt）区：点按/拖动起手让给圆钮。
+        if centerPlayButtonVisible, containerSize.width > 0,
+           abs(location.x - containerSize.width / 2) < 48,
+           abs(location.y - containerSize.height / 2) < 48 {
+            return true
+        }
         guard controlsVisible, !isLocked else { return false }
-        let size = geometry.size
+        let size = containerSize
+        guard size.width > 0, size.height > 0 else { return false }
         if isFullScreen {
             let portrait = size.width < size.height
             // 顶/底栏已避安全区下移/上抬，避让区同步跟随，
             // 否则竖屏返回钮落在手势区内被抢点。
-            let insets = geometry.safeAreaInsets
+            let insets = containerInsets
             let topZone: CGFloat = portrait ? 72 : (forTap ? 64 : 84)
             if location.y < insets.top + topZone { return true }
             // 横屏点按底避让只含进度条行+按钮行（约 112pt），
@@ -203,13 +248,13 @@ struct PlayerGestureLayer: View {
 
     // MARK: - Tap Gestures
 
-    private func tapGestures(in geometry: GeometryProxy) -> some Gesture {
+    private var tapGestures: some Gesture {
         let single = SpatialTapGesture(count: 1).onEnded { value in
-            guard !isInChromeZone(value.location, in: geometry, forTap: true) else { return }
+            guard !isInChromeZone(value.location, forTap: true) else { return }
             onToggleControls()
         }
         let double = SpatialTapGesture(count: 2).onEnded { value in
-            guard !isInChromeZone(value.location, in: geometry, forTap: true) else { return }
+            guard !isInChromeZone(value.location, forTap: true) else { return }
             guard !isLocked else {
                 onToggleControls()
                 return
@@ -220,7 +265,7 @@ struct PlayerGestureLayer: View {
                 return
             }
             let x = value.location.x
-            let width = geometry.size.width
+            let width = containerSize.width
             if x < width / 3 {
                 onDoubleTap(.left)
             } else if x > width * 2 / 3 {
@@ -246,12 +291,12 @@ struct PlayerGestureLayer: View {
     /// 片尾跳下一集（或播完停播）。串联后 .second 阶段才是
     /// 「已满 0.5 秒且手指仍按住」，松手走 onEnded 恢复倍速；
     /// 未满 0.5 秒松手手势失败，倍速从未启动，单击只显隐控制层。
-    private func longPressGesture(in geometry: GeometryProxy) -> some Gesture {
+    private var longPressGesture: some Gesture {
         LongPressGesture(minimumDuration: 0.5)
             .sequenced(before: DragGesture(minimumDistance: 0))
             .onChanged { value in
                 guard case .second(true, let drag?) = value,
-                      !isInChromeZone(drag.startLocation, in: geometry),
+                      !isInChromeZone(drag.startLocation),
                       !longPressing, !isLocked, !dragMoved, gestureMode == .none
                 else { return }
                 longPressing = true
@@ -267,11 +312,11 @@ struct PlayerGestureLayer: View {
 
     // MARK: - Drag Gesture
 
-    private func dragGesture(in geometry: GeometryProxy) -> some Gesture {
+    private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 12)
             .onChanged { value in
                 guard !isLocked, !longPressing,
-                      !isInChromeZone(value.startLocation, in: geometry) else { return }
+                      !isInChromeZone(value.startLocation) else { return }
                 if !dragMoved {
                     dragMoved = true
                     dragStartX = value.startLocation.x
@@ -280,12 +325,12 @@ struct PlayerGestureLayer: View {
                     startVolume = CGFloat(PlayerSystemVolume.current)
                 }
                 // 边缘起手交给系统手势（Android edge IGNORE）。
-                if dragStartX < 16 || dragStartX > geometry.size.width - 16 {
+                if dragStartX < 16 || dragStartX > containerSize.width - 16 {
                     return
                 }
                 let mode = Self.classifyGesture(
                     startX: dragStartX,
-                    containerWidth: geometry.size.width,
+                    containerWidth: containerSize.width,
                     translation: value.translation
                 )
                 guard mode != .none else { return }

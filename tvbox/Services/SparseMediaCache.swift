@@ -147,6 +147,42 @@ final class SparseMediaCache: @unchecked Sendable {
     private var lastCooldownLogUntil = Date.distantPast
     static let preloadResumeCooldownSeconds: Double = 6
     static let preloadResumeRampSeconds: Double = 10
+    /// 前台优先健康门（TV AutoPreloadPolicy 口径，
+    /// 2026-12-18 真机：提示时不卡、冷却 6 秒恢复
+    /// 时卡、缓存条不动播不了）：冷却只错开提示，
+    /// 恢复时缓冲领先可能已见底，旧版无健康门槛
+    /// 照样重启，首块 4MB 全速突发（限速是拉完
+    /// 后补睡）与正式播放抢同一 spider 上游，领先
+    /// 掉到 0.1 秒反复卡顿/全速横跳。闸门归零与
+    /// 正式播放卡顿都武装健康门：卡顿立即停预
+    /// 缓存（含在途预缓存块），恢复须等卡顿结束
+    /// + 保持期过 + 缓冲领先达阈值，再爬坡恢复。
+    private var prefetchHealthHoldUntil = Date.distantPast
+    private var prefetchHealthGateArmed = false
+    private var prefetchResumeRetryTask: Task<Void, Never>?
+    private var lastHealthHoldLogUntil = Date.distantPast
+    static let foregroundHoldSeconds: Double = 10
+    /// 恢复健康阈值（墙钟秒）：与让路进入线一致
+    /// （>=1.5x 领先 16、1x 领先 12），领先不足
+    /// 不恢复预缓存，先让正式播放把缓冲养回来。
+    static func resumeHealthThresholdSeconds(rate: Double) -> Double {
+        rate >= 1.5 ? 16 : 12
+    }
+    /// 健康门判定纯函数：仅播放中非 seek 重启受
+    /// 门控（seek 换锚点/暂停全速口径不变）；卡顿
+    /// 中或保持期内不恢复；门武装后领先未知/不足
+    /// 阈值不恢复。
+    static func shouldHoldPrefetchResume(
+        now: Date, holdUntil: Date, gateArmed: Bool,
+        playing: Bool, forceRestart: Bool,
+        struggling: Bool, bufferAheadSeconds: Double?,
+        rate: Double) -> Bool {
+        guard playing, !forceRestart else { return false }
+        if struggling || now < holdUntil { return true }
+        guard gateArmed else { return false }
+        guard let ahead = bufferAheadSeconds else { return true }
+        return ahead < resumeHealthThresholdSeconds(rate: rate)
+    }
     /// 恢复冷却判定纯函数：播放中非 seek 重启才延后；
     /// seek 换锚点不被冷却挡（拖动后缓存要跟上），
     /// 暂停恢复全速口径不变不延后。
@@ -183,8 +219,14 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 块级单飞：同集同块并发请求（引擎多路 Range/预拉/
     /// 抽帧）合并为一次上游拉取，等待者吃同一结果；
     /// 首拉者边收边喂，其余等整块落盘后读切片。
+    /// prefetchOwned 标记连续预缓存首拉的块：卡顿/
+    /// 预载优先真停时只取消这类块（旧版只取消调度
+    /// 任务，在途 4MB 块是非结构化 Task 继续抢上游，
+    /// 「让路」停不掉）；externalWaiters>0 说明正式
+    /// 播放也在等同一块，取消会断正式播放，不取消。
     private var inflightBlocks: [String: (token: UUID,
-        task: Task<BlockFetchOutcome, Never>)] = [:]
+        task: Task<BlockFetchOutcome, Never>,
+        prefetchOwned: Bool, externalWaiters: Int)] = [:]
     private var blockFailureCount = 0
     private var blockCancelCount = 0
     private var blockRetryCount = 0
@@ -580,6 +622,10 @@ final class SparseMediaCache: @unchecked Sendable {
         prefetchResumeCooldownUntil = cooldownUntil
         prefetchRampUntil = cooldownUntil.addingTimeInterval(
             Self.preloadResumeRampSeconds)
+        // 冷却后恢复还要过缓冲健康门：领先不足不
+        // 恢复（2026-12-18 恢复同刻领先见底、首块
+        // 突发把正式播放拖到 0.1 秒卡死）。
+        prefetchHealthGateArmed = true
         suspendedPrefetch = resume
         lock.unlock()
         log("预载闸门归零 连续预缓存冷却\(Int(Self.preloadResumeCooldownSeconds))秒错峰恢复（提示/备机生产者）后爬坡\(Int(Self.preloadResumeRampSeconds))秒1路1MB/s")
@@ -621,6 +667,52 @@ final class SparseMediaCache: @unchecked Sendable {
         scheduleResumeAfterCooldown(resume)
     }
 
+    /// 健康门/冷却延后后的恢复重试：播放器 5 秒轮询
+    /// 只在缓冲位置更新时跑，卡死时 buffered 不动
+    /// 轮询可能不来，靠自有定时每 5 秒重试恢复点，
+    /// 健康门在 startPrefetch 内复判，不过继续延后。
+    private func schedulePrefetchResumeRetry() {
+        lock.lock()
+        guard prefetchResumeRetryTask == nil,
+              suspendedPrefetch != nil else {
+            lock.unlock()
+            return
+        }
+        prefetchResumeRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.lock.lock()
+            self.prefetchResumeRetryTask = nil
+            let latest = self.suspendedPrefetch
+            let blocked = self.preloadPriorityCount > 0
+            self.lock.unlock()
+            guard !blocked, let latest else { return }
+            self.startPrefetch(proxyURL: latest.proxyURL,
+                               positionFraction: latest.fraction,
+                               playing: latest.playing)
+        }
+        lock.unlock()
+    }
+
+    /// 真停在途预缓存块：只取消连续预缓存首拉且无
+    /// 正式播放等待者的单飞块。旧版 cancelPrefetch
+    /// 只取消调度任务，在途 4MB 块继续拉满抢上游，
+    /// 卡顿让路/预载优先都停不掉它。
+    @discardableResult
+    private func cancelPrefetchOwnedFlights() -> Int {
+        lock.lock()
+        var tasks: [Task<BlockFetchOutcome, Never>] = []
+        for (flightKey, flight) in inflightBlocks
+        where flight.prefetchOwned
+            && flight.externalWaiters == 0 {
+            tasks.append(flight.task)
+            inflightBlocks.removeValue(forKey: flightKey)
+        }
+        lock.unlock()
+        tasks.forEach { $0.cancel() }
+        return tasks.count
+    }
+
     var isPreloadPriorityActive: Bool {
         lock.lock(); defer { lock.unlock() }
         return preloadPriorityCount > 0
@@ -635,6 +727,7 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 不逐块刷屏。成功整块落盘（只存完整块）。
     func fetchBlock(key: String, index: Int64, expected: Int64,
                     upstream: URL, headers: [String: String],
+                    prefetchOwned: Bool = false,
                     onChunk: ((Data) -> Void)? = nil) async
         -> (outcome: BlockFetchOutcome, streamed: Bool) {
         if hasBlock(key: key, index: index, expected: expected),
@@ -646,9 +739,28 @@ final class SparseMediaCache: @unchecked Sendable {
         }
         let flightKey = "\(key)|\(index)"
         lock.lock()
-        if let existing = inflightBlocks[flightKey] {
+        if var existing = inflightBlocks[flightKey] {
+            // 正式播放/预拉等同一块：记外部等待者，
+            // 卡顿真停时不取消这块断正式播放。
+            if !prefetchOwned {
+                existing.externalWaiters += 1
+                inflightBlocks[flightKey] = existing
+            }
+            let existingTask = existing.task
+            let existingToken = existing.token
             lock.unlock()
-            return (await existing.task.value, false)
+            let outcome = await existingTask.value
+            if !prefetchOwned {
+                lock.lock()
+                if var current = inflightBlocks[flightKey],
+                   current.token == existingToken {
+                    current.externalWaiters = max(
+                        current.externalWaiters - 1, 0)
+                    inflightBlocks[flightKey] = current
+                }
+                lock.unlock()
+            }
+            return (outcome, false)
         }
         let token = UUID()
         let task = Task<BlockFetchOutcome, Never> { [weak self] in
@@ -660,7 +772,7 @@ final class SparseMediaCache: @unchecked Sendable {
                 key: key, index: index, expected: expected,
                 upstream: upstream, headers: headers, onChunk: onChunk)
         }
-        inflightBlocks[flightKey] = (token, task)
+        inflightBlocks[flightKey] = (token, task, prefetchOwned, 0)
         lock.unlock()
         let outcome = await task.value
         lock.lock()
@@ -1419,6 +1531,35 @@ final class SparseMediaCache: @unchecked Sendable {
             }
             return
         }
+        if prefetchTask == nil,
+           Self.shouldHoldPrefetchResume(
+            now: Date(), holdUntil: prefetchHealthHoldUntil,
+            gateArmed: prefetchHealthGateArmed,
+            playing: playing, forceRestart: forceRestart,
+            struggling: playbackStruggling,
+            bufferAheadSeconds: playbackBufferAheadSeconds,
+            rate: playbackRate) {
+            // 前台优先健康门：恢复时缓冲领先不足/
+            // 卡顿中/保持期内不重启预缓存，先养正式
+            // 播放缓冲（旧版冷却一过无条件恢复，领先
+            // 见底时首块突发把播放拖卡死）。
+            suspendedPrefetch = (proxyURL, fraction, playing)
+            let until = prefetchHealthHoldUntil
+            let shouldLog = lastHealthHoldLogUntil != until
+            if shouldLog { lastHealthHoldLogUntil = until }
+            let ahead = playbackBufferAheadSeconds.map {
+                String(format: "%.1f", $0)
+            } ?? "未知"
+            let threshold = Int(Self.resumeHealthThresholdSeconds(
+                rate: playbackRate))
+            let strugglingNow = playbackStruggling
+            lock.unlock()
+            if shouldLog {
+                log("连续预缓存健康门延后恢复 缓冲领先\(ahead)s 需>=\(threshold)s 卡顿=\(strugglingNow)")
+            }
+            schedulePrefetchResumeRetry()
+            return
+        }
         if prefetchKey == key, prefetchTask != nil {
             // 同集连续流已在跑：只切换限速档（播放/暂停），
             // seek 到远处才重启换 anchor，避免反复断流。
@@ -1477,10 +1618,36 @@ final class SparseMediaCache: @unchecked Sendable {
         prefetchConcurrencyCooldownUntil = .distantPast
         prefetchSuccessStreak = 0
         throttleVirtualFinish = .distantPast
+        // 健康门通过后恢复：清门并爬坡 10 秒 1 路
+        // 1MB/s（冷却恢复的爬坡可能已在计时，取较晚
+        // 者）。暂停/seek 强制重启清门不爬坡，口径不变。
+        let wasHealthGated = prefetchHealthGateArmed
+        prefetchHealthGateArmed = false
+        if wasHealthGated, playing, !forceRestart {
+            prefetchRampUntil = max(
+                prefetchRampUntil,
+                Date().addingTimeInterval(
+                    Self.preloadResumeRampSeconds))
+        }
         // (重)启动即全速宽限 15 秒：seek 后立即全速，不被
         // seek 瞬间的假卡顿/零缓冲健康度压到让路档；5 秒
         // 自愈轮询在跑时不重启，宽限不会被无限续命。
-        seekGraceUntil = Date().addingTimeInterval(15)
+        // 但预载/健康门恢复重启不是 seek：旧版照样刷新
+        // 宽限，爬坡 10 秒后宽限还剩 5 秒切 2.5MB/s
+        // 2 路突发，且宽限期卡顿不触发真停。恢复重启
+        // 不设宽限，爬坡后直接按缓冲健康自适应。
+        if playing, !forceRestart,
+           Date() < prefetchRampUntil {
+            seekGraceUntil = .distantPast
+        } else {
+            seekGraceUntil = Date().addingTimeInterval(15)
+        }
+        let startMode = throttleModeLocked()
+        let startConcurrency = Self.desiredConcurrency(
+            cap: prefetchConcurrencyCap(
+                upstream: URL(string: ctx.upstream)),
+            limit: prefetchConcurrencyLimit,
+            playing: playing, mode: startMode)
         // 旧锚点在途块取消：fetchBlock 是非结构化 Task，
         // 取消 prefetchTask 停不掉已在拉的旧块，旧块与
         // 引擎 seek 新流、新锚点预缓存三路抢 spider 单
@@ -1495,6 +1662,7 @@ final class SparseMediaCache: @unchecked Sendable {
                 let parts = flightKey.split(separator: "|")
                 guard parts.count == 2, String(parts[0]) == key,
                       let index = Int64(parts[1]),
+                      flight.externalWaiters == 0,
                       abs(index - anchorBlock) > 3 else { continue }
                 staleFlights.append(flight.task)
                 inflightBlocks.removeValue(forKey: flightKey)
@@ -1503,7 +1671,9 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.unlock()
         staleFlights.forEach { $0.cancel() }
         beginBackgroundTaskIfNeeded()
-        log("连续预缓存启动 \(ctx.isHLS ? "HLS" : "直链") 起点\(Int(fraction * 100))% \(playing ? "播放全速" : "暂停全速")\(forceRestart ? " seek宽限全速15s" : "") 并发\(prefetchConcurrencyCap(upstream: URL(string: ctx.upstream)))路 上限\(ctx.limitBytes / 1024 / 1024)MB")
+        // 日志记实际期望并发与档位（旧版记硬顶 2 路，
+        // 爬坡实际 1 路也被看成 2 路全速，误判来源）。
+        log("连续预缓存启动 \(ctx.isHLS ? "HLS" : "直链") 起点\(Int(fraction * 100))% \(playing ? "播放" : "暂停") 档位\(startMode)\(forceRestart ? " seek宽限15s" : "") 并发\(startConcurrency)路 上限\(ctx.limitBytes / 1024 / 1024)MB")
         prefetchTask = Task { [weak self] in
             guard let self else { return }
             if ctx.isHLS {
@@ -1528,8 +1698,13 @@ final class SparseMediaCache: @unchecked Sendable {
         if had { prefetchState = "已停（\(reason)）" }
         prefetchCompletedKey = nil
         lock.unlock()
+        // 真停在途预缓存块（无正式播放等待者才取消），
+        // 不让 4MB 块在停后继续抢上游。
+        let cancelledFlights = cancelPrefetchOwnedFlights()
         endBackgroundTaskIfNeeded()
-        if had { log("连续预缓存停止 \(reason)") }
+        if had {
+            log("连续预缓存停止 \(reason) 取消在途预缓存块\(cancelledFlights)")
+        }
     }
 
     private func finishPrefetch(key: String, generation: Int) {
@@ -1579,7 +1754,36 @@ final class SparseMediaCache: @unchecked Sendable {
         let changed = mode != lastThrottleMode
         if changed { lastThrottleMode = mode }
         let running = prefetchTask != nil
+        // 前台优先：正式播放真卡顿（非 seek 宽限内
+        // 假报）立即停预缓存并武装健康门。旧版只降
+        // 到 256KB/s 档且在途块停不掉，预缓存与正式
+        // 播放继续抢同一上游，领先 0.1 秒反复横跳。
+        // 保持期自最后一次卡顿起算 10 秒，恢复还要
+        // 过领先阈值（见 shouldHoldPrefetchResume）。
+        var holdAction = false
+        if struggling, prefetchPlaying,
+           Date() >= seekGraceUntil {
+            let alreadyHeld = prefetchHealthGateArmed
+                && prefetchTask == nil
+            prefetchHealthGateArmed = true
+            prefetchHealthHoldUntil = Date().addingTimeInterval(
+                Self.foregroundHoldSeconds)
+            if suspendedPrefetch == nil {
+                suspendedPrefetch = lastPrefetchRequest
+            }
+            holdAction = !alreadyHeld
+        }
         lock.unlock()
+        if holdAction {
+            let ahead = bufferAheadSeconds.map {
+                String(format: "%.1f", $0)
+            } ?? "未知"
+            log("正式播放卡顿 预缓存立即停并健康门保持\(Int(Self.foregroundHoldSeconds))秒 缓冲领先\(ahead)s")
+            cancelPrefetch(reason: "正式播放卡顿让路",
+                           keepSuspended: true)
+            schedulePrefetchResumeRetry()
+            return
+        }
         if changed, running {
             let ahead = bufferAheadSeconds.map {
                 String(format: "%.1f", $0)
@@ -1751,6 +1955,46 @@ final class SparseMediaCache: @unchecked Sendable {
         if let restored {
             log("连续预缓存并发恢复→\(restored)路")
         }
+    }
+
+    /// 直链派发前节拍：限速档按字节在虚拟时间轴上
+    /// 排派发时刻，聚合派发速率=档位速率。旧版只在
+    /// 整块拉完后补睡，首块 4MB 恒全速突发、缓存条
+    /// 要等整块落盘才动，恢复同刻正好把正式播放拖
+    /// 卡。派发节拍 + 健康门后首块在领先充足时拉，
+    /// 后续块严格按档位间隔派发（爬坡真 1 路
+    /// 1MB/s）。卡顿/预载优先/取消时放弃派发。
+    private func pacePrefetchDispatch(bytes: Int64) async -> Bool {
+        guard bytes > 0 else { return true }
+        lock.lock()
+        guard let rate = throttleRateLocked() else {
+            throttleVirtualFinish = .distantPast
+            lock.unlock()
+            return true
+        }
+        let slot = max(Date(), throttleVirtualFinish)
+        throttleVirtualFinish = slot.addingTimeInterval(
+            Double(bytes) / rate)
+        lock.unlock()
+        while !Task.isCancelled {
+            let remaining = slot.timeIntervalSinceNow
+            guard remaining > 0 else { return true }
+            try? await Task.sleep(nanoseconds: UInt64(
+                min(remaining, 0.25) * 1_000_000_000))
+            lock.lock()
+            let abort = isPreloadPriorityActiveLocked()
+                || (prefetchPlaying && playbackStruggling
+                    && Date() >= seekGraceUntil)
+            let fullSpeed = throttleRateLocked() == nil
+            lock.unlock()
+            if abort { return false }
+            if fullSpeed { return true }
+        }
+        return false
+    }
+
+    private func isPreloadPriorityActiveLocked() -> Bool {
+        preloadPriorityCount > 0
     }
 
     /// 全速策略：缓冲健康（全速档）不睡、并发网速拉满，
@@ -1991,6 +2235,20 @@ final class SparseMediaCache: @unchecked Sendable {
                         stopped = true
                         break
                     }
+                    // 派发前节拍限速（替代拉完补睡）：
+                    // 爬坡/让路档聚合派发=档位速率，不再
+                    // 每块先全速突发 4MB 再睡。
+                    guard await pacePrefetchDispatch(
+                        bytes: expected) else {
+                        releasePrefetchReservation(bytes: expected)
+                        stopped = true
+                        break
+                    }
+                    if Task.isCancelled || isPreloadPriorityActive {
+                        releasePrefetchReservation(bytes: expected)
+                        stopped = true
+                        break
+                    }
                     let attempt = (attempts[index] ?? 0) + 1
                     attempts[index] = attempt
                     inFlight += 1
@@ -1999,21 +2257,16 @@ final class SparseMediaCache: @unchecked Sendable {
                             return (index, expected, nil, 0, true,
                                     attempt)
                         }
-                        let startedAt = Date()
                         // 单飞拉取：与引擎正式播放同块合并，
                         // 不互相断流；写盘在 fetchBlock 内。
+                        // prefetchOwned 供卡顿真停取消在途块。
                         let (outcome, _) = await self.fetchBlock(
                             key: ctx.key, index: index,
                             expected: expected, upstream: upstream,
-                            headers: ctx.headers)
+                            headers: ctx.headers,
+                            prefetchOwned: true)
                         self.releasePrefetchReservation(
                             bytes: expected)
-                        if outcome.http != nil,
-                           Int64(outcome.data.count) == expected {
-                            await self.throttleIfPlaying(
-                                fetchedBytes: expected,
-                                startedAt: startedAt)
-                        }
                         return (index, expected,
                                 outcome.http?.statusCode,
                                 Int64(outcome.data.count),

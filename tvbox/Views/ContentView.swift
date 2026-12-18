@@ -31,6 +31,10 @@ struct ContentView: View {
     @ObservedObject private var dockVisibility = DockVisibilityStore.shared
     /// iPad 顶部 dock 宽度按屏宽算，旋转时由背景量测更新。
     @State private var padScreenWidth: CGFloat = 0
+    /// iPad 自绘 tab 容器已访问页（首页/记录/我的保活，
+    /// 同系统 TabView 切页不丢导航栈/滚动位置；直播/搜索
+    /// 为全屏动作页，只在选中时挂载，退出即卸载停播/取消）。
+    @State private var padVisitedTabs: Set<Int> = [ContentView.initialTab()]
     /// iPad 根层兜底底色：首页 Hero 取色经 preference 上行。
     /// 详情页隐藏/恢复系统栏后，TabView 内容框可能短暂/持续
     /// 不覆盖贴底一条（Home 指示条区），露出窗口默认白底成
@@ -217,39 +221,41 @@ struct ContentView: View {
     /// 底部无 dock，内容直达屏底；直播/搜索全屏页与
     /// 详情/分类页隐藏，不收缩。记录/设置页顶部留 60。
     private var padTopDockView: some View {
-        TabView(selection: $selectedTab) {
-            configurationContent { HomeView() }
-                .tag(0)
-                .toolbar(.hidden, for: .tabBar)
-            RecordsView()
-                .safeAreaInset(edge: .top) {
-                    Color.clear.frame(height: 60)
-                }
-                .tag(1)
-                .toolbar(.hidden, for: .tabBar)
-            if !hideLiveTab {
+        // 不用系统 TabView 承载 iPad 形态（2026-12-18 真机
+        // 实证）：每页 .toolbar(.hidden, for: .tabBar) 后系统
+        // 栏仍占约 58pt 安全区且可点击（无 tabItem 故图标
+        // 不可见，只剩浅色材质白条，点按位置对应 dock 槽位
+        // 还能切页），内容框被压短、继续观看卡片文字被切。
+        // scrollEdgeEffectHidden/toolbarBackground/根背景取色
+        // 三层遮盖均已证伪——栏本体在，遮不住占位与命中。
+        // 改自绘容器：无系统栏，内容直达屏底；首页/记录/我的
+        // 访问后保活（导航栈/滚动不丢），直播/搜索只在选中
+        // 时挂载（退出卸载，onDisappear 停播/取消搜索同旧）。
+        ZStack {
+            padTabPage(0) {
+                configurationContent { HomeView() }
+            }
+            padTabPage(1) {
+                RecordsView()
+                    .safeAreaInset(edge: .top) {
+                        Color.clear.frame(height: 60)
+                    }
+            }
+            if !hideLiveTab, selectedTab == 2 {
                 configurationContent {
                     LiveView(onExit: { selectedTab = 0 })
                 }
-                .tag(2)
-                .toolbar(.hidden, for: .tabBar)
             }
-            SettingsView()
-                .safeAreaInset(edge: .top) {
-                    Color.clear.frame(height: 60)
-                }
-                .tag(4)
-                .toolbar(.hidden, for: .tabBar)
-            configurationContent { SearchView(onClose: { selectedTab = 0 }) }
-                .tag(5)
-                .toolbar(.hidden, for: .tabBar)
+            padTabPage(4) {
+                SettingsView()
+                    .safeAreaInset(edge: .top) {
+                        Color.clear.frame(height: 60)
+                    }
+            }
+            if selectedTab == 5 {
+                configurationContent { SearchView(onClose: { selectedTab = 0 }) }
+            }
         }
-        // 系统 tab bar 本就全 tab 隐藏，但详情 push/pop 后系统
-        // 仍可能给底边补栏背景/scroll edge 材质（贴底白条，
-        // 2026-12-17/18 真机）。显式隐藏栏背景 + 边缘效果，
-        // 并以当前取色铺满根层屏底，内容框未覆盖处不露白。
-        .toolbarBackground(.hidden, for: .tabBar)
-        .padBottomScrollEdgeHidden(isPad: true)
         .background {
             (padHeroTint?.color
                 ?? AnimatedMistBackground.heroEndpointColor(
@@ -293,8 +299,26 @@ struct ContentView: View {
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85),
                    value: selectedTab)
-        .onChange(of: selectedTab) { _, _ in
+        .onChange(of: selectedTab) { _, tab in
+            padVisitedTabs.insert(tab)
             HapticManager.shared.selection()
+        }
+    }
+
+    /// iPad 保活页：首次选中才挂载（懒加载同 TabView），
+    /// 之后常驻 ZStack 只切透明度/命中，切页不丢导航栈与
+    /// 滚动位置；未选中页不吃点击、不进无障碍树。
+    @ViewBuilder
+    private func padTabPage<Content: View>(
+        _ tab: Int,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        if padVisitedTabs.contains(tab) {
+            content()
+                .opacity(selectedTab == tab ? 1 : 0)
+                .allowsHitTesting(selectedTab == tab)
+                .accessibilityHidden(selectedTab != tab)
+                .zIndex(selectedTab == tab ? 1 : 0)
         }
     }
 

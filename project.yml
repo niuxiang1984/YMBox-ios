@@ -74,6 +74,12 @@ targets:
           SWIFT_OPTIMIZATION_LEVEL: "-Onone"
         Release:
           SWIFT_OPTIMIZATION_LEVEL: "-O"
+          # 防搬防抄（与 YMMusic 同口径）：Release 符号剥离，
+          # dSYM 单独保存为 artifact 不进 IPA。
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: all
+          DEAD_CODE_STRIPPING: YES
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
 
   tvbox-Tests:
     type: bundle.unit-test

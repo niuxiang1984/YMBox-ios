@@ -21,7 +21,9 @@ static let defaultApiBase = "https://api.tmdb.org"
 static let defaultImageBase = "https://images.tmdb.org/t/p"
 
 /// 内置公共 Key（与 Android 壳子同值）：设置留空时使用，界面不展示。
-static let builtinApiKey = "d7040155454e7fdf547c4d889ebbcca7"
+static var builtinApiKey: String {
+ObfuscatedString.decode([62, 108, 104, 109, 110, 110, 105, 104, 102, 102, 100, 52, 97, 49, 48, 51, 127, 127, 127, 42, 122, 43, 116, 117, 123, 38, 34, 35, 37, 36, 37, 114], key: 0x5A)
+}
 
 static var isEnabled: Bool {
 UserDefaults.standard.object(forKey: enableKey) as? Bool ?? true

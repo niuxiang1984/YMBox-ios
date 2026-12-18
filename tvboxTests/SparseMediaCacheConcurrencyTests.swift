@@ -127,3 +127,90 @@ extension SparseMediaCacheConcurrencyTests {
             1)
     }
 }
+
+/// 前台优先健康门（2026-12-18 真机：提示不卡、
+/// 冷却恢复时卡死）：恢复须缓冲领先达阈值，卡顿/
+/// 保持期不恢复；seek/暂停口径不变。
+extension SparseMediaCacheConcurrencyTests {
+    func testForegroundHealthGateHoldsResumeUntilBufferHealthy() {
+        let now = Date()
+        let past = now.addingTimeInterval(-1)
+        // 2x 领先 0.1 秒（真机卡死值）不恢复。
+        XCTAssertTrue(
+            SparseMediaCache.shouldHoldPrefetchResume(
+                now: now, holdUntil: past, gateArmed: true,
+                playing: true, forceRestart: false,
+                struggling: false, bufferAheadSeconds: 0.1,
+                rate: 2))
+        // 2x 领先达 16 秒放行爬坡恢复。
+        XCTAssertFalse(
+            SparseMediaCache.shouldHoldPrefetchResume(
+                now: now, holdUntil: past, gateArmed: true,
+                playing: true, forceRestart: false,
+                struggling: false, bufferAheadSeconds: 16,
+                rate: 2))
+        // 1x 阈值 12 秒。
+        XCTAssertTrue(
+            SparseMediaCache.shouldHoldPrefetchResume(
+                now: now, holdUntil: past, gateArmed: true,
+                playing: true, forceRestart: false,
+                struggling: false, bufferAheadSeconds: 11.9,
+                rate: 1))
+        XCTAssertFalse(
+            SparseMediaCache.shouldHoldPrefetchResume(
+                now: now, holdUntil: past, gateArmed: true,
+                playing: true, forceRestart: false,
+                struggling: false, bufferAheadSeconds: 12,
+                rate: 1))
+        // 卡顿中/保持期内领先再高也不恢复。
+        XCTAssertTrue(
+            SparseMediaCache.shouldHoldPrefetchResume(
+                now: now, holdUntil: past, gateArmed: true,
+                playing: true, forceRestart: false,
+                struggling: true, bufferAheadSeconds: 30,
+                rate: 2))
+        XCTAssertTrue(
+            SparseMediaCache.shouldHoldPrefetchResume(
+                now: now,
+                holdUntil: now.addingTimeInterval(10),
+                gateArmed: true,
+                playing: true, forceRestart: false,
+                struggling: false, bufferAheadSeconds: 30,
+                rate: 2))
+        // 领先未知不恢复。
+        XCTAssertTrue(
+            SparseMediaCache.shouldHoldPrefetchResume(
+                now: now, holdUntil: past, gateArmed: true,
+                playing: true, forceRestart: false,
+                struggling: false, bufferAheadSeconds: nil,
+                rate: 2))
+        // 门未武装（首启）不拦，保起播缓存速度。
+        XCTAssertFalse(
+            SparseMediaCache.shouldHoldPrefetchResume(
+                now: now, holdUntil: past, gateArmed: false,
+                playing: true, forceRestart: false,
+                struggling: false, bufferAheadSeconds: 0.1,
+                rate: 2))
+        // seek 强制重启/暂停不被健康门挡。
+        XCTAssertFalse(
+            SparseMediaCache.shouldHoldPrefetchResume(
+                now: now, holdUntil: past, gateArmed: true,
+                playing: true, forceRestart: true,
+                struggling: true, bufferAheadSeconds: 0.1,
+                rate: 2))
+        XCTAssertFalse(
+            SparseMediaCache.shouldHoldPrefetchResume(
+                now: now, holdUntil: past, gateArmed: true,
+                playing: false, forceRestart: false,
+                struggling: false, bufferAheadSeconds: 0.1,
+                rate: 2))
+        XCTAssertEqual(
+            SparseMediaCache.foregroundHoldSeconds, 10)
+        XCTAssertEqual(
+            SparseMediaCache.resumeHealthThresholdSeconds(
+                rate: 2), 16)
+        XCTAssertEqual(
+            SparseMediaCache.resumeHealthThresholdSeconds(
+                rate: 1), 12)
+    }
+}

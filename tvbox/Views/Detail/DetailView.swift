@@ -1878,7 +1878,7 @@ struct DetailView: View {
 
     /// iPad 详情头：大海报框（首屏卡片完整露出反推）+
     /// 左下信息块（Logo/元信息/评分左对齐）+ 右侧播放
-    /// 胶囊与元信息/评分同排 + 全宽分隔线 + 简介（宽约
+    /// 胶囊与元信息/评分同排 + 边距分隔线 + 简介（宽约
     /// 60%）与五裸图标行。顶栏、选集标题/卡片、折叠线
     /// 以下、雾效、上滑变色均保留现有（用户逐项决定）。
     private func padHero(size: CGSize,
@@ -1909,10 +1909,12 @@ struct DetailView: View {
             }
             .frame(height: layout.posterHeight)
 
-            // 评分/播放行下方全宽 faint 分隔线（Rex 口径）。
+            // 评分/播放行下方 faint 分隔线，左右对齐信息块
+            // 边距（左22、右22，与胶囊右沿一致），不顶屏边。
             Rectangle()
                 .fill(pageTextColor.opacity(0.18))
                 .frame(height: 0.5)
+                .padding(.horizontal, layout.sideMargin)
 
             HStack(alignment: .top, spacing: 16) {
                 // 简介左对齐宽约屏宽 60%，右侧让给操作键；

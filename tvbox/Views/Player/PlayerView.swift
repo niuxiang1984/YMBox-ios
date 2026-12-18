@@ -569,39 +569,6 @@ struct AVPlayerContentView: View {
             chrome.toggleControls()
         }
         #endif
-        #if os(iOS)
-        .overlay {
-            if audioMode?.wrappedValue != true {
-            PlayerGestureLayer(
-                onSeekPreview: { seconds in
-                    scrubPreviewSeconds = seconds
-                    seekPreview.request(
-                        seconds: seconds,
-                        enabled: seekPreviewThumbnail && duration > 0)
-                },
-                onSeekCommit: { seek(to: $0) },
-                onDoubleTap: handleDoubleTap,
-                onToggleControls: { chrome.toggleControls() },
-                onZoomChanged: { scale in
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        videoZoomScale = scale
-                    }
-                },
-                onLongPressStart: startBoost,
-                onLongPressEnd: endBoost,
-                isLocked: chrome.locked,
-                seekPreviewImage: seekPreviewThumbnail
-                    ? seekPreview.image : nil,
-                seekPreviewEnabled: seekPreviewThumbnail,
-                controlsVisible: chrome.showControls,
-                popupPresented: chrome.popupPresented,
-                isFullScreen: isFullScreen,
-                currentTime: currentTime,
-                duration: duration
-            )
-            }
-        }
-        #endif
         .overlay {
             if audioMode?.wrappedValue != true {
             PlayerChromeOverlay(
@@ -630,6 +597,39 @@ struct AVPlayerContentView: View {
             .opacity(0.01)
             .allowsHitTesting(false)
         }
+        #if os(iOS)
+        .modifier(
+            PlayerGestureLayer(
+                onSeekPreview: { seconds in
+                    scrubPreviewSeconds = seconds
+                    seekPreview.request(
+                        seconds: seconds,
+                        enabled: seekPreviewThumbnail && duration > 0)
+                },
+                onSeekCommit: { seek(to: $0) },
+                onDoubleTap: handleDoubleTap,
+                onToggleControls: { chrome.toggleControls() },
+                onZoomChanged: { scale in
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        videoZoomScale = scale
+                    }
+                },
+                onLongPressStart: startBoost,
+                onLongPressEnd: endBoost,
+                isLocked: chrome.locked,
+                seekPreviewImage: seekPreviewThumbnail
+                    ? seekPreview.image : nil,
+                seekPreviewEnabled: seekPreviewThumbnail,
+                controlsVisible: chrome.showControls,
+                popupPresented: chrome.popupPresented,
+                isFullScreen: isFullScreen,
+                enabled: audioMode?.wrappedValue != true,
+                centerPlayButtonVisible: chrome.centerPlayButtonVisible && !isPlaying,
+                currentTime: currentTime,
+                duration: duration
+            )
+        )
+        #endif
         // 弹幕弹窗走播放器内 overlay（非系统 sheet）：系统
         // sheet dimming 会把整屏压黑且 SwiftUI 关不掉，
         // overlay 单层轻 scrim 下播放画面保留可见。

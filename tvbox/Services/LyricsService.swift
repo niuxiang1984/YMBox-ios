@@ -606,11 +606,11 @@ enum LyricsService {
             ])
             // 咪咕搜索需签名头（照安卓 MiguClient：md5(关键词+盐+
             // deviceId+时间戳)），无签名返回空。
-            let deviceId = "963B7AA0D21511ED807EE5846EC87D20"
+            let deviceId = ObfuscatedString.decode([5, 11, 13, 125, 15, 120, 123, 11, 112, 7, 7, 2, 1, 0, 119, 119, 20, 29, 25, 106, 109, 28, 18, 31, 18, 96, 101, 31, 23, 101, 16, 19], key: 0x3C)
             let timestamp = String(Int64(Date().timeIntervalSince1970 * 1000))
             let signSource = keyword
-                + "6cdc72a439cef99a3418d2a78aa28c73"
-                + "yyapp2d16148780a1dcc7408e06336b98cfd50"
+                + ObfuscatedString.decode([71, 19, 23, 17, 66, 70, 22, 66, 74, 65, 24, 31, 27, 69, 70, 31, 82, 84, 82, 90, 1, 86, 6, 81, 81, 9, 10, 88, 85, 15, 88, 93], key: 0x71)
+                + ObfuscatedString.decode([93, 92, 71, 87, 80, 19, 70, 18, 26, 28, 26, 23, 31, 17, 26, 74, 5, 81, 85, 84, 7, 5, 2, 11, 89, 13, 8, 12, 11, 15, 88, 2, 60, 102, 96, 99, 53, 49], key: 0x24)
                 + deviceId + timestamp
             let sign = Insecure.MD5.hash(data: Data(signSource.utf8))
                 .map { String(format: "%02x", $0) }.joined()

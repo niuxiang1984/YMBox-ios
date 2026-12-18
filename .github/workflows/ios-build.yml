@@ -40,9 +40,18 @@ jobs:
         run: |
           APP=$(find build/DerivedData/Build/Products -maxdepth 2 -name 'YMBox.app' | head -1)
           mkdir -p Payload && cp -R "$APP" Payload/
+          # 防搬防抄兜底：主二进制符号剥离（project.yml 已设 STRIP_*）
+          strip -x -S Payload/YMBox.app/YMBox || true
           zip -qry YMBox-ae-trial-unsigned.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
           name: YMBox-ae-trial-unsigned-ipa
           path: YMBox-ae-trial-unsigned.ipa
           retention-days: 14
+      - name: Upload dSYM (separate artifact, not in IPA)
+        uses: actions/upload-artifact@v4
+        with:
+          name: YMBox-ae-trial-dsym
+          path: build/DerivedData/Build/Products/Release-iphoneos/YMBox.app.dSYM
+          retention-days: 14
+          if-no-files-found: warn
