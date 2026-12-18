@@ -196,9 +196,9 @@ struct HeroCarouselView: View {
     /// 高清图解码上限：iPad 按屏宽像素取，钳 1280–2048
     /// （original 图不被 1280 解码档压糊，内存仍有界）；
     /// 手机保持原 1280。
-    private var decodePixelSize: Int {
+    private var decodePixelSize: CGFloat {
         layout.isPad
-            ? min(2048, max(1280, Int(containerWidth * displayScale)))
+            ? min(2048, max(1280, containerWidth * displayScale))
             : 1280
     }
     /// TMDB 尺寸档按目标像素宽选（Rex 口径，仅 iPad 用）：
@@ -1174,7 +1174,7 @@ private struct HeroPageView: View, Equatable {
     let isDark: Bool
     let bottomPadding: CGFloat
     let layout: HeroCarouselView.HeroLayout
-    let decodePixelSize: Int
+    let decodePixelSize: CGFloat
     let contentHoldOffset: CGFloat
     let parallax: CGFloat
     let blurRadius: CGFloat
@@ -1395,7 +1395,7 @@ private struct HeroPosterImageView: View, Equatable {
     let width: CGFloat
     let height: CGFloat
     let isPad: Bool
-    let decodePixelSize: Int
+    let decodePixelSize: CGFloat
 
     var body: some View {
         CachedAsyncImage(url: url, maxPixelSize: decodePixelSize,
