@@ -98,9 +98,14 @@ struct DetailHeroLayout: Equatable {
     /// iPad 播放胶囊白底不透明度：白 10%
     /// （用户 2026-12-18 17:39 改定，此前白 30%）。
     static let playCapsuleBackgroundOpacity: Double = 0.10
-    /// 播放进度灰填充不透明度，保持 30% 不变
-    /// （用户本次只改胶囊底）。
+    /// 播放进度浅灰填充不透明度 30%（用户
+    /// 2026-12-18 18:51 改定浅灰、数值仍 30%；
+    /// 此前 Color.gray 系统灰 alpha 0.30 单层，
+    /// 叠在胶囊白 10% 与取色底上观感偏深）。
     static let playCapsuleProgressOpacity: Double = 0.30
+    /// 进度浅灰灰阶值（0 黑 1 白）：0.85 浅灰，
+    /// 取代系统灰约 0.56 的中灰。
+    static let playCapsuleProgressLightGray: Double = 0.85
     /// iPad 竖屏无 TMDB 大海报（回退卡片封面）时是否
     /// 需要镜像羽化延展条：延展段原本靠同图 fill 溢出
     /// 框底连续露出，TMDB 竖海报（2:3）溢出量足够；
@@ -1971,15 +1976,17 @@ struct DetailView: View {
     /// 同高 46（见 DetailHeroLayout）。底色几乎全透出
     /// 海报/取色底，文字/图标/描边改随 pageTextColor
     /// （停顶白、上滑过中线切黑，同元信息/五键口径）
-    /// 保可读，不再用固定深色；进度灰填充保持
-    /// alpha 0.30 不变。
+    /// 保可读，不再用固定深色；进度浅灰（灰阶
+    /// 0.85）单层填充 alpha 0.30。
     private func padPlayCapsule(layout: DetailHeroLayout) -> some View {
         Button { playTapped() } label: {
             ZStack(alignment: .leading) {
                 if hasProgress, progressFraction > 0 {
                     Rectangle()
-                        .fill(Color.gray.opacity(
-                            DetailHeroLayout
+                        .fill(Color(
+                            white: DetailHeroLayout
+                                .playCapsuleProgressLightGray)
+                            .opacity(DetailHeroLayout
                                 .playCapsuleProgressOpacity))
                         .frame(width: layout.playCapsuleWidth
                                * progressFraction)

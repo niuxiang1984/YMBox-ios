@@ -47,12 +47,15 @@ final class DetailHeroLayoutTests: XCTestCase {
             DetailHeroLayout.belowPosterToEpisodeCardMiddle(
                 pageWidth: 834),
             187.625, accuracy: 0.5)
-        // 胶囊白 10%，进度灰保持 30% 不变。
+        // 胶囊白 10%，进度浅灰（灰阶 0.85）30%。
         XCTAssertEqual(
             DetailHeroLayout.playCapsuleBackgroundOpacity, 0.10,
             accuracy: 0.001)
         XCTAssertEqual(
             DetailHeroLayout.playCapsuleProgressOpacity, 0.30,
+            accuracy: 0.001)
+        XCTAssertEqual(
+            DetailHeroLayout.playCapsuleProgressLightGray, 0.85,
             accuracy: 0.001)
         XCTAssertEqual(layout.sideMargin, 22)
         // 胶囊宽=五键行宽 38×5+18×4，高 46。
