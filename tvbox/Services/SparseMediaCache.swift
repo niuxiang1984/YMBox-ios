@@ -1720,10 +1720,11 @@ final class SparseMediaCache: @unchecked Sendable {
             return
         }
         let rawFraction = min(max(positionFraction, 0), 1)
-        let range = (range.upperBound > range.lowerBound
-            ? min(max(range.lowerBound, 0), 1)
-                ...min(max(range.upperBound, 0), 1)
-            : 0...1)
+        let rangeLo = min(max(range.lowerBound, 0), 1)
+        let rangeHi = min(max(range.upperBound, 0), 1)
+        let range: ClosedRange<Double> = rangeHi > rangeLo
+            ? rangeLo...rangeHi
+            : 0...1
         // 范围外不预缓存：片头前钳到片头结束处起拉；
         // 片尾后不启动（见下）。拖到范围外播放经代理
         // 按需拉取 fetchBlock 不受此限。
