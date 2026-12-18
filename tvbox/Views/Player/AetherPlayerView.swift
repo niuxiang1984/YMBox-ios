@@ -188,6 +188,8 @@ final class AetherPlayerSessionController: ObservableObject {
     private var badgeProbe: BadgeMediaProbe.Result?
     private var badgeProbeURL: String?
     private var lastNetSpeedUpdateAt: Date?
+    private var netSpeedMeter = NetSpeedMeter()
+    private var lastUpstreamBytes: Int64 = -1
     private var lastProgressCallbackAt: Date?
     private var startupProfileNote = ""
     /// 当前 load 是否走了 nativeRemoteHLS（AVPlayer 直交，
@@ -2076,14 +2078,28 @@ final class AetherPlayerSessionController: ObservableObject {
                     now.timeIntervalSince($0) >= 1
                 }) ?? true {
                     self.lastNetSpeedUpdateAt = now
+                    // Rex 同口径：3 秒窗口上游实际到达
+                    // 字节平均（含预缓存/预载，本地命中
+                    // 不计），不显遥测瞬时尖峰。直连未
+                    // 经代理时上游计数不动，回退遥测值
+                    // 同样过窗口平滑（累计等效字节）。
+                    let upstream = SparseMediaCache.shared
+                        .upstreamReceivedBytesSnapshot()
+                    let rate = self.netSpeedMeter.rate(
+                        cumulativeBytes: upstream, at: now)
                     let text: String?
-                    if let mbps = telemetry?.networkThroughputMbps,
-                       mbps > 0 {
+                    if let rate, rate > 0 {
+                        text = NetSpeedFormat.display(
+                            bytesPerSecond: rate)
+                    } else if upstream == self.lastUpstreamBytes,
+                              let mbps = telemetry?
+                                .networkThroughputMbps, mbps > 0 {
                         text = NetSpeedFormat.display(
                             bytesPerSecond: mbps * 1_000_000 / 8)
                     } else {
                         text = self.isPlaying ? "0B/s" : nil
                     }
+                    self.lastUpstreamBytes = upstream
                     if let text, text != self.netSpeedText {
                         self.netSpeedText = text
                     }

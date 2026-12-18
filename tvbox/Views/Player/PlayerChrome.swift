@@ -83,6 +83,36 @@ enum NetSpeedFormat {
     }
 }
 
+/// 网速平滑口径（对齐 Rex）：3 秒滑动窗口实际
+/// 到达字节平均，不显示瞬时尖峰。喂累计字节，
+/// 窗口内差值/跨度即速率；本地缓存命中不计入
+/// 累计（上游到达才计），故不会冲 100-200MB/s。
+final class NetSpeedMeter {
+    static let windowSeconds: TimeInterval = 3
+    private var samples: [(at: Date, bytes: Int64)] = []
+
+    func reset() { samples.removeAll() }
+
+    /// 返回窗口平均 B/s；样本不足返回 nil。
+    func rate(cumulativeBytes: Int64,
+                       at now: Date = Date()) -> Double? {
+        if let last = samples.last, cumulativeBytes < last.bytes {
+            samples.removeAll() // 计数重置（切集/重启）
+        }
+        samples.append((now, cumulativeBytes))
+        let cutoff = now.addingTimeInterval(-Self.windowSeconds)
+        while samples.count > 2, samples[1].at <= cutoff {
+            samples.removeFirst()
+        }
+        guard let first = samples.first, samples.count > 1 else {
+            return nil
+        }
+        let span = now.timeIntervalSince(first.at)
+        guard span >= 0.5 else { return nil }
+        return Double(cumulativeBytes - first.bytes) / span
+    }
+}
+
 struct PlayerQualityChoice: Identifiable, Equatable {
     let id: String
     let name: String

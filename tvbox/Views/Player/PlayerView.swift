@@ -452,6 +452,7 @@ struct AVPlayerContentView: View {
     @State private var videoSize: CGSize = .zero
     /// 左下网速胶囊（accessLog observedBitrate，约 1 秒刷新）。
     @State private var netSpeedText = "0B/s"
+    @State private var netSpeedMeter = NetSpeedMeter()
     /// 徽章运行时候选（轨道 formatDescriptions，约 1 秒刷新，
     /// 变化才写，避免徽章行反复重匹配）。
     @State private var badgeRuntimeSources: [String] = []
@@ -1238,8 +1239,17 @@ struct AVPlayerContentView: View {
             .max()
         bufferedSeconds = bufferedEnd
 
-        // 网速胶囊：observedBitrate（bps）换算 B/s。
-        if let event = item.accessLog()?.events.last, event.observedBitrate > 0 {
+        // 网速胶囊：Rex 同口径 3 秒窗口上游到达
+        // 字节平均（含预缓存/预载，本地命中不计）；
+        // 未经代理直连时回退 observedBitrate。
+        let upstreamRate = netSpeedMeter.rate(
+            cumulativeBytes: SparseMediaCache.shared
+                .upstreamReceivedBytesSnapshot()) ?? 0
+        if upstreamRate > 0 {
+            netSpeedText = NetSpeedFormat.display(
+                bytesPerSecond: upstreamRate)
+        } else if let event = item.accessLog()?.events.last,
+                  event.observedBitrate > 0 {
             netSpeedText = NetSpeedFormat.display(
                 bytesPerSecond: event.observedBitrate / 8)
         } else {

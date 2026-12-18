@@ -705,6 +705,21 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.lock(); missBytes += bytes; lock.unlock()
     }
 
+    /// 上游实际到达字节累计（网速平滑口径）：正式
+    /// 播放 miss、连续预缓存、预载预拉、HLS 分片
+    /// 经代理到达都计；本地缓存命中不计。
+    private var upstreamReceivedBytes: Int64 = 0
+
+    func noteUpstreamReceived(bytes: Int64) {
+        guard bytes > 0 else { return }
+        lock.lock(); upstreamReceivedBytes += bytes; lock.unlock()
+    }
+
+    func upstreamReceivedBytesSnapshot() -> Int64 {
+        lock.lock(); defer { lock.unlock() }
+        return upstreamReceivedBytes
+    }
+
     func noteExternalWrite(bytes: Int64) {
         lock.lock()
         if approxTotalBytes >= 0 { approxTotalBytes += bytes }
@@ -3233,10 +3248,14 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
         // Data(slice) 多拷一遍；截断时才切。
         if data.count <= room {
             self.data.append(data)
+            SparseMediaCache.shared
+                .noteUpstreamReceived(bytes: Int64(data.count))
             onChunk?(data)
         } else {
             let slice = data.prefix(room)
             self.data.append(slice)
+            SparseMediaCache.shared
+                .noteUpstreamReceived(bytes: Int64(slice.count))
             onChunk?(Data(slice))
         }
         if self.data.count >= cap, data.count > room {

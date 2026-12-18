@@ -513,7 +513,12 @@ private final class PreloadRangeFetcher: NSObject,
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive data: Data) {
         let room = cap - self.data.count
-        if room > 0 { self.data.append(data.prefix(room)) }
+        if room > 0 {
+            let accepted = data.prefix(room)
+            self.data.append(accepted)
+            SparseMediaCache.shared
+                .noteUpstreamReceived(bytes: Int64(accepted.count))
+        }
         if self.data.count >= cap {
             task?.cancel()
             finish()
@@ -1032,6 +1037,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
               // 重定向落到本机（引擎/自家代理）不跟随消费。
               !PrebufferCacheService.isLoopbackHost(http.url?.host)
         else { return nil }
+        SparseMediaCache.shared
+            .noteUpstreamReceived(bytes: Int64(data.count))
         return (data, http)
     }
 
@@ -1312,6 +1319,8 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive data: Data) {
         guard !headOnly else { return }
+        SparseMediaCache.shared
+            .noteUpstreamReceived(bytes: Int64(data.count))
         lock.lock()
         pendingBytes += data.count
         let shouldSuspend = pendingBytes > 8 * 1024 * 1024 && !suspended
