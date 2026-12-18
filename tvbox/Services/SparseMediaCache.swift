@@ -54,6 +54,19 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 上次淘汰扫描实际释放字节：只有「扫了却删不掉」
     /// 才节流复扫，删得掉时不许节流挡住滚动淘汰。
     private var lastEvictFreedBytes: Int64 = -1
+    /// 淘汰串行锁：预缓存调度与写块两路并发曾同时全盘
+    /// 扫描淘汰（缓存满每 4MB 一轮、两路叠加），同步
+    /// 文件 IO 占满协作线程池、播放喂数被拖住，提示
+    /// 出现同刻画面卡数秒（2026-12-18）。串行后后到者
+    /// 复查账面总量，已腾够直接返回不扫盘。
+    private let evictLock = NSLock()
+    /// 账面总量与磁盘对账时刻：淘汰以账面总量为准免
+    /// 每轮全目录扫描，最多每 60 秒真扫一次纠偏
+    /// （片头等未记账写入靠对账回收）。
+    private var lastEvictReconcileAt = Date.distantPast
+    /// 淘汰日志节流：每 4MB 一条诊断曾逐条跳主线程
+    /// 写 @Published，与提示同刻抢主线程。
+    private var lastEvictLogAt = Date.distantPast
     /// 播放器最近上报的播放点（5 秒轮询更新）：滚动
     /// 淘汰只删播放点后方最早块/分片，永不删当前集
     /// 整集、永不删播放点前方。
@@ -769,6 +782,20 @@ final class SparseMediaCache: @unchecked Sendable {
 
     // MARK: - 淘汰 / 删除
 
+    /// 单轮淘汰批量腾位：腾到目标以下再多腾一批，
+    /// 下一批块写入不再触发淘汰扫描。旧版只腾到目标
+    /// 本身，缓存满时每写 4MB 就全盘扫描一轮。
+    static func evictionBatchBytes(targetBytes: Int64) -> Int64 {
+        min(64 * 1024 * 1024, max(targetBytes / 8, 0))
+    }
+
+    /// 实际淘汰目标 = 腾位目标 - 批量余量（不低于 0）。
+    static func effectiveEvictTarget(limitBytes: Int64,
+                                     targetBytes: Int64?) -> Int64 {
+        let target = max(min(targetBytes ?? limitBytes, limitBytes), 0)
+        return max(target - evictionBatchBytes(targetBytes: target), 0)
+    }
+
     /// 超上限滚动淘汰（用户 2026-12-17：上限满了删
     /// 最早、继续往前拉，永不删当前集）：依次删最旧
     /// 整集（非当前/非预载集）→最旧散文件（分片/片
@@ -779,7 +806,16 @@ final class SparseMediaCache: @unchecked Sendable {
     func evict(limitBytes: Int64, protecting key: String?,
                targetBytes: Int64? = nil) {
         guard limitBytes > 0 else { return }
-        let target = max(min(targetBytes ?? limitBytes, limitBytes), 0)
+        evictLock.lock()
+        defer { evictLock.unlock() }
+        let target = Self.effectiveEvictTarget(
+            limitBytes: limitBytes, targetBytes: targetBytes)
+        // 串行复查：并发淘汰先行者已腾够（账面总量已
+        // 到目标以下）直接返回，不再重复扫盘删除。
+        lock.lock()
+        let approxNow = approxTotalBytes
+        lock.unlock()
+        if approxNow >= 0, approxNow <= target { return }
         // 耗电节流只挡「扫了却删不掉」的复扫：旧版
         // 达上限 30s 内一律不扫，恰把能删的最旧集/
         // 最早块也挡住，预缓存满后停摆再空转重启。
@@ -821,7 +857,18 @@ final class SparseMediaCache: @unchecked Sendable {
                         headKey + ".headmeta"]
             })
         lock.unlock()
-        var total = Self.directorySize(PrebufferCacheService.cacheDirectory)
+        // 总量以账面为准（写块/外部写/删除均记账），
+        // 免每轮递归枚举整个缓存目录逐文件取大小；
+        // 账面未知或对账过期（60 秒）才真扫一次。
+        lock.lock()
+        let approx = approxTotalBytes
+        let reconcileDue = approx < 0
+            || Date().timeIntervalSince(lastEvictReconcileAt) >= 60
+        if reconcileDue { lastEvictReconcileAt = Date() }
+        lock.unlock()
+        var total = reconcileDue
+            ? Self.directorySize(PrebufferCacheService.cacheDirectory)
+            : approx
         let initialTotal = total
         guard total > target else {
             lock.lock()
@@ -835,12 +882,16 @@ final class SparseMediaCache: @unchecked Sendable {
         let sparse = Self.sparseDirectory
         let episodeDirs = (try? fm.contentsOfDirectory(
             at: sparse, includingPropertiesForKeys: nil)) ?? []
+        // lastAccess 只读一次预计算：旧版排序比较器里
+        // 逐次 loadMeta 读盘解 JSON，集数多时 O(n log n)
+        // 次文件 IO 全压在淘汰同步路径上。
         let sorted = episodeDirs
             .filter { !protected.contains($0.lastPathComponent) }
-            .sorted {
-                (loadMeta($0.lastPathComponent)?.lastAccess ?? 0)
-                    < (loadMeta($1.lastPathComponent)?.lastAccess ?? 0)
-            }
+            .map { (dir: $0,
+                    lastAccess: loadMeta($0.lastPathComponent)?
+                        .lastAccess ?? 0) }
+            .sorted { $0.lastAccess < $1.lastAccess }
+            .map { $0.dir }
         for dir in sorted {
             if total <= target { break }
             let size = Self.directorySize(dir)
@@ -957,7 +1008,9 @@ final class SparseMediaCache: @unchecked Sendable {
         approxTotalBytes = max(total, 0)
         lastEvictFreedBytes = freed
         lock.unlock()
-        if freed > 0 {
+        if freed > 0,
+           Date().timeIntervalSince(lastEvictLogAt) >= 30 {
+            lastEvictLogAt = Date()
             log("缓存滚动淘汰释放\(freed / 1024 / 1024)MB 至\(total / 1024 / 1024)MB 上限\(limitBytes / 1024 / 1024)MB")
         }
     }

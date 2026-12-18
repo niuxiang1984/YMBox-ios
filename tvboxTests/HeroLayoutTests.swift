@@ -12,9 +12,9 @@ import XCTest
 /// 居中、Logo 70%、caption 151（无片名行）、固定 w1280。
 /// 同日看包后调整：iPad 竖屏海报居中裁、继续观看卡
 /// 竖 3/横 4 整齐排满、首屏相对时间行完整露出（框高
-/// 公式钳制）、羽化延展到卡片区（竖约卡上沿/横约图高
-/// 60%）。首页/详情取色手机/iPad 统一向白混合
-/// 5% 稍提亮。
+/// 公式钳制）、羽化起始点不变（Logo 顶下 36）终点
+/// 加长到卡片区（竖到卡图中间/横到片名行下沿）。
+/// 首页/详情取色手机/iPad 统一向白混合 5% 稍提亮。
 final class HeroLayoutTests: XCTestCase {
     func testPadLandscapeLayout() {
         // iPad 11" 横屏容器约 1194×789。
@@ -26,13 +26,19 @@ final class HeroLayoutTests: XCTestCase {
         XCTAssertEqual(layout.logoMaxWidth, 1194 * 0.29, accuracy: 0.5)
         XCTAssertEqual(layout.captionBottomPadding, 60)
         XCTAssertEqual(layout.dotsBottomPadding, 16)
-        // 横屏顶对齐裁；卡宽一排 4 整齐排满；羽化延展到
-        // 卡片图高 60% 处（框下 34 + 图高×0.6）。
+        // 横屏顶对齐裁；卡宽一排 4 整齐排满；羽化起点
+        // 不变（Logo 顶下 36），终点延展到卡片下方片名
+        // 行下沿（框下 34 + 图高 + 间距 6 + 片名行 17）。
         XCTAssertFalse(layout.posterCenterAligned)
+        XCTAssertEqual(layout.featherStartOffset, 36)
         XCTAssertEqual(layout.continueCardWidth,
                        (1194 - 32 - 36) / 4, accuracy: 0.5)
         XCTAssertEqual(layout.featherExtension,
-                       34 + layout.continueCardWidth * 9 / 16 * 0.6,
+                       HeroCarouselView.belowHeroToCardTitleBottom(
+                           cardWidth: layout.continueCardWidth),
+                       accuracy: 0.5)
+        XCTAssertEqual(layout.featherExtension,
+                       34 + layout.continueCardWidth * 9 / 16 + 6 + 17,
                        accuracy: 0.5)
         // 首屏相对时间行完整露出：下沿距屏底 ≥16
         // （容器高 + 安全区约 45 − 框高 − 框下高度）。
@@ -55,12 +61,16 @@ final class HeroLayoutTests: XCTestCase {
         XCTAssertEqual(layout.captionHeight, 164)
         XCTAssertEqual(layout.captionHeight
                        + layout.captionBottomPadding, 224)
-        // 竖屏居中裁；卡宽一排 3 整齐排满；羽化延展到
-        // 卡片图上沿（框下 34）。
+        // 竖屏居中裁；卡宽一排 3 整齐排满；羽化起点
+        // 不变（Logo 顶下 36），终点延展到卡片图中间
+        // （框下 34 + 图高×0.5）。
         XCTAssertTrue(layout.posterCenterAligned)
+        XCTAssertEqual(layout.featherStartOffset, 36)
         XCTAssertEqual(layout.continueCardWidth,
                        (834 - 32 - 24) / 3, accuracy: 0.5)
-        XCTAssertEqual(layout.featherExtension, 34, accuracy: 0.5)
+        XCTAssertEqual(layout.featherExtension,
+                       34 + layout.continueCardWidth * 9 / 16 * 0.5,
+                       accuracy: 0.5)
         let margin = 1149 + 45 - layout.height
             - HeroCarouselView.belowHeroToTimeLineBottom(
                 cardWidth: layout.continueCardWidth)
@@ -73,14 +83,18 @@ final class HeroLayoutTests: XCTestCase {
         XCTAssertEqual(portrait.continueCardWidth,
                        (1024 - 32 - 24) / 3, accuracy: 0.5)
         XCTAssertTrue(portrait.posterCenterAligned)
-        XCTAssertEqual(portrait.featherExtension, 34, accuracy: 0.5)
+        XCTAssertEqual(portrait.featherStartOffset, 36)
+        XCTAssertEqual(portrait.featherExtension,
+                       34 + portrait.continueCardWidth * 9 / 16 * 0.5,
+                       accuracy: 0.5)
         let landscape = HeroCarouselView.layout(
             containerWidth: 1366, containerHeight: 979, isPad: true)
         XCTAssertEqual(landscape.continueCardWidth,
                        (1366 - 32 - 36) / 4, accuracy: 0.5)
         XCTAssertFalse(landscape.posterCenterAligned)
+        XCTAssertEqual(landscape.featherStartOffset, 36)
         XCTAssertEqual(landscape.featherExtension,
-                       34 + landscape.continueCardWidth * 9 / 16 * 0.6,
+                       34 + landscape.continueCardWidth * 9 / 16 + 6 + 17,
                        accuracy: 0.5)
     }
 

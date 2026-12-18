@@ -1136,10 +1136,21 @@ final class AetherPlayerSessionController: ObservableObject {
                 positionFraction: currentTimeSeconds / durationSeconds,
                 playing: wantsPlay)
         }
-        let fractions = SparseMediaCache.shared.cachedFractions(
-            proxyURL: currentURLString)
-        if fractions != cachedFractions {
-            cachedFractions = fractions
+        // 缓存区间计算要枚举分片目录/逐块 stat，旧版在
+        // 主线程每 5 秒同步跑，与淘汰扫盘/写块叠加时
+        // 画面卡顿（2026-12-18 提示同刻卡 5 秒）。
+        // 移后台算、回主线程只发布变化；地址已变的结果
+        // 丢弃不串集。
+        let fractionsURL = currentURLString
+        Task.detached(priority: .utility) { [weak self] in
+            let fractions = SparseMediaCache.shared.cachedFractions(
+                proxyURL: fractionsURL)
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.currentURLString == fractionsURL,
+                      fractions != self.cachedFractions else { return }
+                self.cachedFractions = fractions
+            }
         }
     }
 

@@ -135,8 +135,9 @@ struct HeroCarouselView: View {
     /// 羽化起点的绝对位置不变，评分/圆点/继续观看整体
     /// 上移 26 补位、不留空档），圆点中心距框底约 20pt。
     /// 羽化自 Logo 顶下 36pt 起，终点延展到框下继续观看
-    /// 卡片区（竖屏约卡片上沿、横屏约卡片图高 60% 处，
-    /// 用户 2026-12-18），海报同图延展、无镜像接缝。
+    /// 卡片区（竖屏到卡片图中间、横屏到卡片下方片名行
+    /// 下沿，用户 2026-12-18 加长：观感上羽化带太窄），
+    /// 海报同图延展、无镜像接缝。
     /// 框高另受首屏公式钳制：继续观看相对时间行完整露出。
     /// 手机不参与
     /// 本轮对齐（用户 2026-12-18）：原高公式、居中、
@@ -176,16 +177,23 @@ struct HeroCarouselView: View {
         return (containerWidth - 16 * 2 - 12 * (columns - 1)) / columns
     }
 
-    /// Hero 框底到继续观看相对时间行下沿的高度：顶距 4
-    /// + 标题行约 22 + 间距 8 + 卡片图高（16:9）+ 间距 6
-    /// + 片名行约 17 + 间距 6 + 时间行 18（菜单框高）。
-    static func belowHeroToTimeLineBottom(cardWidth: CGFloat) -> CGFloat {
-        4 + 22 + 8 + cardWidth * 9 / 16 + 6 + 17 + 6 + 18
-    }
-
     /// Hero 框底到继续观看卡片图上沿：顶距 4 + 标题行
     /// 约 22 + 间距 8。
     static let belowHeroToCardTop: CGFloat = 34
+
+    /// Hero 框底到继续观看卡片下方片名行下沿：卡片图
+    /// 上沿 + 图高（16:9）+ 间距 6 + 片名行约 17。
+    /// 横屏羽化终点与首屏时间行公式共用，防两处漂移。
+    static func belowHeroToCardTitleBottom(
+        cardWidth: CGFloat) -> CGFloat {
+        belowHeroToCardTop + cardWidth * 9 / 16 + 6 + 17
+    }
+
+    /// Hero 框底到继续观看相对时间行下沿的高度：片名行
+    /// 下沿 + 间距 6 + 时间行 18（菜单框高）。
+    static func belowHeroToTimeLineBottom(cardWidth: CGFloat) -> CGFloat {
+        belowHeroToCardTitleBottom(cardWidth: cardWidth) + 6 + 18
+    }
 
     static func layout(containerWidth: CGFloat,
                        containerHeight: CGFloat) -> HeroLayout {
@@ -218,11 +226,18 @@ struct HeroCarouselView: View {
         let height = isPad
             ? min(rexHeight, fitHeight)
             : min(560, max(360, containerHeight * 0.58)) + bottomBlockHeight
-        // 羽化延展（用户 2026-12-18）：竖屏终点约继续观看
-        // 卡片图上沿，横屏约卡片图高 60% 处；手机不延展。
+        // 羽化延展（用户 2026-12-18 加长）：起始点不变
+        // （Logo 顶下 36），竖屏终点到继续观看卡片图
+        // 中间（图高 50%），横屏终点到卡片下方片名行
+        // 下沿；按卡宽自适应，手机不延展。框高/首屏
+        // 时间行公式不动，延展层在分区内容之下后绘，
+        // 卡片/片名/时间行可读；上滑变色仍以框高为
+        // 口径（scrollTransitionProgress），海报淡出与
+        // 底色同进度，带尾无硬边。
         let featherExtension = isPad
-            ? belowHeroToCardTop
-                + (isWide ? cardWidth * 9 / 16 * 0.60 : 0)
+            ? (isWide
+                ? belowHeroToCardTitleBottom(cardWidth: cardWidth)
+                : belowHeroToCardTop + cardWidth * 9 / 16 * 0.50)
             : 0
         // Logo 宽与信息块对齐只在 iPad 分支对齐 Rex；
         // 手机恒屏宽 70%、恒居中（宽窗也不左对齐）。
@@ -1350,8 +1365,8 @@ private struct HeroPageView: View, Equatable {
     /// 羽化起点：iPad 自 Logo 顶下 36 起（Logo 本体压在
     /// 实图上，年份起渐入取色底）；手机自 Logo 顶上 55
     /// 起（原口径）。iPad 带尾延展到框下继续观看卡片区
-    /// （竖屏约卡片上沿、横屏约卡片图高 60% 处，用户
-    /// 2026-12-18），手机带尾在盒底走完。
+    /// （竖屏到卡片图中间、横屏到片名行下沿，用户
+    /// 2026-12-18 加长），手机带尾在盒底走完。
     private var featherStartY: CGFloat {
         logoTopY + layout.featherStartOffset
     }

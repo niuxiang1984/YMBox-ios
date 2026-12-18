@@ -51,3 +51,37 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
             2)
     }
 }
+
+/// 淘汰批量腾位（2026-12-18 提示同刻卡 5 秒）：
+/// 缓存满时单轮多腾一批，后续块写入不再每 4MB
+/// 触发一轮全盘扫描淘汰。
+extension SparseMediaCacheConcurrencyTests {
+    func testEvictionBatchFreesHeadroomBeyondTarget() {
+        let mb: Int64 = 1024 * 1024
+        // 2GB 上限：批量 64MB 封顶。
+        XCTAssertEqual(
+            SparseMediaCache.evictionBatchBytes(
+                targetBytes: 2048 * mb),
+            64 * mb)
+        XCTAssertEqual(
+            SparseMediaCache.effectiveEvictTarget(
+                limitBytes: 2048 * mb,
+                targetBytes: 2044 * mb),
+            2044 * mb - 64 * mb)
+        // 小上限按目标 1/8，不一次删空。
+        XCTAssertEqual(
+            SparseMediaCache.evictionBatchBytes(
+                targetBytes: 64 * mb),
+            8 * mb)
+        // 目标为 0 不产生负批量。
+        XCTAssertEqual(
+            SparseMediaCache.effectiveEvictTarget(
+                limitBytes: 2048 * mb, targetBytes: 0),
+            0)
+        // 未指定目标时以限额为目标再减批量。
+        XCTAssertEqual(
+            SparseMediaCache.effectiveEvictTarget(
+                limitBytes: 2048 * mb, targetBytes: nil),
+            2048 * mb - 64 * mb)
+    }
+}

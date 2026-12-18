@@ -29,14 +29,15 @@ struct DetailHeroLayout: Equatable {
     var posterHeight: CGFloat
     /// iPad 羽化起点（框内 y）：Logo 顶上方约 44 起，
     /// 起点不变（用户 2026-12-18 14:47）；带尾延展到
-    /// 选集卡片图上沿，无镜像延展。
+    /// 选集卡片图中间（图高 50% 处，用户 2026-12-18
+    /// 17:41 改定），无镜像延展。
     var featherStartY: CGFloat
     /// 羽化终点超出海报框底的延展量：iPad 横竖屏均为
-    /// 框底到选集卡片图上沿的距离，手机 0。
+    /// 框底到选集卡片图中间的距离，手机 0。
     var featherExtension: CGFloat
-    /// 羽化带总长（起点到选集卡片图上沿）。
+    /// 羽化带总长（起点到选集卡片图中间）。
     var featherBandLength: CGFloat
-    /// 羽化终点在内容坐标中的 y（= 选集卡片图上沿）。
+    /// 羽化终点在内容坐标中的 y（= 选集卡片图中间）。
     var featherEndY: CGFloat
     var sideMargin: CGFloat
     var playCapsuleWidth: CGFloat
@@ -59,15 +60,31 @@ struct DetailHeroLayout: Equatable {
     static let belowPosterToEpisodeCardBottom: CGFloat = 260.75
     /// 海报框底到选集卡片图上沿：分隔线 0.5 + 简介行
     /// 顶距 14 + 行高 44 + 选集区顶距 14 + 标题行 34 +
-    /// 间距 8。iPad 羽化终点与此对齐（横竖屏同口径，
-    /// 用户 2026-12-18 14:47）。
+    /// 间距 8。
     static let belowPosterToEpisodeCardTop: CGFloat = 114.5
+    /// 选集卡片图高：卡宽同 episodeSection 公式
+    /// min(260, max(150, (页宽-44)/2))，图 16:9。
+    /// iPad 横竖屏页宽均使卡宽达上限 260，图高
+    /// 146.25；公式保留按实际页宽自适应。
+    static func episodeCardImageHeight(pageWidth: CGFloat) -> CGFloat {
+        min(260, max(150, (pageWidth - 16 * 2 - 12) / 2)) * 9 / 16
+    }
+    /// 海报框底到选集卡片图中间（图高 50% 处）：
+    /// iPad 羽化终点与此对齐，横竖屏同口径
+    /// （用户 2026-12-18 17:41）。iPad 为
+    /// 114.5 + 146.25/2 = 187.625。
+    static func belowPosterToEpisodeCardMiddle(
+        pageWidth: CGFloat) -> CGFloat {
+        belowPosterToEpisodeCardTop
+            + episodeCardImageHeight(pageWidth: pageWidth) / 2
+    }
     /// 卡片图底距屏底的留白目标。
     static let episodeCardBottomMargin: CGFloat = 24
-    /// iPad 播放胶囊白底不透明度：透明 70%、白 30%
-    /// （用户 2026-12-18 14:47 更正，非白 70%）。
-    static let playCapsuleBackgroundOpacity: Double = 0.30
-    /// 播放进度灰填充不透明度，与胶囊底同口径 30%。
+    /// iPad 播放胶囊白底不透明度：白 10%
+    /// （用户 2026-12-18 17:39 改定，此前白 30%）。
+    static let playCapsuleBackgroundOpacity: Double = 0.10
+    /// 播放进度灰填充不透明度，保持 30% 不变
+    /// （用户本次只改胶囊底）。
     static let playCapsuleProgressOpacity: Double = 0.30
 
     static func layout(containerWidth: CGFloat,
@@ -104,11 +121,13 @@ struct DetailHeroLayout: Equatable {
         // 五键宽，胶囊不随日历数据到达跳宽、右外沿恒
         // 与图标行右外沿齐平（用户 2026-12-18）。
         let actionRowWidth = 38 * 5 + actionSpacing * 4
-        // 羽化起点不变（框底上 230），带宽加大延展到
-        // 选集卡片图上沿：带长 230 + 114.5 = 344.5，
-        // 横竖屏同口径（用户 2026-12-18 14:47）。
+        // 羽化起点不变（框底上 230），带尾延展到选集
+        // 卡片图中间：iPad 延展 187.625、带长
+        // 230 + 187.625 = 417.625，横竖屏同口径
+        // （用户 2026-12-18 17:41）。
         let featherExtension = isPad
-            ? Self.belowPosterToEpisodeCardTop : 0
+            ? Self.belowPosterToEpisodeCardMiddle(
+                pageWidth: containerWidth) : 0
         return DetailHeroLayout(
             isPad: isPad,
             isWide: isWide,
@@ -598,10 +617,11 @@ struct DetailView: View {
 
     /// iPad 海报头：横屏顶对齐 fill 底裁、竖屏居中 fill
     /// 上下裁（用户 2026-12-18），羽化起点不变（Logo
-    /// 顶上方约 44），带宽加大延展到选集卡片图上沿
-    /// （横竖屏同口径，用户 2026-12-18 14:47）：同图
+    /// 顶上方约 44），带尾延展到选集卡片图中间
+    /// （横竖屏同口径，用户 2026-12-18 17:41）：同图
     /// 在框下连续露出、垫在分隔线/简介/五键/选集标题
-    /// 之后（后绘内容压其上），无镜像接缝/硬边；布局
+    /// 与卡片上半之后（后绘内容压其上，卡片可读），
+    /// 无镜像接缝/硬边；布局
     /// 高仍为海报框高，延展不占位、不拦截点按。下拉
     /// 放大同手机。取图口径不变（无字优先/尺寸档/轮播
     /// 照旧），种子占位图同裁剪锚点。
@@ -628,7 +648,7 @@ struct DetailView: View {
         .brightness(0.03)
         .saturation(1.08)
         // 定框含延展段再挂整带蒙版：起点/带长按布局
-        // 坐标，带尾在选集卡片图上沿走完到纯取色底。
+        // 坐标，带尾在选集卡片图中间走完到纯取色底。
         .frame(width: width, height: extendedHeight,
                alignment: .top)
         .mask(HeroCarouselView.featherSegmentMask(
@@ -1567,13 +1587,13 @@ struct DetailView: View {
     /// 文字切换量，故封顶 640 深滚不再触发重绘；步进 4pt，
     /// 文字切换点跨越单独放行保切换时机。
     private func updateScrollOffset(_ offset: CGFloat) {
-        // iPad 上滑过渡终点随羽化终点（12.9" 竖屏约
-        // 983），封顶放宽到 1050 防底色渐变走不完；
-        // 手机封顶 640 不变。
+        // iPad 上滑过渡终点随羽化终点（羽化底到选集
+        // 卡片中间后 12.9" 竖屏约 1053），封顶放宽到
+        // 1125 防底色渐变走不完；手机封顶 640 不变。
         let isPad = DetailHeroLayout.layout(
             containerWidth: detailContainerWidth,
             containerHeight: detailContainerHeight).isPad
-        let capped = min(offset, isPad ? 1050 : 640)
+        let capped = min(offset, isPad ? 1125 : 640)
         let switchOffset = pageTextSwitchOffset
         let crossedSwitch = (capped - switchOffset) * (scrollOffset - switchOffset) <= 0
             && capped != scrollOffset
@@ -1605,7 +1625,7 @@ struct DetailView: View {
     private func scrollProgress(size: CGSize) -> Double {
         // 终点对齐 YMBox vc126：头图底部（0.95×头图高）上移到
         // 屏高 1/12 处底色完全变白/变深灰，与首页同一 mix 口径。
-        // iPad 羽化延展到选集卡片上沿，终点按羽化终点算，
+        // iPad 羽化延展到选集卡片中间，终点按羽化终点算，
         // 底色/海报淡出与羽化带尾同步；手机公式不变。
         let layout = DetailHeroLayout.layout(
             containerWidth: size.width, containerHeight: size.height)
@@ -1853,12 +1873,14 @@ struct DetailView: View {
         }
     }
 
-    /// iPad 播放胶囊：透明 70%、白 30%（alpha 0.30，
-    /// 用户 2026-12-18 14:47 更正，不要棕色玻璃）、
-    /// 内容居中成组；宽与下方五键图标行左右外沿对齐，
-    /// 横竖屏同高 46（见 DetailHeroLayout）。底色透出
-    /// 取色底后整体偏亮，文字/图标用深色保可读；进度
-    /// 灰填充同口径 alpha 0.30，不丢信息。
+    /// iPad 播放胶囊：白 10%（alpha 0.10，用户
+    /// 2026-12-18 17:39 改定，此前白 30%）、内容居中
+    /// 成组；宽与下方五键图标行左右外沿对齐，横竖屏
+    /// 同高 46（见 DetailHeroLayout）。底色几乎全透出
+    /// 海报/取色底，文字/图标/描边改随 pageTextColor
+    /// （停顶白、上滑过中线切黑，同元信息/五键口径）
+    /// 保可读，不再用固定深色；进度灰填充保持
+    /// alpha 0.30 不变。
     private func padPlayCapsule(layout: DetailHeroLayout) -> some View {
         Button { playTapped() } label: {
             ZStack(alignment: .leading) {
@@ -1879,11 +1901,11 @@ struct DetailView: View {
                             .lineLimit(1)
                         Text(playSubtitle)
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.black.opacity(0.60))
+                            .foregroundStyle(pageSecondaryColor)
                             .lineLimit(1)
                     }
                 }
-                .foregroundStyle(Color.black.opacity(0.85))
+                .foregroundStyle(pageTextColor.opacity(0.92))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(width: layout.playCapsuleWidth,
@@ -1891,7 +1913,7 @@ struct DetailView: View {
             .background(Capsule().fill(Color.white.opacity(
                 DetailHeroLayout.playCapsuleBackgroundOpacity)))
             .overlay(Capsule().strokeBorder(
-                Color.white.opacity(0.22), lineWidth: 0.5))
+                pageTextColor.opacity(0.22), lineWidth: 0.5))
             .clipShape(Capsule())
             .contentShape(Capsule())
         }
