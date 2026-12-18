@@ -137,7 +137,8 @@ export function createGateway(config, dependencies = {}) {
         sendJSON(response, 200, {
           sites,
           flags: Array.isArray(result?.flags) ? result.flags : [],
-          parses: Array.isArray(result?.parses) ? result.parses : []
+          parses: Array.isArray(result?.parses) ? result.parses : [],
+          danmaku: typeof result?.danmaku === "string" ? result.danmaku : ""
         });
         return;
       }

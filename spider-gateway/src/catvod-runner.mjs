@@ -594,7 +594,29 @@ export async function createCatVodEngine(bundlePath, options = {}) {
         ? config.video.flags.filter((flag) => typeof flag === "string")
         : [];
       const parses = Array.isArray(config?.video?.parses) ? config.video.parses : [];
-      return { sites, flags, parses, listen: globalThis.__catvodListenStatus };
+      // danmaku API declared by the bundle config (top-level or
+      // under video) must ride along like flags/parses: dropping
+      // it left iOS with no config danmaku API for CatVod bundles,
+      // so only the hand-filled API ever loaded.
+      // Some bundles (9280 cat shell real bundle, 2026-12-18)
+      // declare no danmaku field at all: config.video carries
+      // danmuSearchUrl ("<base>/danmusearch", manual search page)
+      // and auto danmaku is pushed via messageToDart danmuPush
+      // to "<base>/danmu/auto?name=&episode=". Our messageToDart
+      // is a null stub, so that push never lands; derive the
+      // same auto endpoint as a {name}/{episode} template the
+      // iOS loader already knows how to fill and parse.
+      const danmuSearchUrl = typeof config?.video?.danmuSearchUrl === "string"
+        ? config.video.danmuSearchUrl.trim().replace(/\/+$/, "")
+        : "";
+      const danmaku = typeof config?.danmaku === "string" && config.danmaku
+        ? config.danmaku
+        : (typeof config?.video?.danmaku === "string" && config.video.danmaku
+          ? config.video.danmaku
+          : (danmuSearchUrl.endsWith("/danmusearch")
+            ? `${danmuSearchUrl.slice(0, -"/danmusearch".length)}/danmu/auto?name={name}&episode={episode}`
+            : ""));
+      return { sites, flags, parses, danmaku, listen: globalThis.__catvodListenStatus };
     }
     if (message.type === "listenStatus") {
       // Entering the config page: retry the bind in place (local-network

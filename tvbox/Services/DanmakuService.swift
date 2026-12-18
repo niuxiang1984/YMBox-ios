@@ -312,7 +312,13 @@ enum DanmakuService {
     private static let commentTimeout: TimeInterval = 8
 
     static func isValidAPIURL(_ value: String) -> Bool {
-        guard !value.isEmpty, let url = URL(string: value),
+        // {name}/{episode} 占位模板（接口 danmuSearchUrl 派生的
+        // /danmu/auto 形态）花括号不是合法 URL 字符，先替换成
+        // 占位词再校验，否则模板会被误判无效落回内置多源。
+        let probe = value
+            .replacingOccurrences(of: "{name}", with: "name")
+            .replacingOccurrences(of: "{episode}", with: "episode")
+        guard !value.isEmpty, let url = URL(string: probe),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               let host = url.host, !host.isEmpty else { return false }

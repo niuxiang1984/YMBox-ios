@@ -163,6 +163,8 @@ final class DanmakuServiceTests: XCTestCase {
         XCTAssertFalse(DanmakuService.isValidAPIURL(""))
         XCTAssertFalse(DanmakuService.isValidAPIURL("example.com/danmaku"))
         XCTAssertFalse(DanmakuService.isValidAPIURL("ftp://example.com"))
+        XCTAssertTrue(DanmakuService.isValidAPIURL(
+            "http://127.0.0.1:9988/danmu/auto?name={name}&episode={episode}"))
     }
 
     func testExtractURLPrefersMatchingNameAndEpisode() {
