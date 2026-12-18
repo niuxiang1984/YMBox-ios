@@ -330,3 +330,51 @@ extension SparseMediaCacheConcurrencyTests {
                 total: total, upperFraction: 0.95), 95)
     }
 }
+
+/// Rex 预缓存策略：暂停 15 分钟后渐降 4MB/s、
+/// 恢复播放渐提速、切后台暂停停播放不停。
+extension SparseMediaCacheConcurrencyTests {
+    func testPausedPrefetchRateTapersToFloor() {
+        XCTAssertNil(SparseMediaCache
+            .pausedPrefetchRateMBps(leadSeconds: 899))
+        XCTAssertEqual(SparseMediaCache
+            .pausedPrefetchRateMBps(leadSeconds: 900), 32)
+        XCTAssertEqual(SparseMediaCache
+            .pausedPrefetchRateMBps(leadSeconds: 1200), 16)
+        XCTAssertEqual(SparseMediaCache
+            .pausedPrefetchRateMBps(leadSeconds: 1800), 4)
+        XCTAssertEqual(SparseMediaCache
+            .pausedPrefetchRateMBps(leadSeconds: 3600), 4)
+    }
+
+    func testResumeRampRateStepsUp() {
+        XCTAssertEqual(SparseMediaCache
+            .resumeRampRateMBps(elapsedSeconds: 0), 4)
+        XCTAssertEqual(SparseMediaCache
+            .resumeRampRateMBps(elapsedSeconds: 4), 8)
+        XCTAssertEqual(SparseMediaCache
+            .resumeRampRateMBps(elapsedSeconds: 8), 16)
+        XCTAssertNil(SparseMediaCache
+            .resumeRampRateMBps(elapsedSeconds: 10))
+    }
+
+    func testBackgroundStopOnlyWhenPaused() {
+        XCTAssertTrue(SparseMediaCache
+            .shouldStopPrefetchInBackground(playing: false))
+        XCTAssertFalse(SparseMediaCache
+            .shouldStopPrefetchInBackground(playing: true))
+    }
+
+    func testPausedTaperConcurrency() {
+        XCTAssertEqual(
+            SparseMediaCache.desiredConcurrency(
+                cap: 4, limit: 4, playing: false,
+                mode: "暂停减速"),
+            2)
+        XCTAssertEqual(
+            SparseMediaCache.desiredConcurrency(
+                cap: 4, limit: 4, playing: true,
+                mode: "恢复播放提速"),
+            2)
+    }
+}

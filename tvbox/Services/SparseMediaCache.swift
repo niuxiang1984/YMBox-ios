@@ -123,6 +123,49 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 阈值下立即让路（见 throttleModeLocked），防 2x
     /// 音画不同步又不牺牲源快时的缓存速度。
     private var playbackRate: Double = 1
+    /// Rex 预缓存策略（2026-12-18 用户观察）：播放领先
+    /// 达标全速；暂停先全速拉约 15 分钟时长、之后
+    /// 渐降到 4MB/s；恢复播放 10 秒渐提速到全速；
+    /// 切后台（非播放）停预缓存、回前台续拉，不靠
+    /// 静音保活在后台续拉（预载下一集/详情预载的
+    /// 保活口径不变，息屏播放 wantsPlay 不停）。
+    private var prefetchDurationSeconds: Double = 0
+    private var lastReportedPlaying: Bool?
+    private var resumeRampStartedAt: Date?
+    private var appInBackground = false
+    private var backgroundStoppedPrefetch = false
+    static let pausedFullSpeedLeadSeconds: Double = 900
+    static let pausedFloorRateMBps: Double = 4
+    /// 暂停限速纯函数：领先 <15 分钟全速（nil）；
+    /// 之后每多 5 分钟领先速率减半、地板 4MB/s
+    /// （15 分钟 32、20 分钟 16、25 分钟 8、
+    /// 30 分钟起 4MB/s），渐降不陡降。
+    static func pausedPrefetchRateMBps(
+        leadSeconds: Double) -> Double? {
+        guard leadSeconds >= pausedFullSpeedLeadSeconds
+        else { return nil }
+        let halvings = (leadSeconds
+            - pausedFullSpeedLeadSeconds) / 300
+        return max(pausedFloorRateMBps,
+                   32 * pow(0.5, halvings))
+    }
+    /// 恢复播放提速纯函数：0-3 秒 4MB/s、3-6 秒
+    /// 8MB/s、6-10 秒 16MB/s、10 秒后全速（nil）；
+    /// 健康门/卡顿让路仍优先于提速档。
+    static func resumeRampRateMBps(
+        elapsedSeconds: Double) -> Double? {
+        switch elapsedSeconds {
+        case ..<3: return 4
+        case ..<6: return 8
+        case ..<10: return 16
+        default: return nil
+        }
+    }
+    /// 切后台是否停连续预缓存：播放中（息屏/PiP）
+    /// 不停，暂停才停（Rex 口径，省电且不与系统
+    /// 抢后台资源）。
+    static func shouldStopPrefetchInBackground(
+        playing: Bool) -> Bool { !playing }
     private var lastThrottleMode = "全速"
     /// 让路滞回：1x 领先 <12 秒进让路、>20 秒回全速；
     /// >=1.5x 提前到 <16 进、>24 回（自适应全速）。
@@ -312,7 +355,64 @@ final class SparseMediaCache: @unchecked Sendable {
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     #endif
 
-    private init() {}
+    private init() {
+        #if os(iOS)
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            self?.handleAppBackgrounded()
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            self?.handleAppForegrounded()
+        }
+        #endif
+    }
+
+    /// 切后台：暂停态停连续预缓存（含在途块、释放
+    /// 保活），挂起恢复点；播放中不停（息屏播放）。
+    /// 预载下一集/详情预载走 beginPreloadPriority
+    /// 自己的保活，不受此停影响。
+    private func handleAppBackgrounded() {
+        lock.lock()
+        appInBackground = true
+        let playing = lastReportedPlaying ?? prefetchPlaying
+        if Self.shouldStopPrefetchInBackground(
+            playing: playing),
+           prefetchTask != nil {
+            suspendedPrefetch = lastPrefetchRequest
+            backgroundStoppedPrefetch = true
+            lock.unlock()
+            cancelPrefetch(reason: "切后台停预缓存",
+                           keepSuspended: true)
+            log("切后台停预缓存 回前台续拉")
+            return
+        }
+        lock.unlock()
+    }
+
+    /// 回前台：续拉挂起的连续预缓存（播放器 5 秒
+    /// 轮询也会申报，这里主动续不等轮询）。
+    private func handleAppForegrounded() {
+        lock.lock()
+        appInBackground = false
+        // 只续拉后台停掉的那份，不抢预载冷却/健康门
+        // 的挂起点（那份由其定时器按门控恢复）。
+        let resume = backgroundStoppedPrefetch
+            ? suspendedPrefetch : nil
+        backgroundStoppedPrefetch = false
+        let duration = prefetchDurationSeconds
+        if resume != nil { suspendedPrefetch = nil }
+        lock.unlock()
+        guard let resume else { return }
+        log("回前台续拉预缓存")
+        startPrefetch(proxyURL: resume.proxyURL,
+                      positionFraction: resume.fraction,
+                      playing: resume.playing,
+                      range: resume.range,
+                      durationSeconds: duration)
+    }
 
     // MARK: - 目录
 
@@ -1587,7 +1687,8 @@ final class SparseMediaCache: @unchecked Sendable {
     func startPrefetch(proxyURL: String?, positionFraction: Double,
                        playing: Bool = false,
                        forceRestart: Bool = false,
-                       range: ClosedRange<Double> = 0...1) {
+                       range: ClosedRange<Double> = 0...1,
+                       durationSeconds: Double = 0) {
         guard AppSettings.prebufferToFile,
               let key = Self.cacheKey(fromProxyURL: proxyURL),
               let ctx = context(forKey: key) else {
@@ -1614,6 +1715,27 @@ final class SparseMediaCache: @unchecked Sendable {
         let fraction = Self.clampedPrefetchFraction(
             rawFraction, range: range)
         lock.lock()
+        if durationSeconds > 0 {
+            prefetchDurationSeconds = durationSeconds
+        }
+        // 暂停→播放渐提速（Rex）：只在真切换时起
+        // 提速计时，首启/切集不提速直接按健康档。
+        if playing, lastReportedPlaying == false {
+            resumeRampStartedAt = Date()
+        } else if !playing {
+            resumeRampStartedAt = nil
+        }
+        lastReportedPlaying = playing
+        if appInBackground,
+           Self.shouldStopPrefetchInBackground(
+               playing: playing) {
+            // 后台暂停态轮询/定时器申报只挂起不启动，
+            // 回前台续拉，不在后台续拉耗电。
+            suspendedPrefetch = (proxyURL, fraction,
+                                 playing, range)
+            lock.unlock()
+            return
+        }
         let rangeChanged = prefetchRanges[key].map {
             abs($0.lowerBound - range.lowerBound) > 0.000_1
                 || abs($0.upperBound - range.upperBound) > 0.000_1
@@ -1992,7 +2114,21 @@ final class SparseMediaCache: @unchecked Sendable {
     /// （低电量暂停亦全速，
     /// 拉完即停、射频闲置）。须持 lock 调用。
     private func throttleModeLocked() -> String {
-        guard prefetchPlaying else { return "全速" }
+        guard prefetchPlaying else {
+            // 暂停：领先未满 15 分钟时长全速，满后
+            // 渐降到 4MB/s（Rex）；时长未知全速。
+            if prefetchDurationSeconds > 0,
+               let anchor = prefetchKey.flatMap({
+                   continuousAnchor[$0] }) {
+                let lead = max(continuousFrontier - anchor, 0)
+                    * prefetchDurationSeconds
+                if Self.pausedPrefetchRateMBps(
+                    leadSeconds: lead) != nil {
+                    return "暂停减速"
+                }
+            }
+            return "全速"
+        }
         if ProcessInfo.processInfo.isLowPowerModeEnabled {
             return "低电量限速"
         }
@@ -2041,11 +2177,23 @@ final class SparseMediaCache: @unchecked Sendable {
                 throttleYielding = true
             }
             if throttleYielding { return "缓冲不足让路降速" }
+            if let started = resumeRampStartedAt,
+               Self.resumeRampRateMBps(
+                   elapsedSeconds: Date()
+                       .timeIntervalSince(started)) != nil {
+                return "恢复播放提速"
+            }
             return "全速"
         }
         // 领先未知：已在让路档就维持让路，不因一帧无
         // 数据跳回全速突发。
         if throttleYielding { return "缓冲不足让路降速" }
+        if let started = resumeRampStartedAt,
+           Self.resumeRampRateMBps(
+               elapsedSeconds: Date()
+                   .timeIntervalSince(started)) != nil {
+            return "恢复播放提速"
+        }
         return "全速"
     }
 
@@ -2059,6 +2207,24 @@ final class SparseMediaCache: @unchecked Sendable {
             // 4K 高码率 2 倍速播放本身吃约 3.75MB/s，
             // 让路档旧值 2MB/s 仍抢上游，降到 1MB/s。
             return 1.0 * 1024 * 1024
+        case "暂停减速":
+            if let anchor = prefetchKey.flatMap({
+                continuousAnchor[$0] }),
+               prefetchDurationSeconds > 0 {
+                let lead = max(continuousFrontier - anchor, 0)
+                    * prefetchDurationSeconds
+                if let mbps = Self.pausedPrefetchRateMBps(
+                    leadSeconds: lead) {
+                    return mbps * 1024 * 1024
+                }
+            }
+            return Self.pausedFloorRateMBps * 1024 * 1024
+        case "恢复播放提速":
+            let elapsed = resumeRampStartedAt.map {
+                Date().timeIntervalSince($0)
+            } ?? 99
+            return (Self.resumeRampRateMBps(
+                elapsedSeconds: elapsed) ?? 16) * 1024 * 1024
         case "seek宽限限速":
             // 仅领先不足/未知时封顶兜底（高倍速 2.5、
             // 1x 4MB/s）；领先达线已在 throttleModeLocked
@@ -2093,11 +2259,15 @@ final class SparseMediaCache: @unchecked Sendable {
                                    playing: Bool,
                                    mode: String) -> Int {
         let effective = max(1, min(cap, limit))
-        guard playing else { return effective }
+        guard playing else {
+            // 暂停减速档收 2 路，聚合限速令牌桶兜底。
+            return mode == "暂停减速"
+                ? min(effective, 2) : effective
+        }
         switch mode {
         case "全速":
             return effective
-        case "seek宽限限速":
+        case "seek宽限限速", "恢复播放提速":
             return min(effective, 2)
         default:
             return 1
@@ -2796,6 +2966,14 @@ final class SparseMediaCache: @unchecked Sendable {
         #if os(iOS)
         DispatchQueue.main.async { [weak self] in
             guard let self, self.backgroundTaskID == .invalid else { return }
+            // Rex 口径：暂停切后台停预缓存，不再为连续
+            // 预缓存申请后台保活续拉；播放中（息屏）
+            // 才申请。预载保活走 beginPreloadPriority。
+            self.lock.lock()
+            let playing = self.lastReportedPlaying
+                ?? self.prefetchPlaying
+            self.lock.unlock()
+            guard playing else { return }
             // 预载/连续预缓存进行中切后台：静音保活补位
             // beginBackgroundTask 的有限时间（按需开关，
             // 与下方 end 成对，回前台/预拉结束即停）。

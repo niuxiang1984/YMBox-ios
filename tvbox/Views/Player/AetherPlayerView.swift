@@ -1120,7 +1120,8 @@ final class AetherPlayerSessionController: ObservableObject {
             proxyURL: currentURLString,
             positionFraction: currentTimeSeconds / durationSeconds,
             playing: wantsPlay, forceRestart: forceRestart,
-            range: cachePrefetchRange)
+            range: cachePrefetchRange,
+            durationSeconds: durationSeconds)
         refreshCachedFractions(force: true)
     }
 
@@ -1146,7 +1147,8 @@ final class AetherPlayerSessionController: ObservableObject {
             SparseMediaCache.shared.startPrefetch(
                 proxyURL: currentURLString,
                 positionFraction: currentTimeSeconds / durationSeconds,
-                playing: wantsPlay, range: cachePrefetchRange)
+                playing: wantsPlay, range: cachePrefetchRange,
+                durationSeconds: durationSeconds)
         }
         // 缓存区间计算要枚举分片目录/逐块 stat，旧版在
         // 主线程每 5 秒同步跑，与淘汰扫盘/写块叠加时
