@@ -469,13 +469,52 @@ struct AVPlayerContentView: View {
         let name = chromeContext?.showName ?? ""
         return name.isEmpty ? danmakuTitle : name
     }
+    /// 同剧别名候选：站点剧名 + TMDB 校正名。详情名/列表名/
+    /// 换站名口径不一时任一命中存档，写入时全部落键。
+    private var aspectShowNames: [String] {
+        [chromeContext?.showName ?? "", danmakuCorrectedTitle, danmakuTitle]
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+    /// 本会话画面适配来源：已加载的归一化键集 + 是否来自
+    /// 本剧存档/用户手设。剧名口径中途变化（详情迟到/
+    /// 换线换站名不同）且新键无存档时保留当前值并迁移
+    /// 落盘，不重置默认（用户 2026-12-17）。
+    @State private var aspectLoadedKeys: Set<String> = []
+    @State private var aspectFromSavedOrUser = false
     private func loadPlayAspectForShow() {
-        let saved = AppSettings.playAspect(show: aspectShowKey)
-        playScaleRaw = saved.scale
-        playAspectRatioRaw = saved.ratio
+        let keys = Set(aspectShowNames.map(AppSettings.aspectShowKey)
+            .filter { !$0.isEmpty })
+        if let saved = AppSettings.savedPlayAspect(anyOf: aspectShowNames) {
+            playScaleRaw = saved.scale
+            playAspectRatioRaw = saved.ratio
+            aspectLoadedKeys = keys
+            aspectFromSavedOrUser = true
+            // 别名键回填：本次靠任一口径命中，把其余候选
+            // （迟到的 TMDB 名等）一并落键，下次换站别名
+            // 不同也能命中。
+            AppSettings.setPlayAspect(shows: aspectShowNames,
+                                      scale: saved.scale, ratio: saved.ratio)
+        } else if keys.isEmpty, aspectFromSavedOrUser {
+            // 剧名瞬时为空（详情重载间隙）：保留当前值，
+            // 不回落默认。
+            return
+        } else if !keys.isEmpty, keys != aspectLoadedKeys,
+                  aspectFromSavedOrUser {
+            aspectLoadedKeys = keys
+            savePlayAspectForShow()
+        } else {
+            let fallback = AppSettings.playAspect(show: aspectShowKey)
+            playScaleRaw = fallback.scale
+            playAspectRatioRaw = fallback.ratio
+            aspectLoadedKeys = keys
+            aspectFromSavedOrUser = false
+        }
     }
     private func savePlayAspectForShow() {
-        AppSettings.setPlayAspect(show: aspectShowKey,
+        aspectFromSavedOrUser = true
+        aspectLoadedKeys = Set(aspectShowNames.map(AppSettings.aspectShowKey)
+            .filter { !$0.isEmpty })
+        AppSettings.setPlayAspect(shows: aspectShowNames,
                                   scale: playScaleRaw, ratio: playAspectRatioRaw)
     }
     private var playScale: PlayScaleMode { PlayScaleMode.from(raw: playScaleRaw) }
@@ -624,7 +663,10 @@ struct AVPlayerContentView: View {
         .onChange(of: danmakuEpisode) { _, _ in loadDanmaku() }
         // TMDB 匹配迟到/集映射补齐：以校正档重拉（旧弹幕保留
         // 至新结果落地，Loader key 含校正信息防同 key 吞掉）。
-        .onChange(of: danmakuCorrectedTitle) { _, _ in loadDanmaku() }
+        .onChange(of: danmakuCorrectedTitle) { _, _ in
+            loadPlayAspectForShow()
+            loadDanmaku()
+        }
         .onChange(of: danmakuEpisodeNumber) { _, _ in loadDanmaku() }
         .onContinuousHover { phase in
             switch phase {
@@ -701,6 +743,10 @@ struct AVPlayerContentView: View {
         }
         .onDisappear {
             endBoost()
+            // 画面适配会话标记随播放页退出清零：视图若被
+            // 复用播另一部剧，不把本剧手设迁移过去。
+            aspectLoadedKeys = []
+            aspectFromSavedOrUser = false
             #if os(macOS)
             PlaybackSleepPreventer.shared.end(owner: sleepPreventionOwner)
             #endif

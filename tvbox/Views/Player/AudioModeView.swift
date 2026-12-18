@@ -46,6 +46,9 @@ struct AudioModeView: View {
     @State private var artwork: PlatformImage?
     @State private var lyricLines: [LyricLineItem] = []
     @State private var lyricStatus: LyricStatus = .searching
+    /// 当前歌词对应的归一化片名|集名键：同键重跑不重搜、
+    /// 真换歌才清旧歌词（口径变化走缓存不闪「搜索中」）。
+    @State private var loadedLyricKey = ""
     @State private var showMarkPopup = false
     @State private var showLyricSearch = false
     @State private var candidates: [LyricCandidate] = []
@@ -758,35 +761,73 @@ struct AudioModeView: View {
     // MARK: 歌词加载 / 搜索候选
 
     private func loadLyrics() async {
-        lyricLines = []
-        lyricStatus = .searching
+        let title = info.title
+        let episode = info.episode
+        let key = LyricsService.cacheKey(title: title, episode: episode)
+        // 同歌已加载：任务因口径/重建重跑也不重搜。
+        if loadedLyricKey == key, lyricStatus == .loaded {
+            return
+        }
         if let remembered = LyricsService.rememberedChoice(
-            title: info.title, episode: info.episode) {
+            title: title, episode: episode) {
             lyricLines = remembered.lines
             lyricStatus = .loaded
+            loadedLyricKey = key
             return
+        }
+        // 会话缓存：音频页重建/切歌切回/口径变化直接命中，
+        // 不再七源重搜（用户 2026-12-17 重新匹配+卡一下）。
+        if case .hit(let cached) = LyricsService.cachedAutoMatch(
+            title: title, episode: episode) {
+            lyricLines = cached?.lines ?? []
+            lyricStatus = cached == nil ? .none : .loaded
+            loadedLyricKey = key
+            return
+        }
+        // 真换歌才清旧歌词显搜索中；同歌重搜（未找到缓存
+        // 过期）保留现状不闪。
+        if loadedLyricKey != key {
+            lyricLines = []
+            lyricStatus = .searching
         }
         var applied = false
         await LyricsService.search(
-            title: info.title, episode: info.episode,
+            title: title, episode: episode,
             duration: playback.duration
         ) { found, complete in
             guard !applied, let best = found.first else {
-                if complete, !applied {
-                    lyricStatus = lyricLines.isEmpty ? .none : .loaded
+                if complete, !applied, lyricLines.isEmpty {
+                    lyricStatus = .none
+                    loadedLyricKey = key
+                    LyricsService.storeAutoMatch(
+                        nil, title: title, episode: episode)
                 }
-                return
+                return applied
             }
-            // 高分先到先用；全部完成取最高分，避免低分结果抢先锁定。
+            // 高分先到先用并停掉其余源；全部完成取最高分，
+            // 避免低分结果抢先锁定。
             if best.score >= 90 || complete {
                 if best.score >= 50 {
                     lyricLines = best.lines
                     lyricStatus = .loaded
+                    loadedLyricKey = key
                     applied = true
+                    LyricsService.storeAutoMatch(
+                        best, title: title, episode: episode)
+                    // 高分自动匹配落盘记住，下次进音频页/重开
+                    // App 直接用；手动搜索选择可覆盖。
+                    if best.score >= 90 {
+                        LyricsService.remember(
+                            best, title: title, episode: episode)
+                    }
                 } else if complete {
                     lyricStatus = .none
+                    loadedLyricKey = key
+                    LyricsService.storeAutoMatch(
+                        nil, title: title, episode: episode)
                 }
             }
+            return applied
         }
     }
 
@@ -799,6 +840,7 @@ struct AudioModeView: View {
         ) { found, complete in
             candidates = found
             candidatesSearching = !complete
+            return false
         }
         candidatesSearching = false
     }
@@ -821,6 +863,8 @@ struct AudioModeView: View {
                     Button {
                         lyricLines = candidate.lines
                         lyricStatus = .loaded
+                        loadedLyricKey = LyricsService.cacheKey(
+                            title: info.title, episode: info.episode)
                         LyricsService.remember(candidate, title: info.title,
                                                episode: info.episode)
                         showLyricSearch = false

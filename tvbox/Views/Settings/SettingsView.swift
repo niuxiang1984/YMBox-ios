@@ -27,8 +27,6 @@ struct SettingsView: View {
     
     @StateObject private var viewModel = SettingsViewModel.shared
     @StateObject private var apiConfig = ApiConfig.shared
-    @ObservedObject private var sourceVerification = SourceVerificationStore.shared
-    @ObservedObject private var verificationProbe = SourceVerificationProbe.shared
     @EnvironmentObject var appState: AppState
     @Environment(\.modelContext) private var modelContext
     /// 默认启动页：0 点播 / 1 直播（ContentView 启动时读同一键）。
@@ -37,6 +35,9 @@ struct SettingsView: View {
     @AppStorage(HawkConfig.HISTORY_NUM) private var historyLimit = 30
     @State private var showApiInput = false
     @State private var showLocalBundleImporter = false
+    /// 添加订阅弹窗内的本地导入选择器：与列表入口分开挂载，
+    /// 避免弹窗已呈现时再从底层页面 present 冲突。
+    @State private var showLocalBundleImporterInApiInput = false
     private enum ApiInputHost { case config, savedConfigs }
     @State private var apiInputHost: ApiInputHost = .config
     @State private var editingApiType: ApiInputType = .vod
@@ -591,8 +592,9 @@ struct SettingsView: View {
                 vodConfigCard(config)
             }
 
-            // 本地猫源包导入（参考 ReelFlow，用户
-            // 2026-12-15）：选 .js 文件拷进 App 目录直接读。
+            // 本地猫源包导入（用户 2026-12-15）：选 .js 脚本
+            // 或 .zip 本地包（2026-12-18 照 Arcane 路子，包内
+            // 须含 index.js 与 index.config.js）拷进 App 目录。
             Button {
                 showLocalBundleImporter = true
             } label: {
@@ -604,6 +606,9 @@ struct SettingsView: View {
                         Text("本地导入")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.primary)
+                        Text("支持 .js 猫源脚本与 .zip 猫源本地包")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
                     Spacer()
                 }
@@ -687,10 +692,6 @@ struct SettingsView: View {
             }
             .padding(.top, 8)
         }
-        .onDisappear { if verificationProbe.isManualCheck { verificationProbe.stop() } }
-        .onChange(of: apiConfig.configUrl) { _, _ in
-            if verificationProbe.isManualCheck { verificationProbe.stop() }
-        }
         .sheet(isPresented: $showLocalBundleImporter) {
             LocalBundleDocumentPicker { url in
                 showLocalBundleImporter = false
@@ -700,7 +701,7 @@ struct SettingsView: View {
         }
     }
 
-    private func importLocalBundle(_ picked: URL) {
+    private func importLocalBundle(_ picked: URL, fromApiInput: Bool = false) {
         let scoped = picked.startAccessingSecurityScopedResource()
         defer { if scoped { picked.stopAccessingSecurityScopedResource() } }
         do {
@@ -708,8 +709,14 @@ struct SettingsView: View {
             // runtime 同根，并留 SHA 副本；只存相对标识，
             // 容器 UUID 变化不再让已保存接口失效。
             viewModel.vodApiUrl = try LocalBundleStore.importFile(at: picked)
-            viewModel.configNameInput =
-                picked.deletingPathExtension().lastPathComponent
+            // 弹窗里已填名称则保留，没填才用文件名。
+            if !fromApiInput
+                || viewModel.configNameInput
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                viewModel.configNameInput =
+                    picked.deletingPathExtension().lastPathComponent
+            }
+            if fromApiInput { viewModel.configError = nil }
             Task {
                 await viewModel.loadConfig(presentInspection: true)
                 if viewModel.configSuccess {
@@ -717,7 +724,12 @@ struct SettingsView: View {
                 }
             }
         } catch {
-            configSwitchMessage = "本地导入失败：\(error.localizedDescription)"
+            // 弹窗内导入失败要显在弹窗里，列表提示被弹窗挡住。
+            if fromApiInput {
+                viewModel.configError = "本地导入失败：\(error.localizedDescription)"
+            } else {
+                configSwitchMessage = "本地导入失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -799,9 +811,6 @@ struct SettingsView: View {
                 }
             }
             .accessibilityIdentifier("savedConfig.\(config.id)")
-
-            verificationSummary(for: config)
-                .padding(.horizontal, 16).padding(.bottom, 16)
         }
         .glassCard(cornerRadius: 16)
         .disabled(viewModel.isLoadingConfig && !selectingConfigs)
@@ -1530,6 +1539,13 @@ struct SettingsView: View {
             }
         }
         .overlay(multiRepoSelectionOverlay)
+        .sheet(isPresented: $showLocalBundleImporterInApiInput) {
+            LocalBundleDocumentPicker { url in
+                showLocalBundleImporterInApiInput = false
+                if let url { importLocalBundle(url, fromApiInput: true) }
+            }
+            .ignoresSafeArea()
+        }
         #if os(iOS)
         .presentationDetents([.medium, .large])
         #endif
@@ -1551,7 +1567,7 @@ struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("接口名称")
+                Text("名称")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 HStack {
@@ -1585,18 +1601,24 @@ struct SettingsView: View {
             }
 
 
-            // 粘贴按钮
-            HStack {
-                Button {
-                    if let text = readPasteboardText() {
-                        currentApiBinding.wrappedValue = text
+            // 本地导入（仅添加点播订阅）：选 .js / .zip 本地包，
+            // 与配置列表的本地导入同一链路；直播/编辑不显示。
+            if editingApiType == .vod && editingVodConfig == nil {
+                HStack {
+                    Button {
+                        showLocalBundleImporterInApiInput = true
+                    } label: {
+                        Label("本地导入", systemImage: "folder.badge.plus")
+                            .font(.subheadline)
                     }
-                } label: {
-                    Label("粘贴", systemImage: "doc.on.clipboard")
-                        .font(.subheadline)
-                }
+                    .disabled(viewModel.isLoadingConfig)
 
-                Spacer()
+                    Spacer()
+
+                    Text("支持 .js / .zip 本地包")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
 
             // 历史记录
@@ -1712,14 +1734,6 @@ struct SettingsView: View {
         }
     }
 
-    private func readPasteboardText() -> String? {
-        #if os(iOS)
-        UIPasteboard.general.string
-        #else
-        NSPasteboard.general.string(forType: .string)
-        #endif
-    }
-    
     /// NavigationStack 推入列表后，输入窗口必须由当前可见页面持有。
     /// 两个宿主互斥；隐藏宿主的关闭回写不能关闭可见宿主的窗口。
     private func apiInputPresentation(for host: ApiInputHost) -> Binding<Bool> {
@@ -1840,69 +1854,6 @@ struct SettingsView: View {
         editingLiveConfig = nil
         viewModel.configError = nil
         showApiInput = false
-    }
-
-    // MARK: - 源选择
-
-    private func verificationSummary(for config: SavedVodConfig) -> some View {
-        let report = sourceVerification.report(for: config.url)
-        let isCurrent = apiConfig.isLoaded && ApiConfig.normalizeConfigUrl(apiConfig.configUrl) == ApiConfig.normalizeConfigUrl(config.url)
-        let isChecking = verificationProbe.checkingConfigID == SourceVerificationStore.configID(config.url)
-        return VStack(alignment: .leading, spacing: 7) {
-            if let checkedAt = config.protocolCheckedAt {
-                Text("协议检测：\(checkedAt.formatted(date: .numeric, time: .shortened))")
-                    .foregroundStyle(.secondary)
-            }
-            Text(report?.homeSummary ?? "首页实测：未检测")
-            if let checkedAt = report?.lastHomeCheck {
-                Text("最近首页检测：\(checkedAt.formatted(date: .numeric, time: .shortened))")
-                    .foregroundStyle(.secondary)
-            }
-            Text(report?.playbackSummary ?? "播放实测：未验证")
-            if let playedAt = report?.lastPlayback {
-                Text("最近成功播放：\(playedAt.formatted(date: .numeric, time: .shortened))")
-                    .foregroundStyle(.secondary)
-            }
-            if isCurrent {
-                HStack {
-                    if isChecking {
-                        YimiPetalLoadingView(size: 20)
-                        Text("本轮已测 \(verificationProbe.completedCount)/\(verificationProbe.totalCount)")
-                        Button("停止检测") { verificationProbe.stop() }
-                    } else {
-                        Button("检测首页") {
-                            Task { await verificationProbe.check(configURL: config.url, sources: apiConfig.sourceBeanList, manual: true) }
-                        }
-                        .disabled(verificationProbe.checkingConfigID != nil)
-                    }
-                }
-                if let message = verificationProbe.message { Text(message).foregroundStyle(.secondary) }
-            } else {
-                Text("切换到此配置后可检测首页").foregroundStyle(.secondary)
-            }
-            if let report, report.checkedCount > 0 || report.playedCount > 0 {
-                DisclosureGroup("站点检测详情") {
-                    ForEach(report.sites) { site in
-                        let evidence = report.evidence[site.id]
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(site.name).fontWeight(.medium)
-                            Text(evidence?.home?.title ?? "首页未检测")
-                            if let time = evidence?.homeCheckedAt {
-                                Text(time.formatted(date: .numeric, time: .shortened)).foregroundStyle(.secondary)
-                            }
-                            if let time = evidence?.playedAt {
-                                Text("播放成功样本：\(time.formatted(date: .numeric, time: .shortened))")
-                            } else { Text("播放未验证").foregroundStyle(.secondary) }
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
-                    }
-                }
-            }
-            if sourceVerification.persistenceFailed {
-                Text("检测记录暂未保存到磁盘，本次结果仅在当前运行期间保留").foregroundStyle(AppTheme.primary)
-            }
-        }
-        .font(.caption)
-        .buttonStyle(.bordered)
     }
 
     private func protocolSuffix(for sourceProtocols: [String]) -> String {

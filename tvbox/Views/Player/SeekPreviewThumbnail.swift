@@ -24,6 +24,10 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
     private var pendingTask: Task<Void, Never>?
     private var currentGenerator: AVAssetImageGenerator?
     private var lastRequestedBucket: Int?
+    /// 当前正拖动的桶；松手清 nil。在途抽帧松手不取消、
+    /// 跑完进桶，但完成时 displayBucket 已空/换桶则
+    /// 只进桶不上屏。
+    private var displayBucket: Int?
     private var lastLogState: String?
 
     private static let bucketSeconds = 5.0
@@ -67,6 +71,7 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
         cache.removeAll()
         cacheOrder.removeAll()
         lastRequestedBucket = nil
+        displayBucket = nil
         image = nil
         guard let url = URL(string: urlString), !urlString.isEmpty else {
             asset = nil
@@ -83,17 +88,31 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
         }
     }
 
-    /// 拖动预览目标秒数；nil 表示拖动结束（取消在途请求，
-    /// 保留已显示图与缓存，下次拖动同位置秒出）。
+    /// 松手：不取消在途抽帧，让它跑完进桶，下次拖同
+    /// 位置秒出；完成时 displayBucket 已空，只进桶
+    /// 不上屏。切集/退出走 configure/cancel 真取消。
+    func endScrubbing() {
+        displayBucket = nil
+    }
+
+    /// 拖动预览目标秒数；nil 且 enabled 表示拖动结束
+    /// （同 endScrubbing，松手不取消在途抽帧）；
+    /// enabled 为假是开关关，真取消并清图。
     func request(seconds: Double?, enabled: Bool) {
+        if seconds == nil, enabled {
+            endScrubbing()
+            return
+        }
         guard enabled, let seconds, seconds.isFinite, seconds >= 0,
               asset != nil else {
             pendingTask?.cancel()
             pendingTask = nil
+            displayBucket = nil
             if !enabled { image = nil }
             return
         }
         let bucket = Int(seconds / Self.bucketSeconds)
+        displayBucket = bucket
         if let cached = cache[bucket] {
             touch(bucket)
             image = cached
@@ -117,6 +136,7 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
 
     func cancel() {
         generation += 1
+        displayBucket = nil
         pendingTask?.cancel()
         pendingTask = nil
         currentGenerator?.cancelAllCGImageGeneration()
@@ -172,13 +192,20 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
         guard let cgImage else {
             logOnce("失败", "AVAsset抽帧失败 \(Int(target))s")
             // 取帧失败（MKV 等容器/网络）：保留上一张或只显时间，
-            // 不闪烁；同桶不再重复请求（lastRequestedBucket 已记）。
+            // 不闪烁；本次拖动同桶不重复请求。松手后才失败的
+            // 清记录，下次拖同位置可重试，不被旧失败堵住。
+            if displayBucket != bucket {
+                lastRequestedBucket = nil
+            }
             return
         }
         logOnce("命中", "AVAsset抽帧命中 \(Int(target))s")
         let preview = Self.platformImage(cgImage)
+        // 松手后跑完的也进桶；仅仍在拖同一桶才上屏。
         store(preview, bucket: bucket)
-        image = preview
+        if displayBucket == bucket {
+            image = preview
+        }
     }
 
     private func logOnce(_ state: String, _ line: String) {

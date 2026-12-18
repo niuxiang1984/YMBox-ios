@@ -8,9 +8,9 @@ import UIKit
 /// 按 UZN 的克制只在有后台任务时开）：
 ///
 /// - 开关条件：App 在后台 且 存在未结束的后台任务
-///   （预载/连续预缓存、接口站点检测）时，循环播放自生成
+///   （预载/连续预缓存）时，循环播放自生成
 ///   的 1 秒静音 WAV，系统按音频 App 不挂起进程，接口
-///   worker、检测与预载状态得以保留，切回不冷启动。
+///   worker 与预载状态得以保留，切回不冷启动。
 /// - 回前台、或任务全部结束（空闲）即停，不常驻。
 /// - 真实播放中本就靠真实音频保活；本服务只在非播放的
 ///   后台任务期补位。静音样本全零、无 Now Playing 信息，
@@ -26,8 +26,6 @@ final class BackgroundKeepAlive {
     enum Reason: String, CaseIterable {
         /// 下一集预载 / 连续预缓存进行中。
         case preload
-        /// 接口站点检测（自动或手动）进行中。
-        case verification
     }
 
     private let lock = NSLock()

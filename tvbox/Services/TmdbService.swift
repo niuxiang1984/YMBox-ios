@@ -175,7 +175,10 @@ var posterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: "w500
 var largePosterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: "w780")}
 /// FULL 档（Android PosterSize.FULL）：竖屏 Hero（屏宽像素 >800 时 Android 即取 original）。
 var fullPosterURL: URL? { TmdbSettings.imageURL(path: posterPaths.first, size: "original")}
-var backdropURL: URL? { TmdbSettings.imageURL(path: backdropPath, size: "w1280")}
+var backdropURL: URL? { backdropURL(size: "w1280")}
+func backdropURL(size: String) -> URL? {
+TmdbSettings.imageURL(path: backdropPath, size: size)
+}
 var logoURL: URL? { TmdbSettings.imageURL(path: logoPath, size: "w780")}
 var ratingText: String? { rating > 0 ? String(format: "%.1f", rating) : nil}
 }

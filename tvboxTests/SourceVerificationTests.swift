@@ -12,8 +12,7 @@ final class SourceVerificationTests: XCTestCase {
         let result = SettingsViewModel.inspectLoadedConfig(entryURL: url, sources: [source("one")])
         XCTAssertEqual(result.supportedSourceCount, 1)
         XCTAssertTrue(result.message.contains("协议支持：1 / 1"))
-        XCTAssertTrue(result.message.contains("首页实测：未执行"))
-        XCTAssertTrue(result.message.contains("播放实测：未执行"))
+        XCTAssertFalse(result.message.contains("检测首页"))
         XCTAssertFalse(result.message.contains("可用 1"))
     }
 
@@ -24,27 +23,37 @@ final class SourceVerificationTests: XCTestCase {
         let old = try XCTUnwrap(SavedVodConfig.decode(from: encoded).first)
         XCTAssertEqual(old.supportedSourceCount, 29)
         XCTAssertNil(old.protocolCheckedAt)
-        let store = SourceVerificationStore()
-        store.register(configURL: url, sources: [source("one")])
-        XCTAssertEqual(store.report(for: url)?.homeSummary, "首页实测：未检测")
-        XCTAssertEqual(store.report(for: url)?.playbackSummary, "播放实测：未验证")
     }
 
-    func testHomeEvidenceDoesNotImplyPlaybackAndRoundTripsWithoutURLs() throws {
+    func testPlaybackEvidenceRoundTripsWithoutURLs() throws {
         var persisted = ""
         let store = SourceVerificationStore(persist: { persisted = $0 })
         let one = source("one")
-        let time = Date(timeIntervalSince1970: 123456)
         store.register(configURL: url, sources: [one, source("two")])
-        store.recordHome(.content, context: store.context(configURL: url, source: one), at: time)
+        store.recordPlayback(context: store.context(configURL: url, source: one))
         let restored = SourceVerificationStore(persisted: persisted)
         let report = try XCTUnwrap(restored.report(for: url))
-        XCTAssertEqual(report.contentCount, 1)
-        XCTAssertEqual(report.checkedCount, 1)
-        XCTAssertEqual(report.playedCount, 0)
-        XCTAssertEqual(report.lastHomeCheck, time)
-        XCTAssertTrue(report.homeSummary.contains("1 个未测"))
+        XCTAssertEqual(report.playedCount, 1)
         XCTAssertFalse(persisted.contains("https://"))
+    }
+
+    /// 旧版本存档带首页检测字段：解码忽略，旧检测结论不进搜索排序，
+    /// 只有实际播放成功才靠前。
+    func testLegacyHomeEvidenceDecodesButDoesNotRank() throws {
+        let one = source("one")
+        let two = source("two")
+        let configID = SourceVerificationStore.configID(url)
+        let oneID = SourceVerificationStore.sourceID(one)
+        let twoID = SourceVerificationStore.sourceID(two)
+        let persisted = """
+        [{"configID":"\(configID)","sites":[{"id":"\(oneID)","name":"one"},{"id":"\(twoID)","name":"two"}],\
+        "evidence":{"\(oneID)":{"home":"failed","homeCheckedAt":123456},\
+        "\(twoID)":{"home":"content","homeCheckedAt":123456,"playedAt":123456}},\
+        "updatedAt":123456,"lastCheckCompletedAt":123456}]
+        """
+        let store = SourceVerificationStore(persisted: persisted)
+        XCTAssertEqual(store.report(for: url)?.playedCount, 1)
+        XCTAssertEqual(store.searchRanks(configURL: url, sources: [one, two]), ["two": 0])
     }
 
     func testEndpointChangeInvalidatesOldEvidenceAndLateResult() throws {
@@ -52,13 +61,10 @@ final class SourceVerificationTests: XCTestCase {
         let old = source("same")
         store.register(configURL: url, sources: [old])
         let context = store.context(configURL: url, source: old)
-        store.recordHome(.content, context: context)
         store.recordPlayback(context: context)
         store.register(configURL: url, sources: [source("same", api: "https://new.example/api")])
-        store.recordHome(.content, context: context)
         store.recordPlayback(context: context)
         let report = try XCTUnwrap(store.report(for: url))
-        XCTAssertEqual(report.checkedCount, 0)
         XCTAssertEqual(report.playedCount, 0)
     }
 
@@ -72,83 +78,6 @@ final class SourceVerificationTests: XCTestCase {
         store.recordPlayback(context: context)
         XCTAssertEqual(store.report(for: url)?.playedCount, 1)
         XCTAssertEqual(store.report(for: otherURL)?.playedCount, 0)
-        XCTAssertEqual(store.report(for: url)?.checkedCount, 0)
-    }
-
-    func testProbeDistinguishesContentEmptyErrorAndTimeoutWithoutPlayback() async throws {
-        let store = SourceVerificationStore()
-        let sources = [source("good"), source("empty"), source("error"), source("timeout")]
-        let probe = SourceVerificationProbe(store: store, home: { source in
-            switch source.key {
-            case "error": throw URLError(.badServerResponse)
-            case "timeout": throw URLError(.timedOut)
-            default: return ([.init(id: "movie", name: "电影")], [])
-            }
-        }, category: { source, _, _, _ in source.key == "good" ? [Movie.Video(id: "video")] : [] })
-        await probe.check(configURL: url, sources: sources)
-        let report = try XCTUnwrap(store.report(for: url))
-        XCTAssertEqual(report.checkedCount, 4)
-        XCTAssertEqual(report.contentCount, 1)
-        XCTAssertEqual(report.playedCount, 0)
-        XCTAssertEqual(report.evidence[SourceVerificationStore.sourceID(sources[1])]?.home, .empty)
-        XCTAssertEqual(report.evidence[SourceVerificationStore.sourceID(sources[2])]?.home, .failed)
-        XCTAssertEqual(report.evidence[SourceVerificationStore.sourceID(sources[3])]?.home, .timedOut)
-        XCTAssertNil(probe.checkingConfigID)
-    }
-
-    func testStoppingProbeDoesNotConvertUnfinishedRequestsToFailures() async {
-        let store = SourceVerificationStore()
-        let started = expectation(description: "started")
-        let probe = SourceVerificationProbe(store: store, home: { _ in
-            started.fulfill()
-            try await Task.sleep(for: .seconds(10))
-            return ([], [])
-        }, category: { _, _, _, _ in [] })
-        let task = Task { await probe.check(configURL: url, sources: [source("slow")]) }
-        await fulfillment(of: [started], timeout: 1)
-        probe.stop()
-        await task.value
-        XCTAssertEqual(store.report(for: url)?.checkedCount, 0)
-        XCTAssertNil(probe.checkingConfigID)
-    }
-
-    func testBudgetLeavesUnstartedSitesUntested() async {
-        let store = SourceVerificationStore()
-        let probe = SourceVerificationProbe(store: store, home: { _ in
-            try await Task.sleep(for: .seconds(1))
-            return ([], [])
-        }, category: { _, _, _, _ in [] })
-        await probe.check(configURL: url, sources: (0..<20).map { source("s\($0)") }, seconds: 0.03, requestSeconds: 1)
-        XCTAssertEqual(store.report(for: url)?.checkedCount, 5)
-        XCTAssertTrue(store.report(for: url)?.homeSummary.contains("15 个未测") == true)
-    }
-
-    func testVerificationFreshFor24HoursThenExpiresAndCatalogChangeInvalidates() throws {
-        var persisted = ""
-        let store = SourceVerificationStore(persist: { persisted = $0 })
-        let sources = [source("one"), source("two")]
-        let done = Date(timeIntervalSince1970: 1_000_000)
-        store.register(configURL: url, sources: sources)
-        XCTAssertFalse(store.hasFreshVerification(configURL: url, sources: sources, now: done))
-        store.markCheckCompleted(configURL: url, at: done)
-        XCTAssertTrue(store.hasFreshVerification(configURL: url, sources: sources, now: done.addingTimeInterval(23 * 3600)))
-        XCTAssertFalse(store.hasFreshVerification(configURL: url, sources: sources, now: done.addingTimeInterval(24 * 3600)))
-        // 冷启动恢复：持久化往返后仍新鲜。
-        let restored = SourceVerificationStore(persisted: persisted)
-        XCTAssertTrue(restored.hasFreshVerification(configURL: url, sources: sources, now: done.addingTimeInterval(3600)))
-        // 接口站点集合变了不再复用。
-        XCTAssertFalse(restored.hasFreshVerification(configURL: url, sources: [source("one"), source("three")], now: done.addingTimeInterval(3600)))
-        restored.register(configURL: url, sources: [source("one"), source("three")])
-        XCTAssertNil(restored.report(for: url)?.lastCheckCompletedAt)
-    }
-
-    func testPartialCheckWithoutCompletionIsNotFresh() {
-        let store = SourceVerificationStore()
-        let sources = [source("one"), source("two")]
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        store.register(configURL: url, sources: sources)
-        store.recordHome(.content, context: store.context(configURL: url, source: sources[0]), at: now)
-        XCTAssertFalse(store.hasFreshVerification(configURL: url, sources: sources, now: now.addingTimeInterval(60)))
     }
 
     func testPlaybackRequiresSustainedAdvancementAndDoesNotCountSeekOrPause() {

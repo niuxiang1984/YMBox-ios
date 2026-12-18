@@ -418,6 +418,19 @@ private final class DiscTransitionViewController: UIViewController {
             self.container.center = CGPoint(
                 x: size.width * 0.5, y: size.height * 0.5)
             self.container.transform = target
+            // 黑幕同步按目标尺寸居中：转屏一开始根视图
+            // bounds 就换成目标方向，黑幕 frame 还停在
+            // 旧方向坐标里、中心偏离屏心，旋转中段一角
+            // 盖不住，露出底下主界面（浅色主题近白底
+            // 形成白色圆角矩形扫过，深色底近黑看不出，
+            // 用户 2026-12-17 录屏 5.35–5.50s）。黑幕
+            // 边长 1.5×长边 > 屏对角线，居中即任意
+            // 旋转角全盖。
+            let side = max(size.width, size.height) * 1.5
+            self.backdrop.frame = CGRect(
+                x: (size.width - side) * 0.5,
+                y: (size.height - side) * 0.5,
+                width: side, height: side)
         }, completion: { _ in
             self.isTransitioning = false
             self.layoutPinned(size: self.view.bounds.size)
@@ -430,6 +443,14 @@ private final class DiscTransitionViewController: UIViewController {
             x: (size.width - side) * 0.5,
             y: (size.height - side) * 0.5,
             width: side, height: side)
+        // 四边 margin 全 flexible：根视图 bounds 换方向
+        // 的瞬间黑幕自动保持居中，不等 layout 回调
+        // （转屏期间 layout 被 isTransitioning 挡住），
+        // 防旋转中段中心偏移露角（见 viewWillTransition）。
+        backdrop.autoresizingMask = [
+            .flexibleLeftMargin, .flexibleRightMargin,
+            .flexibleTopMargin, .flexibleBottomMargin
+        ]
         let pinned = pinnedSize(fallback: size)
         container.bounds = CGRect(origin: .zero, size: pinned)
         container.center = CGPoint(

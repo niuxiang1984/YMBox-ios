@@ -105,7 +105,7 @@ struct VodConfigInspectionResult: Identifiable, Equatable {
         let sourceProtocolText = sourceProtocols.isEmpty
             ? "未发现点播源协议"
             : sourceProtocols.joined(separator: "、")
-        return "配置协议：\(configurationProtocol)\n站点协议：\(sourceProtocolText)\n协议支持：\(supportedSourceCount) / \(totalSourceCount) 个站点（\(compatibility.title)）\n协议检测时间：\(checkedAt.formatted(date: .numeric, time: .shortened))\n\n本次仅检查协议。首页实测：未执行；播放实测：未执行。\n协议支持不代表站点可访问或影片可播放。可在“我的点播配置”中检测首页，播放结果将在实际播放后记录。\n\n该接口已加入“我的点播配置”。"
+        return "配置协议：\(configurationProtocol)\n站点协议：\(sourceProtocolText)\n协议支持：\(supportedSourceCount) / \(totalSourceCount) 个站点（\(compatibility.title)）\n协议检测时间：\(checkedAt.formatted(date: .numeric, time: .shortened))\n\n本次仅检查协议，协议支持不代表站点可访问或影片可播放。\n\n该接口已加入“我的点播配置”。"
     }
 }
 

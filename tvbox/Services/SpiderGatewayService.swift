@@ -121,8 +121,10 @@ final class SpiderGatewayService {
         guard let url = URL(string: value) else { return false }
         let scheme = url.scheme?.lowercased() ?? ""
         let path = url.path.lowercased()
-        // 本地猫源包 file://...js（参考 ReelFlow，旧记录形态）。
-        if scheme == "file" { return path.hasSuffix(".js") }
+        // 本地猫源包 file://...js|.zip（旧记录形态）。
+        if scheme == "file" {
+            return path.hasSuffix(".js") || path.hasSuffix(".zip")
+        }
         guard ["http", "https"].contains(scheme) else {
             return false
         }
@@ -147,13 +149,9 @@ final class SpiderGatewayService {
         CrashLogStore.breadcrumb("猫源目录请求引擎")
         let response: String
         do {
-            response = try await network.postJSON(
-                to: endpoint,
-                body: CatVodCatalogRequest(bundle: bundleURL),
-                headers: headers,
-                maxRetries: 0,
-                longTimeout: true
-            )
+            response = try await catalogRequest(
+                endpoint: endpoint, bundleURL: bundleURL,
+                headers: headers)
         } catch NetworkError.serverError(_, let message) {
             throw SpiderGatewayError.remote(message)
         }
@@ -163,6 +161,45 @@ final class SpiderGatewayService {
             throw SpiderGatewayError.invalidResponse
         }
         return config
+    }
+
+    /// 目录请求：看门狗按网关冷启动预算放宽（求值/start +
+    /// /config 45 秒 + 网关暖会话重试一次），旧 40 秒会在
+    /// 网关重试成功前先掐断报接口加载失败。回前台监听重建
+    /// 竞态的连接类错误自动重试一次（重新 prepare 拿新端口），
+    /// 不再直接落错误页；网关已明确返回的超时不重试（已等满
+    /// 预算且网关内部已重试过）。
+    private func catalogRequest(
+        endpoint: String, bundleURL: String,
+        headers: [String: String]?
+    ) async throws -> String {
+        do {
+            return try await network.postJSON(
+                to: endpoint,
+                body: CatVodCatalogRequest(bundle: bundleURL),
+                headers: headers,
+                maxRetries: 0,
+                longTimeout: true,
+                watchdogSeconds: 150
+            )
+        } catch let error as URLError where [
+            .cannotConnectToHost, .networkConnectionLost,
+        ].contains(error.code) {
+            CrashLogStore.breadcrumb("猫源目录连接失败自动重试")
+            try await Task.sleep(nanoseconds: 600_000_000)
+            try await prepareGatewayIfNeeded(bundleURL: bundleURL)
+            let connection = SpiderGatewaySettings.connection
+            return try await network.postJSON(
+                to: connection.baseURL + "/v1/catvod/catalog",
+                body: CatVodCatalogRequest(bundle: bundleURL),
+                headers: connection.token.isEmpty
+                    ? nil
+                    : ["Authorization": "Bearer \(connection.token)"],
+                maxRetries: 0,
+                longTimeout: true,
+                watchdogSeconds: 150
+            )
+        }
     }
 
     struct ConfigCenterStatus: Decodable {

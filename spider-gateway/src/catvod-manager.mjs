@@ -178,7 +178,7 @@ class CatVodSession {
     });
   }
 
-  request(payload) {
+  request(payload, options = {}) {
     if (this.closed) return Promise.reject(new GatewayError("CATVOD_EXITED", "CatVod is unavailable", 502));
     this.lastUsedAt = Date.now();
     const id = randomUUID();
@@ -186,14 +186,20 @@ class CatVodSession {
       const timer = setTimeout(() => {
         this.lastUsedAt = Date.now();
         this.pending.delete(id);
-        this.consecutiveTimeouts += 1;
         reject(new GatewayError("CATVOD_TIMEOUT", "CatVod execution timed out", 504));
+        // Catalog timeouts never kill the session: /config can hang
+        // on dead post-background sockets inside the bundle while
+        // invokes still work, and closing here forced a full bundle
+        // re-evaluation whose catalog timed out again — the repeat
+        // interface-load error after backgrounding (2026-12-18).
+        if (payload.type === "catalog") return;
+        this.consecutiveTimeouts += 1;
         // One slow provider must not kill the shared session and fail
         // every other in-flight search/detail (93-site search died at
         // ~40/93 this way). Only restart when this was the sole pending
         // request (worker truly hung) or timeouts keep repeating.
         if (this.pending.size === 0 || this.consecutiveTimeouts >= 3) this.close();
-      }, this.options.timeoutMs);
+      }, options.timeoutMs ?? this.options.timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       this.process.stdin.write(`${JSON.stringify({ id, ...payload })}\n`, (error) => {
         if (!error) return;
@@ -280,7 +286,7 @@ class InProcessCatVodSession {
     this.exited = new Promise(resolve => { this.resolveExited = resolve; });
   }
 
-  async request(payload) {
+  async request(payload, options = {}) {
     if (this.closed) {
       throw new GatewayError("CATVOD_EXITED", "CatVod is unavailable", 502);
     }
@@ -293,13 +299,18 @@ class InProcessCatVodSession {
         this.engine.handle(payload),
         new Promise((_, reject) => {
           timer = setTimeout(() => {
-            this.consecutiveTimeouts += 1;
             reject(new GatewayError("CATVOD_TIMEOUT",
               "CatVod execution timed out", 504));
+            // Catalog timeouts never kill the session (see
+            // CatVodSession.request): the bundle stays warm and a
+            // catalog retry succeeds once its dead post-background
+            // sockets time out inside /config.
+            if (payload.type === "catalog") return;
+            this.consecutiveTimeouts += 1;
             if (this.pending.size <= 1 || this.consecutiveTimeouts >= 3) {
               void this.close();
             }
-          }, this.options.timeoutMs);
+          }, options.timeoutMs ?? this.options.timeoutMs);
           timer.unref?.();
         })
       ]);
@@ -342,6 +353,15 @@ export class CatVodManager {
   constructor(options) {
     this.runtimeRoot = options.nodeBundleRuntimeDir;
     this.timeoutMs = options.workerTimeoutMs;
+    // Catalog gets its own longer budget: cold bundle /config may
+    // await remote site lists and netdisk checks, and after
+    // backgrounding its sockets are dead until they time out
+    // inside the bundle. The generic 20s invoke budget made
+    // interface load fail repeatedly after background switches
+    // (2026-12-18); invokes keep the tight budget.
+    this.catalogTimeoutMs = options.catVodCatalogTimeoutMs
+      ?? Math.max(45_000, this.timeoutMs);
+    this.lifecycleTail = Promise.resolve();
     this.idleMs = options.catVodIdleMs;
     this.maxSessions = options.catVodMaxSessions;
     this.maxLineBytes = options.workerMaxLineBytes;
@@ -426,10 +446,27 @@ export class CatVodManager {
   async catalog(artifact) {
     if (this.suspended) await this.resume();
     this.activeDigest = artifact.digest;
-    const session = await this.#session(artifact);
-    const result = await session.request({ type: "catalog" });
-    if (result?.listen) session.listenStatus = result.listen;
-    return result;
+    try {
+      const session = await this.#session(artifact);
+      const result = await session.request({ type: "catalog" },
+        { timeoutMs: this.catalogTimeoutMs });
+      if (result?.listen) session.listenStatus = result.listen;
+      return result;
+    } catch (error) {
+      if (error?.code !== "CATVOD_TIMEOUT") throw error;
+      // One automatic retry on the preserved warm session: the
+      // first /config usually spent its budget waiting out dead
+      // post-background sockets; by the retry the bundle has
+      // finished initializing and answers from its own cache.
+      // The retry inject queues behind the still-running first
+      // one on the catalog queue, so it cannot stampede /config.
+      console.error("CatVod catalog timed out, retrying once on warm session");
+      const session = await this.#session(artifact);
+      const result = await session.request({ type: "catalog" },
+        { timeoutMs: this.catalogTimeoutMs });
+      if (result?.listen) session.listenStatus = result.listen;
+      return result;
+    }
   }
 
   // Config-center entry point: make sure the engine /website listener
@@ -478,7 +515,13 @@ export class CatVodManager {
       sessions: this.sessions.size,
       activeInvokes: this.activeInvokes,
       queuedInvokes: this.invokeWaiters.length,
-      pending: [...this.sessions.values()].reduce((sum, s) => sum + s.pending.size, 0),
+      // Starting sessions count too: lifecycle suspend waits on
+      // pending==0, and a cold catalog creation not yet in the
+      // sessions map used to look idle, so background suspend
+      // tore down its listener mid-start.
+      pending: [...new Set([...this.sessions.values(),
+        ...this.startingSessions])]
+        .reduce((sum, s) => sum + s.pending.size, 0),
       suspended: this.suspended,
       memory: process.memoryUsage()
     };
@@ -639,6 +682,12 @@ export class CatVodManager {
       });
     } catch (error) {
       if (this.closed) throw error;
+      if (error?.code === "CATVOD_TIMEOUT") {
+        // Degraded retry re-evaluates the whole bundle and its
+        // catalog times out again; the warm session is preserved
+        // in the sessions map for catalog()'s retry instead.
+        throw error;
+      }
       if (generation !== undefined && generation !== this.creationGeneration) {
         // Superseded by a newer interface switch while starting:
         // do not retry degraded and bring the old interface back.
@@ -702,16 +751,29 @@ export class CatVodManager {
         { timeoutMs: this.timeoutMs, maxLineBytes: this.maxLineBytes }));
       session.artifact = artifact;
       this.startingSessions.add(session);
+      // Register before catalog: a catalog timeout must leave
+      // the warm session resident for the retry, not destroy it.
+      this.sessions.set(artifact.digest, session);
       try {
-        const catalog = await session.request({ type: "catalog" });
+        const catalog = await session.request({ type: "catalog" },
+          { timeoutMs: this.catalogTimeoutMs });
         if (catalog?.listen) session.listenStatus = catalog.listen;
         if (this.closed) {
           throw new GatewayError("CATVOD_STOPPED",
             "CatVod manager is stopped", 503);
         }
-        this.sessions.set(artifact.digest, session);
         return session;
       } catch (error) {
+        if (error?.code === "CATVOD_TIMEOUT" && !this.closed) {
+          if (disableListen) {
+            session.degraded = true;
+            session.degradedReason = error.message;
+          }
+          throw error;
+        }
+        if (this.sessions.get(artifact.digest) === session) {
+          this.sessions.delete(artifact.digest);
+        }
         await session.close();
         throw error;
       } finally {
@@ -750,15 +812,26 @@ export class CatVodManager {
       { timeoutMs: this.timeoutMs, maxLineBytes: this.maxLineBytes }));
     session.artifact = artifact;
     this.startingSessions.add(session);
+    this.sessions.set(artifact.digest, session);
     try {
-      const catalog = await session.request({ type: "catalog" });
+      const catalog = await session.request({ type: "catalog" },
+        { timeoutMs: this.catalogTimeoutMs });
       if (catalog?.listen) session.listenStatus = catalog.listen;
       if (this.closed) {
         throw new GatewayError("CATVOD_STOPPED", "CatVod manager is stopped", 503);
       }
-      this.sessions.set(artifact.digest, session);
       return session;
     } catch (error) {
+      if (error?.code === "CATVOD_TIMEOUT" && !this.closed) {
+        if (disableListen) {
+          session.degraded = true;
+          session.degradedReason = error.message;
+        }
+        throw error;
+      }
+      if (this.sessions.get(artifact.digest) === session) {
+        this.sessions.delete(artifact.digest);
+      }
       session.close();
       throw error;
     } finally {
@@ -787,21 +860,36 @@ export class CatVodManager {
   // stay resident. Native only calls this when idle — no
   // keepalive task (preload/verification) and not playing — so
   // an in-flight proxy stream is never torn down here.
+  #enqueueLifecycle(operation) {
+    const run = this.lifecycleTail.catch(() => {}).then(operation);
+    this.lifecycleTail = run.catch(() => {});
+    return run;
+  }
+
   async suspend() {
-    if (this.closed || this.suspended) return;
+    if (this.closed) return;
+    // Flag synchronously so a catalog arriving mid-suspend
+    // queues its resume behind this suspend instead of racing
+    // the listener close (repeated background switches).
     this.suspended = true;
-    for (const session of this.sessions.values()) {
-      if (session.closed) continue;
-      try { await session.lifecycle("suspendListen"); } catch {}
-    }
+    return this.#enqueueLifecycle(async () => {
+      for (const session of this.sessions.values()) {
+        if (session.closed) continue;
+        try { await session.lifecycle("suspendListen"); } catch {}
+      }
+    });
   }
 
   // Foreground resume / listener repair (ReelFlow-style): rebuild
   // only the listening sockets on the same session/engine objects.
   // Bundle re-evaluation (session restart) is the fallback solely
   // when same-object resume cannot bind again.
-  async resume() { return this.#restore("resumeListen"); }
-  async repair() { return this.#restore("repairListen"); }
+  async resume() {
+    return this.#enqueueLifecycle(() => this.#restore("resumeListen"));
+  }
+  async repair() {
+    return this.#enqueueLifecycle(() => this.#restore("repairListen"));
+  }
 
   async #restore(type) {
     this.suspended = false;

@@ -80,6 +80,36 @@ final class LocalBundleStoreTests: XCTestCase {
             try Data(contentsOf: XCTUnwrap(prepared?.fileURL)), content)
     }
 
+    func testImportZipPackageStoresRelativeIdentifierAndSHACopy() throws {
+        let picked = directory.appendingPathComponent("猫源包.zip")
+        // PK\x03\x04 魔数即可过 Swift 侧校验，解压在网关。
+        try Data([0x50, 0x4B, 0x03, 0x04, 0x14, 0x00]).write(to: picked)
+        let store = directory.appendingPathComponent("LocalBundles")
+
+        let identifier = try LocalBundleStore.importFile(
+            at: picked, directory: store)
+
+        let reference = try XCTUnwrap(LocalBundleStore.parse(identifier))
+        XCTAssertEqual(reference.fileName, "猫源包.zip")
+        XCTAssertTrue(reference.isZipPackage)
+        let digest = try XCTUnwrap(reference.sha256)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: store.appendingPathComponent(
+                ".sha256/\(digest).zip").path))
+        XCTAssertTrue(SpiderGatewayService.isCatVodBundleURL(identifier))
+        XCTAssertEqual(
+            SavedVodConfig.displayName(for: identifier), "猫源包")
+    }
+
+    func testImportRejectsFakeZip() throws {
+        let picked = directory.appendingPathComponent("fake.zip")
+        try Data("not a zip".utf8).write(to: picked)
+        let store = directory.appendingPathComponent("LocalBundles")
+
+        XCTAssertThrowsError(
+            try LocalBundleStore.importFile(at: picked, directory: store))
+    }
+
     func testNonLocalReferencesAreUntouched() {
         XCTAssertNil(LocalBundleStore.parse("https://example.com/index.js"))
         XCTAssertNil(LocalBundleStore.parse("file:///tmp/index.js"))

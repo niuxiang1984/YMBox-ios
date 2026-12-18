@@ -381,11 +381,14 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 4 段足够接管起播，少提前 remux 写段；
                 // 探针分档不动，解析/起播速度不牺牲。
                 options.forwardBufferSegments = 4
-                // 备机不做后台 scrub 预生成：与主机预生成
-                // + 旧自家预抽三重做同一件事。接管后拖动
-                // 预览走 on-demand 兜底链（落盘物化抽帧/
-                // FrameExtractor/AVAsset），不后台爬关键帧。
-                options.generatesBackgroundScrubPreviews = false
+                // 备机后台 scrub 预生成跟拖动预览开关：
+                // 备机接管即成主机，LoadOptions 随引擎保留，
+                // 恒关会让接管后整集无 AE 预生成帧、拖动
+                // 预览只剩 on-demand 兜底链（真机无画面）。
+                // 开关开时待命期就开始爬关键帧，接管后
+                // 已缓存段直接有帧；关时不生成也不显小窗。
+                options.generatesBackgroundScrubPreviews =
+                    AppSettings.seekPreviewThumbnail
                 options.skipsContainerAttachments = true
                 let startedAt = Date()
                 _ = try await engine.load(
@@ -1444,7 +1447,7 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 视图层 AVAsset 抽帧兜底。只在用户拖动时现抽：
     /// 旧版首帧后自家预抽扫描与 AE 后台预生成双重做
     /// 同一件事（每 0.4 秒一桶），耗电优化已停预抽，
-    /// 主机 AE 预生成（跟开关）为唯一后台来源。
+    /// AE 预生成（主机/备机均跟开关）为唯一后台来源。
     func scrubPreviewImage(seconds: Double) async -> PlatformImage? {
         guard isOwner, seconds.isFinite, seconds >= 0 else { return nil }
         let bucket = Int(seconds / 5)
@@ -2633,6 +2636,9 @@ struct AetherPlayerContentView: View {
     @State private var scrubSessionBuckets: Set<Int> = []
     @State private var scrubPreviewImage: PlatformImage?
     @State private var scrubTask: Task<Void, Never>?
+    /// 在途抽帧的 5 秒桶：松手不取消、跑完进桶，
+    /// 同桶再拖复用在途任务不重启抽帧。
+    @State private var scrubTaskBucket: Int?
     @StateObject private var seekPreviewFallback =
         SeekPreviewThumbnailProvider()
     @State private var sleepPreventionOwner = UUID()
@@ -2656,19 +2662,59 @@ struct AetherPlayerContentView: View {
     }
 
     private var isFullScreen: Bool { chromeContext?.isFullScreen == true }
-    /// 按剧记忆键（与片头片尾标记同口径：剧名）。
+    /// 按剧记忆键（剧名；存档键归一化见 AppSettings）。
     private var aspectShowKey: String {
         let name = chromeContext?.showName ?? ""
         return name.isEmpty ? danmakuTitle : name
     }
+    /// 同剧别名候选：站点剧名 + TMDB 校正名。详情名/列表名/
+    /// 换站名口径不一时任一命中存档，写入时全部落键。
+    private var aspectShowNames: [String] {
+        [chromeContext?.showName ?? "", danmakuCorrectedTitle, danmakuTitle]
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+    /// 本会话画面适配来源：已加载的归一化键集 + 是否来自
+    /// 本剧存档/用户手设。剧名口径中途变化（详情迟到/
+    /// 换线换站名不同）且新键无存档时保留当前值并迁移
+    /// 落盘，不重置默认（用户 2026-12-17）。
+    @State private var aspectLoadedKeys: Set<String> = []
+    @State private var aspectFromSavedOrUser = false
     private func loadPlayAspectForShow() {
-        let saved = AppSettings.playAspect(show: aspectShowKey)
-        playScaleRaw = saved.scale
-        playAspectRatioRaw = saved.ratio
+        let keys = Set(aspectShowNames.map(AppSettings.aspectShowKey)
+            .filter { !$0.isEmpty })
+        if let saved = AppSettings.savedPlayAspect(anyOf: aspectShowNames) {
+            playScaleRaw = saved.scale
+            playAspectRatioRaw = saved.ratio
+            aspectLoadedKeys = keys
+            aspectFromSavedOrUser = true
+            // 别名键回填：本次靠任一口径命中，把其余候选
+            // （迟到的 TMDB 名等）一并落键，下次换站别名
+            // 不同也能命中。
+            AppSettings.setPlayAspect(shows: aspectShowNames,
+                                      scale: saved.scale, ratio: saved.ratio)
+        } else if keys.isEmpty, aspectFromSavedOrUser {
+            // 剧名瞬时为空（详情重载间隙）：保留当前值，
+            // 不回落默认。
+            controller.applyPlayScale(playScale)
+            return
+        } else if !keys.isEmpty, keys != aspectLoadedKeys,
+                  aspectFromSavedOrUser {
+            aspectLoadedKeys = keys
+            savePlayAspectForShow()
+        } else {
+            let fallback = AppSettings.playAspect(show: aspectShowKey)
+            playScaleRaw = fallback.scale
+            playAspectRatioRaw = fallback.ratio
+            aspectLoadedKeys = keys
+            aspectFromSavedOrUser = false
+        }
         controller.applyPlayScale(playScale)
     }
     private func savePlayAspectForShow() {
-        AppSettings.setPlayAspect(show: aspectShowKey,
+        aspectFromSavedOrUser = true
+        aspectLoadedKeys = Set(aspectShowNames.map(AppSettings.aspectShowKey)
+            .filter { !$0.isEmpty })
+        AppSettings.setPlayAspect(shows: aspectShowNames,
                                   scale: playScaleRaw, ratio: playAspectRatioRaw)
     }
     private var playScale: PlayScaleMode { PlayScaleMode.from(raw: playScaleRaw) }
@@ -2833,7 +2879,10 @@ struct AetherPlayerContentView: View {
         .onChange(of: danmakuEpisode) { _, _ in scheduleDanmaku() }
         // TMDB 匹配迟到/集映射补齐：以校正档重拉（旧弹幕保留
         // 至新结果落地，Loader key 含校正信息防同 key 吞掉）。
-        .onChange(of: danmakuCorrectedTitle) { _, _ in scheduleDanmaku() }
+        .onChange(of: danmakuCorrectedTitle) { _, _ in
+            loadPlayAspectForShow()
+            scheduleDanmaku()
+        }
         .onChange(of: danmakuEpisodeNumber) { _, _ in scheduleDanmaku() }
         .onAppear {
             #if os(iOS)
@@ -2932,7 +2981,15 @@ struct AetherPlayerContentView: View {
 
     private func handleDisappear() {
         endBoost()
+        // 画面适配会话标记随播放页退出清零：视图若被
+        // 复用播另一部剧，不把本剧手设迁移过去。
+        aspectLoadedKeys = []
+        aspectFromSavedOrUser = false
+        // 退出真取消在途抽帧（松手不取消只限页面存活期）。
         scrubTask?.cancel()
+        scrubTask = nil
+        scrubTaskBucket = nil
+        seekPreviewFallback.cancel()
         danmakuDelayTask?.cancel()
         danmakuLoader.cancel()
         PlayerIdleTimer.shared.end(owner: sleepPreventionOwner)
@@ -3125,18 +3182,29 @@ struct AetherPlayerContentView: View {
     }
 
     private func requestScrubPreview(seconds: Double?) {
-        scrubTask?.cancel()
         guard seekPreviewThumbnail, let seconds,
               controller.durationSeconds > 0 else {
             if seconds == nil {
+                // 松手不取消在途抽帧：旧版松手即 cancel，
+                // 抽帧常在出图前被掐、桶里永远没图，下次
+                // 拖同位置还要从头抽。现在让它跑完进桶
+                // （controller 内落 scrubPreviewCache），
+                // 完成时已不在拖动、只进桶不显示。
                 scrubPreviewImage = nil
                 if scrubSessionBuckets.count > 1 {
                     AppDiagnosticStore.shared.appendSeekPreviewNote(
                         "拖动预览汇总 本次拖动\(scrubSessionBuckets.count)桶")
                 }
                 scrubSessionBuckets = []
+                seekPreviewFallback.endScrubbing()
+            } else {
+                // 开关关/无时长：真取消，不留后台抽帧。
+                scrubTask?.cancel()
+                scrubTask = nil
+                scrubTaskBucket = nil
+                seekPreviewFallback.request(
+                    seconds: nil, enabled: false)
             }
-            seekPreviewFallback.request(seconds: nil, enabled: false)
             return
         }
         // AVAsset 抽帧兜底（HLS/MP4/本地/回环代理）与 AE
@@ -3154,13 +3222,27 @@ struct AetherPlayerContentView: View {
         scrubSessionBuckets.insert(bucket)
         seekPreviewFallback.request(
             seconds: seconds, enabled: fallbackOK)
+        // 同桶抽帧已在途（松手后未跑完又拖回同位置）：
+        // 复用等它进桶显示，不取消重启；换桶才取消旧的。
+        guard scrubTaskBucket != bucket else { return }
+        scrubTask?.cancel()
+        scrubTaskBucket = bucket
         scrubTask = Task { @MainActor in
             // 80ms 节流：快速拖动只在落点附近取帧。
             try? await Task.sleep(nanoseconds: 80_000_000)
             guard !Task.isCancelled else { return }
             let image = await controller.scrubPreviewImage(seconds: seconds)
             guard !Task.isCancelled else { return }
-            if let image { scrubPreviewImage = image }
+            // 结果已进桶；仅仍在拖同一桶才上屏，松手后
+            // 跑完的不显示、不留旧图给下次拖动。
+            if let image, let current = scrubPreviewSeconds,
+               Int(current / 5) == bucket {
+                scrubPreviewImage = image
+            }
+            if scrubTaskBucket == bucket {
+                scrubTaskBucket = nil
+                scrubTask = nil
+            }
         }
     }
 

@@ -1,6 +1,8 @@
 import SwiftUI
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 
 /// 根视图 - 对应 Android 版 HomeActivity 的 TabView 导航
@@ -27,6 +29,13 @@ struct ContentView: View {
     @State private var dockMinimizedTabs: Set<Int> = []
     @State private var dockExpandOverrideTabs: Set<Int> = []
     @ObservedObject private var dockVisibility = DockVisibilityStore.shared
+    /// iPad 顶部 dock 宽度按屏宽算，旋转时由背景量测更新。
+    @State private var padScreenWidth: CGFloat = 0
+    /// iPad 根层兜底底色：首页 Hero 取色经 preference 上行。
+    /// 详情页隐藏/恢复系统栏后，TabView 内容框可能短暂/持续
+    /// 不覆盖贴底一条（Home 指示条区），露出窗口默认白底成
+    /// 白条；根层按当前取色铺满屏底兜住。仅 iPad 使用。
+    @State private var padHeroTint: HomeHeroTint?
     /// 真实主题（App 外观设置解析后）：dock 玻璃强制深色环境会把
     /// 内部 Color.primary 恒解析为白，未选中图标/文字须在根视图
     /// 按此单独算色（浅色纯黑、深色纯白，用户 2026-12-12）。
@@ -169,6 +178,18 @@ struct ContentView: View {
     /// 已去掉 glassEffectID 融合/拉伸/bounce 模仿件）。
     @ViewBuilder
     private var iosMainView: some View {
+        // iPad 对齐 Rex（2026-12-18 截图）：导航改顶部居中
+        // 胶囊 dock，底部无 dock；手机保留底部 dock（无 Rex
+        // 手机截图参照，不臆测）。
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            padTopDockView
+        } else {
+            phoneDockView
+        }
+    }
+
+    @ViewBuilder
+    private var phoneDockView: some View {
         // dock 四槽（首页/记录/直播/我的，追剧移入记录页）
         // + role .search 独立圆钮共五项，不再溢出英文
         // Search/More（用户 2026-12-13 口径）；iOS 26 原生
@@ -185,6 +206,175 @@ struct ContentView: View {
         #else
         legacyTabView
         #endif
+    }
+
+    /// iPad 顶部 dock（Rex 形态）：顶部居中半透明胶囊，
+    /// 左侧栏图标（开站点选择）｜发现｜记录｜直播｜设置｜
+    /// 搜索图标，纯文字 tab、选中淡色 pill，宽约屏宽 34%
+    /// （竖屏下限 330 保可点）。底部无 dock，内容直达屏底；
+    /// 直播/搜索全屏页与详情/分类页隐藏。记录/设置页顶部
+    /// 留 60 避让，导航标题落在 dock 下方。
+    private var padTopDockView: some View {
+        TabView(selection: $selectedTab) {
+            configurationContent { HomeView() }
+                .tag(0)
+                .toolbar(.hidden, for: .tabBar)
+            RecordsView()
+                .safeAreaInset(edge: .top) {
+                    Color.clear.frame(height: 60)
+                }
+                .tag(1)
+                .toolbar(.hidden, for: .tabBar)
+            if !hideLiveTab {
+                configurationContent {
+                    LiveView(onExit: { selectedTab = 0 })
+                }
+                .tag(2)
+                .toolbar(.hidden, for: .tabBar)
+            }
+            SettingsView()
+                .safeAreaInset(edge: .top) {
+                    Color.clear.frame(height: 60)
+                }
+                .tag(4)
+                .toolbar(.hidden, for: .tabBar)
+            configurationContent { SearchView(onClose: { selectedTab = 0 }) }
+                .tag(5)
+                .toolbar(.hidden, for: .tabBar)
+        }
+        // 系统 tab bar 本就全 tab 隐藏，但详情 push/pop 后系统
+        // 仍可能给底边补栏背景/scroll edge 材质（贴底白条，
+        // 2026-12-17/18 真机）。显式隐藏栏背景 + 边缘效果，
+        // 并以当前取色铺满根层屏底，内容框未覆盖处不露白。
+        .toolbarBackground(.hidden, for: .tabBar)
+        .padBottomScrollEdgeHidden(isPad: true)
+        .background {
+            (padHeroTint?.color
+                ?? AnimatedMistBackground.heroEndpointColor(
+                    dark: colorScheme == .dark))
+                .ignoresSafeArea()
+        }
+        .onPreferenceChange(HomeHeroTintPreferenceKey.self) { tint in
+            // 取色随上滑连续变化：变化量小不更新根状态，
+            // 免滚动期整树重绘；兜底色差 0.02 内无感。
+            guard let tint else { padHeroTint = nil; return }
+            if let current = padHeroTint,
+               abs(current.red - tint.red) < 0.02,
+               abs(current.green - tint.green) < 0.02,
+               abs(current.blue - tint.blue) < 0.02 {
+                return
+            }
+            padHeroTint = tint
+        }
+        .onPreferenceChange(DockHiddenPreferenceKey.self) { hidden in
+            dockHiddenByPage = hidden
+        }
+        // 背景量测屏宽（旋转更新 dock 宽），不占命中区，
+        // 首页右上角三点不被 overlay 挡住。
+        .background {
+            GeometryReader { geometry in
+                Color.clear
+                    .onAppear { padScreenWidth = geometry.size.width }
+                    .onChange(of: geometry.size.width) { _, width in
+                        padScreenWidth = width
+                    }
+            }
+        }
+        .overlay(alignment: .top) {
+            if selectedTab != 2 && selectedTab != 5
+                && !dockHiddenByPage && !dockVisibility.isHidden {
+                padTopDock(screenWidth: padScreenWidth)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top)
+                        .combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.35, dampingFraction: 0.85),
+                   value: selectedTab)
+        .onChange(of: selectedTab) { _, _ in
+            HapticManager.shared.selection()
+        }
+    }
+
+    private func padTopDock(screenWidth: CGFloat) -> some View {
+        let dockWidth = min(max(screenWidth * 0.34, 330), 460)
+        return HStack(spacing: 0) {
+            Button {
+                selectedTab = 0
+                // 等首页切回前台再请求打开站点选择。
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    dockVisibility.requestSitePicker()
+                }
+            } label: {
+                Image(systemName: "sidebar.left")
+                    .font(.system(size: 19, weight: .medium))
+                    .frame(width: 44, height: 48)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("选择站点")
+            padDockLabel(title: "发现", tab: 0)
+            padDockLabel(title: "记录", tab: 1)
+            if !hideLiveTab {
+                padDockLabel(title: "直播", tab: 2)
+            }
+            padDockLabel(title: "设置", tab: 4)
+            Button {
+                withAnimation(.spring(response: 0.35,
+                                      dampingFraction: 0.85)) {
+                    selectedTab = 5
+                }
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 44, height: 48)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("搜索")
+        }
+        .foregroundStyle(.white)
+        .frame(width: dockWidth, height: 48)
+        .background {
+            Capsule(style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay {
+                    Capsule(style: .continuous)
+                        .fill(Color.black.opacity(0.22))
+                }
+                .overlay {
+                    Capsule(style: .continuous)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                }
+        }
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+    }
+
+    private func padDockLabel(title: String, tab: Int) -> some View {
+        let selected = selectedTab == tab
+        return Button {
+            withAnimation(.spring(response: 0.35,
+                                  dampingFraction: 0.85)) {
+                selectedTab = tab
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 15,
+                              weight: selected ? .semibold : .regular))
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .background {
+                    if selected {
+                        Capsule(style: .continuous)
+                            .fill(Color.white.opacity(0.22))
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
     #if compiler(>=6.2)
@@ -862,6 +1052,9 @@ final class DockVisibilityStore: ObservableObject {
         if settingsScrolledPast != past { settingsScrolledPast = past }
     }
     var isHidden: Bool { !hiddenTokens.isEmpty }
+    /// iPad 顶部 dock 左侧图标请求首页打开站点选择。
+    @Published private(set) var sitePickerRequest = 0
+    func requestSitePicker() { sitePickerRequest += 1 }
     func hide(_ token: UUID) { hiddenTokens.insert(token) }
     func show(_ token: UUID) { hiddenTokens.remove(token) }
 }

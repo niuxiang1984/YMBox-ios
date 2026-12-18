@@ -1,21 +1,35 @@
 import CryptoKit
 import Foundation
 
-/// 本地导入 CatVod .js 的持久标识与文件保管。
+/// 本地导入 CatVod .js / .zip 本地包的持久标识与文件保管。
 ///
 /// 旧版把带容器 UUID 的绝对 `file://…/LocalBundles/聚合音乐.js`
 /// 存进订阅列表/当前接口，Bundle ID 变更或重装换容器后路径
 /// 立刻失效，真机报「本地接口文件不存在」（2026-12-17）。
 /// 现在只存相对标识 `local-bundle://<文件名>?sha256=<摘要>`，
 /// 加载时按当前容器拼路径；命名文件被删/被覆盖时用
-/// `LocalBundles/.sha256/<摘要>.js` 持久副本恢复。
+/// `LocalBundles/.sha256/<摘要>.<扩展名>` 持久副本恢复。
+/// .zip 猫源本地包（2026-12-18 照 Arcane 路子）同法保管原包，
+/// 加载时由网关解压到 `LocalBundles/.packages/<摘要>/`，
+/// 入口为引擎目录里的 index.js（须含 index.config.js）。
 enum LocalBundleStore {
     static let scheme = "local-bundle"
 
     struct Reference: Equatable {
         let fileName: String
         let sha256: String?
+
+        var isZipPackage: Bool {
+            fileName.lowercased().hasSuffix(".zip")
+        }
+
+        var fileExtension: String {
+            isZipPackage ? "zip" : "js"
+        }
     }
+
+    /// zip 本地包上限，对 Arcane 口径（网关解压侧同限额）。
+    static let maxZipBytes: Int64 = 128 * 1024 * 1024
 
     /// 与网关 configRoot 同根：Application Support/TVBox/
     /// MobileSpiderConfig/LocalBundles，凭据 runtime 的兄弟目录。
@@ -33,7 +47,7 @@ enum LocalBundleStore {
 
     // MARK: - 标识解析（纯字符串，无 IO）
 
-    /// 认相对标识与旧绝对路径（…/LocalBundles/<名>.js）。
+    /// 认相对标识与旧绝对路径（…/LocalBundles/<名>.js|.zip）。
     /// LocalBundles 之外的 file:// 不是本地导入，不接管。
     static func parse(_ value: String) -> Reference? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -86,11 +100,12 @@ enum LocalBundleStore {
     }
 
     private static func isValidFileName(_ fileName: String) -> Bool {
-        !fileName.isEmpty
+        let lowered = fileName.lowercased()
+        return !fileName.isEmpty
             && !fileName.hasPrefix(".")
             && !fileName.contains("/")
-            && fileName.lowercased().hasSuffix(".js")
-            && fileName.count > 3
+            && (lowered.hasSuffix(".js") || lowered.hasSuffix(".zip"))
+            && fileName.count > 4
     }
 
     private static func validSHA256(_ value: String) -> String? {
@@ -136,7 +151,8 @@ enum LocalBundleStore {
         let named = directory.appendingPathComponent(reference.fileName)
         let shaCopy = reference.sha256.map {
             shaDirectory(in: directory)
-                .appendingPathComponent("\($0).js")
+                .appendingPathComponent(
+                    "\($0).\(reference.fileExtension)")
         }
         if fileManager.fileExists(atPath: named.path),
            let actual = try? sha256(of: named) {
@@ -167,8 +183,10 @@ enum LocalBundleStore {
 
     // MARK: - 导入
 
-    /// 拷贝用户选的 .js 进 LocalBundles 并留 SHA 副本，
+    /// 拷贝用户选的 .js / .zip 进 LocalBundles 并留 SHA 副本，
     /// 返回相对标识（调用方只存标识，不存绝对路径）。
+    /// zip 先验扩展名、PK 魔数与 128MB 上限（对 Arcane），
+    /// 解压与引擎目录校验在网关加载时做，失败报具体原因。
     static func importFile(
         at picked: URL, directory: URL = directory
     ) throws -> String {
@@ -176,7 +194,10 @@ enum LocalBundleStore {
         try fileManager.createDirectory(
             at: directory, withIntermediateDirectories: true)
         var fileName = picked.lastPathComponent
-        if !fileName.lowercased().hasSuffix(".js") {
+        let lowered = fileName.lowercased()
+        if lowered.hasSuffix(".zip") {
+            try validateZipPackage(at: picked)
+        } else if !lowered.hasSuffix(".js") {
             fileName += ".js"
         }
         guard isValidFileName(fileName) else {
@@ -187,6 +208,32 @@ enum LocalBundleStore {
         let digest = try sha256(of: destination)
         seedSHACopy(of: destination, sha256: digest, directory: directory)
         return identifier(fileName: fileName, sha256: digest)
+    }
+
+    private static func validateZipPackage(at picked: URL) throws {
+        let attributes = try? FileManager.default
+            .attributesOfItem(atPath: picked.path)
+        let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0, size <= maxZipBytes else {
+            throw importError("ZIP 本地包为空或超过 128MB 上限")
+        }
+        let handle = try FileHandle(forReadingFrom: picked)
+        defer { try? handle.close() }
+        let magic = try handle.read(upToCount: 4) ?? Data()
+        let validMagics: [[UInt8]] = [
+            [0x50, 0x4B, 0x03, 0x04],
+            [0x50, 0x4B, 0x05, 0x06],
+            [0x50, 0x4B, 0x07, 0x08]
+        ]
+        guard validMagics.contains(Array(magic)) else {
+            throw importError("文件不是有效的 ZIP 压缩包，请重新选择")
+        }
+    }
+
+    private static func importError(_ message: String) -> NSError {
+        NSError(
+            domain: "LocalBundleStore", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     // MARK: - 文件工具
@@ -233,8 +280,10 @@ enum LocalBundleStore {
     private static func seedSHACopy(
         of fileURL: URL, sha256 digest: String, directory: URL
     ) {
+        let ext = fileURL.pathExtension.lowercased()
         let destination = shaDirectory(in: directory)
-            .appendingPathComponent("\(digest).js")
+            .appendingPathComponent(
+                "\(digest).\(ext.isEmpty ? "js" : ext)")
         guard !FileManager.default.fileExists(atPath: destination.path)
         else { return }
         try? FileManager.default.createDirectory(
@@ -253,7 +302,7 @@ enum LocalBundleStore {
             withIntermediateDirectories: true)
         let temporary = destination.deletingLastPathComponent()
             .appendingPathComponent(
-                ".tmp-\(UUID().uuidString).js")
+                ".tmp-\(UUID().uuidString).tmp")
         do {
             try fileManager.copyItem(at: source, to: temporary)
             if fileManager.fileExists(atPath: destination.path) {

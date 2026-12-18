@@ -5,15 +5,21 @@ import AppKit
 import UIKit
 #endif
 
-/// Hero 轮播（对齐 Rex，用户 2026-12-12 视频实证）：
-/// 全宽、高 = 屏高×0.58 钳制 360–560 + 178 底部信息块，16s 自动无限循环；
+/// Hero 轮播（对齐 Rex，用户 2026-12-12 视频、2026-12-18
+/// iPad 横竖屏截图量测）：iPad 横屏框约屏高 73%、竖屏约
+/// 77%（容器高口径 0.76/0.82），横屏取 backdrop、竖屏取
+/// poster，均全宽 fill 顶对齐、底部裁切羽化进取色底；
+/// 横屏信息块左对齐、竖屏居中。手机沿用原高公式。16s 自动无限循环；
 /// 切换为层叠滑入——当前页垫底以一半速率视差慢退、进场页压上层跟手滑入覆盖、
 /// 松手按位移/速度吸附切张，自动轮播同样滑动过渡（原交叉淡入
 /// 太不明显，用户要求改 Rex 同款）；Logo/年份/评分随页滑动，
 /// 圆点固定同步选中态，取色底随切张过渡；点击进
 /// 搜索页按片名搜索（用户 2026-12-12 纠正：热门推荐条目无详情
 /// id，不进详情/跨源兜底，直接取片名聚合搜索）。
-/// 海报长羽化淡入取色底，标题/评分/圆点居中落在羽化带上；
+/// 海报长羽化淡入取色底，Logo/年份/评分落在羽化带上
+/// （iPad 与手机均为 Logo/年份/评分三层；Rex 的「片名」行
+/// 可点击看简介、我们无此功能，用户 2026-12-18 定不保留），
+/// 圆点恒居中；
 /// 上滑模糊+视差+图淡出，海报取色回传首页作单层底色。
 struct HeroCarouselView: View {
     let videos: [Movie.Video]
@@ -46,6 +52,7 @@ struct HeroCarouselView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
     /// 当前展示下标（分页滑动无限循环，取模回绕，前后页并排渲染）。
     @State private var currentIndex: Int = 0
     /// 跟手/吸附滑动偏移（pt，负为向左推入下一张）。
@@ -106,29 +113,106 @@ struct HeroCarouselView: View {
         return min(raw, count - raw) <= 1
     }
 
-    /// 海报盒高（不含底部信息块）。
-    private var heroHeight: CGFloat { min(560, max(360, containerHeight * 0.58)) }
-    /// 底部信息块高：Logo（110）+ 年份行 + 评分行 + 圆点
-    /// （Rex 规格，用户 2026-12-12 选定第 3/4/5 条）。
+    /// 底部信息块高（手机原口径，用户 2026-12-18 明确
+    /// Rex 对齐只改 iPad、手机不变）：Hero 高公式在
+    /// 0.58 钳制值上加 178。iPad 框高按容器比例算，
+    /// 不用此值。
     static let bottomBlockHeight: CGFloat = 178
-    /// 总高 = 海报盒 + 底部块，羽化带贯穿到盒底与下方分区同色衔接。
-    private var height: CGFloat { heroHeight + Self.bottomBlockHeight }
-    /// iPad 竖屏（容器短边≥600 且高>宽，排除 iPhone 竖屏与
-    /// 分屏窄窗，同详情页口径，用户 2026-12-17）：取竖海报，
-    /// 羽化拉大并从 Logo 顶部开始、向下延展 160 到 Hero 盒
-    /// 以下（同竖屏详情页）；横屏不变（横 backdrop + 旧羽化）。
-    /// 此前只改了详情页，首页仍宽≥700 一律 backdrop：横图
-    /// fit 后图底在 Logo 上方约 150pt，羽化带落在纯取色底
-    /// 上，Logo 与海报之间空一截棕底（用户截图红框）。
-    private var isPadPortrait: Bool {
-        #if os(iOS)
-        return min(containerWidth, containerHeight) >= 600
-            && containerHeight > containerWidth
-        #else
-        return false
-        #endif
+    /// caption 本体高（不含底距）：iPad Logo110+8+年份22
+    /// +6+评分18=164（无「片名」行，用户 2026-12-18 定：
+    /// Rex 该行可点击看简介、我们没有，不保留）；手机
+    /// 原样 Logo110+8+年份22+评分11=151。
+    static let padCaptionHeight: CGFloat = 164
+    static let phoneCaptionHeight: CGFloat = 151
+
+    /// Rex 首页布局（2026-12-18 iPad 横竖屏截图量测）：
+    /// 横屏框高约屏高 73%、竖屏约 77%；容器高已扣安全区，
+    /// 换算系数 0.76/0.82。横屏信息块左对齐（左缘约屏宽
+    /// 1.4%）、Logo 宽约屏宽 29%；竖屏居中、Logo 宽约 36%；
+    /// 两边 Logo 顶到框底约 224pt（caption164+底距60；
+    /// 去掉「片名」行 26pt 后框高同步减 26，Logo 顶与
+    /// 羽化起点的绝对位置不变，评分/圆点/继续观看整体
+    /// 上移 26 补位、不留空档），圆点中心距框底约 20pt。
+    /// 羽化自 Logo 顶下 36pt 起、框底走完，继续观看落在
+    /// 纯取色底上。手机不参与
+    /// 本轮对齐（用户 2026-12-18）：原高公式、居中、
+    /// 无片名行、原评分顺序/尺寸、fit 顶对齐、原圆点。
+    struct HeroLayout: Equatable {
+        var height: CGFloat
+        var isPad: Bool
+        var isWide: Bool
+        var captionLeading: Bool
+        var logoMaxWidth: CGFloat
+        var captionBottomPadding: CGFloat
+        var featherStartOffset: CGFloat
+        var dotsBottomPadding: CGFloat
+        var captionHeight: CGFloat
     }
-    private var featherExtension: CGFloat { isPadPortrait ? 160 : 0 }
+
+    static func layout(containerWidth: CGFloat,
+                       containerHeight: CGFloat) -> HeroLayout {
+        #if os(iOS)
+        let isPad = min(containerWidth, containerHeight) >= 600
+        #else
+        let isPad = false
+        #endif
+        return layout(containerWidth: containerWidth,
+                      containerHeight: containerHeight, isPad: isPad)
+    }
+
+    static func layout(containerWidth: CGFloat,
+                       containerHeight: CGFloat,
+                       isPad: Bool) -> HeroLayout {
+        let isWide = containerWidth > containerHeight
+        // iPad 框高在 Rex 比例上减去掉的「片名」行高
+        // 26（行高 22+上距 4），占屏比仅降约 2 个百分点，
+        // Logo/羽化锚点绝对位置与 Rex 量测一致。
+        let height = isPad
+            ? containerHeight * (isWide ? 0.76 : 0.82) - 26
+            : min(560, max(360, containerHeight * 0.58)) + bottomBlockHeight
+        // Logo 宽与信息块对齐只在 iPad 分支对齐 Rex；
+        // 手机恒屏宽 70%、恒居中（宽窗也不左对齐）。
+        let logoMaxWidth = isPad
+            ? containerWidth * (isWide ? 0.29 : 0.36)
+            : containerWidth * 0.70
+        return HeroLayout(
+            height: height,
+            isPad: isPad,
+            isWide: isWide,
+            captionLeading: isPad && isWide,
+            logoMaxWidth: logoMaxWidth,
+            captionBottomPadding: isPad ? 60 : 25,
+            featherStartOffset: isPad ? 36 : -55,
+            dotsBottomPadding: isPad ? 16 : 10,
+            captionHeight: isPad ? padCaptionHeight
+                                 : phoneCaptionHeight)
+    }
+
+    private var layout: HeroLayout {
+        Self.layout(containerWidth: containerWidth,
+                    containerHeight: containerHeight)
+    }
+    private var height: CGFloat { layout.height }
+    /// 高清图解码上限：iPad 按屏宽像素取，钳 1280–2048
+    /// （original 图不被 1280 解码档压糊，内存仍有界）；
+    /// 手机保持原 1280。
+    private var decodePixelSize: Int {
+        layout.isPad
+            ? min(2048, max(1280, Int(containerWidth * displayScale)))
+            : 1280
+    }
+    /// TMDB 尺寸档按目标像素宽选（Rex 口径，仅 iPad 用）：
+    /// iPad 横竖屏像素宽均超 1280，取 original；手机
+    /// 保持原固定 w1280，不走此分档。
+    static func imageSizeTier(pixelWidth: CGFloat) -> String {
+        switch pixelWidth {
+        case ...500: return "w500"
+        case ...780: return "w780"
+        case ...1280: return "w1280"
+        default: return "original"
+        }
+    }
+
     /// 上滑过渡进度（Rex 双主题，用户 2026-12-12 选定第 6/12 条）：
     /// 整页底色、海报淡出、dock tint 共用同一进度连续渐变；文字/
     /// 图标色不随进度插值（用户 2026-12-13：Rex 到一定位置直接
@@ -142,8 +226,10 @@ struct HeroCarouselView: View {
     /// 底色/海报淡出共用同一 mix，羽化尾部与终点底无硬边。
     /// smoothstep 缓入缓出。
     static func scrollTransitionProgress(scrollOffset: CGFloat,
+                                         containerWidth: CGFloat = 0,
                                          containerHeight: CGFloat) -> Double {
-        let heroPx = min(560, max(360, containerHeight * 0.58)) + bottomBlockHeight
+        let heroPx = layout(containerWidth: containerWidth,
+                            containerHeight: containerHeight).height
         guard heroPx > 0, containerHeight > 0 else { return 0 }
         let endScroll = max(heroPx * 0.95 - containerHeight / 12, heroPx * 0.4)
         let t = min(max(Double(scrollOffset / endScroll), 0), 1)
@@ -152,6 +238,7 @@ struct HeroCarouselView: View {
 
     private var transitionProgress: Double {
         Self.scrollTransitionProgress(scrollOffset: scrollOffset,
+                                      containerWidth: containerWidth,
                                       containerHeight: containerHeight)
     }
 
@@ -163,9 +250,11 @@ struct HeroCarouselView: View {
     /// 继续观看时首个分区标题落在同一位置，公式即等效兜底，
     /// 无需另判。screenHeight 未实测到时以容器高 + 状态栏/Home
     /// 指示条约 93 近似（首帧滚动量为 0，不影响停顶白字）。
-    static func homeTextSwitchOffset(containerHeight: CGFloat,
+    static func homeTextSwitchOffset(containerWidth: CGFloat = 0,
+                                     containerHeight: CGFloat,
                                      screenHeight: CGFloat) -> CGFloat {
-        let heroPx = min(560, max(360, containerHeight * 0.58)) + bottomBlockHeight
+        let heroPx = layout(containerWidth: containerWidth,
+                            containerHeight: containerHeight).height
         let titleCenterY = heroPx + 4 + 11
         let midline = (screenHeight > 0 ? screenHeight : containerHeight + 93) / 2
         return max(titleCenterY - midline, 0)
@@ -249,7 +338,10 @@ struct HeroCarouselView: View {
                         captionColor: captionColor,
                         containerWidth: containerWidth,
                         isDark: colorScheme == .dark,
-                        bottomPadding: videos.count > 1 ? 25 : 10,
+                        bottomPadding: videos.count > 1
+                            ? layout.captionBottomPadding : 10,
+                        layout: layout,
+                        decodePixelSize: decodePixelSize,
                         contentHoldOffset: contentHoldOffset,
                         parallax: parallax,
                         blurRadius: blurRadius,
@@ -257,7 +349,6 @@ struct HeroCarouselView: View {
                         pullDistance: pullDistance,
                         pullSafety: pullSafety,
                         clipExtra: clipExtra,
-                        featherExtension: featherExtension,
                         reduceMotion: reduceMotion,
                         dragGate: dragGate,
                         loadHD: Self.isNearCurrent(
@@ -280,29 +371,29 @@ struct HeroCarouselView: View {
             // 滚动/吸附仍全原生，海报不裁剪。
             .background(HeroPagingClipProbe())
             #endif
-            .clipShape(TopExtendedClip(extra: clipExtra,
-                                       bottomExtra: featherExtension))
+            .clipShape(TopExtendedClip(extra: clipExtra))
             .contentShape(Rectangle())
             .onAppear { pageWidth = geometry.size.width }
             .onChange(of: geometry.size.width) { _, width in pageWidth = width }
         }
         .frame(height: height)
-        .clipShape(TopExtendedClip(extra: clipExtra,
-                                   bottomExtra: featherExtension))
+        .clipShape(TopExtendedClip(extra: clipExtra))
         .overlay(alignment: .bottom) {
             if videos.count > 1 {
-                // Rex 圆点：10 个等大圆点直径 5、圆心距约 14，
-                // 选中纯白（随上滑变色同 captionColor）、未选
-                // 35% 透明，不拉长变形；固定不动，选中态随滑动同步。
-                // Equatable 隔离：跟手逐帧选中态不变时不重建。
+                // iPad Rex 圆点：10 个等大圆点直径 5、圆心距
+                // 约 14，选中纯色、未选 35% 透明；手机保持
+                // 原圆点（选中放大、边缘渐小渐淡）。固定不动，
+                // 选中态随滑动同步。Equatable 隔离：跟手逐帧
+                // 选中态不变时不重建。
                 HeroDotsView(totalCount: videos.count,
                              windowCount: indicatorCount,
                              windowStart: indicatorWindowStart,
                              selectedIndex: displayIndex,
                              color: captionColor,
+                             isPad: layout.isPad,
                              reduceMotion: reduceMotion)
                 .equatable()
-                .padding(.bottom, 10)
+                .padding(.bottom, layout.dotsBottomPadding)
                 .offset(y: contentHoldOffset)
                 .allowsHitTesting(false)
             }
@@ -365,6 +456,7 @@ struct HeroCarouselView: View {
         .onChange(of: tmdbCache) { _, _ in refreshPageData() }
         .onChange(of: containerWidth) { _, _ in refreshPageData() }
         .onChange(of: containerHeight) { _, _ in refreshPageData() }
+        .onChange(of: displayScale) { _, _ in refreshPageData() }
         .onChange(of: [homeCoverStyle, posterStyle]) { _, _ in refreshPageData() }
         .task { loadTmdb() }
         // 16s 自动轮播（滑动过渡同手动）；切张/松手都重启计时。
@@ -438,37 +530,46 @@ struct HeroCarouselView: View {
         scheduleNeighborColorPrecompute(delay: 0.7)
     }
 
-    /// Hero 图源（Rex 封面样式）：iPhone 按首页封面样式（海报/横向
-    /// 背景图）；iPad 按方向取图（同详情页，用户 2026-12-17）——
-    /// 竖屏竖海报、横屏横 backdrop，优先于首页封面样式设置，
-    /// 不再因 iPad 竖屏宽≥700 一律 backdrop；海报取与详情同图
-    /// 口径的选图（selectedPosterPath），无 TMDB 回退站点图。
+    /// Hero 图源（Rex 取图口径，2026-12-18 截图实证）：
+    /// iPad 横屏取 TMDB backdrop、竖屏取 poster，优先于
+    /// 首页封面样式设置；手机按封面样式（海报/横向背景图），
+    /// 宽窗（mac/分屏横）取 backdrop。尺寸档 iPad 按屏宽
+    /// 像素选（取 original），手机保持原固定 w1280。
+    /// 无 TMDB 回退站点图，绝不借邻片图。
     private func heroImageURL(_ video: Movie.Video, width: CGFloat) -> URL? {
         let match = tmdbCache[video.resourceID]
-        // w1280 足够屏宽像素（约 1206），original 原图数 MB 是
-        // 大海报出图慢的主因之一；解码仍 1600 上限不糊。
-        let poster = match?.selectedPosterURL(name: video.name, size: "w1280")
-        if isPadPortrait {
-            return poster ?? match?.backdropURL ?? URL.posterURL(from: video.pic)
+        let size = layout.isPad
+            ? Self.imageSizeTier(pixelWidth: width * displayScale)
+            : "w1280"
+        let poster = match?.selectedPosterURL(name: video.name, size: size)
+        let backdrop = match?.backdropURL(size: size)
+        let site = URL.posterURL(from: video.pic)
+        if layout.isPad {
+            return layout.isWide ? backdrop ?? poster ?? site
+                                 : poster ?? backdrop ?? site
         }
         if width >= 700 || TmdbSettings.homeCoverStyle == 1 {
-            return match?.backdropURL ?? poster ?? URL.posterURL(from: video.pic)
+            return backdrop ?? poster ?? site
         }
-        return poster ?? match?.backdropURL ?? URL.posterURL(from: video.pic)
+        return poster ?? backdrop ?? site
     }
 
-    /// 本片预取图候选：站点图（小卡片已缓存的概率高）、
-    /// TMDB 低清海报、备选横图。高清大海报未就绪时先出
-    /// 已缓存的本片预取图垫底，没有就空着（用户口径：
-    /// 绝不借上一张/邻片的图冒充当前片）。
+    /// 本片预取图候选：iPad 与正式图同图种的低清档优先
+    /// （横屏 backdrop w780、竖屏 poster w780/w500），
+    /// 再站点图、另一图种；手机保持原 poster 优先顺序。
+    /// 高清未就绪时先出已缓存的本片预取图垫底，没有就
+    /// 空着（绝不借上一张/邻片的图冒充当前片）。
     private func heroPreviewURLs(_ video: Movie.Video) -> [URL] {
         let match = tmdbCache[video.resourceID]
-        return [
-            match?.selectedPosterURL(name: video.name, size: "w780"),
-            match?.selectedPosterURL(name: video.name, size: "w500"),
-            URL.posterURL(from: video.pic),
-            match?.backdropURL,
-        ].compactMap { $0 }
+        let poster = match?.selectedPosterURL(name: video.name, size: "w780")
+        let backdrop = match?.backdropURL(size: "w780")
+        let site = URL.posterURL(from: video.pic)
+        if layout.isPad && layout.isWide {
+            return [backdrop, poster, site].compactMap { $0 }
+        }
+        return [poster,
+                match?.selectedPosterURL(name: video.name, size: "w500"),
+                site, backdrop].compactMap { $0 }
     }
 
     /// 单页派生数据：图源/预取候选/Logo/年份/评分一次算好
@@ -651,12 +752,12 @@ struct HeroCarouselView: View {
         // 窗口外排队预取取消（已滑走的页不再占连接），
         // 当前/下一页高清与 Logo 优先级高于低清预览。
         var keepKeys = Set<String>()
-        for url in urls { keepKeys.insert(url.absoluteString + "|1280") }
+        for url in urls { keepKeys.insert(url.absoluteString + "|\(decodePixelSize)") }
         for url in previewURLs { keepKeys.insert(url.absoluteString + "|540") }
         for url in logoURLs { keepKeys.insert(url.absoluteString + "|800") }
         ImageLoader.shared.cancelQueuedPrefetches(group: "hero-neighbor",
                                                   keeping: keepKeys)
-        ImageLoader.shared.prefetch(urls: urls, maxPixelSize: 1280,
+        ImageLoader.shared.prefetch(urls: urls, maxPixelSize: decodePixelSize,
                                     priority: TmdbPriority.neighbor.rawValue,
                                     group: "hero-neighbor")
         ImageLoader.shared.prefetch(urls: previewURLs, maxPixelSize: 540,
@@ -761,7 +862,7 @@ struct HeroCarouselView: View {
         if let video = currentVideo {
             let data = pageData(for: video)
             let hdCached = CachedAsyncImage<EmptyView, EmptyView>
-                .cachedImage(url: data.url, maxPixelSize: 1280) != nil
+                .cachedImage(url: data.url, maxPixelSize: decodePixelSize) != nil
             currentNote = "当前第\(currentIndex + 1)/\(videos.count)张 "
                 + "\(video.name) 匹配\(tmdbCache[video.resourceID] == nil ? "无" : "有") "
                 + "高清图\(data.url == nil ? "无URL" : hdCached ? "已缓存" : "未缓存")"
@@ -775,9 +876,9 @@ struct HeroCarouselView: View {
             let data = pageData(for: video)
             if let url = data.url,
                CachedAsyncImage<EmptyView, EmptyView>.cachedImage(
-                   url: url, maxPixelSize: 1280) == nil {
+                   url: url, maxPixelSize: decodePixelSize) == nil {
                 ImageLoader.shared.prefetch(
-                    urls: [url], maxPixelSize: 1280,
+                    urls: [url], maxPixelSize: decodePixelSize,
                     priority: TmdbPriority.hero.rawValue,
                     group: "hero-neighbor")
             }
@@ -1072,6 +1173,8 @@ private struct HeroPageView: View, Equatable {
     let containerWidth: CGFloat
     let isDark: Bool
     let bottomPadding: CGFloat
+    let layout: HeroCarouselView.HeroLayout
+    let decodePixelSize: Int
     let contentHoldOffset: CGFloat
     let parallax: CGFloat
     let blurRadius: CGFloat
@@ -1079,9 +1182,6 @@ private struct HeroPageView: View, Equatable {
     let pullDistance: CGFloat
     let pullSafety: CGFloat
     let clipExtra: CGFloat
-    /// iPad 竖屏羽化延展量（160，其余 0）：羽化自 Logo 顶部
-    /// 起、延展到 Hero 盒以下，见 posterLayer。
-    let featherExtension: CGFloat
     let reduceMotion: Bool
     let dragGate: HeroDragGate
     /// 当前±1 才下高清，远页只用低清预览垫底。
@@ -1097,6 +1197,8 @@ private struct HeroPageView: View, Equatable {
             && lhs.containerWidth == rhs.containerWidth
             && lhs.isDark == rhs.isDark
             && lhs.bottomPadding == rhs.bottomPadding
+            && lhs.layout == rhs.layout
+            && lhs.decodePixelSize == rhs.decodePixelSize
             && lhs.contentHoldOffset == rhs.contentHoldOffset
             && lhs.parallax == rhs.parallax
             && lhs.blurRadius == rhs.blurRadius
@@ -1104,7 +1206,6 @@ private struct HeroPageView: View, Equatable {
             && lhs.pullDistance == rhs.pullDistance
             && lhs.pullSafety == rhs.pullSafety
             && lhs.clipExtra == rhs.clipExtra
-            && lhs.featherExtension == rhs.featherExtension
             && lhs.reduceMotion == rhs.reduceMotion
             && lhs.loadHD == rhs.loadHD
     }
@@ -1124,7 +1225,7 @@ private struct HeroPageView: View, Equatable {
                     yearText: data.yearText,
                     tmdbRating: data.tmdbRating,
                     captionColor: captionColor,
-                    containerWidth: containerWidth,
+                    layout: layout,
                     isDark: isDark,
                     bottomPadding: bottomPadding
                 )
@@ -1143,19 +1244,20 @@ private struct HeroPageView: View, Equatable {
     }
 
     /// Logo 框顶在 Hero 盒内的 y：caption 底锚，块高
-    /// 151（Logo110+年份行24+评分行17）+ 底距。
-    private var logoTopY: CGFloat { height - bottomPadding - 151 }
-    /// iPad 竖屏羽化带长：Logo 顶部起、延展到盒下
-    /// featherExtension，同竖屏详情页（带长约 176+160）。
-    private var featherBandLength: CGFloat {
-        (height - logoTopY) + featherExtension
+    /// iPad 164（无片名行）/手机原 151，加底距。
+    private var logoTopY: CGFloat {
+        height - bottomPadding - layout.captionHeight
     }
-    private var posterFrameHeight: CGFloat { height + featherExtension }
+    /// 羽化起点：iPad 自 Logo 顶下 36 起（Logo 本体压在
+    /// 实图上，年份起渐入取色底，Rex 截图口径）；手机自
+    /// Logo 顶上 55 起（原口径）。带尾恒在盒底走完，
+    /// 继续观看落在纯取色底上，取色底位置横竖屏同锚点。
+    private var featherStartY: CGFloat {
+        logoTopY + layout.featherStartOffset
+    }
 
     private var posterLayer: some View {
         ZStack {
-            // Android 口径：竖屏 Hero 用竖版海报 FULL(original)，横屏才用
-            // backdrop w1280；旧版竖屏裁 backdrop 横图必然糊。解码 1600。
             // 图层抽 Equatable：下拉/回弹逐帧只有外层变换变，
             // 图片视图 body 不重算（URL/预取列表不变即跳过）。
             // blur 为 0（停顶横滑常态）时不挂滤镜，避免无谓
@@ -1170,37 +1272,17 @@ private struct HeroPageView: View, Equatable {
             }
             .brightness(0.03)
             .saturation(1.08)
-            // 先定框裁剪再挂蒙版（同详情 heroPoster 口径）：
-            // 海报图比盒高 80 且上移 40，旧写法蒙版按图高
-            // 铺，盒底处海报仍约 15% 不透明被盒底裁切，
-            // 就是首页羽化硬边；详情图高等于盒高故无此边。
-            // 定框后羽化带在盒内走完，盒底完全透明。
-            // iPad 竖屏定框高 = 盒高+延展 160：竖海报 fit 后
-            // 图高远超盒高，延展段就是同一张图在盒下的真实
-            // 续接（不镜像、无接缝，详情镜像条的横线不在此
-            // 重演），内/外双蒙版按整带坐标自 Logo 顶部起
-            // 算（同竖屏详情页），带尾在盒下 160 处归零，
-            // 垫在继续观看分区之后淡入取色底（分区后绘制
-            // 压在其上，布局高不变、内容不下移）。
-            .frame(width: width, height: posterFrameHeight)
+            // 先定框裁剪再挂蒙版：iPad fill 顶对齐放大后
+            // 底部裁切（竖屏 poster 露顶部约七成、横屏
+            // backdrop 近乎完整，Rex 口径），手机原 fit
+            // 顶对齐；羽化带在盒内走完，盒底完全透明露
+            // 取色底，不留硬边。
+            .frame(width: width, height: height)
             .clipped()
-            .mask(featherExtension > 0
-                  ? HeroCarouselView.featherSegmentMask(
-                        startY: logoTopY,
-                        bandLength: featherBandLength,
-                        frameHeight: posterFrameHeight, exponent: nil)
-                  : LinearGradient(colors: [.white, .white],
-                                   startPoint: .top, endPoint: .bottom))
-            // 长羽化蒙版：其余尺寸海报细节自盒高约 40–46% 起
-            // 缓入缓出淡进取色底，盒底完全透明，下方分区与
-            // 羽化尾部同色，不露硬边（Android vc117）；iPad
-            // 竖屏外层同整带坐标曲线，与内层同起点。
-            .mask(featherExtension > 0
-                  ? HeroCarouselView.featherSegmentMask(
-                        startY: logoTopY,
-                        bandLength: featherBandLength,
-                        frameHeight: posterFrameHeight)
-                  : HeroCarouselView.featherMask(height: height))
+            .mask(HeroCarouselView.featherSegmentMask(
+                startY: featherStartY,
+                bandLength: max(height - featherStartY, 1),
+                frameHeight: height))
             // 羽化蒙版/模糊先合成一层，之后放大/位移只做图层
             // 变换由 GPU 完成，不逐帧重栅格蒙版海报（回弹卡顿）。
             .compositingGroup()
@@ -1209,38 +1291,27 @@ private struct HeroPageView: View, Equatable {
             // 抵消滚动下移，海报顶始终贴屏幕顶不露取色底/雾层；
             // caption/圆点不在此图层，不放大只随滚动下移。
             // 不挂单独动画：pullDistance 即滚动真实位移，松手
-            // 随 UIKit 回弹逐帧同步还原；旧版 0.25s easeOut
-            // 与回弹曲线不一致，海报先还原露出顶部底色。
+            // 随 UIKit 回弹逐帧同步还原。
             .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 200) / 520,
                          anchor: .top)
             // 多上移 pullSafety 盖上报滞后：海报顶全程在屏幕顶之上，
-            // 下拉不露取色带（fit 顶对齐无顶部余量，旧注释口径已失效）。
+            // 下拉不露取色带。
             .offset(y: -(pullDistance + pullSafety))
-            // 布局高仍为 Hero 盒高（延展段溢出盒下不占位、
-            // 不推下方分区），顶对齐保海报顶位置不变。
             .frame(width: width, height: height, alignment: .top)
-            // 延展段溢出区不抢下方分区的点按。
-            .allowsHitTesting(featherExtension == 0)
 
-            // 顶栏可读性：仅顶部一层极淡暗渐变，不压海报主体。
-            // 同长羽化缓动曲线（原单段线性尾端有拐点横线）。
-            // 必须与海报图层同变换（顶锚放大 + 上移抵消下拉）：
-            // 旧版遮罩静止随页下移，海报却上移盖顶，遮罩上边缘
-            // 在屏幕中上部形成灰带硬线横切海报（用户截图）。
-            // 同变换后遮罩顶始终贴屏幕顶，无静止硬边。
+            // 顶栏/dock 可读性：仅顶部一层极淡暗渐变，不压海报主体。
+            // 必须与海报图层同变换（顶锚放大 + 上移抵消下拉），
+            // 否则遮罩上边缘在屏幕中上部形成灰带硬线横切海报。
             HeroCarouselView.topShadeGradient
                 .frame(height: height / 2)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .scaleEffect(reduceMotion ? 1 : 1 + min(pullDistance, 160) / 640,
                              anchor: .top)
-                // 多上移 pullSafety 盖住一帧上报滞后，暗渐变
-                // 顶全程贴屏幕顶跟随海报（规格口径）。
                 .offset(y: -(pullDistance + pullSafety))
                 .allowsHitTesting(false)
         }
         .frame(width: width, height: height)
-        .clipShape(TopExtendedClip(extra: clipExtra,
-                                   bottomExtra: featherExtension))
+        .clipShape(TopExtendedClip(extra: clipExtra))
         .contentShape(Rectangle())
     }
 
@@ -1248,8 +1319,9 @@ private struct HeroPageView: View, Equatable {
         HeroPosterImageView(url: loadHD ? data.url
                                 : data.previewURLs.first,
                             previewURLs: data.previewURLs,
-                            width: width, height: posterFrameHeight,
-                            segmentFeather: featherExtension > 0)
+                            width: width, height: height,
+                            isPad: layout.isPad,
+                            decodePixelSize: decodePixelSize)
         .equatable()
         .offset(y: parallax)
     }
@@ -1263,13 +1335,16 @@ private struct HeroDotsView: View, Equatable {
     let windowStart: Int
     let selectedIndex: Int
     let color: Color
+    let isPad: Bool
     let reduceMotion: Bool
 
     private let slot: CGFloat = 14
 
     var body: some View {
-        // Rex 同款：小圆点、当前白亮略大、靠窗口边缘渐小渐淡，
-        // 窗口滚动时整条圆点平滑平移（绝对索引身份，不跳变）。
+        // iPad Rex 同款：10 个等大圆点（直径 5、圆心距
+        // 14），选中纯色、未选 35% 透明，不放大不变形；
+        // 手机原圆点：选中放大到 6.5、窗口边缘渐小渐淡。
+        // 窗口滚动时整条平滑平移（绝对索引身份，不跳变）。
         HStack(spacing: 0) {
             ForEach(0..<totalCount, id: \.self) { index in
                 Circle()
@@ -1291,27 +1366,23 @@ private struct HeroDotsView: View, Equatable {
         .allowsHitTesting(false)
     }
 
-    private func diameter(for index: Int) -> CGFloat {
-        if index == selectedIndex { return 6.5 }
+    private func isEdge(_ index: Int) -> Bool {
         let pos = index - windowStart
-        if (pos == 0 && windowStart > 0)
+        return (pos == 0 && windowStart > 0)
             || (pos == windowCount - 1
-                && windowStart + windowCount < totalCount) {
-            return 3
-        }
-        if pos == 1 || pos == windowCount - 2 { return 4 }
-        return abs(index - selectedIndex) == 1 ? 5 : 4.5
+                && windowStart + windowCount < totalCount)
+    }
+
+    private func diameter(for index: Int) -> CGFloat {
+        if isPad { return 5 }
+        if index == selectedIndex { return 6.5 }
+        return isEdge(index) ? 3.5 : 5
     }
 
     private func opacity(for index: Int) -> Double {
         if index == selectedIndex { return 1 }
-        let pos = index - windowStart
-        if (pos == 0 && windowStart > 0)
-            || (pos == windowCount - 1
-                && windowStart + windowCount < totalCount) {
-            return 0.22
-        }
-        return abs(index - selectedIndex) == 1 ? 0.55 : 0.35
+        if isEdge(index) { return 0.22 }
+        return 0.35
     }
 }
 
@@ -1323,31 +1394,20 @@ private struct HeroPosterImageView: View, Equatable {
     let previewURLs: [URL]
     let width: CGFloat
     let height: CGFloat
-    /// iPad 竖屏分段羽化：内层蒙版改由外层按整带坐标
-    /// 挂（见 HeroPageView.posterLayer），图内不再按图片
-    /// 自身高度 0.55 起淡（竖海报 fit 图高远超盒高，
-    /// 图内淡出点落在盒下、与整带坐标对不齐）。
-    var segmentFeather: Bool = false
+    let isPad: Bool
+    let decodePixelSize: Int
 
     var body: some View {
-        CachedAsyncImage(url: url, maxPixelSize: 1280,
+        CachedAsyncImage(url: url, maxPixelSize: decodePixelSize,
                          keepPreviousOnURLChange: true,
                          previewURLs: previewURLs) { image in
-            // Rex 口径：海报完整适配（fit 顶对齐），不 fill
-            // 撑满高盒过度裁剪（人物头被切）；盒内剩余区域
-            // 露整页取色底 + 羽化衔接。
-            if segmentFeather {
-                image.resizable().aspectRatio(contentMode: .fit)
-            } else {
-                image.resizable().aspectRatio(contentMode: .fit)
-                    // 预取/占位图与正式图同羽化：按图片自身高度
-                    // 底部渐隐，fit 图底不再硬边（外层羽化按盒高，
-                    // 图底在羽化带上方时盖不住）。
-                    .mask(LinearGradient(
-                        stops: [.init(color: .black, location: 0.55),
-                                .init(color: .clear, location: 1)],
-                        startPoint: .top, endPoint: .bottom))
-            }
+            // iPad Rex 口径（2026-12-18 截图量测）：全宽
+            // fill 放大、顶对齐，溢出底部裁切——竖屏
+            // poster 只露顶部约七成（标题/人物在上部不
+            // 切头），横屏 backdrop 与框近同比例近乎
+            // 完整。手机保持原 fit 顶对齐，不参与对齐。
+            image.resizable()
+                .aspectRatio(contentMode: isPad ? .fill : .fit)
         } placeholder: {
             // 无本片缓存图就空着，只露整页取色底，
             // 不放图标不借图，文字信息照常显示本片。
@@ -1358,104 +1418,140 @@ private struct HeroPosterImageView: View, Equatable {
     }
 }
 
-/// Hero 底部信息块（随页滑动，Equatable 隔离）：Logo/标题
-/// （110 高占位居中）→ 年份 → 评分行；圆点固定在外层
-/// overlay，底距给圆点留位。下拉/回弹逐帧只有外层 offset
-/// 变，输入不变时 Logo/文字/阴影不重排。
+/// Hero 底部信息块（随页滑动，Equatable 隔离）：
+/// iPad Logo（110 高占位）→ 年份 → 评分行（无「片名」行），
+/// 横屏整块左对齐、竖屏居中（Rex 2026-12-18 截图
+/// 口径）；手机原样 Logo → 年份 → 评分行、恒居中。
+/// 圆点固定在外层 overlay。
+/// 下拉/回弹逐帧只有外层 offset 变，输入不变时
+/// Logo/文字/阴影不重排。
 private struct HeroCaptionView: View, Equatable {
     let video: Movie.Video
     let logoURL: URL?
     let yearText: String
     let tmdbRating: String?
     let captionColor: Color
-    let containerWidth: CGFloat
+    let layout: HeroCarouselView.HeroLayout
     let isDark: Bool
     let bottomPadding: CGFloat
 
+    private var alignment: HorizontalAlignment {
+        layout.captionLeading ? .leading : .center
+    }
+    private var textAlignment: TextAlignment {
+        layout.captionLeading ? .leading : .center
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: alignment, spacing: 0) {
             // TMDB Logo 优先，无 Logo 回退文字标题（110 高占位不变）。
-            // Rex 规格：Logo 宽上限屏宽 70%、高约 110，是画面主角。
+            // Logo 宽上限随布局：iPad 横屏屏宽 29%、竖屏 36%、
+            // 手机 70%（Rex 量测口径）。
             if let logoURL {
                 CachedAsyncImage(url: logoURL, maxPixelSize: 800) { image in
                     image.resizable().aspectRatio(contentMode: .fit)
                 } placeholder: {
-                    // Logo 加载中/失败先显文字标题，不留空白（真机反馈时有时无）。
-                    Text(video.name)
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundStyle(captionColor)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .multilineTextAlignment(.center)
+                    // Logo 加载中/失败先显文字标题，不留空白。
+                    titleText(size: 24, weight: .bold)
                 }
-                .frame(maxWidth: containerWidth * 0.70, maxHeight: 110)
-                // 白 Logo 在浅色羽化底上靠暗投影保可读（内容仍 YMBox 规格）。
+                .frame(maxWidth: layout.logoMaxWidth, maxHeight: 110,
+                       alignment: layout.captionLeading
+                           ? .leading : .center)
+                // 白 Logo 在浅色羽化底上靠暗投影保可读。
                 .shadow(color: .black.opacity(isDark ? 0.35 : 0.28),
                         radius: 6, y: 1)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity,
+                       alignment: layout.captionLeading
+                           ? .leading : .center)
                 .frame(height: 110)
-                .padding(.horizontal, 24)
             } else {
-                Text(video.name)
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(captionColor)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-                    .frame(maxWidth: .infinity)
+                titleText(size: 24, weight: .bold)
+                    .frame(maxWidth: .infinity,
+                           alignment: layout.captionLeading
+                               ? .leading : .center)
                     .frame(height: 110)
             }
-            // 年份行（Rex 元信息：Logo 下年份→评分→圆点）：
-            // 热门推荐（豆瓣目录源）条目 vod_year 常为空，
-            // 首页以 TMDB 上映日期兜底算好传入；两者都无时
-            // 留空占位，轮播时圆点不跳。
+            // 年份行：vod_year 为空时首页以 TMDB 上映日期
+            // 兜底算好传入；两者都无时留空占位不跳动。
             Text(yearText)
                 .font(.system(size: 17, weight: .regular))
                 .foregroundStyle(captionColor)
                 .lineLimit(1)
                 .frame(height: 22)
-                .padding(.top, 2)
+                .padding(.top, 8)
             ratingRow
-                .padding(.top, 4)
+                .padding(.top, layout.isPad ? 6 : 0)
         }
+        .padding(.horizontal, layout.captionLeading ? 18 : 24)
         .padding(.bottom, bottomPadding)
         .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(video.name)
     }
 
-    /// 评分行（Android ScoreBadges）：豆瓣 + TMDB 双徽标，图标高 11、字 12 medium；
-    /// TMDB 分取匹配结果，豆瓣分取备注解析。
+    private func titleText(size: CGFloat,
+                           weight: Font.Weight) -> some View {
+        Text(video.name)
+            .font(.system(size: size, weight: weight))
+            .foregroundStyle(captionColor)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .multilineTextAlignment(textAlignment)
+    }
+
+    /// 评分行：iPad Rex 顺序 TMDB 图标+分 → 豆瓣徽标+分，
+    /// 图标高 16、数字 15（截图量测）；Rex 中间粉色评分
+    /// 无对应数据源，不做假项。手机保持原样：豆瓣+分 →
+    /// TMDB 胶囊+分，徽标高 11、数字 12。
     private var ratingRow: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 3) {
-                Text("豆")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 11, height: 11)
-                    .background(RoundedRectangle(cornerRadius: 2.5).fill(Color(.sRGB, red: 0, green: 0.71, blue: 0.11, opacity: 1)))
-                if let rating = HeroCarouselView.rating(from: video.note) {
-                    Text(String(format: "%.1f", rating))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(captionColor)
-                }
-            }
-            HStack(spacing: 3) {
-                Text("TMDB")
-                    .font(.system(size: 7, weight: .heavy))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 3)
-                    .frame(height: 11)
-                    .background(RoundedRectangle(cornerRadius: 2.5).fill(Color(.sRGB, red: 0.05, green: 0.72, blue: 0.65, opacity: 1)))
-                if let tmdbRating {
-                    Text(tmdbRating)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(captionColor)
-                }
+        HStack(spacing: 10) {
+            if layout.isPad {
+                tmdbRatingItem
+                doubanRatingItem
+            } else {
+                doubanRatingItem
+                tmdbRatingItem
             }
         }
-        .frame(height: 13)
+        .frame(height: layout.isPad ? 18 : 11)
+    }
+
+    private var badgeHeight: CGFloat { layout.isPad ? 16 : 11 }
+    private var ratingFontSize: CGFloat { layout.isPad ? 15 : 12 }
+
+    private var tmdbRatingItem: some View {
+        HStack(spacing: 4) {
+            Text("TMDB")
+                .font(.system(size: layout.isPad ? 9 : 7,
+                              weight: .heavy))
+                .foregroundStyle(.white)
+                .padding(.horizontal, layout.isPad ? 4 : 3)
+                .frame(height: badgeHeight)
+                .background(RoundedRectangle(cornerRadius: 3.5).fill(Color(.sRGB, red: 0.05, green: 0.72, blue: 0.65, opacity: 1)))
+            if let tmdbRating {
+                Text(tmdbRating)
+                    .font(.system(size: ratingFontSize,
+                                  weight: .medium))
+                    .foregroundStyle(captionColor)
+            }
+        }
+    }
+
+    private var doubanRatingItem: some View {
+        HStack(spacing: 4) {
+            Text("豆")
+                .font(.system(size: layout.isPad ? 11 : 8,
+                              weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: badgeHeight, height: badgeHeight)
+                .background(RoundedRectangle(cornerRadius: 3.5).fill(Color(.sRGB, red: 0, green: 0.71, blue: 0.11, opacity: 1)))
+            if let rating = HeroCarouselView.rating(from: video.note) {
+                Text(String(format: "%.1f", rating))
+                    .font(.system(size: ratingFontSize,
+                                  weight: .medium))
+                    .foregroundStyle(captionColor)
+            }
+        }
     }
 }
 

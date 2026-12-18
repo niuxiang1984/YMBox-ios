@@ -227,20 +227,11 @@ extension View {
 }
 
 private struct SettingsDockAutoHideModifier: ViewModifier {
-    @ObservedObject private var store = DockVisibilityStore.shared
-
-    @ViewBuilder
     func body(content: Content) -> some View {
-        #if os(iOS)
-        if #available(iOS 26.0, *),
-           UIDevice.current.userInterfaceIdiom == .pad {
-            content.toolbar(store.settingsScrolledPast ? .hidden : .visible,
-                            for: .tabBar)
-        } else {
-            content
-        }
-        #else
+        // iPad 导航已改顶部 dock、系统 tabBar 恒隐藏，
+        // 不再随设置页滚动显隐系统栏（旧逻辑会把底部栏
+        // 误放出来与顶部 dock 并存）。保留修饰符入口，
+        // 调用方无需改。
         content
-        #endif
     }
 }

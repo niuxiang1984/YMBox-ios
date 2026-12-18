@@ -1,5 +1,8 @@
 import SwiftUI
 import SwiftData
+#if os(iOS)
+import UIKit
+#endif
 
 /// 「全部 ›」进入的独立分类列表页：复用 3 列网格与分页，
 /// 顶部第一组筛选内联胶囊行 + 漏斗弹层（仅源声明 filters）。
@@ -17,6 +20,16 @@ struct CategoryListView: View {
 
     @StateObject private var viewModel: CategoryListViewModel
     @State private var showFilterSheet = false
+    /// iPad 顶部 dock 隐藏登记（同详情页口径）；手机
+    /// 不登记，保持原 dock 显隐（只改 iPad）。
+    @State private var dockToken = UUID()
+    private var isPadDevice: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        return false
+        #endif
+    }
 
     init(sort: MovieSort.SortData, initialFilters: [String: String] = [:],
          tapToSearch: Bool = false,
@@ -65,6 +78,12 @@ struct CategoryListView: View {
             HomeFilterSheet(filters: sort.filters, selections: viewModel.filters) { selections in
                 viewModel.applyFilters(selections)
             }
+        }
+        .onAppear {
+            if isPadDevice { DockVisibilityStore.shared.hide(dockToken) }
+        }
+        .onDisappear {
+            if isPadDevice { DockVisibilityStore.shared.show(dockToken) }
         }
         .task { await viewModel.loadFirstPageIfNeeded() }
         .refreshable { await viewModel.refresh() }

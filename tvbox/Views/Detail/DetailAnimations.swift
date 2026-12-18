@@ -36,7 +36,10 @@ private enum TicketTimeline {
 
 #if os(iOS)
 private final class TiltFilterBox {
+    /// 低通滤波内部值（不经死区截断，保持连续）。
     var value: CGFloat = 0
+    /// 本轮动画起点：落地后冻结倾斜输入用。
+    var startDate: Date?
 }
 #endif
 
@@ -143,7 +146,10 @@ struct FollowTicketOverlay: View {
             return 0
         }()
 
-        // 落地横向偏移冻结在落脚点，不滑回正中。
+        // 落地横向偏移冻结在落脚点，不滑回正中。driftFactor 落地后
+        // 恒为 1，真正冻结靠 startTilt 落地时刻停更 tilt——否则
+        // driftX 仍被 60Hz 加速度计（含落地触觉震动）实时驱动，
+        // 票根落地后左右快速抖动。
         let driftFactor: CGFloat = p < TicketTimeline.pOut ? 0 : fallNorm
         let maxDrift = (w - ticketW) * 0.5
         let driftX = min(max(w * 0.36 * tilt * driftFactor, -maxDrift), maxDrift)
@@ -181,10 +187,22 @@ struct FollowTicketOverlay: View {
 
     private func startTilt() {
         #if os(iOS)
+        tiltBox.value = 0
+        tiltBox.startDate = Date()
+        tilt = 0
         guard motionManager.isAccelerometerAvailable else { return }
         motionManager.accelerometerUpdateInterval = 1.0 / 60.0
         motionManager.startAccelerometerUpdates(to: .main) { data, _ in
             guard let x = data?.acceleration.x else { return }
+            // 落地（pFall）起冻结倾斜输入：driftX/rot 不再被手抖与
+            // 落地触觉震动驱动，票根停在落脚点；rot 的衰减公式
+            // 乘冻结 tilt 仍平滑回正。stopTilt 在动画结束才停传感器，
+            // 不在这里停，避免与 task 时序耦合。
+            if let start = tiltBox.startDate,
+               Date().timeIntervalSince(start)
+                   >= TicketTimeline.duration * Double(TicketTimeline.pFall) {
+                return
+            }
             // 抖动根源：原始加速度计含手抖高频噪声，60Hz 直驱
             // rotation/drift 使票根肉眼抖。低通滤波（α=0.12）+
             // 死区平滑，只保留缓慢倾斜趋势（Android 传感器同有滤波）。
@@ -193,8 +211,13 @@ struct FollowTicketOverlay: View {
             // tilt>0 = 向右漂移落点 + 顺时针倾斜，与 driftX/rot 同号。
             let raw = min(max(CGFloat(x / 0.4), -1), 1)
             let filtered = tiltBox.value + (raw - tiltBox.value) * 0.12
-            tiltBox.value = abs(filtered) < 0.02 ? 0 : filtered
-            tilt = tiltBox.value
+            tiltBox.value = filtered
+            // 平滑死区：旧版 abs<0.02 直接归零，滤波值在阈值附近
+            // 来回穿越时 tilt 在 0 与 ±0.02 间跳变，driftX 每跳
+            // 约 0.36×屏宽×0.02≈2.8pt，放大左右抖动。改成超出
+            // 死区的部分线性映射，输出连续、满量程仍为 ±1。
+            let magnitude = max(abs(filtered) - 0.02, 0) / 0.98
+            tilt = filtered < 0 ? -magnitude : magnitude
         }
         #endif
     }
@@ -207,13 +230,13 @@ struct FollowTicketOverlay: View {
 
     private func hapticPulse() {
         #if os(iOS)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.35)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
         #endif
     }
 
     private func hapticLand() {
         #if os(iOS)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 0.6)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 0.8)
         #endif
     }
 }

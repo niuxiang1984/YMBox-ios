@@ -244,3 +244,47 @@ test('tracked http module keeps ServerResponse class identity for light-my-reque
   MockResponse.prototype = Object.create(wrapped.ServerResponse.prototype);
   assert.doesNotThrow(() => new MockResponse({ method: 'GET' }));
 });
+
+test('catalog timeout preserves warm session and retries once instead of re-evaluating bundle', async t => {
+  const staging = fileURLToPath(new URL('../../build/DerivedData/Tests/MobileSpider/', import.meta.url));
+  await mkdir(staging, { recursive: true });
+  const root = await mkdtemp(path.join(staging, 'catalog-timeout-'));
+  let enginesCreated = 0;
+  let catalogCalls = 0;
+  const manager = new CatVodManager({
+    nodeBundleRuntimeDir: root, workerTimeoutMs: 100,
+    catVodCatalogTimeoutMs: 100, catVodIdleMs: 60000,
+    catVodMaxSessions: 1, workerMaxLineBytes: 1024 * 1024,
+    createEngine: async () => {
+      enginesCreated += 1;
+      return {
+        listenStatus: { listening: true, host: '127.0.0.1', port: 9988, error: '' },
+        async handle(message) {
+          if (message.type !== 'catalog') return {};
+          catalogCalls += 1;
+          // First /config hangs past the budget (dead
+          // post-background sockets); the retry answers.
+          if (catalogCalls === 1) {
+            await new Promise(resolve => setTimeout(resolve, 400));
+          }
+          return { sites: [{ key: site.key }],
+            listen: { listening: true, host: '127.0.0.1', port: 9988, error: '' } };
+        },
+        async suspendListen() { return this.listenStatus; },
+        async resumeListen() { return this.listenStatus; },
+        async repairListen() { return this.listenStatus; },
+        async stop() {}
+      };
+    }
+  });
+  t.after(async () => {
+    manager.close();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await rm(root, { recursive: true, force: true });
+  });
+  const result = await manager.catalog(artifact);
+  assert.equal(result.sites[0].key, site.key);
+  assert.equal(enginesCreated, 1, 'bundle evaluated once, no degraded re-evaluation');
+  assert.equal(catalogCalls, 2, 'one automatic catalog retry');
+  assert.equal(manager.sessions.get(artifact.digest).closed, false);
+});

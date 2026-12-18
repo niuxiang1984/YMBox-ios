@@ -25,7 +25,11 @@ struct LyricCandidate: Identifiable, Equatable, Sendable {
 }
 
 enum LyricsService {
-    /// 手动选择记忆：同片同集下次直接用（持久化歌词行）。
+    /// 歌词记忆：手动选择与高分自动匹配同片同集下次直接用
+    /// （持久化歌词行），不再七源重搜（用户 2026-12-17：
+    /// 已匹配好播放一会又重新匹配还卡一下——自动匹配此前
+    /// 不落盘、也不进内存缓存，音频页一重建或片名/集名
+    /// 口径一变就全量重搜）。
     private static let choiceKey = "audio_lyric_choice_v1"
 
     private struct StoredChoice: Codable {
@@ -33,34 +37,151 @@ enum LyricsService {
         var trackName: String
         var artistName: String
         var lines: [LyricLineItem]
+        /// 落盘时间（旧存档无此字段，淘汰时最先走）。
+        var savedAt: Date? = nil
     }
 
-    static func signature(title: String, episode: String) -> String {
-        "\(title)|\(episode)"
+    /// 缓存键：片名/集名归一化（剥画质标签、标点空格，
+    /// 同画面适配口径），详情迟到/缓存刷新换名口径不
+    /// 触发重匹配。
+    static func cacheKey(title: String, episode: String) -> String {
+        "\(TmdbService.normalize(title))|\(TmdbService.normalize(episode))"
+    }
+
+    /// 旧存档键（原始片名|集名）的归一化形态，迁移命中用。
+    private static func normalizedLegacyKey(_ key: String) -> String {
+        guard let split = key.lastIndex(of: "|") else {
+            return TmdbService.normalize(key)
+        }
+        return cacheKey(title: String(key[..<split]),
+                        episode: String(key[key.index(after: split)...]))
+    }
+
+    // 记忆表整表只解码一次并内存持有（同 TMDB 落盘缓存
+    // 口径）：旧版每次查/写都整表重复解码，条目多了在
+    // 主线程就是一卡。读写都在 autoMatchLock 内。
+    private nonisolated(unsafe) static var storedChoicesCache: [String: StoredChoice]?
+
+    private static func storedChoices() -> [String: StoredChoice] {
+        autoMatchLock.lock()
+        defer { autoMatchLock.unlock() }
+        if let storedChoicesCache { return storedChoicesCache }
+        let dict: [String: StoredChoice]
+        if let data = UserDefaults.standard.data(forKey: choiceKey),
+           let decoded = try? JSONDecoder().decode(
+            [String: StoredChoice].self, from: data) {
+            dict = decoded
+        } else {
+            dict = [:]
+        }
+        storedChoicesCache = dict
+        return dict
     }
 
     static func rememberedChoice(title: String, episode: String) -> LyricCandidate? {
-        guard let data = UserDefaults.standard.data(forKey: choiceKey),
-              let dict = try? JSONDecoder().decode([String: StoredChoice].self, from: data),
-              let stored = dict[signature(title: title, episode: episode)],
-              !stored.lines.isEmpty else { return nil }
+        let dict = storedChoices()
+        let key = cacheKey(title: title, episode: episode)
+        let stored = dict[key]
+            ?? dict.first { normalizedLegacyKey($0.key) == key }?.value
+        guard let stored, !stored.lines.isEmpty else { return nil }
         return LyricCandidate(source: stored.source, trackName: stored.trackName,
                               artistName: stored.artistName, score: Int.max,
                               lines: stored.lines)
     }
 
+    /// 落盘串行队列：整表编码不压主线程（匹配命中那一下
+    /// 不卡），会话缓存同步先行、重建立即命中。
+    private static let persistQueue = DispatchQueue(
+        label: "lyrics.remember.persist")
+
     static func remember(_ candidate: LyricCandidate, title: String, episode: String) {
-        var dict: [String: StoredChoice] = [:]
-        if let data = UserDefaults.standard.data(forKey: choiceKey),
-           let existing = try? JSONDecoder().decode([String: StoredChoice].self, from: data) {
-            dict = existing
+        storeAutoMatch(candidate, title: title, episode: episode)
+        persistQueue.async {
+            var dict = storedChoices()
+            let key = cacheKey(title: title, episode: episode)
+            // 同歌旧口径键清掉，只留归一化键。
+            dict = dict.filter { normalizedLegacyKey($0.key) != key }
+            dict[key] = StoredChoice(
+                source: candidate.source, trackName: candidate.trackName,
+                artistName: candidate.artistName, lines: candidate.lines,
+                savedAt: Date())
+            if dict.count > 300 {
+                let sorted = dict.sorted {
+                    ($0.value.savedAt ?? .distantPast)
+                        < ($1.value.savedAt ?? .distantPast)
+                }
+                for stale in sorted.prefix(dict.count - 300) {
+                    dict[stale.key] = nil
+                }
+            }
+            if let data = try? JSONEncoder().encode(dict) {
+                UserDefaults.standard.set(data, forKey: choiceKey)
+            }
+            autoMatchLock.lock()
+            storedChoicesCache = dict
+            autoMatchLock.unlock()
         }
-        dict[signature(title: title, episode: episode)] = StoredChoice(
-            source: candidate.source, trackName: candidate.trackName,
-            artistName: candidate.artistName, lines: candidate.lines)
-        if let data = try? JSONEncoder().encode(dict) {
-            UserDefaults.standard.set(data, forKey: choiceKey)
+    }
+
+    /// 等待落盘队列清空（测试用；生产路径不调用）。
+    static func flushRememberWrites() {
+        persistQueue.sync {}
+    }
+
+    // MARK: 自动匹配会话缓存
+    //
+    // 音频页重建（重解析/换线重建播放器子树、进出音频模式、
+    // 切歌再切回）时直接命中，不再七源重搜与播放抢带宽。
+    // 命中结果整个会话有效；未找到只记 10 分钟，防网络
+    // 抽风一次就整会话无歌词（手动搜索不受影响）。
+
+    private struct AutoMatchEntry {
+        var candidate: LyricCandidate?
+        var at: Date
+    }
+
+    private static let autoMatchLock = NSLock()
+    // 全部读写都在 autoMatchLock 内，故 nonisolated(unsafe)。
+    private nonisolated(unsafe) static var autoMatchCache: [String: AutoMatchEntry] = [:]
+
+    enum AutoMatchLookup {
+        case miss
+        /// 命中：candidate 为 nil 表示此前搜过且未找到。
+        case hit(LyricCandidate?)
+    }
+
+    static func cachedAutoMatch(title: String, episode: String) -> AutoMatchLookup {
+        let key = cacheKey(title: title, episode: episode)
+        autoMatchLock.lock()
+        defer { autoMatchLock.unlock() }
+        guard let entry = autoMatchCache[key] else { return .miss }
+        if entry.candidate == nil,
+           Date().timeIntervalSince(entry.at) > 600 {
+            autoMatchCache[key] = nil
+            return .miss
         }
+        return .hit(entry.candidate)
+    }
+
+    static func storeAutoMatch(_ candidate: LyricCandidate?,
+                               title: String, episode: String) {
+        let key = cacheKey(title: title, episode: episode)
+        autoMatchLock.lock()
+        defer { autoMatchLock.unlock() }
+        autoMatchCache[key] = AutoMatchEntry(candidate: candidate, at: Date())
+        if autoMatchCache.count > 200 {
+            let sorted = autoMatchCache.sorted { $0.value.at < $1.value.at }
+            for stale in sorted.prefix(autoMatchCache.count - 200) {
+                autoMatchCache[stale.key] = nil
+            }
+        }
+    }
+
+    static func clearAutoMatchCache() {
+        autoMatchLock.lock()
+        defer { autoMatchLock.unlock() }
+        autoMatchCache = [:]
+        storedChoicesCache = nil
     }
 
     /// 搜索关键词：集名像歌名时优先集名，否则片名；「第X集」类
@@ -83,17 +204,21 @@ enum LyricsService {
     }
 
     /// 七源并行搜索，先到先显：每源完成即回调当前候选（按分降序），
-    /// 全部完成回调 complete=true。取消时静默结束。
+    /// 全部完成回调 complete=true。回调返回 true 表示已采用
+    /// 高分结果，立即取消其余在途源——旧版采用后仍等七源
+    /// 全部跑完（每源两轮关键词搜索+两份歌词拉取），与播放/
+    /// 预缓存抢带宽与 CPU，播一会卡一下即此。取消时静默结束。
     static func search(title: String, episode: String, duration: Double,
-                       onUpdate: @escaping @MainActor ([LyricCandidate], Bool) -> Void) async {
+                       onUpdate: @escaping @MainActor ([LyricCandidate], Bool) -> Bool) async {
         let keywords = keywords(title: title, episode: episode)
         guard !keywords.isEmpty else {
-            await onUpdate([], true)
+            _ = await onUpdate([], true)
             return
         }
         let wantedTitle = keywords[0]
         let wantedArtist = keywords.count > 1 ? title : ""
         var collected: [LyricCandidate] = []
+        var stoppedEarly = false
         await withTaskGroup(of: [LyricCandidate].self) { group in
             let sources: [@Sendable () async -> [LyricCandidate]] = [
                 { await netease(keywords: keywords, wanted: wantedTitle, artist: wantedArtist, duration: duration) },
@@ -109,13 +234,17 @@ enum LyricsService {
             }
             for await batch in group {
                 if Task.isCancelled { return }
+                if stoppedEarly { continue }
                 collected.append(contentsOf: batch)
                 let sorted = collected.sorted { $0.score > $1.score }
-                await onUpdate(sorted, false)
+                if await onUpdate(sorted, false) {
+                    stoppedEarly = true
+                    group.cancelAll()
+                }
             }
         }
-        if !Task.isCancelled {
-            await onUpdate(collected.sorted { $0.score > $1.score }, true)
+        if !Task.isCancelled, !stoppedEarly {
+            _ = await onUpdate(collected.sorted { $0.score > $1.score }, true)
         }
     }
 

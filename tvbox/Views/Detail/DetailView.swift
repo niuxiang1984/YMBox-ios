@@ -13,6 +13,70 @@ private struct DetailScrollOffsetKey: PreferenceKey {
     }
 }
 
+/// 详情 Hero 几何（2026-12-18 iPad 对齐 Rex 截图量测）：
+/// iPad 竖屏羽化结束约屏高 78%、Logo 顶约 62%，横屏
+/// 羽化约 73%、Logo 顶约 50%；容器高为屏高减状态栏与
+/// Home 指示条（legacyContainerSize），换算系数同首页
+/// 0.82/0.76。信息块左对齐、边距 22，播放胶囊右侧列
+/// 竖屏宽约屏宽 36%/横屏 28%，简介宽约屏宽 60%。
+/// 手机不参与本轮对齐（用户 2026-12-18）：海报头高
+/// 0.71 钳 460~700、居中信息块、边距 16 全原样，
+/// 本结构手机字段仅供断言原指标。
+struct DetailHeroLayout: Equatable {
+    var isPad: Bool
+    var isWide: Bool
+    var posterHeight: CGFloat
+    /// iPad 羽化起点（框内 y）：Logo 顶上方约 44 起，
+    /// 带尾在框底走完到纯取色底，无镜像延展。
+    var featherStartY: CGFloat
+    var sideMargin: CGFloat
+    var playCapsuleWidth: CGFloat
+    /// 播放胶囊高：按同行左侧元信息+评分两行总高
+    /// （约 16+12+16=44）加呼吸定 54，落在 Rex
+    /// 量测 58~64 的下沿附近；无元信息时不缩高，
+    /// 两行文案不挤压。
+    var playCapsuleHeight: CGFloat
+    var synopsisWidth: CGFloat
+    var actionIconSize: CGFloat
+    var actionSpacing: CGFloat
+    var infoBottomPadding: CGFloat
+
+    static func layout(containerWidth: CGFloat,
+                       containerHeight: CGFloat) -> DetailHeroLayout {
+        #if os(iOS)
+        // 与首页/取图同口径：容器短边≥600 判 iPad，
+        // 排除 iPhone 横屏与 iPad 分屏窄窗（窄窗走手机形态）。
+        let isPad = min(containerWidth, containerHeight) >= 600
+        #else
+        let isPad = false
+        #endif
+        return layout(containerWidth: containerWidth,
+                      containerHeight: containerHeight, isPad: isPad)
+    }
+
+    static func layout(containerWidth: CGFloat,
+                       containerHeight: CGFloat,
+                       isPad: Bool) -> DetailHeroLayout {
+        let isWide = containerWidth > containerHeight
+        let posterHeight = isPad
+            ? containerHeight * (isWide ? 0.76 : 0.82)
+            : min(700, max(460, containerHeight * 0.71))
+        return DetailHeroLayout(
+            isPad: isPad,
+            isWide: isWide,
+            posterHeight: posterHeight,
+            featherStartY: posterHeight - 230,
+            sideMargin: isPad ? 22 : 16,
+            playCapsuleWidth: isPad
+                ? containerWidth * (isWide ? 0.28 : 0.36) : 0,
+            playCapsuleHeight: 54,
+            synopsisWidth: isPad ? containerWidth * 0.60 : 0,
+            actionIconSize: 25,
+            actionSpacing: isWide ? 44 : 18,
+            infoBottomPadding: 14)
+    }
+}
+
 /// 详情页 - 对齐 Android 壳子详情页（手机竖屏规格，dp→pt 1:1）。
 ///
 /// 骨架：单列滚动，依次 Hero（海报+标题+简介+评分行+播放/四键）、选集、
@@ -151,11 +215,15 @@ struct DetailView: View {
     /// reveal 兜底 CADisplayLink 驱动（vsync 对齐）。
     @State private var discRevealLink = DiscRevealDisplayLink()
     #endif
-    /// 光碟转场海报头高：与详情海报头同口径（容器高
-    /// 0.71 钳 460~700），容器未量到时传 nil 走估算。
+    /// 光碟转场海报头高：与详情海报头同口径（iPad 按
+    /// Rex 占屏比、手机 0.71 钳 460~700），容器未量到
+    /// 时传 nil 走估算。光碟封面图口径不变。
     private var discPosterHeight: CGFloat? {
         detailContainerHeight > 0
-            ? min(700, max(460, detailContainerHeight * 0.71)) : nil
+            ? DetailHeroLayout.layout(
+                containerWidth: detailContainerWidth,
+                containerHeight: detailContainerHeight).posterHeight
+            : nil
     }
     /// 光碟进出场封面：与详情页 Hero 显示同一张图（同选图口径，
     /// 含轮播当前张；iPad 竖屏竖海报/横屏 backdrop），
@@ -414,14 +482,27 @@ struct DetailView: View {
     /// loadedImage 直接替换是硬切，.transition 不触发）；
     /// 轮播池已预取，新图首帧命中缓存不闪占位。
     private func heroPosterContent(posterURL: URL?,
-                                   innerMask: LinearGradient) -> some View {
+                                   innerMask: LinearGradient,
+                                   topAlignedSize: CGSize? = nil) -> some View {
         CachedAsyncImage(
             url: posterURL,
             maxPixelSize: 1600,
             keepPreviousOnURLChange: true
         ) { image in
-            image.resizable().aspectRatio(contentMode: .fill)
-                .mask(innerMask)
+            if let topAlignedSize {
+                // iPad Rex 口径：全宽 fill 放大、顶对齐，
+                // 溢出底部裁切（竖屏竖海报只露顶部约七成
+                // 不切头、横屏 backdrop 近乎完整）；羽化
+                // 蒙版由调用方在定框后统一挂，锚点按框算。
+                image.resizable().aspectRatio(contentMode: .fill)
+                    .frame(width: topAlignedSize.width,
+                           height: topAlignedSize.height,
+                           alignment: .top)
+                    .clipped()
+            } else {
+                image.resizable().aspectRatio(contentMode: .fill)
+                    .mask(innerMask)
+            }
         } placeholder: {
             // 首帧先顶卡片小图缓存（540 档同步命中），大图就绪替换。
             if let seed = CachedAsyncImage<AnyView, AnyView>.cachedImage(
@@ -430,13 +511,62 @@ struct DetailView: View {
                 Image(nsImage: seed).resizable().aspectRatio(contentMode: .fill)
                 .mask(innerMask)
                 #else
-                Image(uiImage: seed).resizable().aspectRatio(contentMode: .fill)
-                .mask(innerMask)
+                if let topAlignedSize {
+                    Image(uiImage: seed).resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: topAlignedSize.width,
+                               height: topAlignedSize.height,
+                               alignment: .top)
+                        .clipped()
+                } else {
+                    Image(uiImage: seed).resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .mask(innerMask)
+                }
                 #endif
+            } else if let topAlignedSize {
+                Rectangle().fill(backdropTintColor)
+                    .frame(width: topAlignedSize.width,
+                           height: topAlignedSize.height)
             } else {
                 Rectangle().fill(backdropTintColor)
             }
         }
+    }
+
+    /// iPad 海报头（对齐 Rex）：顶对齐 fill 底裁，羽化
+    /// 自 Logo 上方起、框内走完到纯取色底，取消旧竖屏
+    /// 镜像延展条（评分行接缝线来源）；下拉放大同手机。
+    /// 取图口径不变（无字优先/尺寸档/轮播照旧）。
+    private func padHeroPoster(width: CGFloat, height: CGFloat,
+                               containerSize: CGSize,
+                               layout: DetailHeroLayout) -> some View {
+        let posterURL = detailHeroPosterURL(size: containerSize)
+        return ZStack {
+            heroPosterContent(
+                posterURL: posterURL,
+                innerMask: LinearGradient(
+                    colors: [.white, .white],
+                    startPoint: .top, endPoint: .bottom),
+                topAlignedSize: CGSize(width: width, height: height))
+            .id(posterURL?.absoluteString ?? "")
+            .transition(.opacity)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.8),
+                   value: posterURL?.absoluteString ?? "")
+        .brightness(0.03)
+        .saturation(1.08)
+        .frame(width: width, height: height)
+        .clipped()
+        .mask(HeroCarouselView.featherSegmentMask(
+            startY: layout.featherStartY,
+            bandLength: max(height - layout.featherStartY, 1),
+            frameHeight: height))
+        .scaleEffect(reduceMotion ? 1 : 1 + min(detailPullDistance, 160) / 640,
+                     anchor: .top)
+        .offset(y: -detailPullDistance)
+        .clipShape(TopExtendedClip(extra: detailPullDistance + 2,
+                                   bottomExtra: 0))
     }
 
     private var displayYear: String {
@@ -1306,7 +1436,11 @@ struct DetailView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 28)
                     } else if !viewModel.currentEpisodes.isEmpty {
-                        episodeSection(pageWidth: size.width)
+                        episodeSection(
+                            pageWidth: size.width,
+                            isPad: DetailHeroLayout.layout(
+                                containerWidth: size.width,
+                                containerHeight: size.height).isPad)
                             // 来源行删除后播放行与选集标题行距 14。
                             .padding(.top, 14)
                     } else if !viewModel.isLoading {
@@ -1355,7 +1489,12 @@ struct DetailView: View {
     /// 文字切换量，故封顶 640 深滚不再触发重绘；步进 4pt，
     /// 文字切换点跨越单独放行保切换时机。
     private func updateScrollOffset(_ offset: CGFloat) {
-        let capped = min(offset, 640)
+        // iPad 竖屏海报框加高后上滑过渡终点约 800，封顶
+        // 同步放宽到 840 防底色渐变走不完；手机封顶 640 不变。
+        let isPad = DetailHeroLayout.layout(
+            containerWidth: detailContainerWidth,
+            containerHeight: detailContainerHeight).isPad
+        let capped = min(offset, isPad ? 840 : 640)
         let switchOffset = pageTextSwitchOffset
         let crossedSwitch = (capped - switchOffset) * (scrollOffset - switchOffset) <= 0
             && capped != scrollOffset
@@ -1374,9 +1513,12 @@ struct DetailView: View {
     /// 容器约 809、旧头高 0.68×809≈550，截图选集卡图底
     /// 约 893、距屏底约 63；还原容器约 863 后 0.71×863
     /// ≈613，整页净下移约 63，卡图底约贴屏底 956。
-    /// 上下限防小屏溢出/大屏空太多（iPad 仍钳 700）。
+    /// 上下限防小屏溢出/大屏空太多；iPad 去掉 700 上限，
+    /// 按 Rex 占屏比（竖 0.82/横 0.76 容器高，见
+    /// DetailHeroLayout），选集卡片首屏只露卡头为预期。
     private func detailPosterHeight(size: CGSize) -> CGFloat {
-        min(700, max(460, size.height * 0.71))
+        DetailHeroLayout.layout(containerWidth: size.width,
+                                containerHeight: size.height).posterHeight
     }
 
     /// 上滑过渡进度（同首页 Rex 双主题）：底色/海报淡出共用
@@ -1403,12 +1545,19 @@ struct DetailView: View {
     /// 行高半 24，减屏幕中线即切换滚动量。屏高未实测到时以
     /// 容器高 + 约 93 近似（首帧滚动量为 0，不影响停顶白字）。
     private var pageTextSwitchOffset: CGFloat {
-        let posterHeight = detailPosterHeight(
-            size: CGSize(width: 0, height: detailContainerHeight))
-        let playRowCenterY = posterHeight
-            + (metaParts.isEmpty ? 8 : 0) + 16
-            + (synopsis.isEmpty ? 0 : 45)
-            + 10 + 24
+        let layout = DetailHeroLayout.layout(
+            containerWidth: detailContainerWidth,
+            containerHeight: detailContainerHeight)
+        let posterHeight = layout.posterHeight
+        // iPad 播放胶囊在海报框内右列，与元信息/评分同排，
+        // 中心在框底上方底距+半胶囊高；手机原公式不变。
+        let playRowCenterY = layout.isPad
+            ? posterHeight - layout.infoBottomPadding
+                - layout.playCapsuleHeight / 2
+            : posterHeight
+                + (metaParts.isEmpty ? 8 : 0) + 16
+                + (synopsis.isEmpty ? 0 : 45)
+                + 10 + 24
         let midline = (detailScreenHeight > 0
             ? detailScreenHeight : detailContainerHeight + 93) / 2
         return max(playRowCenterY - midline, 0)
@@ -1427,7 +1576,20 @@ struct DetailView: View {
 
     private var pageSecondaryColor: Color { pageTextColor.opacity(0.72) }
 
+    @ViewBuilder
     private func hero(size: CGSize, topInset: CGFloat) -> some View {
+        // iPad 走 Rex 对齐布局（2026-12-18 用户逐项决定），
+        // 手机/macOS 走原布局零变化。
+        let layout = DetailHeroLayout.layout(
+            containerWidth: size.width, containerHeight: size.height)
+        if layout.isPad {
+            padHero(size: size, layout: layout)
+        } else {
+            phoneHero(size: size)
+        }
+    }
+
+    private func phoneHero(size: CGSize) -> some View {
         // 头图对齐 Rex（同首页）：全幅竖版海报约 71% 还原容器高，
         // 底部羽化渐变到取色底，Logo/元信息叠在羽化区，播放行
         // 与简介紧随其下，信息与海报一体无分段。Logo 起整页
@@ -1482,7 +1644,7 @@ struct DetailView: View {
                 // 元信息行底距 8 + 此处 0 = 与评分行距 8，
                 // 同评分与简介行距（用户 2026-12-12）；无元信息时
                 // 保留 8，避免 Logo 贴评分行。
-                dualRatingRow
+                dualRatingRow()
                     .padding(.top, metaParts.isEmpty ? 8 : 0)
                 if !synopsis.isEmpty {
                     Text(synopsis)
@@ -1505,6 +1667,200 @@ struct DetailView: View {
             .padding(.horizontal, 16)
         }
         .frame(maxWidth: .infinity)
+    }
+
+    // MARK: - iPad Hero（对齐 Rex，2026-12-18）
+
+    /// iPad 详情头：大海报框（竖 0.82/横 0.76 容器高）+
+    /// 左下信息块（Logo/元信息/评分左对齐）+ 右侧播放
+    /// 胶囊与元信息/评分同排 + 全宽分隔线 + 简介（宽约
+    /// 60%）与五裸图标行。顶栏、选集标题/卡片、折叠线
+    /// 以下、雾效、上滑变色均保留现有（用户逐项决定）。
+    private func padHero(size: CGSize,
+                         layout: DetailHeroLayout) -> some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .bottom) {
+                padHeroPoster(width: size.width,
+                              height: layout.posterHeight,
+                              containerSize: size, layout: layout)
+                    .opacity(1 - scrollProgress(size: size) * 0.85)
+                    .blur(radius: (scrollProgress(size: size) * 5).rounded() * 2)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    padLogo(size: size)
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if !metaParts.isEmpty {
+                                metaLine
+                            }
+                            dualRatingRow(alignment: .leading)
+                        }
+                        Spacer(minLength: 0)
+                        padPlayCapsule(layout: layout)
+                    }
+                }
+                .padding(.horizontal, layout.sideMargin)
+                .padding(.bottom, layout.infoBottomPadding)
+            }
+            .frame(height: layout.posterHeight)
+
+            // 评分/播放行下方全宽 faint 分隔线（Rex 口径）。
+            Rectangle()
+                .fill(pageTextColor.opacity(0.18))
+                .frame(height: 0.5)
+
+            HStack(alignment: .top, spacing: 16) {
+                // 简介左对齐宽约屏宽 60%，右侧让给操作键；
+                // 点按展开全文保留。无简介时占位保操作键
+                // 位置不跳（降级：左侧留空）。
+                Text(synopsis)
+                    .font(.system(size: 14, weight: .medium))
+                    .lineSpacing(3)
+                    .foregroundStyle(pageTextColor.opacity(0.88))
+                    .frame(width: layout.synopsisWidth,
+                           alignment: .leading)
+                    .lineLimit(synopsisExpanded ? nil : 2)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                            synopsisExpanded.toggle()
+                        }
+                    }
+                Spacer(minLength: 0)
+                padActionRow(layout: layout)
+            }
+            .padding(.horizontal, layout.sideMargin)
+            .padding(.top, 14)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    /// iPad Logo：左对齐（横竖屏同左缘），尺寸口径不变
+    /// （宽上限屏宽 70%、高上限 110，位置对齐为主）。
+    @ViewBuilder
+    private func padLogo(size: CGSize) -> some View {
+        if let logoURL = tmdbMatch?.logoURL {
+            CachedAsyncImage(url: logoURL, maxPixelSize: 800) { image in
+                image.resizable().aspectRatio(contentMode: .fit)
+            } placeholder: {
+                Text(displayName)
+                    .font(.system(size: 28, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: size.width * 0.70, maxHeight: 110,
+                   alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+        } else {
+            Text(displayName)
+                .font(.system(size: 28, weight: .heavy))
+                .foregroundStyle(.white)
+                .lineSpacing(3)
+                .multilineTextAlignment(.leading)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+        }
+    }
+
+    /// iPad 播放胶囊（Rex 形态）：半透明玻璃、白字、
+    /// 内容居中成组；宽竖屏约屏宽 36%/横屏 28%，高按
+    /// 同行左侧两行总高定（见 DetailHeroLayout）。
+    /// 文案口径保留（继续播放/播放 + 季集 + 进度时间），
+    /// 进度填充改玻璃内白色半透明填充，不丢信息。
+    private func padPlayCapsule(layout: DetailHeroLayout) -> some View {
+        Button { playTapped() } label: {
+            ZStack(alignment: .leading) {
+                if hasProgress, progressFraction > 0 {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.20))
+                        .frame(width: layout.playCapsuleWidth
+                               * progressFraction)
+                }
+                HStack(spacing: 10) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(hasProgress ? "继续播放" : "播放")
+                            .font(.system(size: 15, weight: .bold))
+                            .lineLimit(1)
+                        Text(playSubtitle)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.75))
+                            .lineLimit(1)
+                    }
+                }
+                .foregroundStyle(Color.white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(width: layout.playCapsuleWidth,
+                   height: layout.playCapsuleHeight)
+            .clipShape(Capsule())
+            .glassCapsule(interactive: true, clear: true)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(hasProgress ? "继续播放" : "播放")
+    }
+
+    /// iPad 操作行：四键（音乐/换源/下载/追剧）+ 播出
+    /// 日历放最后，共五裸图标无胶囊底衬；图标尺寸按
+    /// 同行简介（14pt 两行）定 25。无日历数据时日历
+    /// 图标隐藏（不做假入口），其余四键照常；收藏仍在
+    /// 顶栏。日历入口由此图标承接，选集区玻璃整行
+    /// 入口在 iPad 移除防重复（手机保留整行）。
+    private func padActionRow(layout: DetailHeroLayout) -> some View {
+        HStack(spacing: layout.actionSpacing) {
+            padActionButton(icon: "music.note", label: "音乐",
+                            layout: layout) {
+                musicTapped()
+            }
+            padActionButton(icon: "arrow.left.arrow.right",
+                            label: "换源", layout: layout) {
+                showSourceSwitch = true
+            }
+            padActionButton(icon: "arrow.down.to.line",
+                            label: "下载", layout: layout) {
+                if viewModel.currentEpisodes.isEmpty {
+                    showToast("暂无可播放的内容")
+                } else {
+                    showDownloadSelection = true
+                }
+            }
+            padActionButton(
+                icon: isFollowing
+                    ? "calendar.badge.checkmark" : "calendar.badge.plus",
+                label: isFollowing ? "已追剧" : "追剧",
+                tint: isFollowing ? primary : pageTextColor,
+                layout: layout) {
+                toggleFollow()
+            }
+            if !calendarEpisodes.isEmpty {
+                padActionButton(icon: "calendar", label: "播出日历",
+                                layout: layout) {
+                    showCalendar = true
+                }
+            }
+        }
+        .frame(height: 44)
+    }
+
+    private func padActionButton(icon: String, label: String,
+                                 tint: Color? = nil,
+                                 layout: DetailHeroLayout,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: layout.actionIconSize,
+                              weight: .medium))
+                .foregroundStyle(tint ?? pageTextColor)
+                .frame(width: 38, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     /// Logo 下一行：日期 · 地区 · 集数（评分走双评分行）。
@@ -1561,8 +1917,9 @@ struct DetailView: View {
     }
 
     /// 双评分行（豆瓣 + TMDB，首页同款图标）：有分显数字，
-    /// 无分只显图标（用户 2026-12-12）。
-    private var dualRatingRow: some View {
+    /// 无分只显图标（用户 2026-12-12）。内容/顺序/豆瓣
+    /// 数字不变，iPad 仅改左对齐（位置对齐 Rex）。
+    private func dualRatingRow(alignment: Alignment = .center) -> some View {
         HStack(spacing: 10) {
             HStack(spacing: 4) {
                 Text("豆")
@@ -1592,7 +1949,7 @@ struct DetailView: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .center)
+        .frame(maxWidth: .infinity, alignment: alignment)
     }
 
     /// iOS 26 原生顶栏开关（同首页/dock 分流：新编译器 + iOS 26）。
@@ -1928,7 +2285,8 @@ struct DetailView: View {
         return 1
     }
 
-    private func episodeSection(pageWidth: CGFloat) -> some View {
+    private func episodeSection(pageWidth: CGFloat,
+                                isPad: Bool = false) -> some View {
         // 继续观看卡同宽（首页公式）：约半屏一张、第二张露出。
         let cardWidth = min(260, max(150, (pageWidth - 16 * 2 - 12) / 2))
         return VStack(alignment: .leading, spacing: 8) {
@@ -2000,7 +2358,10 @@ struct DetailView: View {
             }
             .padding(.horizontal, 16)
 
-            if !calendarEpisodes.isEmpty {
+            // iPad 日历入口已移到简介行末尾裸图标，整行
+            // 入口移除防重复；手机保留玻璃整行。范围胶囊
+            // 两边保留，选集卡片位置/大小不动。
+            if !isPad, !calendarEpisodes.isEmpty {
                 calendarRow
                     .padding(.horizontal, 16)
             }

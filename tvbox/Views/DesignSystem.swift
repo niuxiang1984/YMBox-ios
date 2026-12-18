@@ -652,6 +652,9 @@ extension View {
 enum DockLayout {
     static func bottomInset(legacy: CGFloat) -> CGFloat {
         #if os(iOS)
+        // iPad 导航已改顶部 dock（Rex 形态），底部无栏，
+        // 只留小间距；手机 iOS 26 原生栏占安全区同理。
+        if UIDevice.current.userInterfaceIdiom == .pad { return 12 }
         if #available(iOS 26.0, *) { return 12 }
         #endif
         return legacy
@@ -667,11 +670,9 @@ enum DockLayout {
     /// DockVisibilityStore.settingsScrolledPast）。iPhone
     /// 靠系统收缩 + 安全区已够，不加，免底部多一截空滚。
     static var settingsContentBottomPadding: CGFloat {
-        #if os(iOS)
-        return UIDevice.current.userInterfaceIdiom == .pad ? 96 : 0
-        #else
+        // iPad 底部 dock 已取消（改顶部 dock），最后一行
+        // 不再被挡，无需额外留白。
         return 0
-        #endif
     }
 }
 
@@ -756,6 +757,28 @@ struct HomeHeroTint: Equatable {
     var blue: Double
 
     var color: Color { Color(.sRGB, red: red, green: green, blue: blue, opacity: 1) }
+}
+
+/// iPad 底部白条修复（2026-12-18）：白条不是页面底色，
+/// 是详情页隐藏系统 tab bar、返回恢复后，系统给底边补的
+/// scroll edge 材质/栏背景，压在取色底上成贴底白条。
+/// b0ff985 把 scrollEdgeEffectHidden 挂在 TabView 容器上
+/// 未生效——该修饰符作用于具体滚动视图的边缘效果，容器层
+/// 挂载传不到 NavigationStack 内的首页 ScrollView。须直接
+/// 挂到滚动视图本体。仅 iPad 门控，手机路径零变化。
+extension View {
+    @ViewBuilder
+    func padBottomScrollEdgeHidden(isPad: Bool) -> some View {
+        #if compiler(>=6.2) && os(iOS)
+        if isPad, #available(iOS 26.0, *) {
+            self.scrollEdgeEffectHidden(true, for: .bottom)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
 }
 
 struct HomeHeroTintPreferenceKey: PreferenceKey {

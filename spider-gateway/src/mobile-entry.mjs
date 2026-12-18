@@ -77,6 +77,18 @@ export async function startMobileGateway(bridge, dependencies = {}) {
           await new Promise(resolve => setTimeout(resolve, 250));
         }
         if (desiredLifecycle !== "suspend") return;
+        const status = gateway.status().catVod;
+        if (status && ((status.activeInvokes || 0) > 0
+            || (status.pending || 0) > 0)) {
+          // Still busy after the grace window (e.g. a cold
+          // catalog load): tearing the listeners down now kills
+          // that request and the next foreground shows the
+          // interface-load timeout. iOS freezes the process
+          // anyway; skip this suspend, the next background
+          // retries it.
+          console.error("CatVod suspend skipped: requests still in flight");
+          return;
+        }
         await gateway.suspend();
       } else if (command === "resume") {
         address = await gateway.resume();

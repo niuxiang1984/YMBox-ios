@@ -65,7 +65,6 @@
 		2C85CE605FC864EB479F3CCC /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EE08247136FF788C621DA20 /* DesignSystem.swift */; };
 		2F841DB8CE3BFB7C4F391B52 /* PlayerEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2BF545AAFFFFD0B6F7B33E8 /* PlayerEngine.swift */; };
 		31468D8129A9AA418B483608 /* MPVPlayerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D9EC6108893C498348355B4 /* MPVPlayerTests.swift */; };
-		31E29EEE9AFD705899E79DC5 /* SourceVerificationProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21AF18B303C02A1E0DCBF3D2 /* SourceVerificationProbe.swift */; };
 		32340EF75714EF664DC9512D /* HomeViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C92A5E4E28B59BF75D39706 /* HomeViewModel.swift */; };
 		329F390FCD9530CE2B19B397 /* HapticManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF32540F2107786AF4ECD571 /* HapticManager.swift */; };
 		344D7D88524DF7093C7C0C46 /* OfflineDownloadStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7209FAE43D95188A8360052 /* OfflineDownloadStore.swift */; };
@@ -111,7 +110,6 @@
 		640316BBE978DC8256605DB8 /* CloudDriveLoginCredentialExtractorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 867925306B542157E68AD092 /* CloudDriveLoginCredentialExtractorTests.swift */; };
 		6440077E1CEE48CA3D26E12F /* SubtitleControlsSnapshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 350CC86FB49CFBF93FA0B4FE /* SubtitleControlsSnapshotTests.swift */; };
 		64CAE63B28190DBA68810B7A /* MPVKeyboardAction.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5311C411BDBF593035CDFEF /* MPVKeyboardAction.swift */; };
-		65E8D519BEBAAEDC44446DC6 /* SourceVerificationProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21AF18B303C02A1E0DCBF3D2 /* SourceVerificationProbe.swift */; };
 		6765DB90DA62DBEE185104F7 /* DetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 131429F267F6A418C282831A /* DetailView.swift */; };
 		67C81B5DB486E67F8BA234DA /* AppAppearanceModifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21C95CDC308292484E0B443B /* AppAppearanceModifier.swift */; };
 		6823F2E7A017C2A4337EC11E /* SearchResultGroupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2AC1D10F2D7C04F43C7FD550 /* SearchResultGroupTests.swift */; };
@@ -312,7 +310,6 @@
 		1D1616C471BF1291C5079DE7 /* VodInfoPlaybackRouteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VodInfoPlaybackRouteTests.swift; sourceTree = "<group>"; };
 		1D238090F2A93DF3001E96E0 /* DetailCinemaView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailCinemaView.swift; sourceTree = "<group>"; };
 		21306B53D5CA8BB88593A55D /* LiveViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveViewModel.swift; sourceTree = "<group>"; };
-		21AF18B303C02A1E0DCBF3D2 /* SourceVerificationProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceVerificationProbe.swift; sourceTree = "<group>"; };
 		21C95CDC308292484E0B443B /* AppAppearanceModifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAppearanceModifier.swift; sourceTree = "<group>"; };
 		23067919E7BBCF31B4FCB212 /* SourceSubtitleLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceSubtitleLoader.swift; sourceTree = "<group>"; };
 		260B9F9BB68E707C7EB8108A /* DetailCinemaLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailCinemaLayoutTests.swift; sourceTree = "<group>"; };
@@ -507,7 +504,6 @@
 				D5DFDD8C597739AD4B443C03 /* SourceService.swift */,
 				23067919E7BBCF31B4FCB212 /* SourceSubtitleLoader.swift */,
 				D3817B14C10520D470DD4974 /* SourceSubtitleParser.swift */,
-				21AF18B303C02A1E0DCBF3D2 /* SourceVerificationProbe.swift */,
 				AFB3DB63B6F897E226104A6F /* SourceVerificationStore.swift */,
 				2C1330B8F68488C47F6583EC /* SpiderGatewayService.swift */,
 				A101114FFC5AB5DCA76C495E /* SystemSubtitleController.swift */,
@@ -1222,7 +1218,6 @@
 				23D62FFD5674F5F7CF01ED31 /* SourceSubtitle.swift in Sources */,
 				B7155ADF96E34EB19F12274E /* SourceSubtitleLoader.swift in Sources */,
 				9464D9B9BB6F0610C5118214 /* SourceSubtitleParser.swift in Sources */,
-				31E29EEE9AFD705899E79DC5 /* SourceVerificationProbe.swift in Sources */,
 				98F4C8064631414591C03B78 /* SourceVerificationStore.swift in Sources */,
 				E8B60BA557A06EF596055DFC /* SpiderGatewayService.swift in Sources */,
 				98224E10D4F46053827E522D /* SubtitleMenu.swift in Sources */,
@@ -1358,7 +1353,6 @@
 				CEC527D03ACEDA86C4817569 /* SourceSubtitle.swift in Sources */,
 				ED2229F5F97C146D7AC9C102 /* SourceSubtitleLoader.swift in Sources */,
 				DB65F7E551FE7C009752ADBE /* SourceSubtitleParser.swift in Sources */,
-				65E8D519BEBAAEDC44446DC6 /* SourceVerificationProbe.swift in Sources */,
 				5BB795371C7F7A7C2F10E9C6 /* SourceVerificationStore.swift in Sources */,
 				00CE4CC2400E1BA9FC0C8545 /* SpiderGatewayService.swift in Sources */,
 				4194A94639CB23ACA145C843 /* SubtitleMenu.swift in Sources */,
@@ -1409,7 +1403,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MARKETING_VERSION = 1.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.tvbox.app.macos;
-				INFOPLIST_KEY_CFBundleDisplayName = "壹米影视";
+				INFOPLIST_KEY_CFBundleDisplayName = "Yimi Box";
 				PRODUCT_NAME = YMBox;
 				SDKROOT = macosx;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -1493,7 +1487,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MARKETING_VERSION = 1.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.tvbox.app.macos;
-				INFOPLIST_KEY_CFBundleDisplayName = "壹米影视";
+				INFOPLIST_KEY_CFBundleDisplayName = "Yimi Box";
 				PRODUCT_NAME = YMBox;
 				SDKROOT = macosx;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -1581,7 +1575,7 @@
 				);
 				MARKETING_VERSION = 1.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(TVBOX_IOS_BUNDLE_ID)";
-				INFOPLIST_KEY_CFBundleDisplayName = "壹米影视";
+				INFOPLIST_KEY_CFBundleDisplayName = "Yimi Box";
 				PRODUCT_NAME = YMBox;
 				SDKROOT = iphoneos;
 				SUPPORTS_MACCATALYST = NO;
@@ -1696,7 +1690,7 @@
 				);
 				MARKETING_VERSION = 1.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(TVBOX_IOS_BUNDLE_ID)";
-				INFOPLIST_KEY_CFBundleDisplayName = "壹米影视";
+				INFOPLIST_KEY_CFBundleDisplayName = "Yimi Box";
 				PRODUCT_NAME = YMBox;
 				SDKROOT = iphoneos;
 				SUPPORTS_MACCATALYST = NO;

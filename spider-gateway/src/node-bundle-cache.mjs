@@ -6,6 +6,7 @@ import path from "node:path";
 import { GatewayError } from "./errors.mjs";
 import { isPrivateAddress } from "./jar-reference.mjs";
 import { readBoundedBuffer } from "./bounded-response.mjs";
+import { ensureZipPackageExtracted, ZIP_LIMITS } from "./local-zip-package.mjs";
 
 const MAX_REDIRECTS = 4;
 
@@ -78,8 +79,11 @@ async function validateBundleDestination(url, allowPrivateNetwork) {
 
 // 本地导入相对标识 local-bundle://<文件名>?sha256=<摘要>：
 // 订阅只存标识，加载时按当前容器 LocalBundles 拼路径；
-// 命名文件缺失/被覆盖时用 .sha256/<摘要>.js 持久副本恢复
-// （2026-12-17，旧绝对路径带容器 UUID 换容器即失效）。
+// 命名文件缺失/被覆盖时用 .sha256/<摘要>.<扩展名> 持久副本
+// 恢复（2026-12-17，旧绝对路径带容器 UUID 换容器即失效）。
+// 文件名可为 .js 单文件脚本或 .zip 猫源本地包（2026-12-18
+// 照 Arcane 路子）：zip 原包同法保管，加载时解压到
+// .packages/<摘要>/，入口 index.js，见 local-zip-package.mjs。
 function parseLocalBundleReference(value) {
   if (!value.toLowerCase().startsWith("local-bundle://")) return null;
   const rest = value.slice("local-bundle://".length);
@@ -90,8 +94,10 @@ function parseLocalBundleReference(value) {
   } catch {
     return null;
   }
+  const lowered = fileName.toLowerCase();
   if (!fileName || fileName.startsWith(".") || fileName.includes("/")
-      || !fileName.toLowerCase().endsWith(".js") || fileName.length <= 3) {
+      || !(lowered.endsWith(".js") || lowered.endsWith(".zip"))
+      || fileName.length <= 4) {
     return null;
   }
   const sha = new URLSearchParams(query).get("sha256")?.toLowerCase();
@@ -104,7 +110,7 @@ function parseLocalBundleReference(value) {
 async function copyOver(source, destination) {
   await mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
   const temporary = path.join(
-    path.dirname(destination), `.tmp-${randomUUID()}.js`);
+    path.dirname(destination), `.tmp-${randomUUID()}.tmp`);
   try {
     await copyFile(source, temporary);
     await rename(temporary, destination);
@@ -139,7 +145,7 @@ export class NodeBundleCache {
     this.artifactCacheEntries = options.artifactCacheEntries || 32;
   }
 
-  async #localArtifact(filePath, sourceURL) {
+  async #localArtifact(filePath, sourceURL, maxBytes = this.maxBytes) {
     let info;
     try {
       info = await stat(filePath);
@@ -147,7 +153,7 @@ export class NodeBundleCache {
       if (error.code === "ENOENT") return null;
       throw error;
     }
-    if (!info.isFile() || info.size === 0 || info.size > this.maxBytes) {
+    if (!info.isFile() || info.size === 0 || info.size > maxBytes) {
       throw new GatewayError("INVALID_BUNDLE_URL",
         "Local CatVod bundle is empty or too large", 400);
     }
@@ -157,8 +163,9 @@ export class NodeBundleCache {
 
   async #seedSHACopy(artifact) {
     if (!this.localBundleDir) return;
+    const extension = path.extname(artifact.path).toLowerCase() || ".js";
     const destination = path.join(
-      this.localBundleDir, ".sha256", `${artifact.digest}.js`);
+      this.localBundleDir, ".sha256", `${artifact.digest}${extension}`);
     if (path.resolve(destination) === path.resolve(artifact.path)) return;
     try {
       await stat(destination);
@@ -168,18 +175,37 @@ export class NodeBundleCache {
   }
 
   async #resolveLocal(reference, sourceURL) {
+    const stored = await this.#resolveLocalFile(reference, sourceURL);
+    if (!reference.fileName.toLowerCase().endsWith(".zip")) {
+      return stored;
+    }
+    // zip 本地包：原包摘要即包身份（runtime 目录按它隔离，
+    // 凭据不串包），解压目录同摘要，入口 index.js。
+    const entryPath = await ensureZipPackageExtracted({
+      zipPath: stored.path,
+      digest: stored.digest,
+      localBundleDir: this.localBundleDir
+    });
+    return { path: entryPath, digest: stored.digest, sourceURL };
+  }
+
+  async #resolveLocalFile(reference, sourceURL) {
+    const extension = path.extname(reference.fileName).toLowerCase();
+    const maxBytes = extension === ".zip"
+      ? ZIP_LIMITS.maxZipBytes : this.maxBytes;
     if (!this.localBundleDir) {
       throw new GatewayError("LOCAL_BUNDLE_MISSING",
-        "本地接口文件不存在，请重新导入该 .js 文件", 400);
+        "本地接口文件不存在，请重新导入该文件", 400);
     }
     const namedPath = path.join(this.localBundleDir, reference.fileName);
     const shaPath = reference.sha256
-      ? path.join(this.localBundleDir, ".sha256", `${reference.sha256}.js`)
+      ? path.join(this.localBundleDir, ".sha256",
+          `${reference.sha256}${extension}`)
       : null;
-    const named = await this.#localArtifact(namedPath, sourceURL);
+    const named = await this.#localArtifact(namedPath, sourceURL, maxBytes);
     if (named) {
       if (reference.sha256 && named.digest !== reference.sha256 && shaPath) {
-        const saved = await this.#localArtifact(shaPath, sourceURL)
+        const saved = await this.#localArtifact(shaPath, sourceURL, maxBytes)
           .catch(() => null);
         if (saved && saved.digest === reference.sha256) {
           // 命名文件被同名新包覆盖/损坏，以保存版本为准恢复。
@@ -195,7 +221,7 @@ export class NodeBundleCache {
       return named;
     }
     if (shaPath) {
-      const saved = await this.#localArtifact(shaPath, sourceURL)
+      const saved = await this.#localArtifact(shaPath, sourceURL, maxBytes)
         .catch(() => null);
       if (saved && saved.digest === reference.sha256) {
         try {
@@ -207,7 +233,7 @@ export class NodeBundleCache {
       }
     }
     throw new GatewayError("LOCAL_BUNDLE_MISSING",
-      "本地接口文件不存在，请重新导入该 .js 文件", 400);
+      "本地接口文件不存在，请重新导入该文件", 400);
   }
 
   async resolve(reference) {
@@ -220,13 +246,25 @@ export class NodeBundleCache {
     if (trimmed.startsWith("file://")) {
       const filePath = decodeURIComponent(
         new URL(trimmed).pathname);
-      if (!filePath.endsWith(".js")) {
+      const loweredPath = filePath.toLowerCase();
+      if (!loweredPath.endsWith(".js") && !loweredPath.endsWith(".zip")) {
         throw new GatewayError("INVALID_BUNDLE_URL",
-          "Local CatVod bundle must end with .js", 400);
+          "Local CatVod bundle must end with .js or .zip", 400);
       }
-      const artifact = await this.#localArtifact(filePath, trimmed);
+      const artifact = await this.#localArtifact(filePath, trimmed,
+        loweredPath.endsWith(".zip")
+          ? ZIP_LIMITS.maxZipBytes : this.maxBytes);
       if (artifact) {
         await this.#seedSHACopy(artifact);
+        if (loweredPath.endsWith(".zip") && this.localBundleDir) {
+          const entryPath = await ensureZipPackageExtracted({
+            zipPath: artifact.path,
+            digest: artifact.digest,
+            localBundleDir: this.localBundleDir
+          });
+          return { path: entryPath, digest: artifact.digest,
+            sourceURL: trimmed };
+        }
         return artifact;
       }
       const segments = filePath.split("/");
@@ -236,7 +274,7 @@ export class NodeBundleCache {
           trimmed);
       }
       throw new GatewayError("LOCAL_BUNDLE_MISSING",
-        "本地接口文件不存在，请重新导入该 .js 文件", 400);
+        "本地接口文件不存在，请重新导入该文件", 400);
     }
     const parsed = parseBundleURL(trimmed, true);
     assertAllowedURL(parsed.url, this.allowedURLs, this.allowHTTP);

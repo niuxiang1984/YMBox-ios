@@ -614,8 +614,8 @@ class SourceService {
             candidateSources = await ApiConfig.shared.getSearchableSources()
         }
         let homeSource = await ApiConfig.shared.homeSourceBean
-        // 消费启动自动检测结果：检测为空/超时/失败的站排最后，
-        // 已证可用的靠前，未检测居中（见 SourceVerificationStore.searchRanks）。
+        // 曾实际播放成功的站靠前（见 SourceVerificationStore.searchRanks）；
+        // 不做站源检测，其余站保持原调度次序。
         let configURL = await ApiConfig.shared.configUrl
         let verificationRanks = await MainActor.run {
             SourceVerificationStore.shared.searchRanks(

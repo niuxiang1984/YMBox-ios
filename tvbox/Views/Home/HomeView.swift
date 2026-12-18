@@ -1,11 +1,17 @@
 import SwiftUI
 import SwiftData
+#if os(iOS)
+import UIKit
+#endif
 
 /// 首页双布局：沉浸（默认，Hero 轮播 + 继续观看 + 源分类货架）/ 普通（分类 Tab + 网格）。
 /// 布局持久化键 home_layout_mode = immersive / normal。
 struct HomeView: View {
     @StateObject private var viewModel = HomeViewModel()
     @StateObject private var apiConfig = ApiConfig.shared
+    /// iPad 顶部 dock 左侧图标请求打开站点选择（站点钮已
+    /// 收进 dock，首页顶栏只留右上角三点）。
+    @ObservedObject private var dockStore = DockVisibilityStore.shared
     @EnvironmentObject var appState: AppState
     @Environment(\.modelContext) private var modelContext
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -58,6 +64,13 @@ struct HomeView: View {
     @State private var refreshGeneration = 0
 
     private var isImmersive: Bool { layoutMode != "normal" }
+    static var isPadDevice: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        return false
+        #endif
+    }
     private var favoriteKeys: Set<String> {
         Set(favorites.map { HomeFavoriteKey.of(sourceKey: $0.sourceKey, vodId: $0.vodId) })
     }
@@ -89,7 +102,7 @@ struct HomeView: View {
                         model: heroBackdrop,
                         immersive: isImmersive,
                         hasHero: !viewModel.heroVideos.isEmpty,
-                        progress: isImmersive ? heroBackdropProgress(containerHeight: containerSize.height) : 0,
+                        progress: isImmersive ? heroBackdropProgress(containerSize: containerSize) : 0,
                         // 下拉/刷新保持/回弹/Hero 横滑期间暂停
                         // 雾气漂移，不与逐帧重绘抢帧（90 秒
                         // 周期无感）：三团大半径径向渐变 20fps
@@ -106,13 +119,13 @@ struct HomeView: View {
                         // 否则浅色模式下标题白底白字看不见。
                         .environment(\.homeHeroTextColor,
                                      isImmersive && !viewModel.heroVideos.isEmpty
-                                        ? heroTextColor(containerHeight: containerSize.height) : nil)
+                                        ? heroTextColor(containerSize: containerSize) : nil)
                     VStack(spacing: 8) {
                         // 顶栏恒走自绘 overlay，不进原生 toolbar：
                         // 原生栏给站点钮加系统内边距，收起态不是纯圆、
                         // 图标偏心，展开宽度被固定值撑长，收回时系统
                         // 变形还把图标从屏外左侧飞入（2026-12-13 录屏）。
-                        topBar(containerHeight: containerSize.height)
+                        topBar(containerSize: containerSize)
                         statusBanner
                         // 花瓣缓冲图标松手开始刷新时才弹出，按住下拉
                         // 期间不出现（用户 2026-12-12 纠正口径）。
@@ -145,11 +158,15 @@ struct HomeView: View {
             }
             .environment(\.homePushAction, HomePushAction(
                 pushVideo: { navigationPath.append($0) },
-                pushRoute: { navigationPath.append($0) }
+                pushRoute: { navigationPath.append($0) },
+                pushHistory: { navigationPath.append(HomeHistoryRoute.history) }
             ))
             .enableSwipeBack()
             .navigationDestination(for: Movie.Video.self) { video in
                 DetailView(video: video)
+            }
+            .navigationDestination(for: HomeHistoryRoute.self) { _ in
+                HistoryView()
             }
             .navigationDestination(for: HomeCategoryRoute.self) { route in
                 CategoryListView(sort: route.sort, initialFilters: route.filters,
@@ -167,10 +184,13 @@ struct HomeView: View {
         .task(id: apiConfig.configUrl) {
             await viewModel.refreshIfNeeded()
             syncSelectionWithLayout()
-            // 不再启动自动检测站源（费电占网关）；手动检测仍可用，
-            // 已有检测排序 searchRanks 继续生效。
+            // 不做站源检测（自动/手动均已去掉，费电占网关）；
+            // 搜索排序只认实际播放成功记录。
         }
         .onChange(of: layoutMode) { _, _ in syncSelectionWithLayout() }
+        .onChange(of: dockStore.sitePickerRequest) { _, _ in
+            activeSheet = .sitePicker
+        }
         .onChange(of: scrollOffset) { _, _ in
             // 按住下拉过阈值：只轻震一下提示已达触发点，不刷新、
             // 不出花瓣图标；松手才开始刷新。每次下拉只震一次。
@@ -178,7 +198,7 @@ struct HomeView: View {
                   pullDistance >= Self.pullRefreshThreshold else { return }
             pullTriggered = true
             #if os(iOS)
-            HapticManager.shared.lightImpact(intensity: 0.6)
+            HapticManager.shared.lightImpact(intensity: 0.8)
             #endif
         }
         .onChange(of: viewModel.categorySorts.map(\.id)) { _, _ in syncSelectionWithLayout() }
@@ -255,9 +275,11 @@ struct HomeView: View {
     /// 共用同一进度连续渐变（HeroCarouselView 统一定义）；文字/
     /// 图标色不随进度插值，只在「继续观看」过屏幕中线时直接
     /// 切换（见 textSwitchOffset）。
-    private func heroBackdropProgress(containerHeight: CGFloat) -> Double {
-        HeroCarouselView.scrollTransitionProgress(scrollOffset: scrollOffset,
-                                                  containerHeight: containerHeight)
+    private func heroBackdropProgress(containerSize: CGSize) -> Double {
+        HeroCarouselView.scrollTransitionProgress(
+            scrollOffset: scrollOffset,
+            containerWidth: containerSize.width,
+            containerHeight: containerSize.height)
     }
 
     /// 下拉距离（停顶为 0，下拉为正）。
@@ -342,10 +364,10 @@ struct HomeView: View {
             pullTriggered = true
             holdOffset = pullDistance
             #if os(iOS)
-            HapticManager.shared.lightImpact(intensity: 0.6)
+            HapticManager.shared.lightImpact(intensity: 0.8)
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 100_000_000)
-                HapticManager.shared.lightImpact(intensity: 0.6)
+                HapticManager.shared.lightImpact(intensity: 0.8)
             }
             #endif
             startPullRefresh()
@@ -357,36 +379,37 @@ struct HomeView: View {
 
     /// 文字/图标色切换滚动量：「继续观看」标题中心过屏幕中线
     /// 的滚动量（无继续观看时首个分区标题同位置，等效兜底）。
-    private func textSwitchOffset(containerHeight: CGFloat) -> CGFloat {
+    private func textSwitchOffset(containerSize: CGSize) -> CGFloat {
         HeroCarouselView.homeTextSwitchOffset(
-            containerHeight: containerHeight,
+            containerWidth: containerSize.width,
+            containerHeight: containerSize.height,
             screenHeight: homeScreenHeight)
     }
 
     /// 分区主文字色（Rex 双主题）：浅色「继续观看」过屏幕中线
     /// 时白→黑直接切换、滚回切回，不随滚动插值（用户
     /// 2026-12-13）；深色一直白色不变。底色渐变本身不动。
-    private func chromePrimaryColor(containerHeight: CGFloat) -> Color {
+    private func chromePrimaryColor(containerSize: CGSize) -> Color {
         guard isImmersive, !viewModel.heroVideos.isEmpty else { return .primary }
         return HeroCarouselView.scrollTextColor(
             scrollOffset: scrollOffset,
-            switchOffset: textSwitchOffset(containerHeight: containerHeight),
+            switchOffset: textSwitchOffset(containerSize: containerSize),
             dark: colorScheme == .dark)
     }
 
     /// 顶栏文字/图标色：与分区内容同切换点同口径（沉浸且有
     /// Hero 时「继续观看」过中线白→黑直接切换）；无 Hero/普通
     /// 布局底色为主题底，浅色纯黑、深色纯白。
-    private func topBarChromeColor(containerHeight: CGFloat) -> Color {
+    private func topBarChromeColor(containerSize: CGSize) -> Color {
         guard isImmersive, !viewModel.heroVideos.isEmpty else {
             return colorScheme == .dark ? .white : .black
         }
-        return chromePrimaryColor(containerHeight: containerHeight)
+        return chromePrimaryColor(containerSize: containerSize)
     }
 
     /// 分区文字色与顶栏同源同切换点，整页同位置切换（内容规格仍 YMBox）。
-    private func heroTextColor(containerHeight: CGFloat) -> Color {
-        chromePrimaryColor(containerHeight: containerHeight)
+    private func heroTextColor(containerSize: CGSize) -> Color {
+        chromePrimaryColor(containerSize: containerSize)
     }
 
     /// 沉浸选中“推荐”，普通选中首个源分类（Tab 直出）。
@@ -403,14 +426,17 @@ struct HomeView: View {
 
     // MARK: - 顶栏（Rex：44 高玻璃胶囊/圆钮，距边 16、间距 8）
 
-    private func topBar(containerHeight: CGFloat) -> some View {
+    private func topBar(containerSize: CGSize) -> some View {
         // 玻璃本体统一深色外观（深/浅主题一样），胶囊内文字图标
         // 与分区内容同口径（用户 2026-12-13）：浅色「继续观看」
         // 过屏幕中线时白→黑直接切换、深色恒白。colorScheme 在
         // HomeView 根层读取，不受玻璃强制深色环境覆盖；壹米
         // 图标为图片不染色，保持不变。
-        let chrome = topBarChromeColor(containerHeight: containerHeight)
+        let chrome = topBarChromeColor(containerSize: containerSize)
         return HStack(spacing: 8) {
+            // iPad 站点入口在顶部 dock 左侧图标（Rex 形态），
+            // 顶栏不再重复放站点钮，只留右上角三点。
+            if !Self.isPadDevice {
             Button { activeSheet = .sitePicker } label: {
                 HStack(spacing: 0) {
                     // 图标槽恒 44×44 且贴左缘：收起态整钮即
@@ -461,6 +487,7 @@ struct HomeView: View {
                        : .spring(response: 0.45, dampingFraction: 0.9),
                        value: siteCapsuleExpanded)
             .accessibilityLabel("当前站点：\(apiConfig.homeSourceBean?.name ?? "未选择")，点按切换")
+            }
 
             Spacer(minLength: 0)
 
@@ -576,7 +603,7 @@ struct HomeView: View {
                         pullDistance: heroPullDistance,
                         contentHoldOffset: contentHoldOffset,
                         textSwitchOffset: textSwitchOffset(
-                            containerHeight: containerSize.height),
+                            containerSize: containerSize),
                         onColorChange: { color, duration in
                             // 只写独立模型：背景层单独观察重绘，
                             // 整首页 body 不随跟手逐帧重算。
@@ -604,7 +631,7 @@ struct HomeView: View {
                     // Logo/圆点不放大只下移；松手海报随滚动回弹
                     // 同步还原（不单独动画抢跑，防顶部露底）。
                 } else if viewModel.isLoadingHome || viewModel.isLoading {
-                    heroSkeleton(containerHeight: containerSize.height)
+                    heroSkeleton(containerSize: containerSize)
                 } else if let error = viewModel.errorMessage {
                     wholePageError(error, fill: false)
                         .padding(.top, 96)
@@ -648,6 +675,9 @@ struct HomeView: View {
         .onPreferenceChange(HomeScrollOffsetKey.self) { scrollOffset = $0 }
         #endif
         .ignoresSafeArea(.container, edges: .top)
+        // iPad 底部白条：scroll edge 材质须挂滚动视图本体
+        // 才生效（挂 TabView 容器传不进来，b0ff985 实证无效）。
+        .padBottomScrollEdgeHidden(isPad: Self.isPadDevice)
         #if os(iOS)
         // 悬浮底栏避让：最后一行货架可完整滚出底栏上方。
         .safeAreaInset(edge: .bottom) {
@@ -656,11 +686,13 @@ struct HomeView: View {
         #endif
     }
 
-    private func heroSkeleton(containerHeight: CGFloat) -> some View {
+    private func heroSkeleton(containerSize: CGSize) -> some View {
         VStack(alignment: .leading, spacing: 22) {
             Rectangle()
                 .fill(Color.primary.opacity(0.08))
-                .frame(height: min(560, max(360, containerHeight * 0.58)) + HeroCarouselView.bottomBlockHeight)
+                .frame(height: HeroCarouselView.layout(
+                    containerWidth: containerSize.width,
+                    containerHeight: containerSize.height).height)
                 .overlay(HomeLoadingDots())
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 12) {
@@ -680,12 +712,14 @@ struct HomeView: View {
 
     private var normalContent: some View {
         VStack(spacing: 0) {
-            // 自绘顶栏悬浮（顶距 8 + 高 44），内容预留 52 避让。
-            Color.clear.frame(height: 52)
+            // 自绘顶栏悬浮（顶距 8 + 高 44），内容预留 52 避让；
+            // iPad 顶部 dock 高 48+顶距 8，预留 64。
+            Color.clear.frame(height: Self.isPadDevice ? 64 : 52)
             categoryTabBar
             Divider()
             normalGrid
         }
+        .padBottomScrollEdgeHidden(isPad: Self.isPadDevice)
         #if os(iOS)
         .safeAreaInset(edge: .bottom) {
             Color.clear.frame(height: DockLayout.bottomInset(legacy: 96))
@@ -1024,6 +1058,11 @@ enum HomeSheet: Identifiable {
         case .search(let request): return "search-\(request.id.uuidString)"
         }
     }
+}
+
+/// iPad 继续观看标题右侧「›」目标（Rex 口径）：进历史列表。
+enum HomeHistoryRoute: Hashable {
+    case history
 }
 
 struct HomeCategoryRoute: Hashable {

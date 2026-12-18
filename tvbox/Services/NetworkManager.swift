@@ -58,8 +58,12 @@ class NetworkManager {
         config.waitsForConnectivity = false
         self.session = URLSession(configuration: config)
         let longConfig = configuration.copy() as! URLSessionConfiguration
-        longConfig.timeoutIntervalForRequest = 35
-        longConfig.timeoutIntervalForResource = 60
+        // 目录加载冷启动预算远大于单次 invoke：接口包求值/
+        // start + /config 45 秒 + 网关自动重试一次，35 秒
+        // 空闲超时会先掐断（切后台后接口加载超时反复出现，
+        // 2026-12-18）。invoke 仍由 40 秒看门狗封顶。
+        longConfig.timeoutIntervalForRequest = 160
+        longConfig.timeoutIntervalForResource = 180
         longConfig.httpMaximumConnectionsPerHost = 5
         longConfig.waitsForConnectivity = false
         self.longTimeoutSession = URLSession(configuration: longConfig)
@@ -129,7 +133,8 @@ class NetworkManager {
         body: T,
         headers: [String: String]? = nil,
         maxRetries: Int = NetworkManager.defaultMaxRetries,
-        longTimeout: Bool = false
+        longTimeout: Bool = false,
+        watchdogSeconds: Double? = nil
     ) async throws -> String {
         let prepared = try Self.prepareURL(from: urlString)
         var request = URLRequest(url: prepared.url)
@@ -152,7 +157,7 @@ class NetworkManager {
         let (data, response) = try await performRequest(
             request, maxRetries: maxRetries,
             session: longTimeout ? longTimeoutSession : session,
-            watchdogSeconds: longTimeout ? 40 : 20
+            watchdogSeconds: watchdogSeconds ?? (longTimeout ? 40 : 20)
         )
         guard let value = Self.decodeString(data: data, response: response) else {
             throw NetworkError.decodingError("文本解码失败")

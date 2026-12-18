@@ -28,6 +28,8 @@ enum HomeGrid {
 struct HomePushAction {
     var pushVideo: (Movie.Video) -> Void
     var pushRoute: (HomeCategoryRoute) -> Void
+    /// iPad 继续观看标题右侧「›」进历史列表（Rex 口径，手机无此入口）。
+    var pushHistory: () -> Void = {}
 }
 
 private struct HomePushActionKey: EnvironmentKey {
@@ -123,6 +125,8 @@ struct HomeSectionHeader: View {
     @Environment(\.homePushAction) private var pushAction
     let title: String
     var onAll: (() -> Void)? = nil
+    /// 只显「›」不显「全部」文字（Rex 继续观看标题口径）。
+    var chevronOnly = false
     /// 标题点按（如配置中心分类标题点进配置页）；nil 时标题不可点。
     var onTitleTap: (() -> Void)? = nil
     /// 「全部 ›」导航目标（独立分类列表页），优先于 onAll。
@@ -165,8 +169,10 @@ struct HomeSectionHeader: View {
 
     private var allLabel: some View {
         HStack(spacing: 0) {
-            Text("全部")
-                .font(.system(size: 14))
+            if !chevronOnly {
+                Text("全部")
+                    .font(.system(size: 14))
+            }
             Image(systemName: "chevron.right")
                 .font(.system(size: 13, weight: .semibold))
                 .frame(width: 18, height: 18)

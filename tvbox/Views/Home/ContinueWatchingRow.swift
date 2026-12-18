@@ -1,14 +1,21 @@
 import SwiftUI
 import SwiftData
+#if os(iOS)
+import UIKit
+#endif
 
-/// 继续观看：历史最多 12 条，16:9 卡约半屏宽，
-/// 左下「看到 mm:ss」胶囊，图下片名 + 第x集·x小时前。
+/// 继续观看：历史最多 12 条，16:9 卡。iPad 对齐 Rex
+/// （2026-12-18 截图口径）：左下裸文字「看到 mm:ss」+
+/// 贴图底进度条，图下第一行片名 + 第x季·第x集（灰字
+/// 同行），第二行左相对时间、右「···」菜单，标题右侧
+/// 只显「›」进历史。手机保持原样（用户同日明确只改
+/// iPad）：标题右侧无入口，「看到」黑胶囊无进度条，
+/// 图下片名一行、「第x集 · 时间」一行，无菜单。
 /// 字段来源 VodRecord：dataJson(VodPlaybackState: episodeIndex/progressSeconds)、
 /// playNote、updateTime；缺续播状态时降级用 playNote，皆缺只显示相对时间。
 struct ContinueWatchingRow: View {
     @Environment(\.homeHeroTextColor) private var heroTextColor
     @Environment(\.homePushAction) private var pushAction
-    /// 长按删除单条历史（连带记录-历史，同一份 VodRecord）。
     @Environment(\.modelContext) private var modelContext
     /// 容器宽（首页传入），卡宽约半屏。
     var containerWidth: CGFloat = 390
@@ -17,31 +24,35 @@ struct ContinueWatchingRow: View {
     /// 当前集剧照（元数据）：vodId → still URL，缺失回退海报。
     @State private var stillURLs: [String: URL] = [:]
 
+    private var isPadDevice: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        return false
+        #endif
+    }
+
     var body: some View {
         let items = Array(records.prefix(12))
         Group {
         if !items.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                HomeSectionHeader(title: "继续观看")
+                // iPad 标题右侧只显「›」进历史；手机原样
+                // 右侧无入口。
+                if isPadDevice {
+                    HomeSectionHeader(title: "继续观看",
+                                      onAll: { pushAction?.pushHistory() },
+                                      chevronOnly: true)
+                } else {
+                    HomeSectionHeader(title: "继续观看")
+                }
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
                         ForEach(items) { item in
                             // 程序化入栈而非值型 NavigationLink：懒加载行里
                             // 详情自绘返回弹出后链接激活态不重置，第二次点
                             // 同卡无反应（真机 2026-12-12）。
-                            Button {
-                                pushAction?.pushVideo(video(from: item))
-                            } label: {
-                                card(item, width: cardWidth)
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button(role: .destructive) {
-                                    deleteRecord(item)
-                                } label: {
-                                    Label("删除记录", systemImage: "trash")
-                                }
-                            }
+                            card(item, width: cardWidth)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -51,17 +62,6 @@ struct ContinueWatchingRow: View {
         }
         .task(id: records.prefix(12).map(\.vodId).joined(separator: ",")) {
             await loadStills()
-        }
-    }
-
-    /// 删除单条历史：VodRecord 与记录-历史同一份，删掉两处一起消失。
-    private func deleteRecord(_ item: VodRecord) {
-        stillURLs[item.vodId] = nil
-        modelContext.delete(item)
-        do {
-            try modelContext.save()
-        } catch {
-            print("删除历史记录失败: \(error)")
         }
     }
 
@@ -82,46 +82,161 @@ struct ContinueWatchingRow: View {
         }
     }
 
-    /// 竖屏约半屏一张（两列），宽屏上限 260。
+    /// 卡宽：iPad 横屏露约 4.3 张、竖屏约 3.1 张
+    /// （Rex 量测，卡宽约 255–265）；手机约半屏一张。
     private var cardWidth: CGFloat {
-        min(260, max(150, (containerWidth - 16 * 2 - 12) / 2))
+        if isPadDevice {
+            return min(280, max(220, containerWidth / 4.6))
+        }
+        return min(260, max(150, (containerWidth - 16 * 2 - 12) / 2))
     }
 
     private func card(_ item: VodRecord, width: CGFloat) -> some View {
         let state = playbackState(from: item)
         return VStack(alignment: .leading, spacing: 6) {
-            ZStack(alignment: .bottomLeading) {
-                CachedAsyncImage(url: stillURLs[item.vodId] ?? URL.posterURL(from: item.vodPic)) { image in
-                    image.resizable().aspectRatio(contentMode: .fill)
-                } placeholder: {
-                    Rectangle().fill(Color.primary.opacity(0.08))
-                        .overlay(Image(systemName: "film.fill").foregroundStyle(.secondary))
-                }
-                .frame(width: width, height: width * 9 / 16)
-                .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+            Button {
+                pushAction?.pushVideo(video(from: item))
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    ZStack(alignment: .bottomLeading) {
+                        CachedAsyncImage(url: stillURLs[item.vodId] ?? URL.posterURL(from: item.vodPic)) { image in
+                            image.resizable().aspectRatio(contentMode: .fill)
+                        } placeholder: {
+                            Rectangle().fill(Color.primary.opacity(0.08))
+                                .overlay(Image(systemName: "film.fill").foregroundStyle(.secondary))
+                        }
+                        .frame(width: width, height: width * 9 / 16)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
 
-                if let label = progressLabel(item, state: state) {
-                    Text(label)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(.black.opacity(0.65), in: Capsule())
-                        .padding(8)
+                        if isPadDevice {
+                            // iPad Rex 口径：裸文字压图左下
+                            // （无胶囊底），进度条贴图底、
+                            // 左右留边。
+                            VStack(alignment: .leading, spacing: 5) {
+                                if let label = progressLabel(item, state: state) {
+                                    Text(label)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(.white)
+                                        .shadow(color: .black.opacity(0.55),
+                                                radius: 3, y: 1)
+                                }
+                                if let fraction = progressFraction(state) {
+                                    GeometryReader { geometry in
+                                        ZStack(alignment: .leading) {
+                                            Capsule().fill(Color.white.opacity(0.35))
+                                            Capsule().fill(Color.white)
+                                                .frame(width: geometry.size.width
+                                                       * fraction)
+                                        }
+                                    }
+                                    .frame(height: 2.5)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 8)
+                            .frame(width: width, alignment: .leading)
+                        } else if let label = progressLabel(item, state: state) {
+                            // 手机原样：黑胶囊压图左下，无进度条。
+                            Text(label)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(.black.opacity(0.65),
+                                            in: Capsule())
+                                .padding(8)
+                        }
+                    }
+                    if isPadDevice {
+                        // iPad 第一行：片名 + 第x季·第x集灰字同行。
+                        HStack(spacing: 6) {
+                            Text(item.vodName)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(heroTextColor ?? Color.primary)
+                                .lineLimit(1)
+                            if let episodeText = episodeText(item, state: state) {
+                                Text(episodeText)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle((heroTextColor ?? Color.secondary)
+                                        .opacity(heroTextColor == nil ? 1 : 0.75))
+                                    .lineLimit(1)
+                                    .layoutPriority(-1)
+                            }
+                        }
+                    } else {
+                        // 手机原样：片名一行、「第x集 · 时间」一行。
+                        Text(item.vodName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(heroTextColor ?? Color.primary)
+                            .lineLimit(1)
+                        Text(phoneSubtitle(item, state: state))
+                            .font(.system(size: 12))
+                            .foregroundStyle((heroTextColor ?? Color.secondary)
+                                .opacity(heroTextColor == nil ? 1 : 0.75))
+                            .lineLimit(1)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if isPadDevice {
+                // iPad 第二行：左相对时间、右「···」菜单。
+                HStack(spacing: 0) {
+                    Text(Self.relativeText(item.updateTime))
+                        .font(.system(size: 12))
+                        .foregroundStyle((heroTextColor ?? Color.secondary)
+                            .opacity(heroTextColor == nil ? 1 : 0.75))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Menu {
+                        Button(role: .destructive) {
+                            modelContext.delete(item)
+                            try? modelContext.save()
+                        } label: {
+                            Label("删除记录", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle((heroTextColor ?? Color.secondary)
+                                .opacity(heroTextColor == nil ? 1 : 0.75))
+                            .frame(width: 28, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("\(item.vodName)更多操作")
                 }
             }
-            Text(item.vodName)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(heroTextColor ?? Color.primary)
-                .lineLimit(1)
-            Text(subtitle(item, state: state))
-                .font(.system(size: 12))
-                .foregroundStyle((heroTextColor ?? Color.secondary).opacity(heroTextColor == nil ? 1 : 0.75))
-                .lineLimit(1)
         }
         .frame(width: width, alignment: .leading)
-        .contentShape(Rectangle())
+    }
+
+    /// 手机原副标题：「第x集 · 相对时间」，无续播状态
+    /// 只显相对时间（不带季数）。
+    private func phoneSubtitle(_ item: VodRecord,
+                               state: VodPlaybackState?) -> String {
+        let relative = Self.relativeText(item.updateTime)
+        guard state != nil else { return relative }
+        let episode = displayEpisodeNumber(item, state: state)
+        return "第\(episode)集 · \(relative)"
+    }
+
+    private func progressFraction(_ state: VodPlaybackState?) -> CGFloat? {
+        guard let state, state.progressSeconds > 0,
+              let duration = state.durationSeconds, duration > 0 else {
+            return nil
+        }
+        return min(max(state.progressSeconds / duration, 0), 1)
+    }
+
+    private func episodeText(_ item: VodRecord,
+                             state: VodPlaybackState?) -> String? {
+        guard state != nil else { return nil }
+        let episode = displayEpisodeNumber(item, state: state)
+        if let season = state?.seasonNumber, season > 0 {
+            return "第\(season)季 · 第\(episode)集"
+        }
+        return "第\(episode)集"
     }
 
     private func progressLabel(_ item: VodRecord, state: VodPlaybackState?) -> String? {
@@ -130,14 +245,6 @@ struct ContinueWatchingRow: View {
         }
         let note = item.playNote.trimmingCharacters(in: .whitespaces)
         return note.isEmpty ? nil : note
-    }
-
-    private func subtitle(_ item: VodRecord, state: VodPlaybackState?) -> String {
-        let ago = Self.relativeText(item.updateTime)
-        if state != nil {
-            return "第\(displayEpisodeNumber(item, state: state))集 · \(ago)"
-        }
-        return ago
     }
 
     /// 显示集号用解析集号（S01E01→第1集），不用列表序号：

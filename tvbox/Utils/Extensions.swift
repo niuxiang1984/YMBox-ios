@@ -160,68 +160,139 @@ enum AppSettings {
         min(max(UserDefaults.standard.integer(forKey: HawkConfig.PLAY_SKIP_OUTRO), 0), 300)
     }
 
+    // 按剧存档共用键口径（片头片尾/倍速/字幕/画面适配）：
+    // 归一化剧名作键，旧版原始剧名键读取时按归一化等值
+    // 迁移命中，写入时清掉同剧旧键只留归一化键。同一部
+    // 剧列表/详情/不同站点剧名口径不一（臻彩后缀/季号/
+    // 标点空格），原始键换口径即查不到、回落默认
+    // （用户 2026-12-17 画面适配先暴露，三处同法修）。
+    private static func perShowValue(
+        _ dictKey: String, show: String) -> Any? {
+        let key = aspectShowKey(show)
+        guard !key.isEmpty,
+              let dict = UserDefaults.standard.dictionary(forKey: dictKey)
+        else { return nil }
+        if let value = dict[key] { return value }
+        let raw = show.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let value = dict[raw] { return value }
+        for legacy in dict.keys.sorted()
+        where legacy != key && aspectShowKey(legacy) == key {
+            return dict[legacy]
+        }
+        return nil
+    }
+    private static func setPerShowValue(
+        _ dictKey: String, show: String, value: Any) {
+        let key = aspectShowKey(show)
+        guard !key.isEmpty else { return }
+        var dict = UserDefaults.standard.dictionary(forKey: dictKey) ?? [:]
+        for legacy in Array(dict.keys)
+        where legacy != key && aspectShowKey(legacy) == key {
+            dict.removeValue(forKey: legacy)
+        }
+        dict[key] = value
+        UserDefaults.standard.set(dict, forKey: dictKey)
+    }
+
     // 片头片尾按剧保存（倍速全局 PLAY_SPEED）：剧名→[片头,片尾]，
     // 未设过的剧用全局默认（设置页滑杆），换资源/换集保留。
     private static let skipMarksKey = "play_skip_marks_by_show"
     static func skipMarks(show: String) -> (intro: Int, outro: Int) {
-        let key = show.trimmingCharacters(in: .whitespaces)
-        if !key.isEmpty,
-           let dict = UserDefaults.standard.dictionary(forKey: skipMarksKey),
-           let pair = dict[key] as? [Int], pair.count == 2 {
-            return (min(max(pair[0], 0), 300), min(max(pair[1], 0), 300))
+        if let pair = aspectPair(perShowValue(skipMarksKey, show: show)) {
+            return (min(max(pair.scale, 0), 300),
+                    min(max(pair.ratio, 0), 300))
         }
         return (0, 0)
     }
     // 倍速：设置页 PLAY_SPEED 为全局默认，播放页按剧覆盖。
     private static let rateByShowKey = "play_rate_by_show"
     static func playbackRate(show: String) -> Double {
-        let key = show.trimmingCharacters(in: .whitespaces)
-        if !key.isEmpty,
-           let dict = UserDefaults.standard.dictionary(forKey: rateByShowKey),
-           let value = dict[key] as? Double, value > 0 {
+        if let value = perShowValue(rateByShowKey, show: show) as? Double,
+           value > 0 {
             return value
         }
         let global = UserDefaults.standard.double(forKey: HawkConfig.PLAY_SPEED)
         return global > 0 ? global : 1
     }
     static func setPlaybackRate(show: String, rate: Double) {
-        let key = show.trimmingCharacters(in: .whitespaces)
-        guard !key.isEmpty, rate > 0 else { return }
-        var dict = UserDefaults.standard.dictionary(forKey: rateByShowKey) ?? [:]
-        dict[key] = rate
-        UserDefaults.standard.set(dict, forKey: rateByShowKey)
+        guard rate > 0 else { return }
+        setPerShowValue(rateByShowKey, show: show, value: rate)
     }
-    // 画面适配+比例按剧保存（与片头片尾同口径以剧名为键）：
-    // 剧名→[填充档, 比例档]；未设过的剧用旧全局值作首次默认
-    // （设置页仍改全局默认），播放页设置只写本剧。
+    // 画面适配+比例按剧保存：归一化剧名→[填充档, 比例档]；
+    // 未设过的剧用旧全局值作首次默认（设置页仍改全局默认），
+    // 播放页设置只写本剧。
+    // 键必须归一化：同一部剧在列表/详情/不同站点下剧名口径
+    // 不一（「新聊斋（臻彩）」/「新聊斋」/带季号/标点空格），
+    // 旧版以原始剧名为键，换口径即查不到存档、回落默认
+    // （用户 2026-12-17：设好后再进/换线/换站点变默认）。
+    // 归一化复用 TMDB 清洗（剥画质标签/季号/标点），旧原始
+    // 键存档在读取时按归一化等值迁移命中，写入时清掉同剧
+    // 旧键只留归一化键。
     private static let aspectByShowKey = "play_aspect_by_show"
-    static func playAspect(show: String) -> (scale: Int, ratio: Int) {
-        let key = show.trimmingCharacters(in: .whitespaces)
-        if !key.isEmpty,
-           let dict = UserDefaults.standard.dictionary(forKey: aspectByShowKey),
-           let pair = dict[key] as? [Int], pair.count == 2 {
+    static func aspectShowKey(_ show: String) -> String {
+        TmdbService.normalize(show)
+    }
+    private static func aspectPair(_ value: Any?) -> (scale: Int, ratio: Int)? {
+        if let pair = value as? [Int], pair.count == 2 {
             return (pair[0], pair[1])
         }
+        if let pair = value as? [NSNumber], pair.count == 2 {
+            return (pair[0].intValue, pair[1].intValue)
+        }
+        return nil
+    }
+    /// 本剧存档（无存档 nil，与全局默认区分：播放页靠它判断
+    /// 剧名口径变化时是迁移保留还是回落默认）。
+    /// anyOf 为同剧别名候选（站点剧名/TMDB 校正名），任一命中
+    /// 即算本剧存档，换站点别名不同但 TMDB 名相同也能命中。
+    static func savedPlayAspect(anyOf shows: [String]) -> (scale: Int, ratio: Int)? {
+        guard let dict = UserDefaults.standard.dictionary(forKey: aspectByShowKey)
+        else { return nil }
+        for show in shows {
+            let key = aspectShowKey(show)
+            guard !key.isEmpty else { continue }
+            if let pair = aspectPair(dict[key]) { return pair }
+            // 旧版原始剧名键：归一化等值即同一部剧。
+            // 精确原始名优先，其余按 key 排序取确定结果。
+            let raw = show.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let pair = aspectPair(dict[raw]) { return pair }
+            for legacy in dict.keys.sorted()
+            where legacy != key && aspectShowKey(legacy) == key {
+                if let pair = aspectPair(dict[legacy]) { return pair }
+            }
+        }
+        return nil
+    }
+    static func savedPlayAspect(show: String) -> (scale: Int, ratio: Int)? {
+        savedPlayAspect(anyOf: [show])
+    }
+    static func playAspect(show: String) -> (scale: Int, ratio: Int) {
+        if let saved = savedPlayAspect(show: show) { return saved }
         return (UserDefaults.standard.integer(forKey: HawkConfig.PLAY_SCALE),
                 UserDefaults.standard.integer(forKey: HawkConfig.PLAY_ASPECT_RATIO))
     }
-    static func setPlayAspect(show: String, scale: Int, ratio: Int) {
-        let key = show.trimmingCharacters(in: .whitespaces)
-        guard !key.isEmpty else { return }
+    /// 写入本剧存档：别名候选全部落归一化键（换站后任一
+    /// 口径都能命中），并清掉同剧旧原始键防两份存档打架。
+    static func setPlayAspect(shows: [String], scale: Int, ratio: Int) {
+        let keys = Set(shows.map(aspectShowKey).filter { !$0.isEmpty })
+        guard !keys.isEmpty else { return }
         var dict = UserDefaults.standard.dictionary(forKey: aspectByShowKey) ?? [:]
-        dict[key] = [scale, ratio]
+        for legacy in Array(dict.keys)
+        where !keys.contains(legacy) && keys.contains(aspectShowKey(legacy)) {
+            dict.removeValue(forKey: legacy)
+        }
+        for key in keys { dict[key] = [scale, ratio] }
         UserDefaults.standard.set(dict, forKey: aspectByShowKey)
     }
-    // 字幕开关按剧保存（与片头片尾同口径以剧名为键）：
+    static func setPlayAspect(show: String, scale: Int, ratio: Int) {
+        setPlayAspect(shows: [show], scale: scale, ratio: ratio)
+    }
+    // 字幕开关按剧保存（归一化剧名键，与片头片尾同口径）：
     // 未选过返回 nil=默认关闭，不自动开内嵌/在线字幕；
     // 用户手动开/关后落盘，切集沿用本剧选择。
     private static let subtitleByShowKey = "play_subtitle_by_show"
     static func subtitleEnabled(show: String) -> Bool? {
-        let key = show.trimmingCharacters(in: .whitespaces)
-        guard !key.isEmpty,
-              let dict = UserDefaults.standard.dictionary(forKey: subtitleByShowKey)
-        else { return nil }
-        return dict[key] as? Bool
+        perShowValue(subtitleByShowKey, show: show) as? Bool
     }
     static func subtitleEnabled(anyOf shows: [String]) -> Bool? {
         for show in shows {
@@ -230,18 +301,12 @@ enum AppSettings {
         return nil
     }
     static func setSubtitleEnabled(show: String, enabled: Bool) {
-        let key = show.trimmingCharacters(in: .whitespaces)
-        guard !key.isEmpty else { return }
-        var dict = UserDefaults.standard.dictionary(forKey: subtitleByShowKey) ?? [:]
-        dict[key] = enabled
-        UserDefaults.standard.set(dict, forKey: subtitleByShowKey)
+        setPerShowValue(subtitleByShowKey, show: show, value: enabled)
     }
     static func setSkipMarks(show: String, intro: Int, outro: Int) {
-        let key = show.trimmingCharacters(in: .whitespaces)
-        guard !key.isEmpty else { return }
-        var dict = UserDefaults.standard.dictionary(forKey: skipMarksKey) ?? [:]
-        dict[key] = [min(max(intro, 0), 300), min(max(outro, 0), 300)]
-        UserDefaults.standard.set(dict, forKey: skipMarksKey)
+        setPerShowValue(
+            skipMarksKey, show: show,
+            value: [min(max(intro, 0), 300), min(max(outro, 0), 300)])
     }
 
     /// 自动连播（默认开，与接通前恒开行为一致）。
