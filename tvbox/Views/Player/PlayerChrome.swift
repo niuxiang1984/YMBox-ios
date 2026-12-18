@@ -360,6 +360,85 @@ final class PlaybackPetalGate: ObservableObject {
     private init() {}
 }
 
+/// 预载百分比纯计算：分母取预拉目标与文件总长较小者
+/// （短集整集不足 200MB 也能到 100%）；预拉满但备机
+/// 未就绪封顶 99.99%，真 100% 须备机可接管（旧就绪
+/// 提示同口径，只预拉不报就绪）。
+/// 进度条片头/片尾小标记位置（对齐 Rex）：片头结束处
+/// 与片尾开始处各一竖标记；无设置/时长未知不画。
+enum SkipMarkMath {
+    static func fractions(introSeconds: Int, outroSeconds: Int,
+                          duration: Double) -> [Double] {
+        guard duration > 0 else { return [] }
+        var result: [Double] = []
+        if introSeconds > 0, Double(introSeconds) < duration {
+            result.append(Double(introSeconds) / duration)
+        }
+        if outroSeconds > 0, Double(outroSeconds) < duration {
+            result.append((duration - Double(outroSeconds)) / duration)
+        }
+        return result
+    }
+}
+
+enum PreloadProgressMath {
+    static func fraction(fetchedBytes: Int, targetBytes: Int,
+                         totalBytes: Int64) -> Double {
+        let denominator = totalBytes > 0
+            ? min(Int64(targetBytes), totalBytes)
+            : Int64(targetBytes)
+        guard denominator > 0 else { return 0 }
+        return min(Double(fetchedBytes) / Double(denominator),
+                   0.9999)
+    }
+
+    static func text(fraction: Double) -> String {
+        String(format: "%.2f%%", min(max(fraction, 0), 1) * 100)
+    }
+}
+
+/// 预载百分比独立模型（对齐 Rex：网速前显示、进度中
+/// 白色、100% 绿色闪电，仅控制栏可见时随底栏显隐，
+/// 没到预载点不显示；取代「下一集已就绪」toast，
+/// 不打断播放）。独立小模型只让底栏百分比重绘，
+/// 不触发 DetailView/播放层整页重算。key 守卫防续拉
+/// 中切集/取消后旧回调复活百分比；单调递增防回调
+/// 乱序回退；变化不足 0.01% 不发布防重绘风暴。
+@MainActor
+final class PreloadProgressModel: ObservableObject {
+    static let shared = PreloadProgressModel()
+    @Published private(set) var fraction: Double?
+    private var activeKey: String?
+    private init() {}
+
+    func begin(key: String) {
+        activeKey = key
+        fraction = 0
+    }
+
+    func update(key: String, fraction newValue: Double) {
+        guard activeKey == key else { return }
+        let clamped = min(max(newValue, 0), 0.9999)
+        guard clamped > (fraction ?? 0) else { return }
+        if let current = fraction, current < 1,
+           clamped - current < 0.0001 { return }
+        fraction = clamped
+    }
+
+    func finish(key: String) {
+        guard activeKey == key else { return }
+        fraction = 1
+    }
+
+    func clear(key: String? = nil) {
+        if let key, activeKey != key { return }
+        activeKey = nil
+        fraction = nil
+    }
+
+    func isActive(key: String) -> Bool { activeKey == key }
+}
+
 /// 双内核统一的播放状态快照（值类型，视图每帧构造）。
 struct PlayerChromeModel {
     var isPlaying = false
@@ -490,6 +569,9 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     @State private var showBufferingPetal = false
     /// 解析期抑制缓冲花瓣（互斥门，见 PlaybackPetalGate）。
     @ObservedObject private var petalGate = PlaybackPetalGate.shared
+    /// 预载百分比（网速前，底栏随控制栏显隐）。
+    @ObservedObject private var preloadProgress =
+        PreloadProgressModel.shared
     @AppStorage(HawkConfig.SUBTITLE_SIZE) private var subtitleSize = 17.0
     @AppStorage(HawkConfig.SUBTITLE_BOTTOM) private var subtitleBottom = 72.0
     @AppStorage(HawkConfig.SUBTITLE_BG) private var subtitleBG = 0.35
@@ -633,6 +715,11 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             }
             .onAppear {
                 let marks = AppSettings.skipMarks(show: context?.showName ?? "")
+                skipIntroSeconds = marks.intro
+                skipOutroSeconds = marks.outro
+            }
+            .onChange(of: context?.showName) { _, showName in
+                let marks = AppSettings.skipMarks(show: showName ?? "")
                 skipIntroSeconds = marks.intro
                 skipOutroSeconds = marks.outro
             }
@@ -886,6 +973,21 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     HStack(alignment: .bottom, spacing: 12) {
                         logoView(context: context, width: width)
                         Spacer(minLength: 0)
+                        if let fraction = preloadProgress.fraction {
+                            HStack(spacing: 3) {
+                                Image(systemName: "bolt.fill")
+                                Text(PreloadProgressMath.text(
+                                    fraction: fraction))
+                            }
+                            .font(.system(size: 13, weight: .medium,
+                                          design: .monospaced))
+                            .foregroundStyle(
+                                fraction >= 1 ? Color.green : .white)
+                            .lineLimit(1)
+                            .allowsHitTesting(false)
+                            .accessibilityLabel(
+                                "预载\(PreloadProgressMath.text(fraction: fraction))")
+                        }
                         if let netSpeedText = model.netSpeedText {
                             Text(netSpeedText)
                                 .font(.system(size: 13, weight: .medium))
@@ -919,6 +1021,10 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     duration: model.duration,
                     bufferedSeconds: model.bufferedSeconds,
                     cachedFractions: model.cachedFractions,
+                    skipMarkFractions: SkipMarkMath.fractions(
+                        introSeconds: skipIntroSeconds,
+                        outroSeconds: skipOutroSeconds,
+                        duration: model.duration),
                     previewImage: model.seekPreviewImage,
                     previewEnabled: model.seekPreviewEnabled,
                     onScrubbing: { seconds in
@@ -1739,6 +1845,9 @@ struct PlayerSeekBar: View {
     /// 连续已缓存区间（0...1，从播放点起整条连起画，
     /// 散段不画；2G/5GB 约 40% 长）。
     var cachedFractions: [ClosedRange<Double>] = []
+    /// 片头结束/片尾开始小标记位置（0...1，对齐 Rex）；
+    /// 空不画，不吃触摸不挡拖动。
+    var skipMarkFractions: [Double] = []
     /// 拖动预览画面；nil 只显时间气泡。
     var previewImage: PlatformImage? = nil
     /// 拖动预览开关：关时连预览小窗一起不显。
@@ -1788,6 +1897,18 @@ struct PlayerSeekBar: View {
                     Capsule()
                         .fill(Color.white.opacity(0.95))
                         .frame(width: max(width * progress, 5), height: 5)
+                }
+                ForEach(Array(skipMarkFractions.enumerated()),
+                        id: \.offset) { _, fraction in
+                    Capsule()
+                        .fill(Color.white.opacity(0.95))
+                        .frame(width: 2.5, height: 12)
+                        .shadow(color: .black.opacity(0.45),
+                                radius: 1, y: 0.5)
+                        .offset(x: min(max(
+                            width * CGFloat(fraction) - 1.25, 0),
+                            max(width - 2.5, 0)))
+                        .allowsHitTesting(false)
                 }
                 Circle()
                     .fill(Color.white)

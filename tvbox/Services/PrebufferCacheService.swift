@@ -266,20 +266,29 @@ final class PrebufferCacheService {
     /// 任何失败静默放弃（服务器不支持 Range 等）。
     /// 返回实际预拉字节数（0=跳过/失败），供预载诊断定性。
     @discardableResult
-    func prefetchHead(urlString: String, headers: [String: String],
-                      byteLimit: Int) async -> Int {
+    func prefetchHead(
+        urlString: String, headers: [String: String],
+        byteLimit: Int, outroSeconds: Int = 0,
+        onProgress: (@Sendable (Int) -> Void)? = nil
+    ) async -> Int {
         // 已是本机代理 playlist（预载先改写再预拉的常态）：
         // 直接拉它分片。旧版再走 proxiedPlaylistURL 被回环
         // 守卫挡回 nil、落到直链分支跳过，HLS 片头从未预拉。
         if Self.isHLS(urlString),
            Self.isLoopbackHost(URL(string: urlString)?.host),
            let playlistURL = URL(string: urlString) {
-            return await prefetchSegments(playlistURL: playlistURL, byteLimit: byteLimit)
+            return await prefetchSegments(
+                playlistURL: playlistURL, byteLimit: byteLimit,
+                outroSeconds: outroSeconds,
+                onProgress: onProgress)
         }
         if Self.isHLS(urlString),
            let proxied = await proxiedPlaylistURL(for: urlString, headers: headers, force: true),
            let playlistURL = URL(string: proxied) {
-            return await prefetchSegments(playlistURL: playlistURL, byteLimit: byteLimit)
+            return await prefetchSegments(
+                playlistURL: playlistURL, byteLimit: byteLimit,
+                outroSeconds: outroSeconds,
+                onProgress: onProgress)
         }
         // 直链（网盘原画等）：Range 预拉片头落盘+片尾
         // （MKV Cues 常在尾部，引擎 load 要探尾），起播经
@@ -290,6 +299,10 @@ final class PrebufferCacheService {
         // 重新解析，缓存按完整地址 key 不串集。
         guard let url = Self.validatedHTTPURL(urlString),
               !Self.isOwnProxyURL(urlString) else { return 0 }
+        // 直链兜底整段进内存再写 heads 文件：封顶
+        // 32MB，200MB 预拉量只走稀疏块落盘路径，
+        // 兜底不为大预拉量吃 200MB 内存。
+        let byteLimit = min(byteLimit, 32 * 1024 * 1024)
         let config = URLSessionConfiguration.ephemeral
         // spider 回环片头预拉封顶 8 秒：与探活 8 秒叠加也
         // 不再拖成 41 秒预拉 0KB；远程直链保留 20 秒。
@@ -356,10 +369,15 @@ final class PrebufferCacheService {
             fetched += min(tailData.count, Int(tailLimit))
         }
         evictIfNeeded()
+        onProgress?(fetched)
         return fetched
     }
 
-    private func prefetchSegments(playlistURL: URL, byteLimit: Int) async -> Int {
+    private func prefetchSegments(
+        playlistURL: URL, byteLimit: Int,
+        outroSeconds: Int = 0,
+        onProgress: (@Sendable (Int) -> Void)? = nil
+    ) async -> Int {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 30
@@ -369,27 +387,54 @@ final class PrebufferCacheService {
               let text = String(data: data, encoding: .utf8) else { return 0 }
         // 主 playlist：先跟随第一个变体（同样经代理改写）。
         var segmentURLs: [URL] = []
+        var segmentDurations: [Double] = []
+        var pendingDuration = 0.0
         for line in text.split(separator: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#EXTINF:") {
+                pendingDuration = Double(
+                    trimmed.dropFirst(8)
+                        .split(separator: ",").first ?? "") ?? 0
+                continue
+            }
             guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
                   let url = URL(string: trimmed) else { continue }
             segmentURLs.append(url)
+            segmentDurations.append(pendingDuration)
+            pendingDuration = 0
         }
         if segmentURLs.count == 1,
            segmentURLs[0].absoluteString.contains("/playlist.m3u8?") {
-            return await prefetchSegments(playlistURL: segmentURLs[0],
-                                   byteLimit: byteLimit)
+            return await prefetchSegments(
+                playlistURL: segmentURLs[0], byteLimit: byteLimit,
+                outroSeconds: outroSeconds,
+                onProgress: onProgress)
         }
         // 并行分片预取（4 路）：旧版串行逐片拉，采集源
         // 单片 2-4 秒、片头 8-16MB 叠成预载下一集
         // 28-38 秒，切集等备机花瓣。分片经代理落盘，
         // 备机/正式播放命中；窗口推进到 byteLimit 即停，
         // 在途窗口拉完为止（最多多拉 3 片）。
+        // 续拉终点不越片尾：EXTINF 累计总时长，片尾
+        // 开始处所在片为最后一片（无时长信息不截）。
+        var endIndex = segmentURLs.count
+        let totalDuration = segmentDurations.reduce(0, +)
+        if outroSeconds > 0, totalDuration > Double(outroSeconds) + 10 {
+            let outroStart = totalDuration - Double(outroSeconds)
+            var cursor = 0.0
+            for (i, duration) in segmentDurations.enumerated() {
+                cursor += duration
+                if cursor > outroStart {
+                    endIndex = i + 1
+                    break
+                }
+            }
+        }
         var fetched = 0
         var index = 0
-        while index < segmentURLs.count, fetched < byteLimit,
+        while index < endIndex, fetched < byteLimit,
               !Task.isCancelled {
-            let window = Array(segmentURLs[index..<min(index + 4, segmentURLs.count)])
+            let window = Array(segmentURLs[index..<min(index + 4, endIndex)])
             index += window.count
             let bytes = await withTaskGroup(of: Int.self) { group in
                 for url in window {
@@ -402,6 +447,7 @@ final class PrebufferCacheService {
                 return sum
             }
             fetched += bytes
+            onProgress?(fetched)
             if bytes == 0 { break }
         }
         evictIfNeeded()

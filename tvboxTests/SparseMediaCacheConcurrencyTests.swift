@@ -223,3 +223,110 @@ extension SparseMediaCacheConcurrencyTests {
                 rate: 1), 12)
     }
 }
+
+/// seek 落地换锚点（2026-12-18 用户疑拖动后仍从
+/// 后面缓存）：松手新点优先连续缓存，旧段保留；
+/// 小幅 seek 不重启，回拖/越前沿重启。
+extension SparseMediaCacheConcurrencyTests {
+    func testSeekRestartAnchorsAtNewPosition() {
+        // 向前拖远：重启到新点。
+        XCTAssertTrue(
+            SparseMediaCache.shouldRestartPrefetchForPosition(
+                fraction: 0.85, anchor: 0.10, frontier: 0.40,
+                forceRestart: true))
+        // 向后拖远：重启到新点，不继续旧前沿。
+        XCTAssertTrue(
+            SparseMediaCache.shouldRestartPrefetchForPosition(
+                fraction: 0.10, anchor: 0.85, frontier: 0.95,
+                forceRestart: true))
+        // 小幅 seek（0.2% 内）继续原流。
+        XCTAssertFalse(
+            SparseMediaCache.shouldRestartPrefetchForPosition(
+                fraction: 0.501, anchor: 0.500, frontier: 0.80,
+                forceRestart: true))
+        // 非强制轮询发现回拖到锚点后方：重启。
+        XCTAssertTrue(
+            SparseMediaCache.shouldRestartPrefetchForPosition(
+                fraction: 0.10, anchor: 0.85, frontier: 0.95,
+                forceRestart: false))
+        // 非强制轮询播放点越过前沿 1% 以上：重启。
+        XCTAssertTrue(
+            SparseMediaCache.shouldRestartPrefetchForPosition(
+                fraction: 0.90, anchor: 0.85, frontier: 0.88,
+                forceRestart: false))
+        // 正常播放锚点与前沿之间：不重启。
+        XCTAssertFalse(
+            SparseMediaCache.shouldRestartPrefetchForPosition(
+                fraction: 0.60, anchor: 0.58, frontier: 0.80,
+                forceRestart: false))
+    }
+}
+
+/// 连续预缓存按片头片尾范围（2026-12-18 对齐 Rex）：
+/// 起点片头结束、终点片尾开始，范围外不预缓存；
+/// 无标记/短集整集。
+extension SparseMediaCacheConcurrencyTests {
+    func testPrefetchRangeFromSkipMarks() {
+        // 2700 秒集，片头 98、片尾 120。
+        let range = SparseMediaCache.prefetchRange(
+            durationSeconds: 2700, introSeconds: 98,
+            outroSeconds: 120)
+        XCTAssertEqual(range.lowerBound, 98.0 / 2700, accuracy: 0.0001)
+        XCTAssertEqual(range.upperBound, 1 - 120.0 / 2700,
+                       accuracy: 0.0001)
+        // 只设片头/只设片尾。
+        XCTAssertEqual(
+            SparseMediaCache.prefetchRange(
+                durationSeconds: 2700, introSeconds: 98,
+                outroSeconds: 0).upperBound, 1)
+        XCTAssertEqual(
+            SparseMediaCache.prefetchRange(
+                durationSeconds: 2700, introSeconds: 0,
+                outroSeconds: 120).lowerBound, 0)
+        // 无标记/时长未知整集。
+        XCTAssertEqual(
+            SparseMediaCache.prefetchRange(
+                durationSeconds: 2700, introSeconds: 0,
+                outroSeconds: 0), 0...1)
+        XCTAssertEqual(
+            SparseMediaCache.prefetchRange(
+                durationSeconds: 0, introSeconds: 98,
+                outroSeconds: 120), 0...1)
+        // 短集范围不足 10 秒整集，不空转。
+        XCTAssertEqual(
+            SparseMediaCache.prefetchRange(
+                durationSeconds: 205, introSeconds: 100,
+                outroSeconds: 100), 0...1)
+    }
+
+    func testClampedPrefetchFraction() {
+        let range = 0.04...0.95
+        // 片头前钳到片头结束处起拉。
+        XCTAssertEqual(
+            SparseMediaCache.clampedPrefetchFraction(
+                0.01, range: range), 0.04)
+        // 范围内不变。
+        XCTAssertEqual(
+            SparseMediaCache.clampedPrefetchFraction(
+                0.5, range: range), 0.5)
+        // 片尾后钳到终点（调用方判定不启动）。
+        XCTAssertEqual(
+            SparseMediaCache.clampedPrefetchFraction(
+                0.99, range: range), 0.95)
+    }
+
+    func testPrefetchEndBlock() {
+        let total: Int64 = 100 * 4 * 1024 * 1024
+        // 整集到尾块。
+        XCTAssertEqual(
+            SparseMediaCache.prefetchEndBlock(
+                total: total, upperFraction: 1), 100)
+        // 片尾开始处在第 95 块内：含该块、其后不拉。
+        XCTAssertEqual(
+            SparseMediaCache.prefetchEndBlock(
+                total: total, upperFraction: 0.951), 96)
+        XCTAssertEqual(
+            SparseMediaCache.prefetchEndBlock(
+                total: total, upperFraction: 0.95), 95)
+    }
+}

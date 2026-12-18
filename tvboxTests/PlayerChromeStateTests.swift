@@ -77,6 +77,68 @@ final class PlayerChromeStateTests: XCTestCase {
         XCTAssertFalse(gate.resolveActive)
     }
 
+    func testPreloadProgressMathCapsBelowHundred() {
+        // 预拉满目标封顶 99.99%，真 100% 等备机就绪。
+        XCTAssertEqual(
+            PreloadProgressMath.fraction(
+                fetchedBytes: 200, targetBytes: 200, totalBytes: 5000),
+            0.9999, accuracy: 0.00001)
+        XCTAssertEqual(
+            PreloadProgressMath.fraction(
+                fetchedBytes: 100, targetBytes: 200, totalBytes: 5000),
+            0.5, accuracy: 0.00001)
+        // 短集总长小于目标：按总长为分母能到封顶。
+        XCTAssertEqual(
+            PreloadProgressMath.fraction(
+                fetchedBytes: 80, targetBytes: 200, totalBytes: 80),
+            0.9999, accuracy: 0.00001)
+        XCTAssertEqual(PreloadProgressMath.text(fraction: 1), "100.00%")
+        XCTAssertEqual(PreloadProgressMath.text(fraction: 0.5), "50.00%")
+    }
+
+    func testPreloadProgressModelKeyGuardAndMonotonic() {
+        let model = PreloadProgressModel.shared
+        model.clear()
+        XCTAssertNil(model.fraction)
+        model.begin(key: "a")
+        XCTAssertEqual(model.fraction, 0)
+        model.update(key: "b", fraction: 0.5)
+        XCTAssertEqual(model.fraction, 0)
+        model.update(key: "a", fraction: 0.5)
+        XCTAssertEqual(model.fraction, 0.5)
+        // 乱序回调不回退。
+        model.update(key: "a", fraction: 0.3)
+        XCTAssertEqual(model.fraction, 0.5)
+        model.finish(key: "b")
+        XCTAssertEqual(model.fraction, 0.5)
+        model.finish(key: "a")
+        XCTAssertEqual(model.fraction, 1)
+        // 切集消费清旧 key 后旧回调不复活。
+        model.clear(key: "a")
+        XCTAssertNil(model.fraction)
+        model.update(key: "a", fraction: 0.8)
+        XCTAssertNil(model.fraction)
+    }
+
+    func testSkipMarkFractions() {
+        // 无设置不画；时长未知不画。
+        XCTAssertTrue(SkipMarkMath.fractions(
+            introSeconds: 0, outroSeconds: 0, duration: 2518).isEmpty)
+        XCTAssertTrue(SkipMarkMath.fractions(
+            introSeconds: 98, outroSeconds: 120, duration: 0).isEmpty)
+        // 片头结束处 + 片尾开始处。
+        let fractions = SkipMarkMath.fractions(
+            introSeconds: 98, outroSeconds: 120, duration: 2518)
+        XCTAssertEqual(fractions.count, 2)
+        XCTAssertEqual(fractions[0], 98.0 / 2518, accuracy: 0.00001)
+        XCTAssertEqual(fractions[1], 2398.0 / 2518, accuracy: 0.00001)
+        // 只设一端只画一个；标记越过总长不画。
+        XCTAssertEqual(SkipMarkMath.fractions(
+            introSeconds: 98, outroSeconds: 0, duration: 2518).count, 1)
+        XCTAssertTrue(SkipMarkMath.fractions(
+            introSeconds: 300, outroSeconds: 300, duration: 200).isEmpty)
+    }
+
     func testRateLabel() {
         XCTAssertEqual(PlayerChromeOverlay<EmptyView>.rateLabel(1), "1x")
         XCTAssertEqual(PlayerChromeOverlay<EmptyView>.rateLabel(1.5), "1.5x")

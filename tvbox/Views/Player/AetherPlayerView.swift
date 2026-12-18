@@ -1099,6 +1099,17 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 上限/集尾，拉完即停；缓冲不足让路、暂停全速；
     /// seek 后 forceRestart 换锚点。首帧前不启动，
     /// 不与起播探针抢带宽。
+    /// 连续预缓存范围：本剧片头结束→片尾开始（Rex
+    /// 口径，范围外不预缓存）；无标记整集。标记按剧
+    /// 存档键与字幕同口径，设置中途改由 5 秒轮询带
+    /// 新范围进缓存层重启截停/起拉。
+    private var cachePrefetchRange: ClosedRange<Double> {
+        let marks = AppSettings.skipMarks(show: subtitleShowKey)
+        return SparseMediaCache.prefetchRange(
+            durationSeconds: durationSeconds,
+            introSeconds: marks.intro, outroSeconds: marks.outro)
+    }
+
     private func startCachePrefetch(forceRestart: Bool = false) {
         guard !currentIsLive, durationSeconds > 0,
               firstFrameRecordedGeneration == loadGeneration
@@ -1108,7 +1119,8 @@ final class AetherPlayerSessionController: ObservableObject {
         SparseMediaCache.shared.startPrefetch(
             proxyURL: currentURLString,
             positionFraction: currentTimeSeconds / durationSeconds,
-            playing: wantsPlay, forceRestart: forceRestart)
+            playing: wantsPlay, forceRestart: forceRestart,
+            range: cachePrefetchRange)
         refreshCachedFractions(force: true)
     }
 
@@ -1134,7 +1146,7 @@ final class AetherPlayerSessionController: ObservableObject {
             SparseMediaCache.shared.startPrefetch(
                 proxyURL: currentURLString,
                 positionFraction: currentTimeSeconds / durationSeconds,
-                playing: wantsPlay)
+                playing: wantsPlay, range: cachePrefetchRange)
         }
         // 缓存区间计算要枚举分片目录/逐块 stat，旧版在
         // 主线程每 5 秒同步跑，与淘汰扫盘/写块叠加时

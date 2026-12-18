@@ -1280,16 +1280,6 @@ struct DetailView: View {
         }
     }
 
-    /// 预载下一集就绪提示层：独立子视图观察独立信号
-    /// 模型，提示显隐只重绘这一层，不触发 DetailView
-    /// 整页（含播放层）重算——旧版 token 挂 VM @Published
-    /// + 全屏层淡入动画，提示出现同帧卡画面（用户
-    /// 2026-12-17）。文案/位置/时长不变。
-    private var preloadReadyToastLayer: some View {
-        PreloadReadyToastLayer(
-            model: viewModel.preloadReadyToast,
-            isActive: showFullScreen && !discExiting)
-    }
     #endif
 
     private var topScrimAlpha: Double {
@@ -1566,7 +1556,6 @@ struct DetailView: View {
                     .ignoresSafeArea()
                 }
             }
-            preloadReadyToastLayer
             // 解析宽限计时：1.2 秒内出画不显花瓣/文案；
             // 越宽限才叠加并记诊断，结束记显示时长。
             Color.clear
@@ -5105,50 +5094,4 @@ extension View {
     }
 }
 
-/// 「下一集已就绪」提示层（对齐 YMBox YimiToast：底部
-/// 居中、距底 120、白字 15 投影无胶囊、1.8 秒消失），
-/// 压在播放层之上不吃触摸。独立子视图+独立信号模型，
-/// 显隐只重绘本层；无淡入动画——全屏层 opacity 动画
-/// 压在 4K 视频+弹幕上逐帧合成是卡帧来源之一，改瞬时
-/// 显隐，文案/位置不变。
-private struct PreloadReadyToastLayer: View {
-    @ObservedObject var model: PreloadReadyToastModel
-    let isActive: Bool
-    @State private var visible = false
-    @State private var generation = 0
-
-    var body: some View {
-        Group {
-            if visible {
-                VStack {
-                    Spacer()
-                    Text("下一集已就绪")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.7),
-                                radius: 6, y: 2)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 7)
-                        .padding(.bottom, 120)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .allowsHitTesting(false)
-            }
-        }
-        .onChange(of: model.token) { _, token in
-            guard token > 0, isActive else { return }
-            generation += 1
-            let current = generation
-            visible = true
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 1_800_000_000)
-                guard generation == current else { return }
-                visible = false
-            }
-        }
-        .onChange(of: isActive) { _, active in
-            if !active { visible = false }
-        }
-    }
-}
 #endif
