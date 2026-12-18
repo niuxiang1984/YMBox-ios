@@ -13,7 +13,8 @@ import XCTest
 /// 同日看包后调整：iPad 竖屏海报居中裁、继续观看卡
 /// 竖 3/横 4 整齐排满、首屏相对时间行完整露出（框高
 /// 公式钳制）、羽化延展到卡片区（竖约卡上沿/横约图高
-/// 60%）。
+/// 60%）。首页/详情取色手机/iPad 统一向白混合
+/// 5% 稍提亮。
 final class HeroLayoutTests: XCTestCase {
     func testPadLandscapeLayout() {
         // iPad 11" 横屏容器约 1194×789。
@@ -126,6 +127,32 @@ final class HeroLayoutTests: XCTestCase {
         XCTAssertTrue(layout.isWide)
         XCTAssertFalse(layout.captionLeading)
         XCTAssertEqual(layout.logoMaxWidth, 874 * 0.70, accuracy: 0.5)
+    }
+
+    func testTintBrightenedFivePercentBothDevices() {
+        let base = HeroCarouselView.backdropTintRGB(
+            red: 0.8, green: 0.5, blue: 0.2)
+        let brightened = HeroCarouselView.backdropTintRGB(
+            red: 0.8, green: 0.5, blue: 0.2,
+            brightenFraction:
+                HeroCarouselView.tintBrightenFraction)
+        XCTAssertEqual(HeroCarouselView.tintBrightenFraction,
+                       0.05, accuracy: 0.001)
+        // 向白混合 5%：每通道 base + (1-base)×0.05，
+        // 手机/iPad 首页与详情共用此常量同口径。
+        XCTAssertEqual(brightened.0,
+                       base.0 + (1 - base.0) * 0.05, accuracy: 0.001)
+        XCTAssertEqual(brightened.1,
+                       base.1 + (1 - base.1) * 0.05, accuracy: 0.001)
+        XCTAssertEqual(brightened.2,
+                       base.2 + (1 - base.2) * 0.05, accuracy: 0.001)
+        // 默认 0 为未提亮派生色（首页缓存存储口径），
+        // 显示回传时统一套 5%，不重复提亮。
+        let cached = HeroCarouselView.backdropTintRGB(
+            red: 0.8, green: 0.5, blue: 0.2, brightenFraction: 0)
+        XCTAssertEqual(cached.0, base.0, accuracy: 0.001)
+        XCTAssertEqual(cached.1, base.1, accuracy: 0.001)
+        XCTAssertEqual(cached.2, base.2, accuracy: 0.001)
     }
 
     func testImageSizeTierByPixelWidth() {

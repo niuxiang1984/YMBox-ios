@@ -5,7 +5,9 @@ import XCTest
 /// 反馈调整）：框高以首屏完整露出选集卡片图反推
 /// （图底距屏底留 24，Rex 占屏比作上限），竖屏海报
 /// 居中裁、横屏顶对齐，播放胶囊宽与五键图标行外沿
-/// 对齐、横竖屏同高 46，简介宽约屏宽 60%。手机不
+/// 对齐、横竖屏同高 46，简介宽约屏宽 60%。羽化起点
+/// 不变、带尾延展到选集卡片图上沿（横竖屏同口径）；
+/// 播放胶囊透明 70% 白 30%、进度灰 alpha 0.30。手机不
 /// 参与：海报头高 0.71 钳 460~700、边距 16 原样。
 final class DetailHeroLayoutTests: XCTestCase {
     func testPadPortraitLayout() {
@@ -22,9 +24,24 @@ final class DetailHeroLayoutTests: XCTestCase {
             DetailHeroLayout.episodeCardBottomMargin, accuracy: 0.5)
         // 竖屏居中裁。
         XCTAssertFalse(layout.posterTopAligned)
-        // 羽化自框底上 230 起（Logo 顶上方），框内走完。
+        // 羽化起点不变（框底上 230），带尾延展 114.5
+        // 到选集卡片图上沿，带长 344.5。
         XCTAssertEqual(layout.featherStartY,
                        layout.posterHeight - 230, accuracy: 0.5)
+        XCTAssertEqual(layout.featherExtension, 114.5, accuracy: 0.5)
+        XCTAssertEqual(layout.featherBandLength, 344.5, accuracy: 0.5)
+        XCTAssertEqual(layout.featherEndY,
+                       layout.posterHeight + 114.5, accuracy: 0.5)
+        XCTAssertEqual(
+            DetailHeroLayout.belowPosterToEpisodeCardTop, 114.5,
+            accuracy: 0.5)
+        // 胶囊透明 70% 白 30%，进度灰同口径。
+        XCTAssertEqual(
+            DetailHeroLayout.playCapsuleBackgroundOpacity, 0.30,
+            accuracy: 0.001)
+        XCTAssertEqual(
+            DetailHeroLayout.playCapsuleProgressOpacity, 0.30,
+            accuracy: 0.001)
         XCTAssertEqual(layout.sideMargin, 22)
         // 胶囊宽=五键行宽 38×5+18×4，高 46。
         XCTAssertEqual(layout.playCapsuleWidth, 262, accuracy: 0.5)
@@ -46,8 +63,14 @@ final class DetailHeroLayoutTests: XCTestCase {
             789 - layout.posterHeight
                 - DetailHeroLayout.belowPosterToEpisodeCardBottom,
             DetailHeroLayout.episodeCardBottomMargin, accuracy: 0.5)
-        // 横屏顶对齐不变。
+        // 横屏顶对齐不变；羽化终点同竖屏到卡片图上沿。
         XCTAssertTrue(layout.posterTopAligned)
+        XCTAssertEqual(layout.featherStartY,
+                       layout.posterHeight - 230, accuracy: 0.5)
+        XCTAssertEqual(layout.featherExtension, 114.5, accuracy: 0.5)
+        XCTAssertEqual(layout.featherBandLength, 344.5, accuracy: 0.5)
+        XCTAssertEqual(layout.featherEndY,
+                       layout.posterHeight + 114.5, accuracy: 0.5)
         // 胶囊宽=五键行宽 38×5+44×4，高与竖屏一致 46。
         XCTAssertEqual(layout.playCapsuleWidth, 366, accuracy: 0.5)
         XCTAssertEqual(layout.playCapsuleHeight, 46)
@@ -87,7 +110,11 @@ final class DetailHeroLayoutTests: XCTestCase {
         // 原海报头高 0.71×863≈613，边距原 16。
         XCTAssertEqual(layout.posterHeight, 863 * 0.71, accuracy: 0.5)
         XCTAssertEqual(layout.sideMargin, 16)
-        // 手机播放/简介不走 iPad 几何。
+        // 手机不延展羽化，播放/简介不走 iPad 几何。
+        XCTAssertEqual(layout.featherExtension, 0)
+        XCTAssertEqual(layout.featherBandLength, 230, accuracy: 0.5)
+        XCTAssertEqual(layout.featherEndY, layout.posterHeight,
+                       accuracy: 0.5)
         XCTAssertEqual(layout.playCapsuleWidth, 0)
         XCTAssertEqual(layout.synopsisWidth, 0)
         XCTAssertFalse(layout.posterTopAligned)

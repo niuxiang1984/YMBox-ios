@@ -964,6 +964,14 @@ struct HeroCarouselView: View {
 
     private func reportColor() { reportColor(for: currentIndex) }
 
+    /// 回传取色：缓存存未提亮派生色，回传时手机/iPad
+    /// 统一向白混合 5% 稍提亮（用户 2026-12-18 定，
+    /// 与详情同口径，避免缓存与显示口径不一致）。
+    private func reportedTint(_ color: Color) -> Color {
+        Self.brightenedTint(
+            color, fraction: Self.tintBrightenFraction)
+    }
+
     private func cachedColor(for index: Int) -> Color? {
         guard videos.indices.contains(index) else { return nil }
         let video = videos[index]
@@ -998,8 +1006,8 @@ struct HeroCarouselView: View {
         }
         guard let base = from ?? to else { return }
         hasReportedColor = true
-        onColorChange(AnimatedMistBackground.blend(
-            base, to ?? base, fraction: from == nil ? 0 : progress), 0)
+        onColorChange(reportedTint(AnimatedMistBackground.blend(
+            base, to ?? base, fraction: from == nil ? 0 : progress)), 0)
     }
 
     private func reportColor(for index: Int,
@@ -1013,7 +1021,7 @@ struct HeroCarouselView: View {
         let data = pageData(for: video)
         if let cached = colorCache[colorKey(for: video, data: data)] {
             hasReportedColor = true
-            onColorChange(cached, animationDuration)
+            onColorChange(reportedTint(cached), animationDuration)
             return
         }
         // 未预计算到：只在从未回传过时垫种子色，之后保持
@@ -1022,7 +1030,8 @@ struct HeroCarouselView: View {
         // 再切一次，滑动过半时两次打断跟手帧。
         if !hasReportedColor {
             hasReportedColor = true
-            onColorChange(Self.backdropTint(of: AppTheme.primary),
+            onColorChange(reportedTint(
+                Self.backdropTint(of: AppTheme.primary)),
                           animationDuration)
         }
         computeColor(for: video, data: data, reportIndex: index)
@@ -1092,7 +1101,7 @@ struct HeroCarouselView: View {
             reportBlendedColor()
         } else if displayIndex == reportIndex {
             hasReportedColor = true
-            onColorChange(color, 0.42)
+            onColorChange(reportedTint(color), 0.42)
         }
     }
 
@@ -1110,20 +1119,48 @@ struct HeroCarouselView: View {
     /// 调里（浅色主题亦然，Rex 视频实证），上滑再渐变到近白/深蓝黑；
     /// 旧 Android 口径明度可达 0.80，亮海报整页成米色淡雾，与 Rex
     /// 差距大（用户 2026-12-12 选定第 6 条）。
-    static func backdropTint(of color: Color) -> Color {
+    /// 首页/详情取色底提亮量：手机/iPad 统一派生取色
+    /// 向白混合 5%（用户 2026-12-18 定，只提亮一点点）。
+    /// 首页缓存存未提亮派生色、回传时套用，详情派生时
+    /// 套用，两处共用此常量保证同口径。
+    static let tintBrightenFraction: Double = 0.05
+
+    static func backdropTint(of color: Color,
+                             brightenFraction: Double = 0) -> Color {
         let (r, g, b) = AnimatedMistBackground.components(of: color)
-        return backdropTint(red: r, green: g, blue: b)
+        return backdropTint(red: r, green: g, blue: b,
+                            brightenFraction: brightenFraction)
     }
 
-    static func backdropTint(red r: Double, green g: Double, blue b: Double) -> Color {
-        let rgb = backdropTintRGB(red: r, green: g, blue: b)
+    static func backdropTint(red r: Double, green g: Double, blue b: Double,
+                             brightenFraction: Double = 0) -> Color {
+        let rgb = backdropTintRGB(red: r, green: g, blue: b,
+                                  brightenFraction: brightenFraction)
         return Color(.sRGB, red: rgb.0, green: rgb.1, blue: rgb.2, opacity: 1)
     }
 
+    /// 已派生取色向白混合提亮（首页缓存存未提亮底色，
+    /// 回传时手机/iPad 统一提亮）。
+    static func brightenedTint(_ color: Color,
+                               fraction: Double) -> Color {
+        guard fraction > 0 else { return color }
+        let (r, g, b) = AnimatedMistBackground.components(of: color)
+        let t = min(max(fraction, 0), 1)
+        return Color(.sRGB,
+                     red: r + (1 - r) * t,
+                     green: g + (1 - g) * t,
+                     blue: b + (1 - b) * t,
+                     opacity: 1)
+    }
+
     /// backdropTint 的 RGB 核心：取色在后台线程算时只回传
-    /// 数值，Color 在主线程构造。
+    /// 数值，Color 在主线程构造。brightenFraction 在派生
+    /// 取色后向白混合（显示口径手机/iPad 统一 0.05；
+    /// 默认 0 为未提亮派生色，供首页缓存存储）。
     static func backdropTintRGB(red r: Double, green g: Double,
-                                blue b: Double) -> (Double, Double, Double) {
+                                blue b: Double,
+                                brightenFraction: Double = 0)
+        -> (Double, Double, Double) {
         let maxC = max(r, g, b), minC = min(r, g, b), delta = maxC - minC
         var hue = 0.0
         if delta > 0 {
@@ -1151,7 +1188,10 @@ struct HeroCarouselView: View {
         case ..<300: (rr, gg, bb) = (x, 0, c)
         default: (rr, gg, bb) = (c, 0, x)
         }
-        return (rr + m, gg + m, bb + m)
+        let t = min(max(brightenFraction, 0), 1)
+        return ((rr + m) + (1 - (rr + m)) * t,
+                (gg + m) + (1 - (gg + m)) * t,
+                (bb + m) + (1 - (bb + m)) * t)
     }
 
     /// 鲜艳主色提取：24×24 采样，按饱和度²×明度权重选
