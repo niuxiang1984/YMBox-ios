@@ -39,6 +39,21 @@ struct DetailHeroLayout: Equatable {
     var featherBandLength: CGFloat
     /// 羽化终点在内容坐标中的 y（= 选集卡片图中间）。
     var featherEndY: CGFloat
+    /// 海报图 fill 定框高：iPad 横屏对齐首页铺法，
+    /// 图框含羽化延展段（posterHeight +
+    /// featherExtension），fill 铺满整框、羽化蒙版
+    /// 终点与图框底重合（用户 2026-12-18 选定）；
+    /// 此前图框只有 posterHeight，16:9 backdrop 按宽
+    /// 缩放只溢出框底约 74（12.9" 横屏），离羽化终点
+    /// 还差约 114，图底边 alpha 约 21% 戛然而止成
+    /// 硬边。iPad 竖屏保持 posterHeight 不变：竖海报
+    /// 溢出充足、无大海报回退封面已有镜像延展条，
+    /// 同法改延展框会把居中裁画面下移约
+    /// featherExtension/2（12.9" 约 94）改变现有
+    /// 观感，故竖屏不跟。手机恒等于 posterHeight，
+    /// 且本字段只在 iPad 分支（padHeroPoster）使用，
+    /// 手机路径不读。
+    var posterImageFrameHeight: CGFloat
     var sideMargin: CGFloat
     var playCapsuleWidth: CGFloat
     /// 播放胶囊高：横竖屏同高 46（用户 2026-12-18
@@ -86,6 +101,20 @@ struct DetailHeroLayout: Equatable {
     /// 播放进度灰填充不透明度，保持 30% 不变
     /// （用户本次只改胶囊底）。
     static let playCapsuleProgressOpacity: Double = 0.30
+    /// iPad 竖屏无 TMDB 大海报（回退卡片封面）时是否
+    /// 需要镜像羽化延展条：延展段原本靠同图 fill 溢出
+    /// 框底连续露出，TMDB 竖海报（2:3）溢出量足够；
+    /// 卡片封面常为方形/横图（仅 backdrop 无竖海报同
+    /// 理），竖屏定框（近方形）fill 后图高恰等于框高、
+    /// 框下无像素，羽化在分隔线处硬切（真机
+    /// 2026-12-18 截图）。横屏定框宽扁、
+    /// 方形封面溢出充足不需镜像；有大海报两方向与
+    /// 手机均不变。
+    static func needsMirroredFeatherExtension(
+        isPad: Bool, isWide: Bool,
+        hasVerticalPoster: Bool) -> Bool {
+        isPad && !isWide && !hasVerticalPoster
+    }
 
     static func layout(containerWidth: CGFloat,
                        containerHeight: CGFloat) -> DetailHeroLayout {
@@ -136,6 +165,10 @@ struct DetailHeroLayout: Equatable {
             featherExtension: featherExtension,
             featherBandLength: 230 + featherExtension,
             featherEndY: posterHeight + featherExtension,
+            // 仅 iPad 横屏图框含延展段（对齐首页铺法）；
+            // 竖屏/手机图框高=海报框高，零变化。
+            posterImageFrameHeight: isPad && isWide
+                ? posterHeight + featherExtension : posterHeight,
             sideMargin: isPad ? 22 : 16,
             playCapsuleWidth: isPad ? actionRowWidth : 0,
             // 横竖屏同高 46（原 54 再窄一点，用户
@@ -615,31 +648,57 @@ struct DetailView: View {
         }
     }
 
-    /// iPad 海报头：横屏顶对齐 fill 底裁、竖屏居中 fill
-    /// 上下裁（用户 2026-12-18），羽化起点不变（Logo
-    /// 顶上方约 44），带尾延展到选集卡片图中间
-    /// （横竖屏同口径，用户 2026-12-18 17:41）：同图
-    /// 在框下连续露出、垫在分隔线/简介/五键/选集标题
-    /// 与卡片上半之后（后绘内容压其上，卡片可读），
-    /// 无镜像接缝/硬边；布局
-    /// 高仍为海报框高，延展不占位、不拦截点按。下拉
-    /// 放大同手机。取图口径不变（无字优先/尺寸档/轮播
-    /// 照旧），种子占位图同裁剪锚点。
+    /// iPad 海报头：横屏对齐首页铺法（用户 2026-12-18
+    /// 选定）——图框含羽化延展段，fill 铺满整框后
+    /// 顶对齐、左右裁，羽化蒙版终点与图框底重合，
+    /// 消除 12.9" 横屏图底 alpha 约 21% 戛然而止的
+    /// 硬边；竖屏保持原口径居中 fill 上下裁（同法改
+    /// 延展框会下移画面，见 posterImageFrameHeight），
+    /// 无大海报回退封面靠镜像延展条。羽化起点不变
+    /// （Logo 顶上方约 44），带尾延展到选集卡片图
+    /// 中间（横竖屏同口径，用户 2026-12-18 17:41）：
+    /// 同图垫在分隔线/简介/五键/选集标题与卡片上半
+    /// 之后（后绘内容压其上，卡片可读）；布局高仍为
+    /// 海报框高，延展不占位、不拦截点按，信息块与
+    /// 首屏卡片露出量不变。下拉放大同手机。取图口径
+    /// 不变（无字优先/尺寸档/轮播照旧），种子占位图
+    /// 同定框同裁剪锚点。仅 iPad 分支调用，手机走
+    /// phoneHero/heroPoster 原路径零变化。
     private func padHeroPoster(width: CGFloat, height: CGFloat,
                                containerSize: CGSize,
                                layout: DetailHeroLayout) -> some View {
         let posterURL = detailHeroPosterURL(size: containerSize)
         let extendedHeight = height + layout.featherExtension
+        // 无 TMDB 大海报回退卡片封面：竖屏方形/横图封面
+        // fill 后框下无溢出像素（见
+        // needsMirroredFeatherExtension），主图裁回框内，
+        // 框下改镜像延展条续接羽化；其余情形同图溢出
+        // 连续露出不变。
+        let mirroredExtension =
+            DetailHeroLayout.needsMirroredFeatherExtension(
+                isPad: layout.isPad, isWide: layout.isWide,
+                hasVerticalPoster: tmdbMatch.map {
+                    !$0.posterPaths.isEmpty
+                } ?? false)
         return ZStack {
             heroPosterContent(
                 posterURL: posterURL,
                 innerMask: LinearGradient(
                     colors: [.white, .white],
                     startPoint: .top, endPoint: .bottom),
-                topAlignedSize: CGSize(width: width, height: height),
+                // 横屏定框含延展段（posterImageFrameHeight
+                // =框高+延展），fill 铺满到羽化终点；
+                // 竖屏定框=框高原样。种子占位图同走此
+                // 定框（heroPosterContent placeholder）。
+                topAlignedSize: CGSize(
+                    width: width,
+                    height: layout.posterImageFrameHeight),
                 frameAlignment: layout.posterTopAligned
                     ? .top : .center,
-                clipToFrame: false)
+                // 横屏图框底=羽化终点，裁回框内不溢出；
+                // 竖屏镜像时裁回框内，其余放开框底让同图
+                // 溢出连续露出（原口径不变）。
+                clipToFrame: mirroredExtension || layout.isWide)
             .id(posterURL?.absoluteString ?? "")
             .transition(.opacity)
         }
@@ -655,6 +714,39 @@ struct DetailView: View {
             startY: layout.featherStartY,
             bandLength: layout.featherBandLength,
             frameHeight: extendedHeight))
+        // 镜像延展条（仅竖屏回退封面）：同图底部一段
+        // 镜像续接框下延展段，蒙版按整带坐标续算，与
+        // 主框拼成一条连续羽化带到选集卡片图中间；
+        // 接缝在分隔线处像素连续，不拦截点按。种子
+        // 占位图同裁剪镜像，大图就绪后同位置替换。
+        .overlay(alignment: .bottom) {
+            if mirroredExtension {
+                heroPosterContent(
+                    posterURL: posterURL,
+                    innerMask: LinearGradient(
+                        colors: [.white, .white],
+                        startPoint: .top, endPoint: .bottom),
+                    topAlignedSize: CGSize(
+                        width: width, height: height),
+                    frameAlignment: .center,
+                    clipToFrame: true)
+                .brightness(0.03)
+                .saturation(1.08)
+                .frame(width: width, height: height)
+                .offset(y: -(height - layout.featherExtension))
+                .frame(width: width,
+                       height: layout.featherExtension,
+                       alignment: .top)
+                .clipped()
+                .scaleEffect(x: 1, y: -1)
+                .mask(HeroCarouselView.featherSegmentMask(
+                    startY: layout.featherStartY,
+                    bandLength: layout.featherBandLength,
+                    frameHeight: layout.featherExtension,
+                    offsetY: height))
+                .allowsHitTesting(false)
+            }
+        }
         .scaleEffect(reduceMotion ? 1 : 1 + min(detailPullDistance, 160) / 640,
                      anchor: .top)
         .offset(y: -detailPullDistance)

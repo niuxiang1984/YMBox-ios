@@ -33,6 +33,10 @@ final class DetailHeroLayoutTests: XCTestCase {
         XCTAssertEqual(layout.featherBandLength, 417.625, accuracy: 0.5)
         XCTAssertEqual(layout.featherEndY,
                        layout.posterHeight + 187.625, accuracy: 0.5)
+        // 竖屏图框不含延展段（同法会下移居中裁画面，
+        // 保持原口径+镜像延展条）。
+        XCTAssertEqual(layout.posterImageFrameHeight,
+                       layout.posterHeight, accuracy: 0.5)
         XCTAssertEqual(
             DetailHeroLayout.belowPosterToEpisodeCardTop, 114.5,
             accuracy: 0.5)
@@ -79,6 +83,12 @@ final class DetailHeroLayoutTests: XCTestCase {
         XCTAssertEqual(layout.featherBandLength, 417.625, accuracy: 0.5)
         XCTAssertEqual(layout.featherEndY,
                        layout.posterHeight + 187.625, accuracy: 0.5)
+        // 横屏图框对齐首页铺法含延展段：fill 铺满整框，
+        // 图框底=羽化终点，无硬边。
+        XCTAssertEqual(layout.posterImageFrameHeight,
+                       layout.posterHeight + 187.625, accuracy: 0.5)
+        XCTAssertEqual(layout.posterImageFrameHeight,
+                       layout.featherEndY, accuracy: 0.5)
         // 胶囊宽=五键行宽 38×5+44×4，高与竖屏一致 46。
         XCTAssertEqual(layout.playCapsuleWidth, 366, accuracy: 0.5)
         XCTAssertEqual(layout.playCapsuleHeight, 46)
@@ -104,6 +114,17 @@ final class DetailHeroLayoutTests: XCTestCase {
                            accuracy: 0.5)
             XCTAssertEqual(layout.featherBandLength, 417.625,
                            accuracy: 0.5)
+            // 图框含延展段仅横屏：12.9" 横屏图框
+            // 694.25+187.625=881.875，竖屏=框高原样。
+            if width > height {
+                XCTAssertEqual(layout.posterHeight, 694.25,
+                               accuracy: 0.5)
+                XCTAssertEqual(layout.posterImageFrameHeight,
+                               881.875, accuracy: 0.5)
+            } else {
+                XCTAssertEqual(layout.posterImageFrameHeight,
+                               layout.posterHeight, accuracy: 0.5)
+            }
         }
     }
 
@@ -129,9 +150,40 @@ final class DetailHeroLayoutTests: XCTestCase {
         XCTAssertEqual(layout.featherBandLength, 230, accuracy: 0.5)
         XCTAssertEqual(layout.featherEndY, layout.posterHeight,
                        accuracy: 0.5)
+        // 手机图框高恒=海报框高，且手机不读本字段
+        // （phoneHero 原路径），零变化。
+        XCTAssertEqual(layout.posterImageFrameHeight,
+                       layout.posterHeight, accuracy: 0.5)
         XCTAssertEqual(layout.playCapsuleWidth, 0)
         XCTAssertEqual(layout.synopsisWidth, 0)
         XCTAssertFalse(layout.posterTopAligned)
+    }
+
+    func testMirroredFeatherExtensionOnlyPadPortraitFallback() {
+        // 无大海报回退卡片封面：仅 iPad 竖屏需要镜像
+        // 延展条（方形/横图封面 fill 后框下无溢出像素，
+        // 羽化硬切）；横屏溢出充足、有大海报两方向、
+        // 手机均不镜像，原连续溢出羽化不变。
+        XCTAssertTrue(
+            DetailHeroLayout.needsMirroredFeatherExtension(
+                isPad: true, isWide: false,
+                hasVerticalPoster: false))
+        XCTAssertFalse(
+            DetailHeroLayout.needsMirroredFeatherExtension(
+                isPad: true, isWide: true,
+                hasVerticalPoster: false))
+        XCTAssertFalse(
+            DetailHeroLayout.needsMirroredFeatherExtension(
+                isPad: true, isWide: false,
+                hasVerticalPoster: true))
+        XCTAssertFalse(
+            DetailHeroLayout.needsMirroredFeatherExtension(
+                isPad: true, isWide: true,
+                hasVerticalPoster: true))
+        XCTAssertFalse(
+            DetailHeroLayout.needsMirroredFeatherExtension(
+                isPad: false, isWide: false,
+                hasVerticalPoster: false))
     }
 
     func testPhonePosterHeightClamps() {

@@ -129,6 +129,32 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 很慢（用户 2026-12-15）。宽限内忽略让路判定全速
     /// 拉，缓冲真跟不上宽限过后自然回到让路档。
     private var seekGraceUntil = Date.distantPast
+    /// 预载闸门归零后的恢复冷却截止：就绪提示在备机
+    /// 就绪 +0.8 秒弹出、显示 1.8 秒，备机生产者暂停
+    /// 后仍涨缓冲/生成预览帧；连续预缓存若同刻 2 路
+    /// 重启抢同一 spider 上游，4K 2x 播放领先仅约
+    /// 11 墙钟秒时画面卡（2026-12-18 fbb536d 诊断：
+    /// 缓存仅 486MB 未达上限，淘汰风暴已证伪，提示
+    /// 10:10:54、预缓存 10:10:55 即恢复——旧版 3 秒
+    /// 延迟恢复被播放器 5 秒自愈轮询绕过）。冷却期内
+    /// 轮询只更新恢复点不启动，冷却后爬坡恢复。
+    private var prefetchResumeCooldownUntil = Date.distantPast
+    /// 恢复爬坡截止：冷却后头 10 秒收 1 路限速
+    /// 1MB/s，再回自适应全速，避免重启首块突发与
+    /// 正式播放/备机三路抢上游。暂停不爬坡（全速）。
+    private var prefetchRampUntil = Date.distantPast
+    /// 冷却延后日志去重（同一冷却期只记一条）。
+    private var lastCooldownLogUntil = Date.distantPast
+    static let preloadResumeCooldownSeconds: Double = 6
+    static let preloadResumeRampSeconds: Double = 10
+    /// 恢复冷却判定纯函数：播放中非 seek 重启才延后；
+    /// seek 换锚点不被冷却挡（拖动后缓存要跟上），
+    /// 暂停恢复全速口径不变不延后。
+    static func shouldDeferPrefetchResume(
+        now: Date, cooldownUntil: Date,
+        forceRestart: Bool, playing: Bool) -> Bool {
+        playing && !forceRestart && now < cooldownUntil
+    }
     /// 预缓存自适应并发上限：远程 4 路起步，403/429
     /// 减半（最低 1 路）并冷却 60 秒，连续成功 32 块/
     /// 片且冷却过后 +1 逐步恢复，防网盘同链并发风控
@@ -487,6 +513,8 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.lock()
         if preloadPriorityCount == 0 {
             preloadPriorityGeneration += 1
+            prefetchResumeCooldownUntil = .distantPast
+            prefetchRampUntil = .distantPast
             if prefetchTask != nil {
                 suspendedPrefetch = lastPrefetchRequest
             }
@@ -526,21 +554,50 @@ final class SparseMediaCache: @unchecked Sendable {
             preloadPriorityWatchdog?.cancel()
             preloadPriorityWatchdog = nil
         }
+        let gateZero = preloadPriorityCount == 0
         lock.unlock()
-        if let resume {
-            // 延迟 3 秒恢复：预载就绪提示弹出的同一刻
-            // 连续预缓存全速恢复，与备机生产者/正式播放
-            // 三路抢上游，画面卡帧两三下（用户
-            // 2026-12-15）。期间新预载起闸则放弃恢复。
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                guard let self, !Task.isCancelled,
-                      !self.isPreloadPriorityActive else { return }
-                self.log("预载结束 恢复连续预缓存 起点\(Int(resume.fraction * 100))%")
-                self.startPrefetch(proxyURL: resume.proxyURL,
-                                   positionFraction: resume.fraction,
-                                   playing: resume.playing)
-            }
+        // 无挂起恢复点也设冷却：预缓存未在跑时轮询
+        // 首启同样不许落在提示同刻突发。
+        if gateZero {
+            scheduleResumeAfterCooldown(resume)
+        }
+    }
+
+    /// 闸门归零后错峰恢复：先冷却 6 秒（盖住就绪
+    /// 提示 1.8 秒显示 + 备机生产者涨缓冲尾段），
+    /// 再爬坡 10 秒 1 路 1MB/s，最后回自适应全速。
+    /// 冷却期内播放器 5 秒轮询的 startPrefetch 被
+    /// shouldDeferPrefetchResume 挡下只更新恢复点，
+    /// 不再绕过延迟（2026-12-18 提示后 1 秒即恢复
+    /// 实证）。恢复时取最新恢复点（轮询已更新播放
+    /// 点），期间新预载起闸则放弃、由新闸门归零再排。
+    private func scheduleResumeAfterCooldown(
+        _ resume: (proxyURL: String?, fraction: Double,
+                   playing: Bool)?) {
+        lock.lock()
+        let cooldownUntil = Date().addingTimeInterval(
+            Self.preloadResumeCooldownSeconds)
+        prefetchResumeCooldownUntil = cooldownUntil
+        prefetchRampUntil = cooldownUntil.addingTimeInterval(
+            Self.preloadResumeRampSeconds)
+        suspendedPrefetch = resume
+        lock.unlock()
+        log("预载闸门归零 连续预缓存冷却\(Int(Self.preloadResumeCooldownSeconds))秒错峰恢复（提示/备机生产者）后爬坡\(Int(Self.preloadResumeRampSeconds))秒1路1MB/s")
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(
+                Self.preloadResumeCooldownSeconds
+                    * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.lock.lock()
+            let latest = self.suspendedPrefetch ?? resume
+            let blocked = self.preloadPriorityCount > 0
+            if !blocked { self.suspendedPrefetch = nil }
+            self.lock.unlock()
+            guard !blocked, let latest else { return }
+            self.log("预载结束 冷却后恢复连续预缓存 起点\(Int(latest.fraction * 100))% 爬坡1路1MB/s")
+            self.startPrefetch(proxyURL: latest.proxyURL,
+                               positionFraction: latest.fraction,
+                               playing: latest.playing)
         }
     }
 
@@ -559,11 +616,9 @@ final class SparseMediaCache: @unchecked Sendable {
         preloadPriorityWatchdog = nil
         lock.unlock()
         log("预载优先超20秒 强制恢复连续预缓存（预载继续后台跑）")
-        if let resume {
-            startPrefetch(proxyURL: resume.proxyURL,
-                          positionFraction: resume.fraction,
-                          playing: resume.playing)
-        }
+        // 预载还在后台跑，更要错峰冷却+爬坡，
+        // 不与在途预载/正式播放同刻突发抢上游。
+        scheduleResumeAfterCooldown(resume)
     }
 
     var isPreloadPriorityActive: Bool {
@@ -1347,6 +1402,23 @@ final class SparseMediaCache: @unchecked Sendable {
             lock.unlock()
             return
         }
+        if Self.shouldDeferPrefetchResume(
+            now: Date(),
+            cooldownUntil: prefetchResumeCooldownUntil,
+            forceRestart: forceRestart, playing: playing) {
+            // 恢复冷却期：5 秒自愈轮询只更新恢复点，
+            // 不绕过错峰延迟提前重启（旧版提示后 1 秒
+            // 即恢复 2 路抢上游，画面卡）。
+            suspendedPrefetch = (proxyURL, fraction, playing)
+            let until = prefetchResumeCooldownUntil
+            let shouldLog = lastCooldownLogUntil != until
+            if shouldLog { lastCooldownLogUntil = until }
+            lock.unlock()
+            if shouldLog {
+                log("连续预缓存恢复冷却中 轮询延后至冷却结束再恢复")
+            }
+            return
+        }
         if prefetchKey == key, prefetchTask != nil {
             // 同集连续流已在跑：只切换限速档（播放/暂停），
             // seek 到远处才重启换 anchor，避免反复断流。
@@ -1536,6 +1608,16 @@ final class SparseMediaCache: @unchecked Sendable {
         // 恢复 >24 才回全速；16~24 维持上一档（迟滞防
         // 横跳）。1x 阈值不变（<12 进、>20 回）。
         let highRate = playbackRate >= 1.5
+        // 预载恢复爬坡优先于 seek 宽限：恢复重启会
+        // 刷新 seekGrace，宽限档 2.5MB/s 2 路仍是
+        // 突发；爬坡期恒 1 路 1MB/s，过了再按宽限/
+        // 自适应走。卡顿/低电量更严的档在下面，
+        // 爬坡不放松它们——但顺序上爬坡先返回会盖
+        // 住卡顿 256KB/s，故卡顿/低电量先判。
+        if playbackStruggling { return "卡顿让路降速" }
+        if Date() < prefetchRampUntil {
+            return "预载恢复爬坡限速"
+        }
         // seek 宽限同样按领先判断：领先已达回全速线
         // （>=24/20）立即全速不限速；领先不足/未知/假报
         // 零缓冲时维持宽限封顶兜底，且不锁让路档——
@@ -1572,6 +1654,8 @@ final class SparseMediaCache: @unchecked Sendable {
         switch throttleModeLocked() {
         case "低电量限速", "卡顿让路降速":
             return 256.0 * 1024
+        case "预载恢复爬坡限速":
+            return 1.0 * 1024 * 1024
         case "缓冲不足让路降速":
             // 4K 高码率 2 倍速播放本身吃约 3.75MB/s，
             // 让路档旧值 2MB/s 仍抢上游，降到 1MB/s。

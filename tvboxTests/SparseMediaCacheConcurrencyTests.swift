@@ -85,3 +85,45 @@ extension SparseMediaCacheConcurrencyTests {
             2048 * mb - 64 * mb)
     }
 }
+
+/// 预载恢复错峰（2026-12-18 fbb536d 真机仍卡）：
+/// 闸门归零后冷却期内播放中轮询不得绕过延迟提前
+/// 重启预缓存；seek 换锚点/暂停不被冷却挡；爬坡
+/// 档收 1 路。
+extension SparseMediaCacheConcurrencyTests {
+    func testPrefetchResumeCooldownDefersPollingRestart() {
+        let now = Date()
+        let until = now.addingTimeInterval(6)
+        XCTAssertTrue(
+            SparseMediaCache.shouldDeferPrefetchResume(
+                now: now, cooldownUntil: until,
+                forceRestart: false, playing: true))
+        // 冷却已过放行。
+        XCTAssertFalse(
+            SparseMediaCache.shouldDeferPrefetchResume(
+                now: until, cooldownUntil: until,
+                forceRestart: false, playing: true))
+        // seek 强制重启不被冷却挡。
+        XCTAssertFalse(
+            SparseMediaCache.shouldDeferPrefetchResume(
+                now: now, cooldownUntil: until,
+                forceRestart: true, playing: true))
+        // 暂停全速口径不变，不延后。
+        XCTAssertFalse(
+            SparseMediaCache.shouldDeferPrefetchResume(
+                now: now, cooldownUntil: until,
+                forceRestart: false, playing: false))
+        XCTAssertEqual(
+            SparseMediaCache.preloadResumeCooldownSeconds, 6)
+        XCTAssertEqual(
+            SparseMediaCache.preloadResumeRampSeconds, 10)
+    }
+
+    func testResumeRampConcurrencyDropsToOne() {
+        XCTAssertEqual(
+            SparseMediaCache.desiredConcurrency(
+                cap: 2, limit: 4, playing: true,
+                mode: "预载恢复爬坡限速"),
+            1)
+    }
+}
