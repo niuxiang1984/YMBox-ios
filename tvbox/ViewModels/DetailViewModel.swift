@@ -74,7 +74,13 @@ class DetailViewModel: ObservableObject {
     @Published var playReloadToken = 0
     /// 新集地址解析中（预载未命中等待在途/正式解析/净化代理）。
     /// 宿主据此在尾帧上叠加宽限后花瓣，不挂全屏占位。
-    @Published var isResolvingPlayback = false
+    /// didSet 同步互斥门：解析期抑制播放器缓冲花瓣，
+    /// 同一时刻只留一个花瓣（用户 2026-12-18 双花瓣）。
+    @Published var isResolvingPlayback = false {
+        didSet {
+            PlaybackPetalGate.shared.resolveActive = isResolvingPlayback
+        }
+    }
     /// 本轮解析起点（宽限/诊断时长口径）。
     private(set) var resolveStartedAt: Date?
     /// TMDB 刮削名（详情页回填）：片头标记可能按此名保存，

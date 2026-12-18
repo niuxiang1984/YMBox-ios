@@ -67,6 +67,16 @@ final class PlayerChromeStateTests: XCTestCase {
         XCTAssertFalse(state.centerPlayButtonVisible)
     }
 
+    func testPetalGateResolveActiveToggles() {
+        // 解析/缓冲双花瓣互斥门：解析期 resolveActive
+        // 为真抑制缓冲花瓣，结束放行（测试后恢复默认）。
+        let gate = PlaybackPetalGate.shared
+        gate.resolveActive = true
+        XCTAssertTrue(gate.resolveActive)
+        gate.resolveActive = false
+        XCTAssertFalse(gate.resolveActive)
+    }
+
     func testRateLabel() {
         XCTAssertEqual(PlayerChromeOverlay<EmptyView>.rateLabel(1), "1x")
         XCTAssertEqual(PlayerChromeOverlay<EmptyView>.rateLabel(1.5), "1.5x")

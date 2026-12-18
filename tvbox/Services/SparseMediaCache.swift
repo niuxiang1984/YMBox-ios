@@ -952,8 +952,12 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 单轮淘汰批量腾位：腾到目标以下再多腾一批，
     /// 下一批块写入不再触发淘汰扫描。旧版只腾到目标
     /// 本身，缓存满时每写 4MB 就全盘扫描一轮。
+    /// 用户 2026-12-18 定 1GB 一批：淘汰只删别的集
+    /// 最旧与当前集播放点后方最早块，前方永不删，
+    /// 大批不让前方缓存条后退。小上限按目标一半
+    /// 封顶，避免一次删空（如 512MB 上限批 256MB）。
     static func evictionBatchBytes(targetBytes: Int64) -> Int64 {
-        min(64 * 1024 * 1024, max(targetBytes / 8, 0))
+        min(1024 * 1024 * 1024, max(targetBytes / 2, 0))
     }
 
     /// 实际淘汰目标 = 腾位目标 - 批量余量（不低于 0）。

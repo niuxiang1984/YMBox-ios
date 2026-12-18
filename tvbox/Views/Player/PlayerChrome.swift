@@ -346,6 +346,20 @@ final class PlayerChromeState: ObservableObject {
     }
 }
 
+/// 解析花瓣与缓冲花瓣互斥门：切集解析期宿主在尾帧上叠
+/// 「正在解析播放地址…」花瓣，此时旧引擎 isPreparing
+/// 往往同真，缓冲花瓣再叠一层就是双花瓣（用户
+/// 2026-12-18 截图）。优先级明确：解析期只显解析花瓣，
+/// 缓冲花瓣整段抑制；解析结束（地址发布进 load）才轮
+/// 缓冲花瓣，且重走 1.2 秒宽限防交接闪现。由
+/// DetailViewModel.isResolvingPlayback didSet 同步。
+@MainActor
+final class PlaybackPetalGate: ObservableObject {
+    static let shared = PlaybackPetalGate()
+    @Published var resolveActive = false
+    private init() {}
+}
+
 /// 双内核统一的播放状态快照（值类型，视图每帧构造）。
 struct PlayerChromeModel {
     var isPlaying = false
@@ -474,6 +488,8 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     /// 缓冲花瓣宽限：isPreparing 持续满 1.2 秒才显示
     /// （对齐 YMBox），切集 1 秒内出画不闪花瓣。
     @State private var showBufferingPetal = false
+    /// 解析期抑制缓冲花瓣（互斥门，见 PlaybackPetalGate）。
+    @ObservedObject private var petalGate = PlaybackPetalGate.shared
     @AppStorage(HawkConfig.SUBTITLE_SIZE) private var subtitleSize = 17.0
     @AppStorage(HawkConfig.SUBTITLE_BOTTOM) private var subtitleBottom = 72.0
     @AppStorage(HawkConfig.SUBTITLE_BG) private var subtitleBG = 0.35
@@ -1595,6 +1611,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     @ViewBuilder
     private var bufferingLayer: some View {
         if showBufferingPetal, model.isPreparing,
+           !petalGate.resolveActive,
            model.errorMessage == nil {
             VStack(spacing: 14) {
                 YimiPetalLoadingView(size: 48)
@@ -1608,10 +1625,13 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         }
         Color.clear
             .frame(width: 0, height: 0)
-            .task(id: model.isPreparing) {
-                if model.isPreparing {
+            // id 含互斥门：解析结束门放行时任务重启，缓冲
+            // 花瓣重走 1.2 秒宽限，不与解析花瓣交接闪现。
+            .task(id: "\(model.isPreparing)-\(petalGate.resolveActive)") {
+                if model.isPreparing, !petalGate.resolveActive {
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
-                    guard !Task.isCancelled, model.isPreparing
+                    guard !Task.isCancelled, model.isPreparing,
+                          !petalGate.resolveActive
                     else { return }
                     showBufferingPetal = true
                     AppDiagnosticStore.shared.appendPreloadNote(

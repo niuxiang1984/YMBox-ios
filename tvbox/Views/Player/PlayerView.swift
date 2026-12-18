@@ -625,6 +625,8 @@ struct AVPlayerContentView: View {
                 isFullScreen: isFullScreen,
                 enabled: audioMode?.wrappedValue != true,
                 centerPlayButtonVisible: chrome.centerPlayButtonVisible && !isPlaying,
+                lockButtonVisible: chrome.lockButtonVisible,
+                errorPresented: playbackError != nil,
                 currentTime: currentTime,
                 duration: duration
             )

@@ -2828,6 +2828,8 @@ struct AetherPlayerContentView: View {
                 isFullScreen: isFullScreen,
                 enabled: interactive && audioMode?.wrappedValue != true,
                 centerPlayButtonVisible: chrome.centerPlayButtonVisible && !controller.isPlaying,
+                lockButtonVisible: chrome.lockButtonVisible,
+                errorPresented: controller.playbackError != nil,
                 currentTime: controller.currentTimeSeconds,
                 duration: controller.durationSeconds
             )

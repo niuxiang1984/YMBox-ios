@@ -58,21 +58,30 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
 extension SparseMediaCacheConcurrencyTests {
     func testEvictionBatchFreesHeadroomBeyondTarget() {
         let mb: Int64 = 1024 * 1024
-        // 2GB 上限：批量 64MB 封顶。
+        // 2GB 上限：批量按目标一半约 1GB。
         XCTAssertEqual(
             SparseMediaCache.evictionBatchBytes(
                 targetBytes: 2048 * mb),
-            64 * mb)
+            1024 * mb)
         XCTAssertEqual(
             SparseMediaCache.effectiveEvictTarget(
                 limitBytes: 2048 * mb,
                 targetBytes: 2044 * mb),
-            2044 * mb - 64 * mb)
-        // 小上限按目标 1/8，不一次删空。
+            2044 * mb - 1022 * mb)
+        // 更大上限 1GB 封顶。
+        XCTAssertEqual(
+            SparseMediaCache.evictionBatchBytes(
+                targetBytes: 4096 * mb),
+            1024 * mb)
+        // 小上限按目标一半，不一次删空。
+        XCTAssertEqual(
+            SparseMediaCache.evictionBatchBytes(
+                targetBytes: 512 * mb),
+            256 * mb)
         XCTAssertEqual(
             SparseMediaCache.evictionBatchBytes(
                 targetBytes: 64 * mb),
-            8 * mb)
+            32 * mb)
         // 目标为 0 不产生负批量。
         XCTAssertEqual(
             SparseMediaCache.effectiveEvictTarget(
@@ -82,7 +91,7 @@ extension SparseMediaCacheConcurrencyTests {
         XCTAssertEqual(
             SparseMediaCache.effectiveEvictTarget(
                 limitBytes: 2048 * mb, targetBytes: nil),
-            2048 * mb - 64 * mb)
+            2048 * mb - 1024 * mb)
     }
 }
 

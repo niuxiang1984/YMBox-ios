@@ -34,6 +34,11 @@ enum PlayerDoubleTapZone {
 /// 无论命中落在哪个子层手势都识别，按钮区靠
 /// isInChromeZone 守卫让给按钮，中间播放圆钮靠
 /// centerPlayButtonVisible 守卫让给圆钮。
+/// 单击/双击也必须 simultaneous（2026-12-18 回归修复）：
+/// 祖先 .gesture 独占识别会取消子层 Button 按压，守卫只挡
+/// 回调挡不住手势消费，表现为手机控制栏很多按钮点不了；
+/// simultaneous 与按钮并行识别，按钮照常触发，空白区
+/// 点按仍由本层处理，按钮区回调被守卫吞掉不误切控制栏。
 struct PlayerGestureLayer: ViewModifier {
     // MARK: - Callbacks
     /// 横滑预览目标秒数；nil 表示预览结束。
@@ -71,6 +76,14 @@ struct PlayerGestureLayer: ViewModifier {
     /// 圆钮在手势层之上天然消费点按，改挂根容器后
     /// 必须显式守卫，否则点圆钮续播同时切控制栏）。
     var centerPlayButtonVisible: Bool = false
+    /// 锁定态解锁钮可见：侧边解锁钮区点按让给解锁钮，
+    /// 不同时触发单击闪现（锁定态 controlsVisible=false，
+    /// chrome 区守卫原本不生效）。
+    var lockButtonVisible: Bool = false
+    /// 报错层可见：重试/换线路/复制诊断等按钮在画面中央
+    /// chrome 区外，整层停用同弹窗口径，按钮与诊断滚动
+    /// 不被手势抢。
+    var errorPresented: Bool = false
 
     // MARK: - Properties
     let currentTime: Double
@@ -98,6 +111,12 @@ struct PlayerGestureLayer: ViewModifier {
     /// 守卫按无 chrome 区处理，不误吞点按）。
     @State private var containerSize: CGSize = .zero
     @State private var containerInsets: EdgeInsets = EdgeInsets()
+
+    /// 手势总开关：弹窗/报错层打开或整层停用时全停，
+    /// 选项与报错按钮不被手势抢。
+    private var gesturesActive: Bool {
+        enabled && !popupPresented && !errorPresented
+    }
 
     // MARK: - Pure Computation Functions（既有单测覆盖，勿改签名）
 
@@ -164,23 +183,25 @@ struct PlayerGestureLayer: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            // 单击/双击：.gesture 挂根容器，控制栏覆盖层
-            // 拦截命中也不影响识别（祖先手势在识别链上）；
-            // 按钮子视图手势优先消费，按钮区另有
-            // isInChromeZone 守卫让行。弹窗/停用时全停。
-            .gesture(tapGestures,
-                     including: enabled && !popupPresented ? .all : .none)
+            // 单击/双击：simultaneousGesture 挂根容器，控制栏
+            // 覆盖层拦截命中也不影响识别（祖先手势在识别链
+            // 上），且不取消子层 Button 按压——.gesture 独占
+            // 识别会吞按钮点击（守卫只挡回调），已证伪。
+            // 按钮区另有 isInChromeZone 守卫吞回调不误切。
+            // 弹窗/报错层/停用时全停。
+            .simultaneousGesture(tapGestures,
+                                 including: gesturesActive ? .all : .none)
             // 拖动（横滑进度/左亮度/右音量）控制栏显隐都可用：
             // minimumDistance 12，按钮点按无位移不识别、不吞点；
             // 起手在按钮区由 isInChromeZone 守卫让给按钮。
             .simultaneousGesture(dragGesture,
-                                 including: enabled && !popupPresented ? .all : .none)
+                                 including: gesturesActive ? .all : .none)
             // 长按串联 DragGesture(minimumDistance: 0) 落指即识别，
             // 会取消按钮按压，控制栏可见时仍停用。
             .simultaneousGesture(longPressGesture,
-                                 including: enabled && !controlsVisible && !popupPresented ? .all : .none)
+                                 including: gesturesActive && !controlsVisible ? .all : .none)
             .simultaneousGesture(pinchGesture,
-                                 including: enabled && !popupPresented ? .all : .none)
+                                 including: gesturesActive ? .all : .none)
             .overlay {
                 if enabled {
                     gestureIndicatorOverlay
@@ -223,9 +244,15 @@ struct PlayerGestureLayer: ViewModifier {
            abs(location.y - containerSize.height / 2) < 48 {
             return true
         }
-        guard controlsVisible, !isLocked else { return false }
         let size = containerSize
         guard size.width > 0, size.height > 0 else { return false }
+        // 锁定态解锁钮（右边缘垂直居中）区让给解锁钮。
+        if isLocked, lockButtonVisible, isFullScreen,
+           location.x > size.width - 120,
+           abs(location.y - size.height / 2) < 44 {
+            return true
+        }
+        guard controlsVisible, !isLocked else { return false }
         if isFullScreen {
             let portrait = size.width < size.height
             // 顶/底栏已避安全区下移/上抬，避让区同步跟随，
@@ -237,8 +264,10 @@ struct PlayerGestureLayer: ViewModifier {
             // Logo/徽章行空白可点隐藏；竖屏控件行数多，保持原值。
             let bottomZone: CGFloat = portrait ? 220 : (forTap ? 112 : 156)
             if location.y > size.height - insets.bottom - bottomZone { return true }
-            // 侧边按钮：左右边缘、垂直居中。
-            if (location.x < 88 || location.x > size.width - 88),
+            // 侧边按钮：左右边缘、垂直居中。iPad 边距 48 +
+            // 钮宽 52 = 100，旧值 88 盖不住钮外侧，点钮外侧
+            // 会同时切控制栏；取 120 两端同口径。
+            if (location.x < 120 || location.x > size.width - 120),
                abs(location.y - size.height / 2) < 44 { return true }
             return false
         }
