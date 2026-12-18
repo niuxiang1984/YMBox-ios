@@ -8,7 +8,8 @@ import UIKit
 /// Hero 轮播（对齐 Rex，用户 2026-12-12 视频、2026-12-18
 /// iPad 横竖屏截图量测）：iPad 横屏框约屏高 73%、竖屏约
 /// 77%（容器高口径 0.76/0.82），横屏取 backdrop、竖屏取
-/// poster，均全宽 fill 顶对齐、底部裁切羽化进取色底；
+/// poster，均全宽 fill（竖屏居中裁、横屏顶对齐，用户
+/// 2026-12-18 看包后定），羽化延展到继续观看卡片区；
 /// 横屏信息块左对齐、竖屏居中。手机沿用原高公式。16s 自动无限循环；
 /// 切换为层叠滑入——当前页垫底以一半速率视差慢退、进场页压上层跟手滑入覆盖、
 /// 松手按位移/速度吸附切张，自动轮播同样滑动过渡（原交叉淡入
@@ -133,8 +134,11 @@ struct HeroCarouselView: View {
     /// 去掉「片名」行 26pt 后框高同步减 26，Logo 顶与
     /// 羽化起点的绝对位置不变，评分/圆点/继续观看整体
     /// 上移 26 补位、不留空档），圆点中心距框底约 20pt。
-    /// 羽化自 Logo 顶下 36pt 起、框底走完，继续观看落在
-    /// 纯取色底上。手机不参与
+    /// 羽化自 Logo 顶下 36pt 起，终点延展到框下继续观看
+    /// 卡片区（竖屏约卡片上沿、横屏约卡片图高 60% 处，
+    /// 用户 2026-12-18），海报同图延展、无镜像接缝。
+    /// 框高另受首屏公式钳制：继续观看相对时间行完整露出。
+    /// 手机不参与
     /// 本轮对齐（用户 2026-12-18）：原高公式、居中、
     /// 无片名行、原评分顺序/尺寸、fit 顶对齐、原圆点。
     struct HeroLayout: Equatable {
@@ -147,7 +151,41 @@ struct HeroCarouselView: View {
         var featherStartOffset: CGFloat
         var dotsBottomPadding: CGFloat
         var captionHeight: CGFloat
+        /// iPad 竖屏海报居中裁（横屏顶对齐）；手机恒 false
+        /// （原 fit 顶对齐）。
+        var posterCenterAligned: Bool
+        /// 继续观看卡宽（iPad 竖屏一排 3、横屏一排 4；
+        /// 手机原约半屏公式）。
+        var continueCardWidth: CGFloat
+        /// 羽化终点超出 Hero 框底的延展量（iPad 到继续
+        /// 观看卡片区；手机 0，框内走完）。
+        var featherExtension: CGFloat
     }
+
+    /// 继续观看卡宽公式（首页 Hero 首屏几何与卡片行共用，
+    /// 防两处漂移）：iPad 按边距 16×2 + 间距 12×(n−1)
+    /// 整齐排满，竖屏 n=3、横屏 n=4，右缘与左缘同距
+    /// 16、无 peek；手机原约半屏公式不变。
+    static func continueCardWidth(containerWidth: CGFloat,
+                                  isPad: Bool,
+                                  isWide: Bool) -> CGFloat {
+        guard isPad else {
+            return min(260, max(150, (containerWidth - 16 * 2 - 12) / 2))
+        }
+        let columns: CGFloat = isWide ? 4 : 3
+        return (containerWidth - 16 * 2 - 12 * (columns - 1)) / columns
+    }
+
+    /// Hero 框底到继续观看相对时间行下沿的高度：顶距 4
+    /// + 标题行约 22 + 间距 8 + 卡片图高（16:9）+ 间距 6
+    /// + 片名行约 17 + 间距 6 + 时间行 18（菜单框高）。
+    static func belowHeroToTimeLineBottom(cardWidth: CGFloat) -> CGFloat {
+        4 + 22 + 8 + cardWidth * 9 / 16 + 6 + 17 + 6 + 18
+    }
+
+    /// Hero 框底到继续观看卡片图上沿：顶距 4 + 标题行
+    /// 约 22 + 间距 8。
+    static let belowHeroToCardTop: CGFloat = 34
 
     static func layout(containerWidth: CGFloat,
                        containerHeight: CGFloat) -> HeroLayout {
@@ -164,12 +202,28 @@ struct HeroCarouselView: View {
                        containerHeight: CGFloat,
                        isPad: Bool) -> HeroLayout {
         let isWide = containerWidth > containerHeight
+        let cardWidth = continueCardWidth(
+            containerWidth: containerWidth, isPad: isPad, isWide: isWide)
         // iPad 框高在 Rex 比例上减去掉的「片名」行高
         // 26（行高 22+上距 4），占屏比仅降约 2 个百分点，
-        // Logo/羽化锚点绝对位置与 Rex 量测一致。
+        // Logo/羽化锚点绝对位置与 Rex 量测一致；再受首屏
+        // 公式钳制（用户 2026-12-18：底部露出继续观看
+        // 「几分钟前」一行即可）：容器高为屏高扣状态栏+
+        // Home 指示条约 45，内容自屏顶起，故时间行下沿
+        // 距屏底 = 容器高+45 − 框高 − 框下高度，须 ≥16。
+        // 小屏/横屏触发钳制时整体上移，卡片尺寸不变。
+        let rexHeight = containerHeight * (isWide ? 0.76 : 0.82) - 26
+        let fitHeight = containerHeight + 45
+            - belowHeroToTimeLineBottom(cardWidth: cardWidth) - 16
         let height = isPad
-            ? containerHeight * (isWide ? 0.76 : 0.82) - 26
+            ? min(rexHeight, fitHeight)
             : min(560, max(360, containerHeight * 0.58)) + bottomBlockHeight
+        // 羽化延展（用户 2026-12-18）：竖屏终点约继续观看
+        // 卡片图上沿，横屏约卡片图高 60% 处；手机不延展。
+        let featherExtension = isPad
+            ? belowHeroToCardTop
+                + (isWide ? cardWidth * 9 / 16 * 0.60 : 0)
+            : 0
         // Logo 宽与信息块对齐只在 iPad 分支对齐 Rex；
         // 手机恒屏宽 70%、恒居中（宽窗也不左对齐）。
         let logoMaxWidth = isPad
@@ -185,7 +239,10 @@ struct HeroCarouselView: View {
             featherStartOffset: isPad ? 36 : -55,
             dotsBottomPadding: isPad ? 16 : 10,
             captionHeight: isPad ? padCaptionHeight
-                                 : phoneCaptionHeight)
+                                 : phoneCaptionHeight,
+            posterCenterAligned: isPad && !isWide,
+            continueCardWidth: cardWidth,
+            featherExtension: featherExtension)
     }
 
     private var layout: HeroLayout {
@@ -371,13 +428,15 @@ struct HeroCarouselView: View {
             // 滚动/吸附仍全原生，海报不裁剪。
             .background(HeroPagingClipProbe())
             #endif
-            .clipShape(TopExtendedClip(extra: clipExtra))
+            .clipShape(TopExtendedClip(extra: clipExtra,
+                                       bottomExtra: layout.featherExtension))
             .contentShape(Rectangle())
             .onAppear { pageWidth = geometry.size.width }
             .onChange(of: geometry.size.width) { _, width in pageWidth = width }
         }
         .frame(height: height)
-        .clipShape(TopExtendedClip(extra: clipExtra))
+        .clipShape(TopExtendedClip(extra: clipExtra,
+                                       bottomExtra: layout.featherExtension))
         .overlay(alignment: .bottom) {
             if videos.count > 1 {
                 // iPad Rex 圆点：10 个等大圆点直径 5、圆心距
@@ -1249,9 +1308,10 @@ private struct HeroPageView: View, Equatable {
         height - bottomPadding - layout.captionHeight
     }
     /// 羽化起点：iPad 自 Logo 顶下 36 起（Logo 本体压在
-    /// 实图上，年份起渐入取色底，Rex 截图口径）；手机自
-    /// Logo 顶上 55 起（原口径）。带尾恒在盒底走完，
-    /// 继续观看落在纯取色底上，取色底位置横竖屏同锚点。
+    /// 实图上，年份起渐入取色底）；手机自 Logo 顶上 55
+    /// 起（原口径）。iPad 带尾延展到框下继续观看卡片区
+    /// （竖屏约卡片上沿、横屏约卡片图高 60% 处，用户
+    /// 2026-12-18），手机带尾在盒底走完。
     private var featherStartY: CGFloat {
         logoTopY + layout.featherStartOffset
     }
@@ -1272,17 +1332,20 @@ private struct HeroPageView: View, Equatable {
             }
             .brightness(0.03)
             .saturation(1.08)
-            // 先定框裁剪再挂蒙版：iPad fill 顶对齐放大后
-            // 底部裁切（竖屏 poster 露顶部约七成、横屏
-            // backdrop 近乎完整，Rex 口径），手机原 fit
-            // 顶对齐；羽化带在盒内走完，盒底完全透明露
-            // 取色底，不留硬边。
-            .frame(width: width, height: height)
+            // 先定框裁剪再挂蒙版：iPad fill 放大，竖屏居中
+            // 裁、横屏顶对齐底裁（用户 2026-12-18）；手机
+            // 原 fit 顶对齐。iPad 图框向下延展 featherExtension
+            // 到继续观看卡片区背后，同一张图连续羽化、无
+            // 镜像接缝；带尾完全透明露取色底，不留硬边。
+            // 延展部分在 Hero 框外，下方分区后绘压在其上，
+            // 标题/卡片可读；命中仍限 Hero 框（TabView 框高）。
+            .frame(width: width, height: height + layout.featherExtension)
             .clipped()
             .mask(HeroCarouselView.featherSegmentMask(
                 startY: featherStartY,
-                bandLength: max(height - featherStartY, 1),
-                frameHeight: height))
+                bandLength: max(height + layout.featherExtension
+                                - featherStartY, 1),
+                frameHeight: height + layout.featherExtension))
             // 羽化蒙版/模糊先合成一层，之后放大/位移只做图层
             // 变换由 GPU 完成，不逐帧重栅格蒙版海报（回弹卡顿）。
             .compositingGroup()
@@ -1311,7 +1374,8 @@ private struct HeroPageView: View, Equatable {
                 .allowsHitTesting(false)
         }
         .frame(width: width, height: height)
-        .clipShape(TopExtendedClip(extra: clipExtra))
+        .clipShape(TopExtendedClip(extra: clipExtra,
+                                       bottomExtra: layout.featherExtension))
         .contentShape(Rectangle())
     }
 
@@ -1321,6 +1385,8 @@ private struct HeroPageView: View, Equatable {
                             previewURLs: data.previewURLs,
                             width: width, height: height,
                             isPad: layout.isPad,
+                            centerAligned: layout.posterCenterAligned,
+                            featherExtension: layout.featherExtension,
                             decodePixelSize: decodePixelSize)
         .equatable()
         .offset(y: parallax)
@@ -1395,17 +1461,20 @@ private struct HeroPosterImageView: View, Equatable {
     let width: CGFloat
     let height: CGFloat
     let isPad: Bool
+    /// iPad 竖屏居中裁；横屏/手机顶对齐。
+    let centerAligned: Bool
+    /// 羽化延展量：图框向下延展到继续观看卡片区。
+    let featherExtension: CGFloat
     let decodePixelSize: CGFloat
 
     var body: some View {
         CachedAsyncImage(url: url, maxPixelSize: decodePixelSize,
                          keepPreviousOnURLChange: true,
                          previewURLs: previewURLs) { image in
-            // iPad Rex 口径（2026-12-18 截图量测）：全宽
-            // fill 放大、顶对齐，溢出底部裁切——竖屏
-            // poster 只露顶部约七成（标题/人物在上部不
-            // 切头），横屏 backdrop 与框近同比例近乎
-            // 完整。手机保持原 fit 顶对齐，不参与对齐。
+            // iPad 全宽 fill 放大：竖屏居中裁（上下裁，
+            // 用户 2026-12-18 改回中间裁剪）、横屏顶对齐
+            // 底部裁切。预取/占位同走此 content 闭包，
+            // 口径一致。手机保持原 fit 顶对齐。
             image.resizable()
                 .aspectRatio(contentMode: isPad ? .fill : .fit)
         } placeholder: {
@@ -1413,7 +1482,11 @@ private struct HeroPosterImageView: View, Equatable {
             // 不放图标不借图，文字信息照常显示本片。
             Color.clear
         }
-        .frame(width: width, height: height, alignment: .top)
+        // 图框含羽化延展段：竖屏在延展框内居中裁（上下
+        // 裁），延展段露出同图下部连续羽化；横屏/手机
+        // 顶对齐不变。
+        .frame(width: width, height: height + featherExtension,
+               alignment: centerAligned ? .center : .top)
         .clipped()
     }
 }

@@ -10,6 +10,10 @@ import XCTest
 /// 框高在 Rex 比例上同步减行高 26。
 /// 用户同日明确只改 iPad：手机保持原高公式（+178）、
 /// 居中、Logo 70%、caption 151（无片名行）、固定 w1280。
+/// 同日看包后调整：iPad 竖屏海报居中裁、继续观看卡
+/// 竖 3/横 4 整齐排满、首屏相对时间行完整露出（框高
+/// 公式钳制）、羽化延展到卡片区（竖约卡上沿/横约图高
+/// 60%）。
 final class HeroLayoutTests: XCTestCase {
     func testPadLandscapeLayout() {
         // iPad 11" 横屏容器约 1194×789。
@@ -21,6 +25,20 @@ final class HeroLayoutTests: XCTestCase {
         XCTAssertEqual(layout.logoMaxWidth, 1194 * 0.29, accuracy: 0.5)
         XCTAssertEqual(layout.captionBottomPadding, 60)
         XCTAssertEqual(layout.dotsBottomPadding, 16)
+        // 横屏顶对齐裁；卡宽一排 4 整齐排满；羽化延展到
+        // 卡片图高 60% 处（框下 34 + 图高×0.6）。
+        XCTAssertFalse(layout.posterCenterAligned)
+        XCTAssertEqual(layout.continueCardWidth,
+                       (1194 - 32 - 36) / 4, accuracy: 0.5)
+        XCTAssertEqual(layout.featherExtension,
+                       34 + layout.continueCardWidth * 9 / 16 * 0.6,
+                       accuracy: 0.5)
+        // 首屏相对时间行完整露出：下沿距屏底 ≥16
+        // （容器高 + 安全区约 45 − 框高 − 框下高度）。
+        let margin = 789 + 45 - layout.height
+            - HeroCarouselView.belowHeroToTimeLineBottom(
+                cardWidth: layout.continueCardWidth)
+        XCTAssertGreaterThanOrEqual(margin, 16)
     }
 
     func testPadPortraitLayout() {
@@ -36,6 +54,46 @@ final class HeroLayoutTests: XCTestCase {
         XCTAssertEqual(layout.captionHeight, 164)
         XCTAssertEqual(layout.captionHeight
                        + layout.captionBottomPadding, 224)
+        // 竖屏居中裁；卡宽一排 3 整齐排满；羽化延展到
+        // 卡片图上沿（框下 34）。
+        XCTAssertTrue(layout.posterCenterAligned)
+        XCTAssertEqual(layout.continueCardWidth,
+                       (834 - 32 - 24) / 3, accuracy: 0.5)
+        XCTAssertEqual(layout.featherExtension, 34, accuracy: 0.5)
+        let margin = 1149 + 45 - layout.height
+            - HeroCarouselView.belowHeroToTimeLineBottom(
+                cardWidth: layout.continueCardWidth)
+        XCTAssertGreaterThanOrEqual(margin, 16)
+    }
+
+    func testPad129CardWidthsAndFeather() {
+        let portrait = HeroCarouselView.layout(
+            containerWidth: 1024, containerHeight: 1321, isPad: true)
+        XCTAssertEqual(portrait.continueCardWidth,
+                       (1024 - 32 - 24) / 3, accuracy: 0.5)
+        XCTAssertTrue(portrait.posterCenterAligned)
+        XCTAssertEqual(portrait.featherExtension, 34, accuracy: 0.5)
+        let landscape = HeroCarouselView.layout(
+            containerWidth: 1366, containerHeight: 979, isPad: true)
+        XCTAssertEqual(landscape.continueCardWidth,
+                       (1366 - 32 - 36) / 4, accuracy: 0.5)
+        XCTAssertFalse(landscape.posterCenterAligned)
+        XCTAssertEqual(landscape.featherExtension,
+                       34 + landscape.continueCardWidth * 9 / 16 * 0.6,
+                       accuracy: 0.5)
+    }
+
+    func testPadSmallLandscapeHeightClampedByFitFormula() {
+        // iPad mini 横屏容器约 1133×699：Rex 比例框高会
+        // 把相对时间行推出屏底，首屏公式钳制整体上移，
+        // 时间行下沿距屏底恰 16。
+        let layout = HeroCarouselView.layout(
+            containerWidth: 1133, containerHeight: 699, isPad: true)
+        XCTAssertLessThan(layout.height, 699 * 0.76 - 26)
+        let margin = 699 + 45 - layout.height
+            - HeroCarouselView.belowHeroToTimeLineBottom(
+                cardWidth: layout.continueCardWidth)
+        XCTAssertEqual(margin, 16, accuracy: 0.5)
     }
 
     func testPhoneLayoutKeepsOriginalMetrics() {
@@ -53,6 +111,12 @@ final class HeroLayoutTests: XCTestCase {
                        + layout.captionBottomPadding, 176)
         XCTAssertEqual(layout.dotsBottomPadding, 10)
         XCTAssertEqual(layout.featherStartOffset, -55)
+        // 手机不居中裁、不延展羽化，卡宽原约半屏公式。
+        XCTAssertFalse(layout.posterCenterAligned)
+        XCTAssertEqual(layout.featherExtension, 0)
+        XCTAssertEqual(layout.continueCardWidth,
+                       min(260, max(150, (402 - 32 - 12) / 2)),
+                       accuracy: 0.5)
     }
 
     func testWidePhoneLayoutStillCentered() {

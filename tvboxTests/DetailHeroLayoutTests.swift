@@ -1,12 +1,12 @@
 import XCTest
 @testable import TVBox
 
-/// 详情页对齐 Rex（2026-12-18 iPad 横竖屏截图量测，
-/// 用户逐项决定）：iPad 竖屏羽化结束约屏高 78%、横屏
-/// 约 73%（容器高 0.82/0.76），信息块左对齐边距 22，
-/// 播放胶囊右侧列竖屏宽约屏宽 36%/横屏 28%，简介宽
-/// 约屏宽 60%。手机不参与对齐：海报头高 0.71 钳
-/// 460~700、边距 16 原样。
+/// 详情页 iPad 几何（2026-12-18 对齐 Rex 后按真机
+/// 反馈调整）：框高以首屏完整露出选集卡片图反推
+/// （图底距屏底留 24，Rex 占屏比作上限），竖屏海报
+/// 居中裁、横屏顶对齐，播放胶囊宽与五键图标行外沿
+/// 对齐、横竖屏同高 46，简介宽约屏宽 60%。手机不
+/// 参与：海报头高 0.71 钳 460~700、边距 16 原样。
 final class DetailHeroLayoutTests: XCTestCase {
     func testPadPortraitLayout() {
         // iPad 11" 竖屏容器约 834×1149。
@@ -14,13 +14,21 @@ final class DetailHeroLayoutTests: XCTestCase {
             containerWidth: 834, containerHeight: 1149, isPad: true)
         XCTAssertTrue(layout.isPad)
         XCTAssertFalse(layout.isWide)
-        XCTAssertEqual(layout.posterHeight, 1149 * 0.82, accuracy: 0.5)
+        // 框高由卡片完整露出反推：1149-260.75-24。
+        XCTAssertEqual(layout.posterHeight, 864.25, accuracy: 0.5)
+        XCTAssertEqual(
+            1149 - layout.posterHeight
+                - DetailHeroLayout.belowPosterToEpisodeCardBottom,
+            DetailHeroLayout.episodeCardBottomMargin, accuracy: 0.5)
+        // 竖屏居中裁。
+        XCTAssertFalse(layout.posterTopAligned)
         // 羽化自框底上 230 起（Logo 顶上方），框内走完。
         XCTAssertEqual(layout.featherStartY,
                        layout.posterHeight - 230, accuracy: 0.5)
         XCTAssertEqual(layout.sideMargin, 22)
-        XCTAssertEqual(layout.playCapsuleWidth, 834 * 0.36, accuracy: 0.5)
-        XCTAssertEqual(layout.playCapsuleHeight, 54)
+        // 胶囊宽=五键行宽 38×5+18×4，高 46。
+        XCTAssertEqual(layout.playCapsuleWidth, 262, accuracy: 0.5)
+        XCTAssertEqual(layout.playCapsuleHeight, 46)
         XCTAssertEqual(layout.synopsisWidth, 834 * 0.60, accuracy: 0.5)
         XCTAssertEqual(layout.actionIconSize, 25)
         XCTAssertEqual(layout.actionSpacing, 18)
@@ -32,11 +40,34 @@ final class DetailHeroLayoutTests: XCTestCase {
         let layout = DetailHeroLayout.layout(
             containerWidth: 1194, containerHeight: 789, isPad: true)
         XCTAssertTrue(layout.isWide)
-        XCTAssertEqual(layout.posterHeight, 789 * 0.76, accuracy: 0.5)
-        XCTAssertEqual(layout.playCapsuleWidth, 1194 * 0.28, accuracy: 0.5)
+        // 框高反推：789-260.75-24，卡片图完整露出。
+        XCTAssertEqual(layout.posterHeight, 504.25, accuracy: 0.5)
+        XCTAssertEqual(
+            789 - layout.posterHeight
+                - DetailHeroLayout.belowPosterToEpisodeCardBottom,
+            DetailHeroLayout.episodeCardBottomMargin, accuracy: 0.5)
+        // 横屏顶对齐不变。
+        XCTAssertTrue(layout.posterTopAligned)
+        // 胶囊宽=五键行宽 38×5+44×4，高与竖屏一致 46。
+        XCTAssertEqual(layout.playCapsuleWidth, 366, accuracy: 0.5)
+        XCTAssertEqual(layout.playCapsuleHeight, 46)
         XCTAssertEqual(layout.synopsisWidth, 1194 * 0.60, accuracy: 0.5)
         XCTAssertEqual(layout.actionSpacing, 44)
         XCTAssertEqual(layout.sideMargin, 22)
+    }
+
+    func testPad129CardFullyVisibleBothOrientations() {
+        // iPad 12.9" 竖屏容器约 1024×1321、横屏 1366×979。
+        for (width, height) in [(1024.0, 1321.0), (1366.0, 979.0)] {
+            let layout = DetailHeroLayout.layout(
+                containerWidth: width, containerHeight: height,
+                isPad: true)
+            XCTAssertEqual(
+                height - layout.posterHeight
+                    - DetailHeroLayout.belowPosterToEpisodeCardBottom,
+                DetailHeroLayout.episodeCardBottomMargin,
+                accuracy: 0.5)
+        }
     }
 
     func testPadDetectionByShortSide() {
@@ -59,6 +90,7 @@ final class DetailHeroLayoutTests: XCTestCase {
         // 手机播放/简介不走 iPad 几何。
         XCTAssertEqual(layout.playCapsuleWidth, 0)
         XCTAssertEqual(layout.synopsisWidth, 0)
+        XCTAssertFalse(layout.posterTopAligned)
     }
 
     func testPhonePosterHeightClamps() {

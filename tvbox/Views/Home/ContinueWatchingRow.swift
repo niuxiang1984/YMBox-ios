@@ -17,8 +17,11 @@ struct ContinueWatchingRow: View {
     @Environment(\.homeHeroTextColor) private var heroTextColor
     @Environment(\.homePushAction) private var pushAction
     @Environment(\.modelContext) private var modelContext
-    /// 容器宽（首页传入），卡宽约半屏。
+    /// 容器宽（首页传入）：iPad 卡宽按竖 3/横 4 整齐
+    /// 排满算，手机约半屏。
     var containerWidth: CGFloat = 390
+    /// 容器高（首页传入），判横竖屏定一排张数。
+    var containerHeight: CGFloat = 800
     @Query(sort: \VodRecord.updateTime, order: .reverse)
     private var records: [VodRecord]
     /// 当前集剧照（元数据）：vodId → still URL，缺失回退海报。
@@ -82,13 +85,15 @@ struct ContinueWatchingRow: View {
         }
     }
 
-    /// 卡宽：iPad 横屏露约 4.3 张、竖屏约 3.1 张
-    /// （Rex 量测，卡宽约 255–265）；手机约半屏一张。
+    /// 卡宽（用户 2026-12-18）：iPad 自适应大小，竖屏
+    /// 一排基本 3 个、横屏 4 个，按边距 16×2 + 间距
+    /// 12×(n−1) 整齐排满、右缘同距 16 无 peek；公式与
+    /// Hero 首屏几何共用。手机约半屏一张不变。
     private var cardWidth: CGFloat {
-        if isPadDevice {
-            return min(280, max(220, containerWidth / 4.6))
-        }
-        return min(260, max(150, (containerWidth - 16 * 2 - 12) / 2))
+        HeroCarouselView.continueCardWidth(
+            containerWidth: containerWidth,
+            isPad: isPadDevice,
+            isWide: containerWidth > containerHeight)
     }
 
     private func card(_ item: VodRecord, width: CGFloat) -> some View {

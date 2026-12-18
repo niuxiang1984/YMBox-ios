@@ -13,12 +13,13 @@ private struct DetailScrollOffsetKey: PreferenceKey {
     }
 }
 
-/// 详情 Hero 几何（2026-12-18 iPad 对齐 Rex 截图量测）：
-/// iPad 竖屏羽化结束约屏高 78%、Logo 顶约 62%，横屏
-/// 羽化约 73%、Logo 顶约 50%；容器高为屏高减状态栏与
-/// Home 指示条（legacyContainerSize），换算系数同首页
-/// 0.82/0.76。信息块左对齐、边距 22，播放胶囊右侧列
-/// 竖屏宽约屏宽 36%/横屏 28%，简介宽约屏宽 60%。
+/// 详情 Hero 几何（2026-12-18 iPad 对齐 Rex 后按真机
+/// 反馈调整）：容器高为屏高减状态栏与 Home 指示条
+/// （legacyContainerSize）。框高不再只按 Rex 占屏比，
+/// 而以首屏完整露出选集卡片图为准反推（见下方
+/// belowPosterToEpisodeCardBottom），Rex 比例只作上限。
+/// 信息块左对齐、边距 22，播放胶囊右侧列宽与下方五键
+/// 图标行外沿对齐，简介宽约屏宽 60%。
 /// 手机不参与本轮对齐（用户 2026-12-18）：海报头高
 /// 0.71 钳 460~700、居中信息块、边距 16 全原样，
 /// 本结构手机字段仅供断言原指标。
@@ -31,15 +32,25 @@ struct DetailHeroLayout: Equatable {
     var featherStartY: CGFloat
     var sideMargin: CGFloat
     var playCapsuleWidth: CGFloat
-    /// 播放胶囊高：按同行左侧元信息+评分两行总高
-    /// （约 16+12+16=44）加呼吸定 54，落在 Rex
-    /// 量测 58~64 的下沿附近；无元信息时不缩高，
-    /// 两行文案不挤压。
+    /// 播放胶囊高：横竖屏同高 46（用户 2026-12-18
+    /// 要求再窄一点、横屏与竖屏一致）；无元信息时
+    /// 不缩高，两行文案不挤压。
     var playCapsuleHeight: CGFloat
     var synopsisWidth: CGFloat
     var actionIconSize: CGFloat
     var actionSpacing: CGFloat
     var infoBottomPadding: CGFloat
+    /// iPad 海报裁剪锚点：竖屏居中裁（用户 2026-12-18
+    /// 看包后改回中间裁剪），横屏顶对齐不变。
+    var posterTopAligned: Bool
+    /// 海报框底到选集卡片图底的固定距离：分隔线 0.5 +
+    /// 简介行顶距 14 + 行高 44 + 选集区顶距 14 + 标题行
+    /// 34 + 间距 8 + 卡片图高 260×9/16=146.25。
+    /// 内容顶边与屏顶之间另有安全区偏移（容器高已扣除），
+    /// 故 posterHeight + 本值 ≤ 容器高时卡片图完整露出。
+    static let belowPosterToEpisodeCardBottom: CGFloat = 260.75
+    /// 卡片图底距屏底的留白目标。
+    static let episodeCardBottomMargin: CGFloat = 24
 
     static func layout(containerWidth: CGFloat,
                        containerHeight: CGFloat) -> DetailHeroLayout {
@@ -58,22 +69,38 @@ struct DetailHeroLayout: Equatable {
                        containerHeight: CGFloat,
                        isPad: Bool) -> DetailHeroLayout {
         let isWide = containerWidth > containerHeight
+        // iPad 框高：Rex 占屏比（竖 0.82/横 0.76 容器高）
+        // 作上限，同时保证首屏选集卡片图完整露出且图底
+        // 距屏底留 24（用户 2026-12-18）；11"/12.9" 横竖
+        // 屏均由后者决定，整体上移、以下关系不变。
         let posterHeight = isPad
-            ? containerHeight * (isWide ? 0.76 : 0.82)
+            ? min(containerHeight * (isWide ? 0.76 : 0.82),
+                  containerHeight
+                      - Self.belowPosterToEpisodeCardBottom
+                      - Self.episodeCardBottomMargin)
             : min(700, max(460, containerHeight * 0.71))
+        let actionSpacing: CGFloat = isWide ? 44 : 18
+        // 五键图标行宽：每键命中框 38 + 键距（见
+        // padActionButton/padActionRow）。播放胶囊宽与
+        // 其左右外沿对齐；无日历数据只有四键时仍保留
+        // 五键宽，胶囊不随日历数据到达跳宽、右外沿恒
+        // 与图标行右外沿齐平（用户 2026-12-18）。
+        let actionRowWidth = 38 * 5 + actionSpacing * 4
         return DetailHeroLayout(
             isPad: isPad,
             isWide: isWide,
             posterHeight: posterHeight,
             featherStartY: posterHeight - 230,
             sideMargin: isPad ? 22 : 16,
-            playCapsuleWidth: isPad
-                ? containerWidth * (isWide ? 0.28 : 0.36) : 0,
-            playCapsuleHeight: 54,
+            playCapsuleWidth: isPad ? actionRowWidth : 0,
+            // 横竖屏同高 46（原 54 再窄一点，用户
+            // 2026-12-18）；两行文案约 32 高，上下各留 7。
+            playCapsuleHeight: 46,
             synopsisWidth: isPad ? containerWidth * 0.60 : 0,
             actionIconSize: 25,
-            actionSpacing: isWide ? 44 : 18,
-            infoBottomPadding: 14)
+            actionSpacing: actionSpacing,
+            infoBottomPadding: 14,
+            posterTopAligned: isPad && isWide)
     }
 }
 
@@ -216,7 +243,7 @@ struct DetailView: View {
     @State private var discRevealLink = DiscRevealDisplayLink()
     #endif
     /// 光碟转场海报头高：与详情海报头同口径（iPad 按
-    /// Rex 占屏比、手机 0.71 钳 460~700），容器未量到
+    /// 首屏卡片完整露出反推、手机 0.71 钳 460~700），容器未量到
     /// 时传 nil 走估算。光碟封面图口径不变。
     private var discPosterHeight: CGFloat? {
         detailContainerHeight > 0
@@ -483,21 +510,23 @@ struct DetailView: View {
     /// 轮播池已预取，新图首帧命中缓存不闪占位。
     private func heroPosterContent(posterURL: URL?,
                                    innerMask: LinearGradient,
-                                   topAlignedSize: CGSize? = nil) -> some View {
+                                   topAlignedSize: CGSize? = nil,
+                                   frameAlignment: Alignment = .top)
+        -> some View {
         CachedAsyncImage(
             url: posterURL,
             maxPixelSize: 1600,
             keepPreviousOnURLChange: true
         ) { image in
             if let topAlignedSize {
-                // iPad Rex 口径：全宽 fill 放大、顶对齐，
-                // 溢出底部裁切（竖屏竖海报只露顶部约七成
-                // 不切头、横屏 backdrop 近乎完整）；羽化
-                // 蒙版由调用方在定框后统一挂，锚点按框算。
+                // iPad 定框 fill 放大：横屏顶对齐底裁，
+                // 竖屏居中裁上下裁（用户 2026-12-18 改回
+                // 中间裁剪）；羽化蒙版由调用方在定框后
+                // 统一挂，锚点按框算。
                 image.resizable().aspectRatio(contentMode: .fill)
                     .frame(width: topAlignedSize.width,
                            height: topAlignedSize.height,
-                           alignment: .top)
+                           alignment: frameAlignment)
                     .clipped()
             } else {
                 image.resizable().aspectRatio(contentMode: .fill)
@@ -516,7 +545,7 @@ struct DetailView: View {
                         .aspectRatio(contentMode: .fill)
                         .frame(width: topAlignedSize.width,
                                height: topAlignedSize.height,
-                               alignment: .top)
+                               alignment: frameAlignment)
                         .clipped()
                 } else {
                     Image(uiImage: seed).resizable()
@@ -534,10 +563,11 @@ struct DetailView: View {
         }
     }
 
-    /// iPad 海报头（对齐 Rex）：顶对齐 fill 底裁，羽化
-    /// 自 Logo 上方起、框内走完到纯取色底，取消旧竖屏
-    /// 镜像延展条（评分行接缝线来源）；下拉放大同手机。
-    /// 取图口径不变（无字优先/尺寸档/轮播照旧）。
+    /// iPad 海报头：横屏顶对齐 fill 底裁、竖屏居中 fill
+    /// 上下裁（用户 2026-12-18），羽化自 Logo 上方起、
+    /// 框内走完到纯取色底，无镜像延展条（评分行接缝线
+    /// 来源）；下拉放大同手机。取图口径不变（无字优先/
+    /// 尺寸档/轮播照旧），种子占位图同裁剪锚点。
     private func padHeroPoster(width: CGFloat, height: CGFloat,
                                containerSize: CGSize,
                                layout: DetailHeroLayout) -> some View {
@@ -548,7 +578,9 @@ struct DetailView: View {
                 innerMask: LinearGradient(
                     colors: [.white, .white],
                     startPoint: .top, endPoint: .bottom),
-                topAlignedSize: CGSize(width: width, height: height))
+                topAlignedSize: CGSize(width: width, height: height),
+                frameAlignment: layout.posterTopAligned
+                    ? .top : .center)
             .id(posterURL?.absoluteString ?? "")
             .transition(.opacity)
         }
@@ -1489,12 +1521,12 @@ struct DetailView: View {
     /// 文字切换量，故封顶 640 深滚不再触发重绘；步进 4pt，
     /// 文字切换点跨越单独放行保切换时机。
     private func updateScrollOffset(_ offset: CGFloat) {
-        // iPad 竖屏海报框加高后上滑过渡终点约 800，封顶
-        // 同步放宽到 840 防底色渐变走不完；手机封顶 640 不变。
+        // iPad 上滑过渡终点随框高（12.9" 竖屏约 875），
+        // 封顶放宽到 900 防底色渐变走不完；手机封顶 640 不变。
         let isPad = DetailHeroLayout.layout(
             containerWidth: detailContainerWidth,
             containerHeight: detailContainerHeight).isPad
-        let capped = min(offset, isPad ? 840 : 640)
+        let capped = min(offset, isPad ? 900 : 640)
         let switchOffset = pageTextSwitchOffset
         let crossedSwitch = (capped - switchOffset) * (scrollOffset - switchOffset) <= 0
             && capped != scrollOffset
@@ -1514,8 +1546,8 @@ struct DetailView: View {
     /// 约 893、距屏底约 63；还原容器约 863 后 0.71×863
     /// ≈613，整页净下移约 63，卡图底约贴屏底 956。
     /// 上下限防小屏溢出/大屏空太多；iPad 去掉 700 上限，
-    /// 按 Rex 占屏比（竖 0.82/横 0.76 容器高，见
-    /// DetailHeroLayout），选集卡片首屏只露卡头为预期。
+    /// 框高以首屏选集卡片图完整露出反推（Rex 占屏比
+    /// 作上限，见 DetailHeroLayout），横竖屏整体上移。
     private func detailPosterHeight(size: CGSize) -> CGFloat {
         DetailHeroLayout.layout(containerWidth: size.width,
                                 containerHeight: size.height).posterHeight
@@ -1671,7 +1703,7 @@ struct DetailView: View {
 
     // MARK: - iPad Hero（对齐 Rex，2026-12-18）
 
-    /// iPad 详情头：大海报框（竖 0.82/横 0.76 容器高）+
+    /// iPad 详情头：大海报框（首屏卡片完整露出反推）+
     /// 左下信息块（Logo/元信息/评分左对齐）+ 右侧播放
     /// 胶囊与元信息/评分同排 + 全宽分隔线 + 简介（宽约
     /// 60%）与五裸图标行。顶栏、选集标题/卡片、折叠线
@@ -1765,17 +1797,18 @@ struct DetailView: View {
         }
     }
 
-    /// iPad 播放胶囊（Rex 形态）：半透明玻璃、白字、
-    /// 内容居中成组；宽竖屏约屏宽 36%/横屏 28%，高按
-    /// 同行左侧两行总高定（见 DetailHeroLayout）。
-    /// 文案口径保留（继续播放/播放 + 季集 + 进度时间），
-    /// 进度填充改玻璃内白色半透明填充，不丢信息。
+    /// iPad 播放胶囊：白色 70% 不透明胶囊、深色字、
+    /// 内容居中成组（用户 2026-12-18，不要棕色玻璃）；
+    /// 宽与下方五键图标行左右外沿对齐，横竖屏同高 46
+    /// （见 DetailHeroLayout）。文案口径保留（继续播放/
+    /// 播放 + 季集 + 进度时间），进度填充用深色半透明
+    /// 与白底协调，不丢信息。
     private func padPlayCapsule(layout: DetailHeroLayout) -> some View {
         Button { playTapped() } label: {
             ZStack(alignment: .leading) {
                 if hasProgress, progressFraction > 0 {
                     Rectangle()
-                        .fill(Color.white.opacity(0.20))
+                        .fill(Color.black.opacity(0.16))
                         .frame(width: layout.playCapsuleWidth
                                * progressFraction)
                 }
@@ -1788,17 +1821,19 @@ struct DetailView: View {
                             .lineLimit(1)
                         Text(playSubtitle)
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.75))
+                            .foregroundStyle(Color.black.opacity(0.55))
                             .lineLimit(1)
                     }
                 }
-                .foregroundStyle(Color.white)
+                .foregroundStyle(Color.black.opacity(0.85))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(width: layout.playCapsuleWidth,
                    height: layout.playCapsuleHeight)
+            .background(Capsule().fill(Color.white.opacity(0.70)))
+            .overlay(Capsule().strokeBorder(
+                Color.black.opacity(0.06), lineWidth: 0.5))
             .clipShape(Capsule())
-            .glassCapsule(interactive: true, clear: true)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

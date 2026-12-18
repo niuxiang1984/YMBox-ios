@@ -208,12 +208,14 @@ struct ContentView: View {
         #endif
     }
 
-    /// iPad 顶部 dock（Rex 形态）：顶部居中半透明胶囊，
-    /// 左侧栏图标（开站点选择）｜发现｜记录｜直播｜设置｜
-    /// 搜索图标，纯文字 tab、选中淡色 pill，宽约屏宽 34%
-    /// （竖屏下限 330 保可点）。底部无 dock，内容直达屏底；
-    /// 直播/搜索全屏页与详情/分类页隐藏。记录/设置页顶部
-    /// 留 60 避让，导航标题落在 dock 下方。
+    /// iPad 顶部 dock：位置/大小跟 Rex（顶部居中、宽约
+    /// 屏宽 34% 钳 330–460、高 48、顶距 8），样式用回
+    /// 我们自己的 dock（用户 2026-12-18）：首页/记录/
+    /// 直播/我的/搜索图标+文字、选中种子色 pill、玻璃
+    /// 材质与文字图标色随系统深浅主题（浅黑/深白），
+    /// 不写死白字黑罩。站点图标在首页左上，不进 dock。
+    /// 底部无 dock，内容直达屏底；直播/搜索全屏页与
+    /// 详情/分类页隐藏，不收缩。记录/设置页顶部留 60。
     private var padTopDockView: some View {
         TabView(selection: $selectedTab) {
             configurationContent { HomeView() }
@@ -298,83 +300,33 @@ struct ContentView: View {
 
     private func padTopDock(screenWidth: CGFloat) -> some View {
         let dockWidth = min(max(screenWidth * 0.34, 330), 460)
-        return HStack(spacing: 0) {
-            Button {
-                selectedTab = 0
-                // 等首页切回前台再请求打开站点选择。
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 350_000_000)
-                    dockVisibility.requestSitePicker()
-                }
-            } label: {
-                Image(systemName: "sidebar.left")
-                    .font(.system(size: 19, weight: .medium))
-                    .frame(width: 44, height: 48)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("选择站点")
-            padDockLabel(title: "发现", tab: 0)
-            padDockLabel(title: "记录", tab: 1)
-            if !hideLiveTab {
-                padDockLabel(title: "直播", tab: 2)
-            }
-            padDockLabel(title: "设置", tab: 4)
-            Button {
-                withAnimation(.spring(response: 0.35,
-                                      dampingFraction: 0.85)) {
-                    selectedTab = 5
-                }
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 18, weight: .semibold))
-                    .frame(width: 44, height: 48)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("搜索")
-        }
-        .foregroundStyle(.white)
+        // 我们自己的 dock 形态（同手机低版本 GlassTabBar）：
+        // 图标+文字、选中种子色、未选中浅黑/深白随主题、
+        // 选中淡色 pill、YMMusicDockSurface 玻璃随主题；
+        // 仅几何按 Rex 顶部胶囊（高 48 = 内容 40 + 内缩
+        // 4×2，图标/文字相应缩小）。搜索在 dock 内。
+        return YMMusicGlassTabBar(
+            items: padDockItems,
+            selection: $selectedTab,
+            unselectedColor: colorScheme == .dark ? .white : .black,
+            contentHeight: 40,
+            iconSize: 19,
+            titleSize: 10
+        )
         .frame(width: dockWidth, height: 48)
-        .background {
-            Capsule(style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay {
-                    Capsule(style: .continuous)
-                        .fill(Color.black.opacity(0.22))
-                }
-                .overlay {
-                    Capsule(style: .continuous)
-                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
-                }
-        }
-        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
     }
 
-    private func padDockLabel(title: String, tab: Int) -> some View {
-        let selected = selectedTab == tab
-        return Button {
-            withAnimation(.spring(response: 0.35,
-                                  dampingFraction: 0.85)) {
-                selectedTab = tab
-            }
-        } label: {
-            Text(title)
-                .font(.system(size: 15,
-                              weight: selected ? .semibold : .regular))
-                .frame(maxWidth: .infinity)
-                .frame(height: 36)
-                .background {
-                    if selected {
-                        Capsule(style: .continuous)
-                            .fill(Color.white.opacity(0.22))
-                    }
-                }
-                .contentShape(Capsule())
+    private var padDockItems: [YMMusicGlassTabBar.Item] {
+        var items: [YMMusicGlassTabBar.Item] = [
+            .init(tab: 0, title: "首页", icon: "house"),
+            .init(tab: 1, title: "记录", icon: "clock.arrow.circlepath"),
+        ]
+        if !hideLiveTab {
+            items.append(.init(tab: 2, title: "直播", icon: "tv"))
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
+        items.append(.init(tab: 4, title: "我的", icon: "person"))
+        items.append(.init(tab: 5, title: "搜索", icon: "magnifyingglass"))
+        return items
     }
 
     #if compiler(>=6.2)
@@ -1088,6 +1040,11 @@ struct YMMusicGlassTabBar: View {
     let items: [Item]
     @Binding var selection: Int
     let unselectedColor: Color
+    /// 内容高/图标/文字尺寸：手机原 56/23/10 不变；iPad
+    /// 顶部 dock 按 Rex 胶囊高 48 缩为 40/19/10。
+    var contentHeight: CGFloat = 56
+    var iconSize: CGFloat = 23
+    var titleSize: CGFloat = 10
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1097,7 +1054,6 @@ struct YMMusicGlassTabBar: View {
     @State private var isDragging = false
 
     private let innerInset: CGFloat = 4
-    private let contentHeight: CGFloat = 56
     private var settle: Animation {
         reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.35, dampingFraction: 0.82)
     }
@@ -1143,10 +1099,10 @@ struct YMMusicGlassTabBar: View {
         let isSelected = selection == item.tab
         return VStack(spacing: 3) {
             Image(systemName: item.icon)
-                .font(.system(size: 23, weight: .semibold))
+                .font(.system(size: iconSize, weight: .semibold))
                 .symbolVariant(.fill)
             Text(item.title)
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: titleSize, weight: .semibold))
         }
         .foregroundStyle(isSelected ? AppTheme.primary : unselectedColor)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -9,8 +9,7 @@ import UIKit
 struct HomeView: View {
     @StateObject private var viewModel = HomeViewModel()
     @StateObject private var apiConfig = ApiConfig.shared
-    /// iPad 顶部 dock 左侧图标请求打开站点选择（站点钮已
-    /// 收进 dock，首页顶栏只留右上角三点）。
+    /// 站点选择请求（站点图标在首页左上）。
     @ObservedObject private var dockStore = DockVisibilityStore.shared
     @EnvironmentObject var appState: AppState
     @Environment(\.modelContext) private var modelContext
@@ -434,9 +433,8 @@ struct HomeView: View {
         // 图标为图片不染色，保持不变。
         let chrome = topBarChromeColor(containerSize: containerSize)
         return HStack(spacing: 8) {
-            // iPad 站点入口在顶部 dock 左侧图标（Rex 形态），
-            // 顶栏不再重复放站点钮，只留右上角三点。
-            if !Self.isPadDevice {
+            // 站点图标在左上（用户 2026-12-18：iPad 也改
+            // 回左上，dock 内不再放站点图标）；右上三点保留。
             Button { activeSheet = .sitePicker } label: {
                 HStack(spacing: 0) {
                     // 图标槽恒 44×44 且贴左缘：收起态整钮即
@@ -487,7 +485,6 @@ struct HomeView: View {
                        : .spring(response: 0.45, dampingFraction: 0.9),
                        value: siteCapsuleExpanded)
             .accessibilityLabel("当前站点：\(apiConfig.homeSourceBean?.name ?? "未选择")，点按切换")
-            }
 
             Spacer(minLength: 0)
 
@@ -647,6 +644,7 @@ struct HomeView: View {
                     sections: belowSections,
                     favoriteKeys: favoriteKeys,
                     containerWidth: containerSize.width,
+                    containerHeight: containerSize.height,
                     emptyKind: belowHeroEmptyKind(sections: belowSections),
                     onConfigCenter: { activeSheet = .cloudDrive },
                     onRetrySection: { viewModel.retrySection($0) },
@@ -960,6 +958,7 @@ private struct HomeBelowHeroView: View, Equatable {
     let sections: [HomeRecommendationSection]
     let favoriteKeys: Set<String>
     let containerWidth: CGFloat
+    let containerHeight: CGFloat
     let emptyKind: EmptyKind
     var onConfigCenter: () -> Void
     var onRetrySection: (String) -> Void
@@ -971,6 +970,7 @@ private struct HomeBelowHeroView: View, Equatable {
 
     static func == (lhs: HomeBelowHeroView, rhs: HomeBelowHeroView) -> Bool {
         guard lhs.containerWidth == rhs.containerWidth,
+              lhs.containerHeight == rhs.containerHeight,
               lhs.emptyKind == rhs.emptyKind,
               lhs.favoriteKeys == rhs.favoriteKeys,
               lhs.tapToSearch == rhs.tapToSearch,
@@ -987,7 +987,8 @@ private struct HomeBelowHeroView: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ContinueWatchingRow(containerWidth: containerWidth)
+            ContinueWatchingRow(containerWidth: containerWidth,
+                                containerHeight: containerHeight)
                 .padding(.top, 4)
                 .padding(.bottom, 6)
 
