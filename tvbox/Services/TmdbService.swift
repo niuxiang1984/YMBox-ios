@@ -1265,11 +1265,13 @@ return cleaned.lowercased()
 .joined()
 }
 
-// MARK: 落盘缓存（UserDefaults JSON，上限 300 条）
+// MARK: 落盘缓存（UserDefaults JSON，不设条数上限）
 
 private static let diskKey = TmdbDiskSnapshot.key
 /// 落盘整表只解码一次并内存持有：旧版每次命中/写入都
-/// 整表重复解码，首页几十张卡片反复解 300 条 JSON。
+/// 整表重复解码，首页几十张卡片反复解整表 JSON。
+/// 条数不限（与图片磁盘缓存不限同口径）：旧匹配不被新
+/// 条目顶掉，手动清图片缓存时整表一并清除。
 private var diskCacheMemory: [String: TmdbMatch]?
 private var diskPersistGeneration = 0
 
@@ -1290,9 +1292,6 @@ let existing = cache[key], existing.isPosterOnly != true {
 return
 }
 cache[key] = match
-if cache.count > 300 {
-for stale in cache.keys.prefix(cache.count - 300) { cache[stale] = nil }
-}
 diskCacheMemory = cache
 TmdbDiskSnapshot.shared.set(match, forKey: key)
 scheduleDiskPersist()

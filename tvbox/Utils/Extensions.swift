@@ -953,7 +953,11 @@ final class ImageLoader {
     static let shared = ImageLoader()
 
     private static let memoryCacheCapacity = 8 * 1024 * 1024
-    private static let diskCacheCapacity = 300 * 1024 * 1024
+    /// 磁盘图片缓存不设应用层上限（100GB 极大值等效不限）：旧图
+    /// 不被新图顶掉，用户在设置里手动清；仍位于 Caches 目录，
+    /// 系统存储紧张时可整体清理。用有限极大值而非 Int.max，
+    /// 避免 URLCache 内部容量运算溢出。
+    private static let diskCacheCapacity = 100 * 1024 * 1024 * 1024
     static let maximumImagePayloadBytes = 20 * 1024 * 1024
     
     private let session: URLSession
