@@ -73,6 +73,36 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
         for scene in UIApplication.shared.connectedScenes {
             (scene as? UIWindowScene)?.windows.forEach { $0.tintColor = tint }
         }
+        // iOS 26 原生 dock（手机 TabView）：SwiftUI .tint 只在
+        // tab bar 创建时写入实例 tintColor，种子色变更后不重刷，
+        // 且实例已有 tint 不再继承 window tint——换主题色后
+        // dock 选中色/搜索圆钮仍旧色，重启建新实例才变
+        // （用户 2026-12-19 实测）。直接遍历现有 UITabBar 实例
+        // 设 tintColor 即时生效，不重建 TabView（导航栈/滚动
+        // 位置不丢）；只染色不动 appearance 背景，玻璃不杀。
+        // 延一轮 runloop 再设一次，压过 SwiftUI 本轮更新可能
+        // 回写的旧 tint。
+        applyTabBarTint(tint)
+        Task { @MainActor [weak self] in
+            self?.applyTabBarTint(UIColor(AppTheme.primary))
+        }
+    }
+
+    @MainActor
+    private func applyTabBarTint(_ tint: UIColor) {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                Self.forEachTabBar(in: window) { $0.tintColor = tint }
+            }
+        }
+    }
+
+    private static func forEachTabBar(in view: UIView, _ body: (UITabBar) -> Void) {
+        if let tabBar = view as? UITabBar { body(tabBar) }
+        for subview in view.subviews {
+            forEachTabBar(in: subview, body)
+        }
     }
 
     func application(

@@ -874,7 +874,7 @@ struct DetailView: View {
                 size: containerSize))
             .background {
                 if discRevealing || showFullScreen || discEntering
-                    || discExitBlackHold {
+                    || discExiting || discExitBlackHold {
                     Color.black.ignoresSafeArea()
                 }
             }
@@ -1410,6 +1410,13 @@ struct DetailView: View {
     @ViewBuilder
     private var fullScreenCoverContent: some View {
           ZStack {
+            // 出场段播放层整层垫黑：播放器 opacity 0 后
+            // 本层若透明，露出主窗根视图浅色白底，
+            // 转场窗转屏露角时成白底矩形（用户
+            // 2026-12-19 录屏出场首帧下半幅白）。
+            if discExiting {
+                Color.black.ignoresSafeArea()
+            }
             if let url = viewModel.playUrl {
                 FullScreenPlayerView(
                     urlString: url,
@@ -3278,6 +3285,11 @@ struct DetailView: View {
         discRevealProgress = 0
         discRevealing = true
         syncDiscTransitionWindow()
+        // 交棒撤主窗黑盖层：快照/真页 reveal 与收尾
+        // 淡出要露出主窗真详情，盖层只挡转屏段白底
+        // （见 DiscTransitionWindow 盖层注释）。
+        DiscTransitionWindowController.shared
+            .removeMainWindowBlackCovers()
         // 主窗口黑底保持到出场收尾，淡出撤窗不露白屏。
         DiscTransitionWindowController.shared
             .keepMainWindowBlack = true
@@ -3346,22 +3358,29 @@ struct DetailView: View {
             discRevealProgress = 0
             showFullScreen = false
         }
+        // 快照路径把退出后重活（选集再钉位/恢复预备+
+        // 详情预载）推迟到淡出完成：播放过的剧退出时
+        // 播放层卸载+历史落盘已堵主线程，再叠预载触发
+        // 的状态发布，真页帧迟迟不提交，淡出先露黑垫
+        // 整页闪黑（用户 2026-12-19：没播放不闪、播放
+        // 过的闪）。淡出等真页渲染帧数见控制器
+        // fadeOutAndDismissAfterRenderedFrames。
+        var deferExitWorkToFadeCompletion = false
         if DiscTransitionWindowController.shared
             .snapshotRevealActive {
+            deferExitWorkToFadeCompletion = true
             DiscTransitionWindowController.shared
                 .clearSnapshotReveal()
-            // 等真页终帧提交一帧再起淡出：同帧淡出时
-            // 真页还没渲染到合成器，半透快照下先露黑底
-            // 一帧（用户 2026-12-19 录屏）。主窗底色与
-            // 真页黑底等淡出完成再恢复，防露白。
-            DispatchQueue.main.async {
-                DiscTransitionWindowController.shared
-                    .fadeOutAndDismiss(duration: 0.12) {
-                        discExitBlackHold = false
-                        DiscTransitionWindowController.shared
-                            .restoreMainWindowBackgrounds()
-                    }
-            }
+            DiscTransitionWindowController.shared
+                .fadeOutAndDismissAfterRenderedFrames(
+                    frames: 4, duration: 0.12) {
+                    discExitBlackHold = false
+                    DiscTransitionWindowController.shared
+                        .restoreMainWindowBackgrounds()
+                    episodeScrollID =
+                        viewModel.selectedEpisodeIndex
+                    viewModel.restorePreparedAfterExit()
+                }
         } else {
             DiscTransitionWindowController.shared
                 .releaseDismissHold()
@@ -3374,6 +3393,10 @@ struct DetailView: View {
         discExiting = false
         discRevealing = false
         showFullScreen = false
+        #endif
+        #if os(iOS)
+        // 快照路径已把下面两项推迟到淡出完成回调。
+        guard !deferExitWorkToFadeCompletion else { return }
         #endif
         // 退出落定再钉一次选集行到在播集，详情一
         // 出来就看到（用户 2026-12-16）。

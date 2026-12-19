@@ -22,6 +22,24 @@ final class DiscTransitionWindowController {
     private weak var previousKeyWindow: UIWindow?
     /// 转场期间被刷黑的主窗口原背景色，撤窗时恢复。
     private var savedWindowBackgrounds: [(UIWindow, UIColor?)] = []
+    /// 出场段主窗口整幅黑盖层：刷黑只刷 UIWindow
+    /// backgroundColor，主窗根视图（SwiftUI hosting，
+    /// 浅色白底）仍在上面；转场窗转屏时整窗旋转、
+    /// 超尺寸黑幕被窗框裁切，旋转中段露出的下层正是
+    /// 主窗白底矩形（用户 2026-12-19 录屏：出场首帧
+    /// 竖屏帧下半幅纯白圆角矩形，随后上边下移收成
+    /// 梯形消失，3.867–4.067s，光碟出仓之前）。盖层
+    /// 随主窗一起旋转，露出也是黑；交棒 reveal 前
+    /// 撤掉，不挡真页交叉淡出。进场不盖（详情页
+    /// 形变需可见）。
+    private var mainWindowBlackCovers: [UIView] = []
+
+    func removeMainWindowBlackCovers() {
+        for cover in mainWindowBlackCovers {
+            cover.removeFromSuperview()
+        }
+        mainWindowBlackCovers = []
+    }
     /// 终帧交叉淡出在途：状态 onChange 的 dismiss 不许
     /// 抢先硬撤窗（闪一下根源之一）。
     private var isFadingOut = false
@@ -92,6 +110,9 @@ final class DiscTransitionWindowController {
         snapshotRevealActive = true
         isFadingOut = false
         isDismissHeld = false
+        // 交棒起快照盖满转场窗，主窗黑盖层撤掉，
+        // 收尾淡出露出真详情（不撤会淡到黑再跳）。
+        removeMainWindowBlackCovers()
         window?.alpha = 1
         root.showSnapshotReveal(
             image: image, duration: duration)
@@ -167,6 +188,25 @@ final class DiscTransitionWindowController {
                 other.backgroundColor = .black
             }
         }
+        // 出场黑屏/出碟段主窗整幅黑盖层（见
+        // mainWindowBlackCovers 注释）：exit-reveal 段
+        // 不盖，真页/快照交叉淡出需露出主窗真详情；
+        // onChange 兜底 sync 到 exit-reveal 时也不许
+        // 把已撤的盖层装回来。
+        if phase.hasPrefix("exit-"), phase != "exit-reveal",
+           mainWindowBlackCovers.isEmpty {
+            for other in scene.windows where other !== window {
+                let cover = UIView(frame: other.bounds)
+                cover.backgroundColor = .black
+                cover.isOpaque = true
+                cover.isUserInteractionEnabled = false
+                cover.autoresizingMask = [
+                    .flexibleWidth, .flexibleHeight
+                ]
+                other.addSubview(cover)
+                mainWindowBlackCovers.append(cover)
+            }
+        }
         isFadingOut = false
         window?.alpha = 1
         if phaseKey != phase {
@@ -226,12 +266,66 @@ final class DiscTransitionWindowController {
         })
     }
 
+    /// 等真页帧真正提交后再淡出。旧版收尾只等一轮
+    /// runloop（DispatchQueue.main.async）就起 CA 淡出：
+    /// 没播放过的剧播放层卸载轻、真页一帧内落定，不闪；
+    /// 播放过的退出要卸载播放器/引擎/弹幕并落盘历史
+    /// 进度，主线程堵住时 CA 淡出照常在合成器跑，
+    /// 半透快照下露的是还没渲染的真页黑垫，整页淡黑
+    /// 约 0.1 秒再回来（用户 2026-12-19 录屏 7.60–
+    /// 7.70s 淡黑、7.73s 真页回来）。改等 display
+    /// link 数满帧：主线程堵多久 tick 就停多久，快照
+    /// 不透明盖满等真页，不露黑。0.6 秒兜底防 tick
+    /// 异常时快照窗卡死盖住详情。
+    private var fadeWaitLink: DiscRevealDisplayLink?
+    private var fadeWaitGeneration = 0
+
+    func fadeOutAndDismissAfterRenderedFrames(
+        frames: Int = 4,
+        duration: TimeInterval = 0.12,
+        completion: (() -> Void)? = nil
+    ) {
+        fadeWaitGeneration += 1
+        let generation = fadeWaitGeneration
+        var ticks = 0
+        let link = DiscRevealDisplayLink()
+        fadeWaitLink = link
+        link.start(duration: 1.0) { [weak self] _ in
+            guard let self, generation == self.fadeWaitGeneration
+            else { return false }
+            ticks += 1
+            // 每帧强制主窗布局落定，真页终帧几何提交
+            // 到合成器后再淡出交叉。
+            if let scene = self.window?.windowScene {
+                for other in scene.windows
+                where other !== self.window {
+                    other.layoutIfNeeded()
+                }
+            }
+            guard ticks >= frames else { return true }
+            self.fadeWaitLink = nil
+            self.fadeOutAndDismiss(
+                duration: duration, completion: completion)
+            return false
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            [weak self] in
+            guard let self, generation == self.fadeWaitGeneration,
+                  self.fadeWaitLink != nil else { return }
+            self.fadeWaitLink?.stop()
+            self.fadeWaitLink = nil
+            self.fadeOutAndDismiss(
+                duration: duration, completion: completion)
+        }
+    }
+
     /// reveal 期间主窗口保持黑底：淡出撤窗时恢复原
     /// 背景色会露白屏（用户 2026-12-15），等出场
     /// 收尾再恢复。
     var keepMainWindowBlack = false
 
     func restoreMainWindowBackgrounds() {
+        removeMainWindowBlackCovers()
         for (other, color) in savedWindowBackgrounds {
             other.backgroundColor = color
         }
@@ -243,6 +337,9 @@ final class DiscTransitionWindowController {
         // 淡出在途/收尾预备时状态 onChange 的撤窗
         // 请求让路，淡出完成回调再真撤。
         guard !isFadingOut, !isDismissHeld else { return }
+        // 真撤窗即撤主窗黑盖层，防异常路径盖层残留
+        // 挡住详情页（正常 reveal 路径已先撤）。
+        removeMainWindowBlackCovers()
         guard let window else {
             if !keepMainWindowBlack { restoreMainWindowBackgrounds() }
             return
