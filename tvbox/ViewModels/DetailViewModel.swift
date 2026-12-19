@@ -580,6 +580,12 @@ class DetailViewModel: ObservableObject {
             AppDiagnosticStore.shared.startupTimingNote =
                 "解析\(resolveElapsedMs.map { "\($0)ms" } ?? "—")"
                 + " · 净化/代理0ms（直连）"
+            AppDiagnosticStore.shared.appendCacheNote(
+                "地址发布 直连 绕代理\(bypassCacheProxy)"
+                + " 预缓冲\(AppSettings.prebufferToFile)"
+                + " 本地代理要求\(localProxy)"
+                + " HLS\(PrebufferCacheService.isHLS(url))"
+                + " 地址\(AppDiagnosticStore.maskedURL(url))")
             assignPlayUrl(url)
             endResolveTracking(outcome: "地址发布")
             return
@@ -649,6 +655,10 @@ class DetailViewModel: ObservableObject {
             AppDiagnosticStore.shared.startupTimingNote =
                 "解析\(resolveMs.map { "\($0)ms" } ?? "—")"
                 + " · 净化/代理\(Int(Date().timeIntervalSince(rewriteStartedAt) * 1000))ms（\(stage)）"
+            AppDiagnosticStore.shared.appendCacheNote(
+                "地址发布 \(stage)"
+                + " k\(SparseMediaCache.cacheKey(fromProxyURL: finalURL) != nil)"
+                + " 地址\(AppDiagnosticStore.maskedURL(finalURL))")
             self.assignPlayUrl(finalURL)
             self.endResolveTracking(outcome: "地址发布")
             PrebufferCacheService.shared.evictIfNeeded()
@@ -1180,7 +1190,7 @@ class DetailViewModel: ObservableObject {
         // 解析失败/取消清除；预拉 0KB 直连待命保留，
         // 等备机就绪置 100%（watchPreloadReady 判定，
         // 备机失败/超时由其清除不挂 0.00%）。
-        PreloadProgressModel.shared.begin(key: key)
+        PreloadProgressModel.shared.begin(key: key, targetBytes: byteLimit)
         var preloadSucceeded = false
         defer {
             if !preloadSucceeded {
@@ -1196,7 +1206,10 @@ class DetailViewModel: ObservableObject {
                 totalBytes: totalBytes)
             Task { @MainActor in
                 PreloadProgressModel.shared.update(
-                    key: key, fraction: fraction)
+                    key: key, fraction: fraction,
+                    fetchedBytes: fetchedBytes,
+                    targetBytes: byteLimit,
+                    totalBytes: totalBytes)
             }
         }
         // 预载优先：解析+片头拉取期间暂停缓存预拉，
@@ -1372,6 +1385,15 @@ class DetailViewModel: ObservableObject {
             ? "HLS" : "直链"
         AppDiagnosticStore.shared.appendPreloadNote(
             "\(source)完成 第\(index + 1)集 \(kind) 预拉\(fetched / 1024)KB 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms\(fetched == 0 ? "（未拉到数据，备机直连待命）" : "")")
+        AppDiagnosticStore.shared.preloadRealDataSection =
+            "\(source) 第\(index + 1)集 \(kind)"
+            + " 目标\(byteLimit / 1024 / 1024)MB"
+            + " 首段目标\(initialLimit / 1024 / 1024)MB"
+            + " 已拉\(fetched / 1024)KB"
+            + " 路径\(usedSparseHead ? "稀疏块" : (isHLS ? "HLS分片" : "heads兜底"))"
+            + " 地址形态\(PrebufferCacheService.isOwnProxyURL(finalURL) ? (SparseMediaCache.cacheKey(fromProxyURL: finalURL) != nil ? "自家缓存代理" : "自家纯转发代理无k") : "直连")"
+            + " 续拉\(byteLimit > initialLimit ? "待续" : "无需")"
+            + " @\(ISO8601DateFormatter().string(from: Date()))"
         preparedPlaybacks[key] = PreparedPlayback(
             flag: flag, index: index, episodeID: episodeID,
             playURL: finalURL, headers: headers, subtitles: subtitles,
@@ -1393,7 +1415,15 @@ class DetailViewModel: ObservableObject {
         if byteLimit > initialLimit, fetched > 0,
            !Task.isCancelled {
             var full = fetched
-            if usedSparseHead, let preparedIdentity {
+            var continuationPath = "未续拉"
+            if let preparedIdentity,
+               !PrebufferCacheService.isHLSContent(resolvedURL) {
+                // heads 兜底也尝试稀疏续拉：片头总长已落
+                // headmeta，validate 免探活种子切块后可
+                // 继续拉到 200MB（旧版 heads 兜底直接跳过
+                // 续拉且无记录，百分比停 11%）。
+                continuationPath = usedSparseHead
+                    ? "稀疏续拉" : "heads转稀疏续拉"
                 full = await SparseMediaCache.shared
                     .prefetchHeadBlocks(
                         identity: preparedIdentity,
@@ -1401,6 +1431,7 @@ class DetailViewModel: ObservableObject {
                         headers: headers, byteLimit: byteLimit,
                         onProgress: reportProgress)
             } else if isHLS {
+                continuationPath = "HLS续拉"
                 full = await PrebufferCacheService.shared
                     .prefetchHead(urlString: prefetchTarget,
                                   headers: headers,
@@ -1410,12 +1441,32 @@ class DetailViewModel: ObservableObject {
                                       reportProgress($0, 0)
                                   })
             }
+            // 续拉结果必记：旧版 full==fetched 不记，
+            // 断块/跳过/取消在诊断里全无记录。
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "\(source)续拉结束 第\(index + 1)集 \(kind)"
+                + " 路径\(continuationPath)"
+                + " 预拉\(full / 1024)KB/目标\(byteLimit / 1024 / 1024)MB"
+                + " 首段\(fetched / 1024)KB"
+                + " 取消\(Task.isCancelled)"
+                + " 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
+            AppDiagnosticStore.shared.preloadRealDataSection =
+                "\(source) 第\(index + 1)集 \(kind)"
+                + " 目标\(byteLimit / 1024 / 1024)MB"
+                + " 已拉\(max(full, fetched) / 1024)KB"
+                + " 续拉路径\(continuationPath)"
+                + " 取消\(Task.isCancelled)"
+                + " @\(ISO8601DateFormatter().string(from: Date()))"
             if full > fetched {
                 fetched = full
                 preparedPlaybacks[key]?.fetchedBytes = full
-                AppDiagnosticStore.shared.appendPreloadNote(
-                    "\(source)续拉完成 第\(index + 1)集 \(kind) 预拉\(full / 1024)KB 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
             }
+        } else {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "\(source)未续拉 第\(index + 1)集 \(kind)"
+                + " 目标\(byteLimit / 1024 / 1024)MB"
+                + " 首段目标\(initialLimit / 1024 / 1024)MB"
+                + " 已拉\(fetched / 1024)KB 取消\(Task.isCancelled)")
         }
         // 预备已登记即留百分比等 100% 判定：0KB 直连
         // 待命备机常在登记后数秒才就绪（线路二预拉
@@ -1593,6 +1644,10 @@ class DetailViewModel: ObservableObject {
             stage: "预载", urlString: prepared.playURL)
         AppDiagnosticStore.shared.startupTimingNote =
             "预载命中 解析0ms · 净化/代理0ms（预载期完成）"
+        AppDiagnosticStore.shared.appendCacheNote(
+            "地址发布 预载命中 已拉\(prepared.fetchedBytes / 1024)KB"
+            + " k\(SparseMediaCache.cacheKey(fromProxyURL: prepared.playURL) != nil)"
+            + " 地址\(AppDiagnosticStore.maskedURL(prepared.playURL))")
         assignPlayUrl(prepared.playURL)
         endResolveTracking(outcome: "预载命中不挂占位")
         return true

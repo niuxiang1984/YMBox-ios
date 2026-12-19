@@ -967,6 +967,13 @@ final class ImageLoader {
     private let urlCache: URLCache
     /// 自有文件缓存代次：手动清后在途下载不得把旧图写回。
     private var fileCacheGeneration = 0
+    /// 图片缓存诊断计数（导出诊断 [图片缓存] 段）：覆盖安装后
+    /// 文件命中应 >0、网络拉取应接近 0，否则看写失败数定性。
+    private(set) var fileCacheHits = 0
+    private(set) var legacyCacheHits = 0
+    private(set) var networkFetches = 0
+    private(set) var fileCacheWrites = 0
+    private(set) var fileCacheWriteFailures = 0
     /// 自有文件缓存目录（测试可注入临时目录隔离）。
     private let fileDirectory: URL?
     /// 同 URL+档位在途请求合并：Hero 三页/取色/卡片/详情常同图
@@ -1052,9 +1059,11 @@ final class ImageLoader {
     nonisolated static func imageFileName(for request: URLRequest) -> String {
         var material = request.url?.absoluteString ?? ""
         let headers = request.allHTTPHeaderFields ?? [:]
-        for name in headers.keys.sorted()
-        where !["User-Agent", "Referer"].contains(name) {
-            material += "\n" + name + ":" + (headers[name] ?? "")
+        for name in headers.keys.sorted(by: {
+            $0.lowercased() < $1.lowercased()
+        }) where !["user-agent", "referer"].contains(name.lowercased()) {
+            material += "\n" + name.lowercased() + ":"
+                + (headers[name] ?? "")
         }
         let digest = SHA256.hash(data: Data(material.utf8))
         return digest.map { String(format: "%02x", $0) }.joined() + ".img"
@@ -1073,17 +1082,30 @@ final class ImageLoader {
         }.value
     }
 
-    private func writeImageFile(named name: String, data: Data) async {
+    @discardableResult
+    private func writeImageFile(named name: String, data: Data) async -> Bool {
         let override = fileDirectory
-        await Task.detached(priority: .utility) {
+        let ok = await Task.detached(priority: .utility) { () -> Bool in
             guard let directory = override ?? (try? Self.imageFileDirectory())
-            else { return }
-            try? FileManager.default.createDirectory(
-                at: directory, withIntermediateDirectories: true, attributes: nil)
-            // 原子写：写一半被杀不留半截图毒缓存。
-            try? data.write(
-                to: directory.appendingPathComponent(name), options: [.atomic])
+            else { return false }
+            do {
+                try FileManager.default.createDirectory(
+                    at: directory, withIntermediateDirectories: true,
+                    attributes: nil)
+                // 原子写：写一半被杀不留半截图毒缓存。
+                let file = directory.appendingPathComponent(name)
+                try data.write(to: file, options: [.atomic])
+                // 写后校验：静默失败（目录/权限）必须计数，
+                // 否则覆盖安装丢图无从定性。
+                let size = (try? file.resourceValues(
+                    forKeys: [.fileSizeKey]).fileSize) ?? 0
+                return size == data.count
+            } catch {
+                return false
+            }
         }.value
+        if ok { fileCacheWrites += 1 } else { fileCacheWriteFailures += 1 }
+        return ok
     }
 
     private func deleteImageFile(named name: String) {
@@ -1256,6 +1278,7 @@ final class ImageLoader {
         if let data = await readImageFile(named: fileName) {
             if let image = try await Self.decodeImage(
                 data: data, maxPixelSize: maxPixelSize) {
+                fileCacheHits += 1
                 return image
             }
             // 文件在但解不出（半截/毒缓存）：删掉走网络重下。
@@ -1263,13 +1286,20 @@ final class ImageLoader {
         }
         // 2) 旧 URLCache 兼容读取：命中则迁移进文件缓存，
         //    之后不再依赖响应头与 Caches 目录。
-        if let cached = urlCache.cachedResponse(for: request),
+        // 旧缓存查询必须换回可读缓存的策略：请求本身带
+        // reloadIgnoringLocalCacheData 时 cachedResponse 直接
+        // 返回 nil，迁移永远不命中（597534e 覆盖安装旧图
+        // 全重下的主因）。
+        var legacyRequest = request
+        legacyRequest.cachePolicy = .returnCacheDataElseLoad
+        if let cached = urlCache.cachedResponse(for: legacyRequest),
            (cached.response as? HTTPURLResponse).map({
                (200...299).contains($0.statusCode)
            }) ?? true,
            cached.data.count <= Self.maximumImagePayloadBytes,
            let image = try await Self.decodeImage(
                data: cached.data, maxPixelSize: maxPixelSize) {
+            legacyCacheHits += 1
             if generation == fileCacheGeneration {
                 await writeImageFile(named: fileName, data: cached.data)
             }
@@ -1286,6 +1316,7 @@ final class ImageLoader {
                     originalURL: request.url,
                     maximumResponseBytes: Self.maximumImagePayloadBytes
                 )
+                networkFetches += 1
                 let data: Data
                 let response: URLResponse
                 do {
@@ -1362,6 +1393,27 @@ final class ImageLoader {
             }
         }
         return (urlCache.currentMemoryUsage, disk)
+    }
+
+    /// 诊断一行：文件数/占用/命中/拉取/写失败。
+    var diagnosticLine: String {
+        var files = 0
+        var bytes = 0
+        if let directory = fileDirectory ?? (try? Self.imageFileDirectory()),
+           let enumerator = FileManager.default.enumerator(
+               at: directory, includingPropertiesForKeys: [.fileSizeKey],
+               options: [.skipsHiddenFiles]) {
+            for case let file as URL in enumerator
+            where file.pathExtension == "img" {
+                files += 1
+                bytes += (try? file.resourceValues(
+                    forKeys: [.fileSizeKey]).fileSize) ?? 0
+            }
+        }
+        return "文件\(files)张 \(bytes / 1024 / 1024)MB"
+            + " 文件命中\(fileCacheHits) 旧缓存迁移\(legacyCacheHits)"
+            + " 网络拉取\(networkFetches) 落盘\(fileCacheWrites)"
+            + " 写失败\(fileCacheWriteFailures)"
     }
 
     /// 手动清：自有文件缓存整目录改名隔离后后台删（O(1)，

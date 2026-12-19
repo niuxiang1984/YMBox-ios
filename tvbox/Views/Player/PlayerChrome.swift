@@ -502,15 +502,36 @@ final class PreloadProgressModel: ObservableObject {
     static let shared = PreloadProgressModel()
     @Published private(set) var fraction: Double?
     private var activeKey: String?
+    /// 真实数据诊断：目标/已拉/总长/起止时刻，百分比
+    /// 停滞时与缓存段片头预拉状态对账。
+    private(set) var fetchedBytes = 0
+    private(set) var targetBytes = 0
+    private(set) var totalBytes: Int64 = 0
+    private(set) var beganAt: Date?
+    private(set) var updatedAt: Date?
+    private(set) var lastClearedNote = "未清除"
     private init() {}
 
-    func begin(key: String) {
+    func begin(key: String, targetBytes: Int = 0) {
         activeKey = key
         fraction = 0
+        fetchedBytes = 0
+        self.targetBytes = targetBytes
+        totalBytes = 0
+        beganAt = Date()
+        updatedAt = Date()
     }
 
-    func update(key: String, fraction newValue: Double) {
+    func update(key: String, fraction newValue: Double,
+                fetchedBytes: Int? = nil, targetBytes: Int? = nil,
+                totalBytes: Int64? = nil) {
         guard activeKey == key else { return }
+        if let fetchedBytes { self.fetchedBytes = fetchedBytes }
+        if let targetBytes { self.targetBytes = targetBytes }
+        if let totalBytes, totalBytes > 0 {
+            self.totalBytes = totalBytes
+        }
+        updatedAt = Date()
         let clamped = min(max(newValue, 0), 0.9999)
         guard clamped > (fraction ?? 0) else { return }
         if let current = fraction, current < 1,
@@ -521,15 +542,39 @@ final class PreloadProgressModel: ObservableObject {
     func finish(key: String) {
         guard activeKey == key else { return }
         fraction = 1
+        updatedAt = Date()
     }
 
     func clear(key: String? = nil) {
         if let key, activeKey != key { return }
+        if activeKey != nil {
+            lastClearedNote = "已清除 百分比"
+                + PreloadProgressMath.text(fraction: fraction ?? 0)
+                + " 已拉\(fetchedBytes / 1024)KB"
+                + " @\(ISO8601DateFormatter().string(from: Date()))"
+        }
         activeKey = nil
         fraction = nil
     }
 
     func isActive(key: String) -> Bool { activeKey == key }
+
+    var diagnosticLine: String {
+        guard activeKey != nil else {
+            return "百分比模型 无活动预载 \(lastClearedNote)"
+        }
+        let denominator = totalBytes > 0
+            ? min(Int64(targetBytes), totalBytes)
+            : Int64(targetBytes)
+        return "百分比模型 "
+            + PreloadProgressMath.text(fraction: fraction ?? 0)
+            + " 已拉\(fetchedBytes / 1024)KB"
+            + "/分母\(denominator / 1024 / 1024)MB"
+            + "（目标\(targetBytes / 1024 / 1024)MB"
+            + " 总长\(totalBytes / 1024 / 1024)MB）"
+            + " 开始\(beganAt.map { "\(Int(Date().timeIntervalSince($0)))s前" } ?? "未知")"
+            + " 更新\(updatedAt.map { "\(Int(Date().timeIntervalSince($0)))s前" } ?? "未知")"
+    }
 }
 
 /// 双内核统一的播放状态快照（值类型，视图每帧构造）。

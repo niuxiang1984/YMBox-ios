@@ -575,9 +575,39 @@ final class SparseMediaCache: @unchecked Sendable {
             lock.lock()
             validatedUpstream[key] = upstream.absoluteString
             lock.unlock()
+            noteProbe("命中meta 总长\(meta.total / 1024 / 1024)MB 集键\(String(key.prefix(8)))")
             return (meta.total, meta.contentType)
         }
         _ = already
+        // 片头总长优先于探活：预载 heads 兜底已拉到总长时
+        // 不再探活抢 spider 单连接（旧版探活先行 8 秒超时
+        // -1001 才查 headmeta，备机 load 被堵到 No response、
+        // 续拉被跳过，百分比停 11%）。种子块一并切入。
+        if let total = headMetaTotal(upstream: upstream), total > 0 {
+            let identity = context(forKey: key)?.identity ?? key
+            saveMeta(key, Meta(
+                total: total, etag: nil,
+                contentType: "application/octet-stream",
+                lastAccess: Date().timeIntervalSince1970,
+                identity: identity))
+            seedHeadBlocks(key: key, upstream: upstream, total: total)
+            lock.lock()
+            validatedUpstream[key] = upstream.absoluteString
+            probeFailureUntil.removeValue(forKey: key)
+            lock.unlock()
+            noteProbe("片头总长免探活 total=\(total / 1024 / 1024)MB 集键\(String(key.prefix(8)))")
+            log("缓存用片头总长免探活 total=\(total / 1024 / 1024)MB")
+            return (total, "application/octet-stream")
+        }
+        // 探活失败负缓存期内直接直转，不重复 8 秒探活。
+        lock.lock()
+        let negative = probeFailureUntil[key]
+        lock.unlock()
+        if let negative, negative.upstream == upstream.absoluteString,
+           Date() < negative.until {
+            noteProbe("负缓存直转 剩余\(Int(negative.until.timeIntervalSinceNow))s 集键\(String(key.prefix(8)))")
+            return nil
+        }
         var request = URLRequest(url: upstream)
         // 探活封顶 8 秒：旧版 20 秒与片头预拉再叠 20 秒，
         // 预载下一集 41 秒预拉 0KB 即此。
@@ -610,9 +640,16 @@ final class SparseMediaCache: @unchecked Sendable {
                 log("缓存探活失败 用片头总长继续缓存 total=\(total / 1024 / 1024)MB")
                 return (total, "application/octet-stream")
             }
-            // 探活失败不判死刑（可能瞬时断网）：本次不缓存，
-            // 下次请求再探；正式转发由调用方 fail-open。
-            log("缓存探活失败 本次直转不缓存 error=\(probeResult.errorCode.map(String.init) ?? "无") 耗时\(Int(Date().timeIntervalSince(probeStartedAt) * 1000))ms")
+            // 探活失败不判死刑（可能瞬时断网）：负缓存
+            // 30 秒直转不重复探活堵连接，过期自动重试；
+            // 正式转发由调用方 fail-open。
+            lock.lock()
+            probeFailureUntil[key] = (
+                upstream.absoluteString,
+                Date().addingTimeInterval(30))
+            lock.unlock()
+            noteProbe("探活失败 error=\(probeResult.errorCode.map(String.init) ?? "无") 耗时\(Int(Date().timeIntervalSince(probeStartedAt) * 1000))ms 负缓存30s 集键\(String(key.prefix(8))) 上游\(AppDiagnosticStore.maskedURL(upstream.absoluteString))")
+            log("缓存探活失败 本次直转不缓存 error=\(probeResult.errorCode.map(String.init) ?? "无") 耗时\(Int(Date().timeIntervalSince(probeStartedAt) * 1000))ms 负缓存30s")
             return nil
         }
         var total: Int64 = 0
@@ -626,6 +663,7 @@ final class SparseMediaCache: @unchecked Sendable {
             lock.lock()
             uncacheableUpstream[key] = upstream.absoluteString
             lock.unlock()
+            noteProbe("不支持Range/无总长 status=\(http.statusCode) 集键\(String(key.prefix(8)))")
             log("上游不支持Range/无总长 不缓存直转 status=\(http.statusCode)")
             return nil
         }
@@ -648,7 +686,9 @@ final class SparseMediaCache: @unchecked Sendable {
         seedHeadBlocks(key: key, upstream: upstream, total: total)
         lock.lock()
         validatedUpstream[key] = upstream.absoluteString
+        probeFailureUntil.removeValue(forKey: key)
         lock.unlock()
+        noteProbe("探活成功 total=\(total / 1024 / 1024)MB 耗时\(Int(Date().timeIntervalSince(probeStartedAt) * 1000))ms 集键\(String(key.prefix(8)))")
         return (total, contentType)
     }
 
@@ -758,10 +798,81 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 播放 miss、连续预缓存、预载预拉、HLS 分片
     /// 经代理到达都计；本地缓存命中不计。
     private var upstreamReceivedBytes: Int64 = 0
+    /// 上游到达采样（真实拉取速率诊断）：累计字节时间序列，
+    /// 导出时算近 3/10 秒速率，与播放器网速文案对账
+    /// （网速 100+MB/s 而缓存条不动时定性回环交付/遥测）。
+    private var upstreamSamples: [(at: Date, bytes: Int64)] = []
+    /// 最近探活结果（真实数据诊断）：成功/失败/负缓存命中，
+    /// 含错误码与耗时。探活 -1001 超时是没缓存的头号嫌疑，
+    /// 旧诊断只有一行日志、导出时可能已被刷掉。
+    private var lastProbeNote = "未探活"
+    /// 探活失败负缓存：同集同上游 30 秒内不再重复 8 秒
+    /// 探活堵备机/正式 load（旧版每次代理请求都探活，
+    /// spider 单连接被探活占满、备机 No response、正式
+    /// load 失败后绕代理直连，缓存条恒空）。过期自动重试。
+    private var probeFailureUntil: [String: (upstream: String, until: Date)] = [:]
+    /// 最近连续预缓存守卫结果（k/ctx/地址形态）：kfalse
+    /// 即播放地址没带缓存键（绕代理直连/纯转发/代理失败
+    /// 回退），与探活失败区分。
+    private var lastPrefetchGuardNote = "未申报"
+    /// 片头预拉真实状态（预载诊断）：目标/已备/总长/断点
+    /// 原因/更新时刻。续拉断块或被跳过时旧诊断无记录，
+    /// 百分比停在 11% 无从定性。
+    struct HeadPrefetchState {
+        var key: String
+        var targetBytes: Int
+        var preparedBytes: Int
+        var totalBytes: Int64
+        var state: String
+        var updatedAt: Date
+    }
+    private var headPrefetchStates: [String: HeadPrefetchState] = [:]
+    private var lastHeadPrefetchKey: String?
 
     func noteUpstreamReceived(bytes: Int64) {
         guard bytes > 0 else { return }
-        lock.lock(); upstreamReceivedBytes += bytes; lock.unlock()
+        lock.lock()
+        upstreamReceivedBytes += bytes
+        let now = Date()
+        if upstreamSamples.last.map({
+            now.timeIntervalSince($0.at) >= 0.25
+        }) ?? true {
+            upstreamSamples.append((now, upstreamReceivedBytes))
+            let cutoff = now.addingTimeInterval(-15)
+            upstreamSamples.removeAll { $0.at < cutoff }
+        }
+        lock.unlock()
+    }
+
+    /// 近 window 秒上游真实到达速率 MB/s（须持 lock）。
+    private func upstreamRateMBpsLocked(window: TimeInterval) -> Double {
+        let now = Date()
+        guard let last = upstreamSamples.last,
+              now.timeIntervalSince(last.at) < window,
+              let first = upstreamSamples.first(where: {
+                  now.timeIntervalSince($0.at) <= window
+              }) else { return 0 }
+        let span = last.at.timeIntervalSince(first.at)
+        guard span >= 0.5 else { return 0 }
+        return Double(last.bytes - first.bytes) / 1048576 / span
+    }
+
+    private func noteProbe(_ note: String) {
+        lock.lock()
+        lastProbeNote = note
+            + " @\(ISO8601DateFormatter().string(from: Date()))"
+        lock.unlock()
+    }
+
+    private func noteHeadPrefetch(key: String, target: Int,
+                                  prepared: Int, total: Int64,
+                                  state: String) {
+        lock.lock()
+        headPrefetchStates[key] = HeadPrefetchState(
+            key: key, targetBytes: target, preparedBytes: prepared,
+            totalBytes: total, state: state, updatedAt: Date())
+        lastHeadPrefetchKey = key
+        lock.unlock()
     }
 
     func upstreamReceivedBytesSnapshot() -> Int64 {
@@ -1097,14 +1208,21 @@ final class SparseMediaCache: @unchecked Sendable {
                          headers: headers, isHLS: false,
                          playlistProxyURL: nil, limitBytes: 0)
         }
+        noteHeadPrefetch(key: key, target: byteLimit, prepared: 0,
+                         total: 0, state: "开始")
         guard let validated = await validate(
             key: key, upstream: upstream, headers: headers)
-        else { return 0 }
+        else {
+            noteHeadPrefetch(key: key, target: byteLimit, prepared: 0,
+                             total: 0, state: "探活失败返回0")
+            return 0
+        }
         let total = validated.total
         let headBlocks = max(
             (Int64(byteLimit) + Self.blockSize - 1) / Self.blockSize, 1)
         var prepared: Int64 = 0
         var index: Int64 = 0
+        var breakState: String?
         while index < headBlocks, !Task.isCancelled {
             let expected = min(Self.blockSize,
                                total - index * Self.blockSize)
@@ -1115,14 +1233,24 @@ final class SparseMediaCache: @unchecked Sendable {
                 let (outcome, _) = await fetchBlock(
                     key: key, index: index, expected: expected,
                     upstream: upstream, headers: headers)
-                if outcome.cancelled { return Int(prepared) }
+                if outcome.cancelled {
+                    noteHeadPrefetch(
+                        key: key, target: byteLimit,
+                        prepared: Int(prepared), total: total,
+                        state: "取消 块\(index)")
+                    return Int(prepared)
+                }
                 if Int64(outcome.data.count) == expected {
                     prepared += expected
                 } else {
+                    breakState = "断块\(index) status=\(outcome.http?.statusCode ?? 0) error=\(outcome.errorCode.map(String.init) ?? "无") 已收\(outcome.data.count)/\(expected)"
                     break
                 }
             }
             index += 1
+            noteHeadPrefetch(key: key, target: byteLimit,
+                             prepared: Int(prepared), total: total,
+                             state: "进行中 块\(index)/\(headBlocks)")
             onProgress?(Int(prepared), total)
         }
         // 尾块（MKV Cues/时长探测常读尾部）。
@@ -1141,6 +1269,10 @@ final class SparseMediaCache: @unchecked Sendable {
                 }
             }
         }
+        noteHeadPrefetch(
+            key: key, target: byteLimit, prepared: Int(prepared),
+            total: total,
+            state: breakState ?? (Task.isCancelled ? "取消收尾" : "完成"))
         onProgress?(Int(prepared), total)
         return Int(prepared)
     }
@@ -1829,16 +1961,35 @@ final class SparseMediaCache: @unchecked Sendable {
               let ctx = context(forKey: key) else {
             // 缓存条一直不动定位：记守卫失败原因
             // （用户 2026-12-16 百度原画无缓存条）。
+            let urlNote = proxyURL.map {
+                AppDiagnosticStore.maskedURL($0)
+            } ?? "无地址"
+            let form = proxyURL.map { url -> String in
+                if PrebufferCacheService.isOwnProxyURL(url) {
+                    return Self.cacheKey(fromProxyURL: url) != nil
+                        ? "自家缓存代理" : "自家纯转发代理无k"
+                }
+                if PrebufferCacheService.isLoopbackHost(
+                    URL(string: url)?.host) {
+                    return "spider回环直连"
+                }
+                return url.hasPrefix("file://") ? "本地文件" : "远程直连"
+            } ?? "无"
             let reason = "连续预缓存未启动 开关\(AppSettings.prebufferToFile) "
                 + "k\(Self.cacheKey(fromProxyURL: proxyURL) != nil) "
                 + "ctx\(Self.cacheKey(fromProxyURL: proxyURL).flatMap { context(forKey: $0) } != nil)"
+                + " 形态\(form) 地址\(urlNote)"
             lock.lock()
             let changed = prefetchState != reason
             prefetchState = reason
+            lastPrefetchGuardNote = reason
             lock.unlock()
             if changed { log(reason) }
             return
         }
+        lock.lock()
+        lastPrefetchGuardNote = "守卫通过 集键\(String(key.prefix(8))) HLS\(ctx.isHLS) 上限\(ctx.limitBytes / 1024 / 1024)MB"
+        lock.unlock()
         let rawFraction = min(max(positionFraction, 0), 1)
         let rangeLo = min(max(range.lowerBound, 0), 1)
         let rangeHi = min(max(range.upperBound, 0), 1)
@@ -3272,6 +3423,11 @@ final class SparseMediaCache: @unchecked Sendable {
         return cumulativeContinuousFetchedBytes
     }
 
+    /// 缓存真实数据（用户 2026-12-19 要求）：落盘实扫与
+    /// 账面对账、每登记集总长/落盘块/区间/锚点/前沿、
+    /// 上游累计与近 3/10 秒真实到达速率、探活/守卫/闸门/
+    /// 退避/在途块。导出时实扫目录，不信账面单口径
+    /// （heads 兜底 22MB 曾账面落盘 0MB）。
     func diagnosticSummary() -> String {
         lock.lock()
         let hit = hitBytes
@@ -3282,24 +3438,119 @@ final class SparseMediaCache: @unchecked Sendable {
         let retries = blockRetryCount
         let frontier = continuousFrontier
         let fetched = prefetchFetchedBytes
+        let continuousTotal = cumulativeContinuousFetchedBytes
+        let upstreamTotal = upstreamReceivedBytes
+        let rate3 = upstreamRateMBpsLocked(window: 3)
+        let rate10 = upstreamRateMBpsLocked(window: 10)
         let elapsed = prefetchStartedAt.map {
             max(Date().timeIntervalSince($0), 0.1)
         } ?? 0.1
         let anchor = prefetchKey.flatMap { continuousAnchor[$0] }
+        let anchors = continuousAnchor
+        let ranges = prefetchRanges
+        let ctxs = contextOrder.compactMap { contexts[$0] }
+        let curKey = currentKey
+        let preKey = prefetchKey
+        let probeNote = lastProbeNote
+        let guardNote = lastPrefetchGuardNote
+        let gateCount = preloadPriorityCount
+        let suspended = suspendedPrefetch != nil
+        let unavailableLeft = prefetchUnavailableKey.map { _ in
+            max(Int(prefetchUnavailableUntil.timeIntervalSinceNow), 0)
+        } ?? 0
+        let inflight = inflightBlocks.count
+        let concurrency = prefetchConcurrencyLimit
+        let headStates = headPrefetchStates
+        let lastHeadKey = lastHeadPrefetchKey
         lock.unlock()
         let total = hit + miss
         let rate = total > 0 ? Int(Double(hit) * 100 / Double(total)) : 0
-        return "落盘\(totalCachedBytes() / 1024 / 1024)MB · 命中率\(rate)%"
-            + "（命中\(hit / 1024 / 1024)MB/拉取\(miss / 1024 / 1024)MB）"
-            + " · 块失败\(failures) 取消\(cancels) 重试\(retries)"
-            + " · 连续预缓存：\(state)"
+        let scanned = Self.directorySize(
+            PrebufferCacheService.cacheDirectory)
+        var lines: [String] = []
+        lines.append(
+            "真实数据 落盘实扫\(scanned / 1024 / 1024)MB"
+            + " 账面\(totalCachedBytes() / 1024 / 1024)MB"
+            + " 命中率\(rate)%（命中\(hit / 1024 / 1024)MB"
+            + "/拉取\(miss / 1024 / 1024)MB）"
+            + " 块失败\(failures) 取消\(cancels) 重试\(retries)")
+        lines.append(
+            "上游累计\(upstreamTotal / 1024 / 1024)MB"
+            + " 近3s\(String(format: "%.2f", rate3))MB/s"
+            + " 近10s\(String(format: "%.2f", rate10))MB/s"
+            + " 连续预缓存累计\(continuousTotal / 1024 / 1024)MB"
+            + " 本轮\(fetched / 1024 / 1024)MB"
+            + " 本轮均速\(String(format: "%.1f", Double(fetched) / 1048576 / elapsed))MB/s")
+        lines.append(
+            "连续预缓存：\(state)"
             + (anchor.map {
                 " 起点\(Int($0 * 100))%→已连续\(Int(frontier * 100))%"
-                + " 本轮\(fetched / 1024 / 1024)MB"
-                + " 均速\(String(format: "%.1f", Double(fetched) / 1048576 / elapsed))MB/s"
             } ?? "")
-            + " · 开关\(AppSettings.prebufferToFile ? "开" : "关")"
-            + " · 退出删除\(AppSettings.prebufferClearOnClose ? "开" : "关")"
+            + " 并发上限\(concurrency) 在途块\(inflight)"
+            + " 预载闸门\(gateCount) 挂起\(suspended)"
+            + " 不可用退避剩余\(unavailableLeft)s")
+        lines.append("守卫 \(guardNote)")
+        lines.append("探活 \(probeNote)")
+        lines.append(
+            "开关\(AppSettings.prebufferToFile ? "开" : "关")"
+            + " 退出删除\(AppSettings.prebufferClearOnClose ? "开" : "关")"
+            + " 登记集\(ctxs.count)")
+        for ctx in ctxs {
+            let meta = loadMeta(ctx.key)
+            let dir = episodeDirectory(ctx.key)
+            let items = (try? FileManager.default
+                .contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            var blockCount = 0
+            var blockBytes: Int64 = 0
+            for item in items
+            where item.lastPathComponent.hasPrefix("block-") {
+                blockCount += 1
+                blockBytes += Int64((try? item.resourceValues(
+                    forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            }
+            let fractions = allCachedFractions(
+                proxyURL: "http://127.0.0.1/direct?k=\(ctx.key)")
+            let fractionText = fractions.isEmpty ? "无"
+                : fractions.map {
+                    "\(Int($0.lowerBound * 100))-\(Int($0.upperBound * 100))%"
+                }.joined(separator: ",")
+            let role = ctx.key == curKey ? "当前"
+                : (ctx.key == preKey ? "预缓存" : "登记")
+            let anchorText = anchors[ctx.key].map {
+                "\(Int($0 * 100))%"
+            } ?? "无"
+            let rangeText = ranges[ctx.key].map {
+                "\(Int($0.lowerBound * 100))-\(Int($0.upperBound * 100))%"
+            } ?? "整集"
+            lines.append(
+                "\(role)集 \(String(ctx.key.prefix(8)))"
+                + " \(ctx.isHLS ? "HLS" : "直链")"
+                + " 总长\(meta.map { "\($0.total / 1024 / 1024)MB" } ?? "未知")"
+                + " 落盘块\(blockCount)个/\(blockBytes / 1024 / 1024)MB"
+                + " 区间[\(fractionText)] 锚点\(anchorText)"
+                + " 范围\(rangeText)"
+                + " 上限\(ctx.limitBytes / 1024 / 1024)MB"
+                + " 上游\(AppDiagnosticStore.maskedURL(ctx.upstream))")
+            if let head = headStates[ctx.key] {
+                lines.append(
+                    " 片头预拉 目标\(head.targetBytes / 1024 / 1024)MB"
+                    + " 已备\(head.preparedBytes / 1024)KB"
+                    + " 总长\(head.totalBytes / 1024 / 1024)MB"
+                    + " 状态\(head.state)"
+                    + " 更新\(Int(Date().timeIntervalSince(head.updatedAt)))s前")
+            }
+        }
+        if ctxs.isEmpty, let lastHeadKey,
+           let head = headStates[lastHeadKey] {
+            lines.append(
+                "片头预拉 集键\(String(lastHeadKey.prefix(8)))"
+                + " 目标\(head.targetBytes / 1024 / 1024)MB"
+                + " 已备\(head.preparedBytes / 1024)KB"
+                + " 状态\(head.state)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     func log(_ line: String) {

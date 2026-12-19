@@ -43,6 +43,10 @@ final class AppDiagnosticStore: ObservableObject {
     /// 预拉字节、命中/过期/未命中原因逐条记录，定位
     /// 「开了预载切集仍等几秒」卡在哪一段。
     @Published var preloadNote = ""
+    /// 预载真实数据快照（目标/已拉/备机/续拉状态）：
+    /// preparePlayback 各阶段覆写，导出时与百分比模型、
+    /// 备机状态、缓存段片头预拉状态拼成 [预载真实数据]。
+    @Published var preloadRealDataSection = "（无预载快照）"
     func appendPreloadNote(_ line: String) {
         let stamp = ISO8601DateFormatter().string(from: Date())
         preloadNote += "\n[\(stamp)] \(line)"
@@ -220,7 +224,15 @@ final class AppDiagnosticStore: ObservableObject {
         [缓存]
         \(SparseMediaCache.shared.diagnosticSummary())\(cacheNote)
 
+        [图片缓存]
+        \(ImageLoader.shared.diagnosticLine)
+
         [耗电]\(powerNote.isEmpty ? "\n（无记录：未播放）" : powerNote)
+
+        [预载真实数据]
+        \(preloadRealDataSection)
+        \(PreloadProgressModel.shared.diagnosticLine)
+        \(AetherPlayerSessionController.standbyDiagnosticLine)
 
         [预载]\(preloadNote.isEmpty ? "\n（无记录：未触发预载或开关关）" : preloadNote)
 

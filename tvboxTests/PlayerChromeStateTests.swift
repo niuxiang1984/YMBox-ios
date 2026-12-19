@@ -132,6 +132,23 @@ final class PlayerChromeStateTests: XCTestCase {
         XCTAssertNil(model.fraction)
     }
 
+    func testPreloadProgressDiagnosticRealData() {
+        let model = PreloadProgressModel.shared
+        model.clear()
+        model.begin(key: "diag", targetBytes: 200 * 1024 * 1024)
+        model.update(
+            key: "diag", fraction: 0.11,
+            fetchedBytes: 22528 * 1024,
+            targetBytes: 200 * 1024 * 1024,
+            totalBytes: 2600 * 1024 * 1024)
+        XCTAssertEqual(model.fetchedBytes, 22528 * 1024)
+        XCTAssertEqual(model.targetBytes, 200 * 1024 * 1024)
+        XCTAssertTrue(model.diagnosticLine.contains("22528KB"))
+        XCTAssertTrue(model.diagnosticLine.contains("11.00%"))
+        model.clear(key: "diag")
+        XCTAssertTrue(model.diagnosticLine.contains("无活动预载"))
+    }
+
     func testSkipMarkFractions() {
         // 无设置不画；时长未知不画。
         XCTAssertTrue(SkipMarkMath.fractions(

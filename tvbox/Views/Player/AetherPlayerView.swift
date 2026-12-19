@@ -317,6 +317,26 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyInFlight && standbyURLString == urlString
     }
 
+    /// 备机真实数据诊断：就绪/在途/失败/起播点/缓冲到/
+    /// 地址形态。No response 时与探活/片头状态对账。
+    static var standbyDiagnosticLine: String {
+        let form = standbyURLString.map { url -> String in
+            if PrebufferCacheService.isOwnProxyURL(url) {
+                return SparseMediaCache.cacheKey(
+                    fromProxyURL: url) != nil
+                    ? "自家缓存代理" : "自家纯转发代理无k"
+            }
+            return PrebufferCacheService.isLoopbackHost(
+                URL(string: url)?.host) ? "spider回环直连" : "远程直连"
+        } ?? "无"
+        return "备机 就绪\(standbyReady) 在途\(standbyInFlight)"
+            + " 失败地址\(standbyFailedURLString != nil)"
+            + " 起播点\(safeSeconds(standbyStartPosition))s"
+            + " 缓冲到\(standbyEngine.map { safeSeconds($0.clock.bufferedPosition) } ?? 0)s"
+            + " 形态\(form)"
+            + " 地址\(standbyURLString.map { AppDiagnosticStore.maskedURL($0) } ?? "无")"
+    }
+
     /// 释放备机引擎：退出播放后备机（含已 load 的缓冲段与
     /// 保活管线）不释放会与主引擎双份常驻，后台内存压力
     /// 下易被系统杀进程。退出播放即释放，下次预载重建。
@@ -2524,6 +2544,7 @@ final class AetherPlayerSessionController: ObservableObject {
                                source: String,
                                startPosition: Double = 0,
                                showKeys: [String] = []) {}
+    static var standbyDiagnosticLine: String { "备机 无AetherEngine" }
     func applyPlayScale(_ mode: PlayScaleMode) {}
     func togglePictureInPicture() {}
 }

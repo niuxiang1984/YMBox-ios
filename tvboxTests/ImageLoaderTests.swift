@@ -123,6 +123,34 @@ final class ImageLoaderTests: XCTestCase {
                           ImageLoader.imageFileName(for: authorized))
     }
 
+    func testImageFileCachePersistsAcrossLoaderInstances() async throws {
+        // 覆盖安装/重启等效：新 ImageLoader 实例同目录应文件
+        // 命中，零网络请求。
+        var requests = 0
+        ImageRequestStub.respond = { _ in
+            requests += 1
+            return Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")!
+        }
+        defer { ImageRequestStub.respond = nil }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ImageRequestStub.self]
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+        let url = try XCTUnwrap(URL(string: "https://image.example/persist.png"))
+        _ = try await ImageLoader(configuration: configuration,
+                                  imageFileDirectory: tempDirectory)
+            .load(url: url)
+        XCTAssertEqual(requests, 1)
+        ImageCache.shared.clear()
+        let second = ImageLoader(configuration: configuration,
+                                 imageFileDirectory: tempDirectory)
+        _ = try await second.load(url: url)
+        XCTAssertEqual(requests, 1, "second loader must hit file cache")
+        XCTAssertEqual(second.fileCacheHits, 1)
+        XCTAssertEqual(second.networkFetches, 0)
+    }
+
     func testRemoteImageProxyKeepsItsOriginalURL() throws {
         let url = try XCTUnwrap(URL(string: "https://proxy.example/imageProxy?url=https%3A%2F%2Fimage.example%2Fa.png"))
         XCTAssertEqual(try ImageLoader.makeImageRequest(url: url).url, url)
