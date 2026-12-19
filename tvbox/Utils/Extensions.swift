@@ -960,7 +960,7 @@ final class ImageLoader {
     /// 文件缓存落 Application Support，不依赖响应头、不设上限，
     /// 用户在设置里手动清。
     private static let diskCacheCapacity = 100 * 1024 * 1024 * 1024
-    static let maximumImagePayloadBytes = 20 * 1024 * 1024
+    nonisolated static let maximumImagePayloadBytes = 20 * 1024 * 1024
 
     private let session: URLSession
     /// 旧 URLCache：只做兼容读取迁移与手动清理，不再挂到 session。
@@ -1027,7 +1027,7 @@ final class ImageLoader {
 
     /// Application Support/TVBox/ImageFiles：非系统可清理区，
     /// 覆盖安装与系统存储回收都不丢；排除 iCloud 备份防膨胀。
-    static func imageFileDirectory(fileManager: FileManager = .default) throws -> URL {
+    nonisolated static func imageFileDirectory(fileManager: FileManager = .default) throws -> URL {
         try fileManager.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
@@ -1037,7 +1037,7 @@ final class ImageLoader {
         .appendingPathComponent("TVBox/ImageFiles", isDirectory: true)
     }
 
-    private static func prepareImageFileDirectory(_ override: URL? = nil) {
+    nonisolated private static func prepareImageFileDirectory(_ override: URL? = nil) {
         guard let directory = override ?? (try? imageFileDirectory()) else { return }
         try? FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true, attributes: nil)
@@ -1049,7 +1049,7 @@ final class ImageLoader {
 
     /// 文件名 = 请求 URL + 影响内容的请求头（Authorization 与
     /// 站点自定义头）的 SHA-256，不落明文地址/凭据。
-    static func imageFileName(for request: URLRequest) -> String {
+    nonisolated static func imageFileName(for request: URLRequest) -> String {
         var material = request.url?.absoluteString ?? ""
         let headers = request.allHTTPHeaderFields ?? [:]
         for name in headers.keys.sorted()
@@ -1068,7 +1068,7 @@ final class ImageLoader {
             let file = directory.appendingPathComponent(name)
             guard let data = try? Data(contentsOf: file),
                   !data.isEmpty,
-                  data.count <= maximumImagePayloadBytes else { return nil }
+                  data.count <= Self.maximumImagePayloadBytes else { return nil }
             return data
         }.value
     }
