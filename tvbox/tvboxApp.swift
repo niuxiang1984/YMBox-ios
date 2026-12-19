@@ -159,12 +159,12 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
             if let selectedImage = item.selectedImage {
                 item.selectedImage = selectedImage.withRenderingMode(.alwaysTemplate)
             }
-            if let standard = item.standardAppearance?.copy() as? UITabBarItemAppearance {
-                tintItemAppearance(standard, tint: tint)
+            if let standard = item.standardAppearance?.copy() as? UITabBarAppearance {
+                tintItemAppearances(of: standard, tint: tint)
                 item.standardAppearance = standard
             }
-            if let scrollEdge = item.scrollEdgeAppearance?.copy() as? UITabBarItemAppearance {
-                tintItemAppearance(scrollEdge, tint: tint)
+            if let scrollEdge = item.scrollEdgeAppearance?.copy() as? UITabBarAppearance {
+                tintItemAppearances(of: scrollEdge, tint: tint)
                 item.scrollEdgeAppearance = scrollEdge
             }
         }
