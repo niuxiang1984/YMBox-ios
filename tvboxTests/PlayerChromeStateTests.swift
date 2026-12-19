@@ -139,6 +139,13 @@ final class PlayerChromeStateTests: XCTestCase {
             introSeconds: 300, outroSeconds: 300, duration: 200).isEmpty)
     }
 
+    func testSeekBarTwoTiers() {
+        // 有缓存区间只两档（已播/缓存），不画缓冲档；
+        // 无缓存路径（直播/系统内核）保留缓冲档。
+        XCTAssertFalse(SeekBarTierMath.showsBufferedTier(cachedCount: 1))
+        XCTAssertTrue(SeekBarTierMath.showsBufferedTier(cachedCount: 0))
+    }
+
     func testRateLabel() {
         XCTAssertEqual(PlayerChromeOverlay<EmptyView>.rateLabel(1), "1x")
         XCTAssertEqual(PlayerChromeOverlay<EmptyView>.rateLabel(1.5), "1.5x")

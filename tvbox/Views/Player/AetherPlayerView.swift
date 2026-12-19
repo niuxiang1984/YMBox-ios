@@ -2375,8 +2375,14 @@ final class AetherPlayerSessionController: ObservableObject {
             let headers = currentHeaders
             let position = max(currentTimeSeconds, currentStartPosition)
             Task { @MainActor [weak self] in
+                // 真统一：预缓冲开时证书兜底也带缓存键走
+                // 稀疏落盘（身份用地址本身，播放层无集键），
+                // 不再纯转发绕过缓存；关时保持纯转发。
                 let proxied = await PrebufferCacheService.shared
-                    .proxiedDirectURL(for: urlString, headers: headers)
+                    .proxiedDirectURL(
+                        for: urlString, headers: headers,
+                        cacheIdentity: AppSettings.prebufferToFile
+                            ? urlString : nil)
                 guard let self, self.isOwner else { return }
                 if let proxied, let url = URL(string: proxied) {
                     self.currentURLString = proxied

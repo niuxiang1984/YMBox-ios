@@ -190,8 +190,8 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 延迟恢复被播放器 5 秒自愈轮询绕过）。冷却期内
     /// 轮询只更新恢复点不启动，冷却后爬坡恢复。
     private var prefetchResumeCooldownUntil = Date.distantPast
-    /// 恢复爬坡截止：冷却后头 10 秒收 1 路限速
-    /// 1MB/s，再回自适应全速，避免重启首块突发与
+    /// 恢复爬坡截止：冷却后头 10 秒收 2 路限速
+    /// 6MB/s，再回自适应全速，避免重启首块突发与
     /// 正式播放/备机三路抢上游。暂停不爬坡（全速）。
     private var prefetchRampUntil = Date.distantPast
     /// 冷却延后日志去重（同一冷却期只记一条）。
@@ -218,11 +218,25 @@ final class SparseMediaCache: @unchecked Sendable {
     private var prefetchResumeGeneration = 0
     private var lastHealthHoldLogUntil = Date.distantPast
     static let foregroundHoldSeconds: Double = 10
-    /// 恢复健康阈值（墙钟秒）：与让路进入线一致
-    /// （>=1.5x 领先 16、1x 领先 12），领先不足
-    /// 不恢复预缓存，先让正式播放把缓冲养回来。
+    /// 恢复健康阈值（墙钟秒）：AE 前向缓冲 10 段
+    /// 约 40 媒体秒，2x 折墙钟上限约 20 秒、常态
+    /// 10-16 秒，旧阈值 16 贴上限、恢复长期被健康
+    /// 门挡住（2026-12-19 同线对比 Rex 预缓存慢）。
+    /// 改 2x 10 秒/1x 8 秒：领先见底（0.1 秒级）
+    /// 仍挡，正常缓冲放行爬坡。
     static func resumeHealthThresholdSeconds(rate: Double) -> Double {
-        rate >= 1.5 ? 16 : 12
+        rate >= 1.5 ? 10 : 8
+    }
+    /// 让路滞回阈值纯函数（墙钟秒）：旧版 2x <16
+    /// 进让路、>24 回全速，但 AE 2x 缓冲领先上限
+    /// 约 20 墙钟秒，>24 永不可达——进一次让路档
+    /// （1 路 1MB/s）就锁死到暂停/seek，用户视频
+    /// 网速恒 1.26MB/s 即此档，Rex 同线 50-70MB/s。
+    /// 改 <8 进、>12 回（1x >14），都在引擎缓冲
+    /// 可达区间内，领先健康即真全速多路并行。
+    static func yieldThresholds(rate: Double)
+        -> (enter: Double, exit: Double) {
+        rate >= 1.5 ? (8, 12) : (8, 14)
     }
     /// 健康门判定纯函数：仅播放中非 seek 重启受
     /// 门控（seek 换锚点/暂停全速口径不变）；卡顿
@@ -791,7 +805,7 @@ final class SparseMediaCache: @unchecked Sendable {
 
     /// 闸门归零后错峰恢复：先冷却 6 秒（盖住就绪
     /// 提示 1.8 秒显示 + 备机生产者涨缓冲尾段），
-    /// 再爬坡 10 秒 1 路 1MB/s，最后回自适应全速。
+    /// 再爬坡 10 秒 2 路 6MB/s，最后回自适应全速。
     /// 冷却期内播放器 5 秒轮询的 startPrefetch 被
     /// shouldDeferPrefetchResume 挡下只更新恢复点，
     /// 不再绕过延迟（2026-12-18 提示后 1 秒即恢复
@@ -815,7 +829,7 @@ final class SparseMediaCache: @unchecked Sendable {
         prefetchResumeGeneration += 1
         let generation = prefetchResumeGeneration
         lock.unlock()
-        log("预载闸门归零 连续预缓存冷却\(Int(Self.preloadResumeCooldownSeconds))秒错峰恢复（提示/备机生产者）后爬坡\(Int(Self.preloadResumeRampSeconds))秒1路1MB/s")
+        log("预载闸门归零 连续预缓存冷却\(Int(Self.preloadResumeCooldownSeconds))秒错峰恢复（提示/备机生产者）后爬坡\(Int(Self.preloadResumeRampSeconds))秒2路6MB/s")
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(
                 Self.preloadResumeCooldownSeconds
@@ -832,7 +846,7 @@ final class SparseMediaCache: @unchecked Sendable {
             }
             self.lock.unlock()
             guard !blocked, let latest else { return }
-            self.log("预载结束 冷却后恢复连续预缓存 起点\(Int(latest.fraction * 100))% 爬坡1路1MB/s")
+            self.log("预载结束 冷却后恢复连续预缓存 起点\(Int(latest.fraction * 100))% 爬坡2路6MB/s")
             self.startPrefetch(proxyURL: latest.proxyURL,
                                positionFraction: latest.fraction,
                                playing: latest.playing,
@@ -1942,8 +1956,8 @@ final class SparseMediaCache: @unchecked Sendable {
         prefetchConcurrencyCooldownUntil = .distantPast
         prefetchSuccessStreak = 0
         throttleVirtualFinish = .distantPast
-        // 健康门通过后恢复：清门并爬坡 10 秒 1 路
-        // 1MB/s（冷却恢复的爬坡可能已在计时，取较晚
+        // 健康门通过后恢复：清门并爬坡 10 秒 2 路
+        // 6MB/s（冷却恢复的爬坡可能已在计时，取较晚
         // 者）。暂停/seek 强制重启清门不爬坡，口径不变。
         let wasHealthGated = prefetchHealthGateArmed
         prefetchHealthGateArmed = false
@@ -2125,7 +2139,7 @@ final class SparseMediaCache: @unchecked Sendable {
         }
     }
 
-    /// 当前限速档：全速不限速 / 缓冲不足让路 1MB/s /
+    /// 当前限速档：全速不限速 / 缓冲不足让路 12MB/s /
     /// 卡顿让路与低电量播放 256KB/s。暂停恒全速
     /// （低电量暂停亦全速，
     /// 拉完即停、射频闲置）。须持 lock 调用。
@@ -2148,48 +2162,35 @@ final class SparseMediaCache: @unchecked Sendable {
         if ProcessInfo.processInfo.isLowPowerModeEnabled {
             return "低电量限速"
         }
-        // 自适应全速（用户 2026-12-16）：不再固定封顶。
-        // 高倍速让路提前：2x 时缓冲领先墙钟秒减半、引擎
-        // 前向缓冲也只够约 12 墙钟秒，等跌破 12 才让路，
-        // 预缓存 4MB 全速突发已与播放抢同一上游十几秒，
-        // 画面跟不上声音（2026-12-16 百度原画 2x 诊断：
-        // 领先在 11.9~24.8 间横跳、全速突发均速 3~5MB/s
-        // 而播放本身只吃约 0.7MB/s）。>=1.5x：领先
-        // >=24 且健康全速不限速，<16 立即让路 1MB/s，
-        // 恢复 >24 才回全速；16~24 维持上一档（迟滞防
-        // 横跳）。1x 阈值不变（<12 进、>20 回）。
-        let highRate = playbackRate >= 1.5
-        // 预载恢复爬坡优先于 seek 宽限：恢复重启会
-        // 刷新 seekGrace，宽限档 2.5MB/s 2 路仍是
-        // 突发；爬坡期恒 1 路 1MB/s，过了再按宽限/
-        // 自适应走。卡顿/低电量更严的档在下面，
-        // 爬坡不放松它们——但顺序上爬坡先返回会盖
-        // 住卡顿 256KB/s，故卡顿/低电量先判。
-        if playbackStruggling { return "卡顿让路降速" }
+        // 自适应全速：领先健康不限速多路并行，领先
+        // <8 墙钟秒进让路 12MB/s 2 路、>12/14 回
+        // 全速（yieldThresholds，阈值须在 AE 缓冲
+        // 可达区间内，旧 16/24 锁死让路档见该函数）。
+        // 预载恢复爬坡优先于 seek 宽限，爬坡期
+        // 2 路 6MB/s，过了再按宽限/自适应走。
         if Date() < prefetchRampUntil {
             return "预载恢复爬坡限速"
         }
-        // seek 宽限同样按领先判断：领先已达回全速线
-        // （>=24/20）立即全速不限速；领先不足/未知/假报
-        // 零缓冲时维持宽限封顶兜底，且不锁让路档——
-        // seek 瞬间健康度必假报卡顿/零领先，据此锁进
-        // 1MB/s 会重演滑到新位置缓存很慢（2026-12-15）。
-        // 宽限过后领先仍 <16/12 才正式进让路档。
+        // seek 宽限内全速且优先于假卡顿判定：seek
+        // 瞬间 phase 必经 seeking/rebuffering 假报
+        // 卡顿，旧版卡顿判定排在宽限前，拖动后先被
+        // 压 256KB/s、宽限档再封顶 2.5MB/s，拖到
+        // 新位置缓存跟不上、还要缓冲（2026-12-19）。
+        // 宽限 15 秒全速多路拉新点，宽限过后领先
+        // 仍 <8 才正式进让路档；真卡顿的健康门停
+        // 预缓存由 updatePlaybackHealth 宽限外兜底。
         if Date() < seekGraceUntil {
-            if let ahead = playbackBufferAheadSeconds,
-               ahead >= (highRate ? 24 : 20) {
-                throttleYielding = false
-                return "全速"
-            }
-            return "seek宽限限速"
+            throttleYielding = false
+            return "全速"
         }
         if playbackStruggling { return "卡顿让路降速" }
+        let thresholds = Self.yieldThresholds(rate: playbackRate)
         if let ahead = playbackBufferAheadSeconds {
             if throttleYielding {
-                if ahead > (highRate ? 24 : 20) {
+                if ahead > thresholds.exit {
                     throttleYielding = false
                 }
-            } else if ahead < (highRate ? 16 : 12) {
+            } else if ahead < thresholds.enter {
                 throttleYielding = true
             }
             if throttleYielding { return "缓冲不足让路降速" }
@@ -2218,11 +2219,19 @@ final class SparseMediaCache: @unchecked Sendable {
         case "低电量限速", "卡顿让路降速":
             return 256.0 * 1024
         case "预载恢复爬坡限速":
-            return 1.0 * 1024 * 1024
+            // 爬坡 6MB/s：旧 1MB/s 低于 2x 播放消耗
+            // 约 3.75MB/s，爬坡期缓存前沿被播放点
+            // 追上、领先越拉越小。6MB/s 高于消耗又
+            // 远低于全速突发，不冲垮恢复同刻播放。
+            return 6.0 * 1024 * 1024
         case "缓冲不足让路降速":
-            // 4K 高码率 2 倍速播放本身吃约 3.75MB/s，
-            // 让路档旧值 2MB/s 仍抢上游，降到 1MB/s。
-            return 1.0 * 1024 * 1024
+            // 让路 12MB/s：旧 1MB/s 低于 2x 播放消耗，
+            // 前沿永远追不上播放点、领先单调掉到
+            // 卡顿健康门停拉，缓存条慢且拖动缓冲。
+            // 12MB/s 约消耗 3 倍，前沿能重新拉开，
+            // 又只占 Rex 全速 50-70MB/s 的零头，
+            // 不与正式播放抢满上游。
+            return 12.0 * 1024 * 1024
         case "暂停减速":
             if let anchor = prefetchKey.flatMap({
                 continuousAnchor[$0] }),
@@ -2242,25 +2251,23 @@ final class SparseMediaCache: @unchecked Sendable {
             return (Self.resumeRampRateMBps(
                 elapsedSeconds: elapsed) ?? 16) * 1024 * 1024
         case "seek宽限限速":
-            // 仅领先不足/未知时封顶兜底（高倍速 2.5、
-            // 1x 4MB/s）；领先达线已在 throttleModeLocked
-            // 直接判全速不限速，不进此档。
-            return (playbackRate >= 1.5 ? 2.5 : 4.0)
-                * 1024 * 1024
+            // 宽限已改全速（见 throttleModeLocked），
+            // 此映射仅防旧档名残留，按不限速处理。
+            return nil
         default:
             return nil
         }
     }
 
-    /// 并发硬顶：远程直链/HLS 4 路；spider 回环每路
-    /// Range 都变成 Node bundle 一次上游 fetch，bundle
-    /// 是否串行化/令牌是否单次未知，先 2 路护引擎，
-    /// 连接池 6 路里给正式播放留位。
+    /// 并发硬顶：远程与 spider 回环均 4 路。旧版
+    /// 回环压 2 路护 Node，但暂停实测 20-30MB/s
+    /// 证明网关 2 路已通，播放慢是让路档锁死而非
+    /// 网关瓶颈；Rex 全速 50-70MB/s 靠多连接并行
+    /// Range 摊薄单连接限速，4 路对齐。403/429
+    /// 自适应减半仍兜底风控，连接池扩 10 路给
+    /// 正式播放留位。
     func prefetchConcurrencyCap(upstream: URL?) -> Int {
-        guard let upstream,
-              PrebufferCacheService.isLoopbackHost(upstream.host)
-        else { return 4 }
-        return 2
+        4
     }
 
     /// 403/429 降级纯函数：有效并发减半、最低 1 路。
@@ -2283,7 +2290,11 @@ final class SparseMediaCache: @unchecked Sendable {
         switch mode {
         case "全速":
             return effective
-        case "seek宽限限速", "恢复播放提速":
+        case "seek宽限限速", "恢复播放提速",
+             "缓冲不足让路降速", "预载恢复爬坡限速":
+            // 让路/爬坡 2 路：单路受 CDN 单连接限速
+            // 时聚合速率到不了档位值，前沿追不上
+            // 播放点；聚合限速由全局节拍兜底。
             return min(effective, 2)
         default:
             return 1
@@ -2343,8 +2354,7 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 整块拉完后补睡，首块 4MB 恒全速突发、缓存条
     /// 要等整块落盘才动，恢复同刻正好把正式播放拖
     /// 卡。派发节拍 + 健康门后首块在领先充足时拉，
-    /// 后续块严格按档位间隔派发（爬坡真 1 路
-    /// 1MB/s）。卡顿/预载优先/取消时放弃派发。
+    /// 后续块严格按档位间隔派发（爬坡真限速）。卡顿/预载优先/取消时放弃派发。
     private func pacePrefetchDispatch(bytes: Int64) async -> Bool {
         guard bytes > 0 else { return true }
         lock.lock()
@@ -3182,9 +3192,9 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
         // 给引擎正式播放 miss 留 2 路不排队。delegate
         // 队列扩到 8：4 路预缓存回调 + 播放边收边喂
         // 的 sendBlocking 背压互不堵队列。
-        config.httpMaximumConnectionsPerHost = 6
+        config.httpMaximumConnectionsPerHost = 10
         let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 8
+        queue.maxConcurrentOperationCount = 12
         return URLSession(configuration: config,
                           delegate: RangeBlockRouter.shared,
                           delegateQueue: queue)

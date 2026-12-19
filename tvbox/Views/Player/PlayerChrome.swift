@@ -494,7 +494,7 @@ struct PlayerChromeModel {
     /// 标题第二行分辨率（对齐 YMBox PlayerTopBar sizeLine：
     /// 「宽 X 高 · 质量档」，未知「0 X 0」不拼质量档）。
     var videoSizeLine: String = VideoSizeLine.unknown
-    /// 左下网速胶囊文案（约 1 秒刷新）；nil 不显示。
+    /// 网速文案（约 1 秒刷新）；nil 不显示。
     var netSpeedText: String? = nil
     /// 徽章运行时候选串（分辨率/编码/动态范围/音频/容器，
     /// 对齐 Android BadgeRuntimeSources）；空表示内核未取到。
@@ -994,8 +994,8 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         let edge: CGFloat = width >= 600 ? 48 : 16
         let timeWidth: CGFloat = model.duration >= 3600 ? 66 : 48
         return VStack(spacing: 0) {
-            // 左下 Logo + 徽章行 + 右侧网速胶囊（对齐 YMBox
-            // PlayerBottomBar：Logo 下徽章行、网速胶囊同行右侧）；
+            // 左下 Logo + 徽章行 + 右侧预载百分比/网速文字
+            // （Logo 下徽章行、百分比与网速同行右侧）；
             // 显隐跟控制栏同步（整底栏同隐）。无宿主（下载页）时
             // 只显徽章行（标题/地址候选在 context.badgeSources）。
             if isFullScreen, let context {
@@ -1019,13 +1019,17 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                                 "预载\(PreloadProgressMath.text(fraction: fraction))")
                         }
                         if let netSpeedText = model.netSpeedText {
+                            // 无黑胶囊：与前面预载百分比同字号/
+                            // 同基线（HStack .bottom），右缘锚定，
+                            // 无百分比时位置不跳（用户 2026-12-19）。
                             Text(netSpeedText)
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.system(size: 13, weight: .medium,
+                                              design: .monospaced))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Color.black.opacity(0.2), in: Capsule())
+                                .shadow(color: .black.opacity(0.45),
+                                        radius: 2, y: 1)
+                                .allowsHitTesting(false)
                         }
                     }
                     BadgeRowView(sources: badgeSources(context: context))
@@ -1867,6 +1871,14 @@ extension EnvironmentValues {
 
 // MARK: - 自定义进度条
 
+/// 进度条档位判定（真统一）：有缓存区间只两档
+/// （已播/缓存），无缓存才画引擎缓冲档。
+enum SeekBarTierMath {
+    static func showsBufferedTier(cachedCount: Int) -> Bool {
+        cachedCount == 0
+    }
+}
+
 /// 轨 5 / 拇指半径 6→9 / 缓冲段 / 拖动时间气泡 / 拖动跟随（对齐 PlayerSeekRow）。
 struct PlayerSeekBar: View {
     var currentTime: Double
@@ -1906,7 +1918,13 @@ struct PlayerSeekBar: View {
                 Capsule()
                     .fill(Color.white.opacity(0.30))
                     .frame(height: 5)
-                if bufferedProgress > 0 {
+                // 真统一两档（Rex 模型）：有落盘缓存区间时
+                // 只画缓存档，引擎缓冲是同一批缓存内容
+                // 的内存段，不再单独画第三档；无缓存路径
+                // （直播/系统内核/开关关）保留缓冲档。
+                if bufferedProgress > 0,
+                   SeekBarTierMath.showsBufferedTier(
+                       cachedCount: cachedFractions.count) {
                     Capsule()
                         .fill(Color.white.opacity(0.40))
                         .frame(width: width * bufferedProgress, height: 5)

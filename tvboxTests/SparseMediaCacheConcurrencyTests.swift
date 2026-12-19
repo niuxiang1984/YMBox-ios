@@ -37,8 +37,15 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
     }
 
     func testDesiredConcurrencyYieldingDropsToOne() {
-        for mode in ["缓冲不足让路降速", "卡顿让路降速",
-                     "低电量限速"] {
+        // 让路档 2 路（聚合限速节拍兜底，单路受
+        // CDN 单连接限速到不了档位速率）；卡顿/
+        // 低电量仍 1 路。
+        XCTAssertEqual(
+            SparseMediaCache.desiredConcurrency(
+                cap: 4, limit: 4, playing: true,
+                mode: "缓冲不足让路降速"),
+            2)
+        for mode in ["卡顿让路降速", "低电量限速"] {
             XCTAssertEqual(
                 SparseMediaCache.desiredConcurrency(
                     cap: 4, limit: 4, playing: true, mode: mode),
@@ -131,9 +138,9 @@ extension SparseMediaCacheConcurrencyTests {
     func testResumeRampConcurrencyDropsToOne() {
         XCTAssertEqual(
             SparseMediaCache.desiredConcurrency(
-                cap: 2, limit: 4, playing: true,
+                cap: 4, limit: 4, playing: true,
                 mode: "预载恢复爬坡限速"),
-            1)
+            2)
     }
 }
 
@@ -151,25 +158,26 @@ extension SparseMediaCacheConcurrencyTests {
                 playing: true, forceRestart: false,
                 struggling: false, bufferAheadSeconds: 0.1,
                 rate: 2))
-        // 2x 领先达 16 秒放行爬坡恢复。
+        // 2x 领先达 10 秒放行爬坡恢复（AE 2x 缓冲
+        // 上限约 20 墙钟秒，旧 16 贴上限长期挡恢复）。
         XCTAssertFalse(
             SparseMediaCache.shouldHoldPrefetchResume(
                 now: now, holdUntil: past, gateArmed: true,
                 playing: true, forceRestart: false,
-                struggling: false, bufferAheadSeconds: 16,
+                struggling: false, bufferAheadSeconds: 10,
                 rate: 2))
-        // 1x 阈值 12 秒。
+        // 1x 阈值 8 秒。
         XCTAssertTrue(
             SparseMediaCache.shouldHoldPrefetchResume(
                 now: now, holdUntil: past, gateArmed: true,
                 playing: true, forceRestart: false,
-                struggling: false, bufferAheadSeconds: 11.9,
+                struggling: false, bufferAheadSeconds: 7.9,
                 rate: 1))
         XCTAssertFalse(
             SparseMediaCache.shouldHoldPrefetchResume(
                 now: now, holdUntil: past, gateArmed: true,
                 playing: true, forceRestart: false,
-                struggling: false, bufferAheadSeconds: 12,
+                struggling: false, bufferAheadSeconds: 8,
                 rate: 1))
         // 卡顿中/保持期内领先再高也不恢复。
         XCTAssertTrue(
@@ -217,10 +225,19 @@ extension SparseMediaCacheConcurrencyTests {
             SparseMediaCache.foregroundHoldSeconds, 10)
         XCTAssertEqual(
             SparseMediaCache.resumeHealthThresholdSeconds(
-                rate: 2), 16)
+                rate: 2), 10)
         XCTAssertEqual(
             SparseMediaCache.resumeHealthThresholdSeconds(
-                rate: 1), 12)
+                rate: 1), 8)
+        // 让路滞回阈值须在 AE 缓冲可达区间内：
+        // 2x 上限约 20 墙钟秒，退出线 12 可达，
+        // 旧退出线 24 永不可达锁死让路档。
+        XCTAssertEqual(
+            SparseMediaCache.yieldThresholds(rate: 2).enter, 8)
+        XCTAssertEqual(
+            SparseMediaCache.yieldThresholds(rate: 2).exit, 12)
+        XCTAssertEqual(
+            SparseMediaCache.yieldThresholds(rate: 1).exit, 14)
     }
 }
 
