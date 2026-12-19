@@ -96,11 +96,45 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
 
     @MainActor
     private static func applyTabBarTint(_ tint: UIColor) {
+        // 收集全部 tab bar：视图树遍历 + 控制器层级
+        // （root/presented/children 里的 UITabBarController）。
+        // f806bd3 template 方案真机仍不变色，怀疑 iOS 26
+        // Tab API 的栏不在主窗视图树内、遍历根本没找到，
+        // 文字变色只是 SwiftUI tint 本身。双路收集去重，
+        // 并记诊断计数，下包可证找到几栏几项。
+        var tabBars: [UITabBar] = []
+        var seen = Set<ObjectIdentifier>()
+        func collect(_ tabBar: UITabBar) {
+            if seen.insert(ObjectIdentifier(tabBar)).inserted {
+                tabBars.append(tabBar)
+            }
+        }
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
             for window in windowScene.windows {
-                forEachTabBar(in: window) { tabBar in
-                    tabBar.tintColor = tint
+                forEachTabBar(in: window) { collect($0) }
+                var stack: [UIViewController] = []
+                if let root = window.rootViewController { stack.append(root) }
+                while let controller = stack.popLast() {
+                    if let tabController = controller as? UITabBarController {
+                        collect(tabController.tabBar)
+                    }
+                    stack.append(contentsOf: controller.children)
+                    if let presented = controller.presentedViewController {
+                        stack.append(presented)
+                    }
+                }
+            }
+        }
+        let itemCount = tabBars.reduce(0) { $0 + ($1.items?.count ?? 0) }
+        let hex = AppTheme.seedColorHex
+        if hex != lastTabTintLoggedHex {
+            lastTabTintLoggedHex = hex
+            CrashLogStore.breadcrumb(
+                "dock染色 栏\(tabBars.count) 项\(itemCount) 色\(hex)")
+        }
+        for tabBar in tabBars {
+            tabBar.tintColor = tint
                     // iOS 26 选中色实际由 tab bar appearance 的
                     // selected icon/title 色决定，只设 tintColor
                     // 不生效（9251209 实测仍红）。在现有
@@ -116,12 +150,12 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
                         tintItemAppearances(of: scrollEdge, tint: tint)
                         tabBar.scrollEdgeAppearance = scrollEdge
                     }
-                    tintTabBarItems(of: tabBar, tint: tint)
-                    tabBar.setNeedsLayout()
-                }
-            }
+            tintTabBarItems(of: tabBar, tint: tint)
+            tabBar.setNeedsLayout()
         }
     }
+
+    private static var lastTabTintLoggedHex = ""
 
     private static func tintItemAppearances(of appearance: UITabBarAppearance, tint: UIColor) {
         for layout in [appearance.stackedLayoutAppearance,
@@ -153,11 +187,20 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
     private static func tintTabBarItems(of tabBar: UITabBar, tint: UIColor) {
         tabBar.unselectedItemTintColor = .label
         for item in tabBar.items ?? [] {
+            // template 方案真机未生效（f806bd3）：改直刷
+            // 烘焙色——选中图染种子色、未选中图染 .label，
+            // alwaysOriginal 不再依赖 appearance/tint 传递。
+            // withTintColor 以 alpha 形状染色，旧烘焙色被
+            // 覆盖；搜索圆钮是 role .search 的独立 tab item，
+            // 同在 items 内一并覆盖。
+            let normalColor = UIColor.label.resolvedColor(with: tabBar.traitCollection)
             if let image = item.image {
-                item.image = image.withRenderingMode(.alwaysTemplate)
+                item.image = image.withTintColor(normalColor, renderingMode: .alwaysOriginal)
             }
             if let selectedImage = item.selectedImage {
-                item.selectedImage = selectedImage.withRenderingMode(.alwaysTemplate)
+                item.selectedImage = selectedImage.withTintColor(tint, renderingMode: .alwaysOriginal)
+            } else if let image = item.image {
+                item.selectedImage = image.withTintColor(tint, renderingMode: .alwaysOriginal)
             }
             if let standard = item.standardAppearance?.copy() as? UITabBarAppearance {
                 tintItemAppearances(of: standard, tint: tint)

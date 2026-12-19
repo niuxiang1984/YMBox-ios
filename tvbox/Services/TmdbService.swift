@@ -201,7 +201,7 @@ lhs.rawValue < rhs.rawValue
 /// 落盘匹配表同步快照：冷启动 Hero 首帧同步命中落盘匹配
 /// （借鉴 261124 匹配缓存落盘同步命中），不先闪站点图再等
 /// actor 异步返回。整表只解码一次，actor 写入时同步更新，
-/// 清缓存时置空防复活。图片本体仍走 URLCache 磁盘本地读。
+/// 清缓存时置空防复活。图片本体走自有文件缓存本地读。
 final class TmdbDiskSnapshot: @unchecked Sendable {
 static let shared = TmdbDiskSnapshot()
 static let key = "tmdb_match_cache_v1"
@@ -484,7 +484,7 @@ await self?.clearInFlight(cacheKey)
 
 private func clearInFlight(_ cacheKey: String) { inFlight[cacheKey] = nil }
 
-/// 图片缓存独立清理（Rex 同名项）：清内存图、磁盘 URLCache 与
+/// 图片缓存独立清理（Rex 同名项）：清内存图、自有图片文件缓存（旧 URLCache 一并）与
 /// TMDB 匹配/选图落盘缓存，下次按当前选图设置重新选图。
 @MainActor
 static func clearImageCache() {

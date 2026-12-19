@@ -328,6 +328,17 @@ struct DetailView: View {
     /// detailTopBar 条件），保持位只防收尾重建。
     @State private var discExitChromeHold = false
     @State private var discExitChromeGeneration = 0
+    #if os(iOS)
+    /// 状态栏隐藏共享状态（根视图同源声明）：根声明在
+    /// TabView 外层，偏好穿不过 TabView/NavigationStack
+    /// 子控制器，详情为顶层 VC 时须在本页再声明同一
+    /// 值，chromeHold 半秒保持才真生效；值只来自
+    /// StatusBarChromeStore 单一控制源，两处声明恒同值
+    /// 不翻转。首页回前台闪与声明无关（首页无声明也
+    /// 闪，2026-12-19 实测），是顶部 scroll edge 材质。
+    @ObservedObject private var statusBarChrome =
+        StatusBarChromeStore.shared
+    #endif
     /// 出场共享时钟起点：cover 内覆盖层与详情页 reveal
     /// 覆盖层同传此值，关 cover 交棒逐帧同几何（见
     /// DetailDiscTransitionOverlay）。
@@ -791,11 +802,21 @@ struct DetailView: View {
     var body: some View {
         detailLifecycle(detailSheets(detailRoot))
         #if os(iOS)
-        // 光碟进出场全程隐藏状态栏：独立窗口根 VC 隐藏
-        // 之外，主层级 SwiftUI 偏好同步隐藏，防 hosting
-        // 子层接管后状态栏露出并随转屏旋转。
-        .statusBarHidden(discEntering || discExiting
-                         || discExitChromeHold)
+        // 状态栏隐藏写共享状态单一控制源；根视图与本页
+        // 双声明同一值：根声明在 TabView 外层穿不过子
+        // 控制器，本页是顶层 VC 声明才真生效（见
+        // statusBarChrome 注释）。回前台/出场尾部闪：
+        // 只有白色状态栏先闪黑再回白、黑色不闪（用户
+        // 2026-12-19 实测），是无样式声明时系统按深色
+        // Hero 采样自适应、首帧未落定；按页文字同切换
+        // 点固定声明样式（见 heroStatusBarColorScheme），
+        // 顶部 scroll edge 材质已在滚动视图关掉。
+        .statusBarHidden(statusBarChrome.hidden)
+        .heroStatusBarColorScheme(lightContent: statusBarLightContent)
+        .onChange(of: discEntering || discExiting
+                  || discExitChromeHold, initial: true) { _, hidden in
+            StatusBarChromeStore.shared.setHidden(hidden)
+        }
         #endif
     }
 
@@ -1496,15 +1517,20 @@ struct DetailView: View {
                     }
                     .allowsHitTesting(false)
                 }
-                // 解析失败保留尾帧时错误叠加可见（旧版靠占位页）。
+                // 解析失败：全屏黑底盖住播放器控制栏，
+                // 只显一层简化失败界面（叹号/播放失败/
+                // 重试/关闭，用户 2026-12-19），不再与
+                // 播放器错误层叠加重复显示。
                 if let message = viewModel.errorMessage, !message.isEmpty,
                    !viewModel.isPlaying, !viewModel.isResolvingPlayback {
-                    VStack(spacing: 16) {
+                    ZStack {
+                        Color.black.ignoresSafeArea()
+                        VStack(spacing: 16) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 36))
                             .foregroundStyle(AppTheme.primary)
-                        Text(message)
-                            .font(.system(size: 15, weight: .medium))
+                        Text("播放失败")
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.9))
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 32)
@@ -1522,9 +1548,10 @@ struct DetailView: View {
                             .buttonStyle(.bordered)
                             .tint(.white)
                         }
+                        }
+                        .padding(24)
+                        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20))
                     }
-                    .padding(24)
-                    .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20))
                 }
             } else {
                 // Spider 解析中先全屏占位，地址到达后自动切到播放器；
@@ -1549,8 +1576,8 @@ struct DetailView: View {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 36))
                                 .foregroundStyle(AppTheme.primary)
-                            Text(message)
-                                .font(.system(size: 15, weight: .medium))
+                            Text("播放失败")
+                                .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.9))
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal, 32)
@@ -1582,6 +1609,8 @@ struct DetailView: View {
                     // 关闭与播放页返回同位置（横屏 edge 48
                     // + 安全区、top 12，48 触控框），不再
                     // 贴角落（用户 2026-12-15）。
+                    if viewModel.errorMessage?.isEmpty != false
+                        || viewModel.isPlaying {
                     GeometryReader { proxy in
                         VStack {
                             HStack {
@@ -1604,6 +1633,7 @@ struct DetailView: View {
                         }
                     }
                     .ignoresSafeArea()
+                    }
                 }
             }
             // 解析宽限计时：1.2 秒内出画不显花瓣/文案；
@@ -1708,6 +1738,9 @@ struct DetailView: View {
             }
             .coordinateSpace(name: "detailScroll")
             .ignoresSafeArea(.container, edges: .top)
+            // 顶部 scroll edge 材质关（回前台状态栏区闪，
+            // 只有首页/详情压顶滚动，见 DesignSystem）。
+            .topScrollEdgeHidden()
             .onPreferenceChange(DetailScrollOffsetKey.self) { minY in
                 updateScrollOffset(-minY)
             }
@@ -1819,6 +1852,13 @@ struct DetailView: View {
     }
 
     private var pageSecondaryColor: Color { pageTextColor.opacity(0.72) }
+
+    /// 状态栏是否浅色内容：与页文字同切换点——浅色未过
+    /// 播放/四键行中线白字、过点黑字，深色恒白。固定
+    /// 声明防系统按 Hero 采样时首帧黑白翻转。
+    private var statusBarLightContent: Bool {
+        colorScheme == .dark || scrollOffset < pageTextSwitchOffset
+    }
 
     @ViewBuilder
     private func hero(size: CGSize, topInset: CGFloat) -> some View {

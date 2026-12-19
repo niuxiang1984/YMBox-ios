@@ -80,7 +80,7 @@ struct PlayerGestureLayer: ViewModifier {
     /// 不同时触发单击闪现（锁定态 controlsVisible=false，
     /// chrome 区守卫原本不生效）。
     var lockButtonVisible: Bool = false
-    /// 报错层可见：重试/换线路/复制诊断等按钮在画面中央
+    /// 报错层可见：重试/关闭按钮在画面中央
     /// chrome 区外，整层停用同弹窗口径，按钮与诊断滚动
     /// 不被手势抢。
     var errorPresented: Bool = false

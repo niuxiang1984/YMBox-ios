@@ -617,7 +617,9 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     @AppStorage(HawkConfig.SUBTITLE_DELAY) private var subtitleDelay = 0.0
 
     private var isFullScreen: Bool { context?.isFullScreen == true }
-    private var controlsHitTesting: Bool { state.showControls && !state.locked }
+    private var controlsHitTesting: Bool {
+        state.showControls && !state.locked && delayedErrorMessage == nil
+    }
     /// 徽章触发稳定键（抹遥测抖动，事实变化才重匹配）。
     private var badgeTriggerKey: String {
         guard let context else { return "none" }
@@ -655,7 +657,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                         topBar(context: context, showActions: !portraitActions, width: width, insets: insets)
                         Spacer()
                     }
-                    .opacity(state.showControls && !state.locked ? 1 : 0)
+                    .opacity(state.showControls && !state.locked && delayedErrorMessage == nil ? 1 : 0)
                     .allowsHitTesting(controlsHitTesting)
                 }
 
@@ -664,19 +666,24 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     Spacer()
                     bottomBar(width: width, portraitActions: portraitActions, insets: insets)
                 }
-                .opacity(state.showControls && !state.locked ? 1 : 0)
+                .opacity(state.showControls && !state.locked && delayedErrorMessage == nil ? 1 : 0)
                 .allowsHitTesting(controlsHitTesting)
 
-                sideButtons(width: width, insets: insets)
-                osdLayer(topInset: insets.top)
-                bufferingLayer
-                if let error = delayedErrorMessage {
-                    errorLayer(message: error)
+                if delayedErrorMessage == nil {
+                    sideButtons(width: width, insets: insets)
+                    osdLayer(topInset: insets.top)
+                    bufferingLayer
+                } else {
+                    // 失败界面只留叹号/播放失败/重试/关闭，
+                    // 顶栏底栏侧钮 OSD 一并隐藏（用户
+                    // 2026-12-19：诊断按钮太多，简单点）。
+                    errorLayer
                 }
                 if model.danmakuOn, let danmakuStatus = model.danmakuStatusText,
                    danmakuStatusToastText == danmakuStatus,
                    state.showControls || model.danmakuStatusPersistent,
-                   !state.locked, isFullScreen {
+                   !state.locked, isFullScreen,
+                   delayedErrorMessage == nil {
                     // 弹幕状态如实提示：限时闪现后自动退场；
                     // 窗口内常规态随控制栏显隐，问题态
                     // （失败分型/无匹配）控制栏隐藏时也显示。
@@ -695,7 +702,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 }
                 // 倍速/画面弹窗：覆盖层最上层，scrim 点按关闭
                 // （不切控制栏），选项整行按钮一遍选中。
-                if let activePopup {
+                if let activePopup, delayedErrorMessage == nil {
                     popupLayer(activePopup, width: width,
                                height: proxy.size.height, insets: insets)
                 }
@@ -1791,59 +1798,35 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             }
     }
 
-    private func errorLayer(message: String) -> some View {
-        VStack(spacing: 10) {
+    /// 播放失败简化层（用户 2026-12-19）：只显三角
+    /// 叹号、播放失败、重试、关闭。错误详情不再上屏
+    /// （诊断入口在设置/我的「诊断导出」），换线路/
+    /// 切换内核/复制分享诊断按钮一并去掉。
+    private var errorLayer: some View {
+        VStack(spacing: 14) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 36))
                 .foregroundStyle(AppTheme.primary)
             Text("播放失败")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)
-            // 诊断文案完整显示不截断（HTTP 状态/引擎梯队等
-            // 定位信息在尾部，lineLimit 3 会把探活结果切掉）。
-            ScrollView {
-                Text(message)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity)
-            }
-            .frame(maxHeight: 220)
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 if let onRetry = actions.onRetry {
-                    errorButton("重试") { onRetry() }
+                    errorButton("重试", prominent: true) { onRetry() }
                 }
-                if let onSwitchEngine = actions.onSwitchEngine {
-                    errorButton("切换内核") { onSwitchEngine() }
-                }
-                // 换线路走选集弹窗（内含线路 chip）。
-                if let onShowEpisodes = context?.onShowEpisodes {
-                    errorButton("换线路") { onShowEpisodes() }
+                if let onClose = context?.onClose {
+                    errorButton("关闭") { onClose() }
                 }
             }
-            HStack(spacing: 10) {
-                errorButton("复制诊断") {
-                    AppDiagnosticStore.shared.copyToPasteboard()
-                }
-                ShareLink(item: AppDiagnosticStore.shared.report()) {
-                    Text("分享诊断")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 9)
-                        .background(Color.white.opacity(0.16), in: Capsule())
-                }
-            }
-            .padding(.top, 4)
         }
-        .padding(20)
-        .frame(maxWidth: 420)
-        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 14))
-        .padding(.horizontal, 24)
+        .padding(24)
+        .background(Color.black.opacity(0.55),
+                    in: RoundedRectangle(cornerRadius: 20))
     }
 
-    private func errorButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func errorButton(_ title: String,
+                             prominent: Bool = false,
+                             action: @escaping () -> Void) -> some View {
         Button {
             actions.onInteract()
             action()
@@ -1851,9 +1834,11 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             Text(title)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(Color.white.opacity(0.16), in: Capsule())
+                .padding(.horizontal, 22)
+                .padding(.vertical, 9)
+                .background(prominent ? AppTheme.primary
+                            : Color.white.opacity(0.16),
+                            in: Capsule())
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)

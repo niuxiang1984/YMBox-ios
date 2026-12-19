@@ -1,5 +1,6 @@
 import SwiftUI
 import ImageIO
+import CryptoKit
 
 #if os(macOS)
 import AppKit
@@ -953,30 +954,41 @@ final class ImageLoader {
     static let shared = ImageLoader()
 
     private static let memoryCacheCapacity = 8 * 1024 * 1024
-    /// 磁盘图片缓存不设应用层上限（100GB 极大值等效不限）：旧图
-    /// 不被新图顶掉，用户在设置里手动清；仍位于 Caches 目录，
-    /// 系统存储紧张时可整体清理。用有限极大值而非 Int.max，
-    /// 避免 URLCache 内部容量运算溢出。
+    /// 旧版 URLCache 磁盘容量（仅兼容读取/迁移与清理，不再写入）：
+    /// 无缓存头的站点图可能从未真落盘，且 Caches 目录会被系统
+    /// 回收，覆盖安装后表现为图片全重下。现行图片本体改自有
+    /// 文件缓存落 Application Support，不依赖响应头、不设上限，
+    /// 用户在设置里手动清。
     private static let diskCacheCapacity = 100 * 1024 * 1024 * 1024
     static let maximumImagePayloadBytes = 20 * 1024 * 1024
-    
+
     private let session: URLSession
+    /// 旧 URLCache：只做兼容读取迁移与手动清理，不再挂到 session。
     private let urlCache: URLCache
+    /// 自有文件缓存代次：手动清后在途下载不得把旧图写回。
+    private var fileCacheGeneration = 0
+    /// 自有文件缓存目录（测试可注入临时目录隔离）。
+    private let fileDirectory: URL?
     /// 同 URL+档位在途请求合并：Hero 三页/取色/卡片/详情常同图
     /// 并发，旧版各下各的抢连接。
     private var inFlight: [String: Task<PlatformImage, Error>] = [:]
     private let thumbnailMaxPixelSize: CGFloat = 420
     
-    init(configuration: URLSessionConfiguration = .default) {
+    init(configuration: URLSessionConfiguration = .default,
+         imageFileDirectory: URL? = nil) {
+        self.fileDirectory = imageFileDirectory
         let config = (configuration.copy() as? URLSessionConfiguration) ?? configuration
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 20
         config.httpMaximumConnectionsPerHost = 6
         let cache = Self.makeURLCache()
-        config.urlCache = cache
-        config.requestCachePolicy = .useProtocolCachePolicy
+        // 不挂 URLCache：图片落盘走自有文件缓存，响应头无缓存
+        // 提示也照样存；旧缓存命中时迁移进文件缓存。
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.urlCache = cache
         self.session = URLSession(configuration: config)
+        Self.prepareImageFileDirectory(imageFileDirectory)
     }
 
     static func imageCacheDirectory(fileManager: FileManager = .default) throws -> URL {
@@ -1011,6 +1023,79 @@ final class ImageLoader {
         }
     }
     
+    // MARK: 自有图片文件缓存（Application Support）
+
+    /// Application Support/TVBox/ImageFiles：非系统可清理区，
+    /// 覆盖安装与系统存储回收都不丢；排除 iCloud 备份防膨胀。
+    static func imageFileDirectory(fileManager: FileManager = .default) throws -> URL {
+        try fileManager.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        .appendingPathComponent("TVBox/ImageFiles", isDirectory: true)
+    }
+
+    private static func prepareImageFileDirectory(_ override: URL? = nil) {
+        guard let directory = override ?? (try? imageFileDirectory()) else { return }
+        try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: nil)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var mutable = directory
+        try? mutable.setResourceValues(values)
+    }
+
+    /// 文件名 = 请求 URL + 影响内容的请求头（Authorization 与
+    /// 站点自定义头）的 SHA-256，不落明文地址/凭据。
+    static func imageFileName(for request: URLRequest) -> String {
+        var material = request.url?.absoluteString ?? ""
+        let headers = request.allHTTPHeaderFields ?? [:]
+        for name in headers.keys.sorted()
+        where !["User-Agent", "Referer"].contains(name) {
+            material += "\n" + name + ":" + (headers[name] ?? "")
+        }
+        let digest = SHA256.hash(data: Data(material.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined() + ".img"
+    }
+
+    private func readImageFile(named name: String) async -> Data? {
+        let override = fileDirectory
+        return await Task.detached(priority: .utility) { () -> Data? in
+            guard let directory = override ?? (try? Self.imageFileDirectory())
+            else { return nil }
+            let file = directory.appendingPathComponent(name)
+            guard let data = try? Data(contentsOf: file),
+                  !data.isEmpty,
+                  data.count <= maximumImagePayloadBytes else { return nil }
+            return data
+        }.value
+    }
+
+    private func writeImageFile(named name: String, data: Data) async {
+        let override = fileDirectory
+        await Task.detached(priority: .utility) {
+            guard let directory = override ?? (try? Self.imageFileDirectory())
+            else { return }
+            try? FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true, attributes: nil)
+            // 原子写：写一半被杀不留半截图毒缓存。
+            try? data.write(
+                to: directory.appendingPathComponent(name), options: [.atomic])
+        }.value
+    }
+
+    private func deleteImageFile(named name: String) {
+        let override = fileDirectory
+        Task.detached(priority: .utility) {
+            guard let directory = override ?? (try? Self.imageFileDirectory())
+            else { return }
+            try? FileManager.default.removeItem(
+                at: directory.appendingPathComponent(name))
+        }
+    }
+
     private static let maxImageRetries = 1
     private static let imageRetryDelay: TimeInterval = 1.0
     
@@ -1054,9 +1139,9 @@ final class ImageLoader {
             throw ImageLoadError.invalidURL
         }
         var request = URLRequest(url: prepared.url)
-        // 海报 URL 内容不变：强制走磁盘缓存。旧版 useProtocolCachePolicy
-        // 下无缓存头的站点图每次重启都重下，Hero/详情大图最明显。
-        request.cachePolicy = .returnCacheDataElseLoad
+        // 落盘走自有文件缓存，网络请求不读不写 URLCache；
+        // 旧 URLCache 仅在 loadUncached 里兼容读取迁移。
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpMethod = "GET"
         request.setValue(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -1165,6 +1250,31 @@ final class ImageLoader {
         var request = try Self.makeImageRequest(url: url)
         // 大图（Hero/详情）优先于分区小图抢连接。
         if maxPixelSize >= 800 { request.networkServiceType = .responsiveData }
+        let generation = fileCacheGeneration
+        let fileName = Self.imageFileName(for: request)
+        // 1) 自有文件缓存命中：本地读 + 解码，零网络。
+        if let data = await readImageFile(named: fileName) {
+            if let image = try await Self.decodeImage(
+                data: data, maxPixelSize: maxPixelSize) {
+                return image
+            }
+            // 文件在但解不出（半截/毒缓存）：删掉走网络重下。
+            deleteImageFile(named: fileName)
+        }
+        // 2) 旧 URLCache 兼容读取：命中则迁移进文件缓存，
+        //    之后不再依赖响应头与 Caches 目录。
+        if let cached = urlCache.cachedResponse(for: request),
+           (cached.response as? HTTPURLResponse).map({
+               (200...299).contains($0.statusCode)
+           }) ?? true,
+           cached.data.count <= Self.maximumImagePayloadBytes,
+           let image = try await Self.decodeImage(
+               data: cached.data, maxPixelSize: maxPixelSize) {
+            if generation == fileCacheGeneration {
+                await writeImageFile(named: fileName, data: cached.data)
+            }
+            return image
+        }
         var lastError: Error = ImageLoadError.invalidData
         let totalAttempts = Self.maxImageRetries + 1
         
@@ -1213,7 +1323,12 @@ final class ImageLoader {
                 ) else {
                     throw ImageLoadError.invalidData
                 }
-                
+
+                // 解码成功才落盘：错误页/HTML 不进缓存；
+                // 不看响应缓存头，无头站点图也存得住。
+                if generation == fileCacheGeneration {
+                    await writeImageFile(named: fileName, data: data)
+                }
                 return image
             } catch is CancellationError {
                 throw CancellationError()
@@ -1235,11 +1350,43 @@ final class ImageLoader {
     }
     
     var cacheUsage: (memory: Int, disk: Int) {
-        (urlCache.currentMemoryUsage, urlCache.currentDiskUsage)
+        var disk = urlCache.currentDiskUsage
+        if let directory = fileDirectory ?? (try? Self.imageFileDirectory()),
+           let enumerator = FileManager.default.enumerator(
+               at: directory,
+               includingPropertiesForKeys: [.fileSizeKey],
+               options: [.skipsHiddenFiles]) {
+            for case let file as URL in enumerator {
+                disk += (try? file.resourceValues(
+                    forKeys: [.fileSizeKey]).fileSize) ?? 0
+            }
+        }
+        return (urlCache.currentMemoryUsage, disk)
     }
-    
+
+    /// 手动清：自有文件缓存整目录改名隔离后后台删（O(1)，
+    /// 清完立即读不到旧图），旧 URLCache 一并清；在途下载
+    /// 代次失效不得写回。
     func clearCache() {
+        fileCacheGeneration += 1
         urlCache.removeAllCachedResponses()
+        guard let directory = fileDirectory ?? (try? Self.imageFileDirectory())
+        else { return }
+        let trash = directory.deletingLastPathComponent()
+            .appendingPathComponent(
+                "ImageFiles-trash-\(UUID().uuidString)", isDirectory: true)
+        if (try? FileManager.default.moveItem(at: directory, to: trash)) != nil {
+            Self.prepareImageFileDirectory(fileDirectory)
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: trash)
+            }
+        } else {
+            let override = fileDirectory
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: directory)
+                Self.prepareImageFileDirectory(override)
+            }
+        }
     }
 
     static func validateImagePayload(

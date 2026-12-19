@@ -88,9 +88,39 @@ final class ImageLoaderTests: XCTestCase {
         defer { ImageRequestStub.respond = nil }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ImageRequestStub.self]
-        let image = try await ImageLoader(configuration: configuration).load(url: try XCTUnwrap(proxy.url))
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+        let image = try await ImageLoader(
+            configuration: configuration,
+            imageFileDirectory: tempDirectory
+        ).load(url: try XCTUnwrap(proxy.url))
         XCTAssertGreaterThan(image.size.width, 0)
         await fulfillment(of: [requested], timeout: 1)
+    }
+
+    func testImageFileCacheLivesInApplicationSupport() throws {
+        let support = try FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: false).standardizedFileURL
+        let directory = try ImageLoader.imageFileDirectory().standardizedFileURL
+        XCTAssertTrue(directory.path.hasPrefix(support.path + "/"))
+    }
+
+    func testImageFileNameIsStableHashedAndHeaderSensitive() throws {
+        let url = try XCTUnwrap(URL(string: "https://image.example/a.png?token=private"))
+        var first = URLRequest(url: url)
+        first.setValue("agent-a", forHTTPHeaderField: "User-Agent")
+        var second = URLRequest(url: url)
+        second.setValue("agent-b", forHTTPHeaderField: "User-Agent")
+        second.setValue("https://other.example/", forHTTPHeaderField: "Referer")
+        XCTAssertEqual(ImageLoader.imageFileName(for: first),
+                       ImageLoader.imageFileName(for: second))
+        XCTAssertFalse(ImageLoader.imageFileName(for: first).contains("private"))
+        var authorized = first
+        authorized.setValue("Basic abc", forHTTPHeaderField: "Authorization")
+        XCTAssertNotEqual(ImageLoader.imageFileName(for: first),
+                          ImageLoader.imageFileName(for: authorized))
     }
 
     func testRemoteImageProxyKeepsItsOriginalURL() throws {
