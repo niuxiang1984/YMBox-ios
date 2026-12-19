@@ -91,31 +91,37 @@ enum M3u8Purifier {
                 .validatedHTTPURL(urlString) else {
             return (urlString, 0)
         }
-        guard let content = await fetch(url: url, headers: headers),
+        guard let (content, finalURL) = await fetch(
+                url: url, headers: headers),
               content.hasPrefix("#EXTM3U") else {
             return (urlString, 0)
         }
         // 主 playlist（多码率）：跟随第一个变体净化（对齐安卓
         // extractForwardUrl）；变体拉取失败回退原主地址。
         if content.contains("#EXT-X-STREAM-INF") {
-            guard let variant = firstVariantURL(base: url, content: content)
+            guard let variant = firstVariantURL(base: finalURL, content: content)
             else { return (urlString, 0) }
-            guard let variantContent = await fetch(url: variant, headers: headers),
+            guard let (variantContent, variantFinal) = await fetch(
+                    url: variant, headers: headers),
                   variantContent.hasPrefix("#EXTM3U") else {
                 return (urlString, 0)
             }
-            return process(url: variant, content: variantContent, fallback: urlString)
+            // 302 落点作相对分片基准（同代理层口径）。
+            return process(url: variantFinal,
+                           content: variantContent, fallback: urlString)
         }
-        return process(url: url, content: content, fallback: urlString)
+        return process(url: finalURL, content: content, fallback: urlString)
     }
 
-    private static func fetch(url: URL, headers: [String: String]) async -> String? {
+    private static func fetch(url: URL, headers: [String: String])
+        async -> (String, URL)? {
         var request = URLRequest(url: url)
         // 短超时：净化在起播关键路径上串行等（master+变体
         // 两跳），每跳 1.5s 封顶，超时直接回退原地址直连，
         // 不为去广告拖慢首帧。
         request.timeoutInterval = 1.5
-        for (key, value) in headers {
+        for (key, value) in PrebufferCacheService
+            .effectiveHeaders(headers) {
             request.setValue(value, forHTTPHeaderField: key)
         }
         let config = URLSessionConfiguration.ephemeral
@@ -126,9 +132,11 @@ enum M3u8Purifier {
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
-              data.count <= 4 * 1024 * 1024 else { return nil }
-        return String(data: data, encoding: .utf8)
-            ?? String(data: data, encoding: .isoLatin1)
+              data.count <= 4 * 1024 * 1024,
+              let text = String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .isoLatin1)
+        else { return nil }
+        return (text, http.url ?? url)
     }
 
     private static func firstVariantURL(base: URL, content: String) -> URL? {

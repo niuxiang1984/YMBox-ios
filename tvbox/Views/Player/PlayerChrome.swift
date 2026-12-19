@@ -425,6 +425,15 @@ enum PreloadProgressMath {
     static func text(fraction: Double) -> String {
         String(format: "%.2f%%", min(max(fraction, 0), 1) * 100)
     }
+
+    /// 100% 判定：常规路径须预拉满且备机就绪；预拉
+    /// 0KB 的直连待命没有落盘进度可报，备机已 load
+    /// 就绪即真就绪（线路二 2026-12-19 诊断：预拉
+    /// 0KB、备机缓冲到 149s，百分比却被清掉不显示）。
+    static func isReady(fraction: Double, fetchedBytes: Int,
+                        standbyReady: Bool) -> Bool {
+        standbyReady && (fraction >= 0.999 || fetchedBytes == 0)
+    }
 }
 
 /// 预载百分比独立模型（对齐 Rex：网速前显示、进度中

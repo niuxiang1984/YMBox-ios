@@ -267,6 +267,9 @@ final class AetherPlayerSessionController: ObservableObject {
     private static var standbyStartPosition: Double = 0
     /// 备机 load 在途（切集时可短等接管，见 play）。
     private static var standbyInFlight = false
+    /// 最近备机 load 失败的地址：正式 load 同地址时
+    /// 跳过同地址缓存重试、直进绕代理直连档。
+    private static var standbyFailedURLString: String?
     private static var standbyGeneration = 0
     private static var standbyWatchdog: Task<Void, Never>?
 
@@ -303,6 +306,17 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyReady && standbyURLString == urlString
     }
 
+    static func standbyFailed(for urlString: String) -> Bool {
+        standbyFailedURLString == urlString
+    }
+
+    /// 备机是否仍在 load 该地址（预载百分比判定用：
+    /// 预拉 0KB 时备机既未就绪也不在途即已失败/超时
+    /// 取消，百分比应清除不挂 0.00%）。
+    static func standbyInFlight(for urlString: String) -> Bool {
+        standbyInFlight && standbyURLString == urlString
+    }
+
     /// 释放备机引擎：退出播放后备机（含已 load 的缓冲段与
     /// 保活管线）不释放会与主引擎双份常驻，后台内存压力
     /// 下易被系统杀进程。退出播放即释放，下次预载重建。
@@ -320,6 +334,7 @@ final class AetherPlayerSessionController: ObservableObject {
         if standbyURLString == url.absoluteString,
            standbyReady || standbyInFlight { return }
         cancelStandby(reason: "换备机目标")
+        standbyFailedURLString = nil
         standbyGeneration += 1
         let generation = standbyGeneration
         standbyReady = false
@@ -427,6 +442,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 }
                 standbyReady = true
                 standbyInFlight = false
+                standbyFailedURLString = nil
                 standbyWatchdog?.cancel()
                 standbyWatchdog = nil
                 AppDiagnosticStore.shared.appendPreloadNote(
@@ -435,6 +451,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 guard standbyGeneration == generation else { return }
                 standbyReady = false
                 standbyInFlight = false
+                standbyFailedURLString = url.absoluteString
                 standbyWatchdog?.cancel()
                 standbyWatchdog = nil
                 AppDiagnosticStore.shared.appendPreloadNote(
@@ -888,6 +905,7 @@ final class AetherPlayerSessionController: ObservableObject {
         }
         let lower = url.absoluteString.lowercased()
         let isHLS = ext == "m3u8" || ext == "m3u"
+            || url.path.lowercased().hasSuffix("/m3u8")
             || lower.contains("/m3u8/") || lower.contains("getm3u8")
             || lower.contains("type=m3u8") || lower.contains("format=m3u8")
         if isHLS {
@@ -1508,7 +1526,20 @@ final class AetherPlayerSessionController: ObservableObject {
             let proxyURL = currentURLString
             let cached = SparseMediaCache.shared.isCached(
                 proxyURL: proxyURL, fraction: fraction)
-            let materialized: URL? = cached
+            // HLS 已落盘分片本地抽帧优先（无第二连接）：
+            // 分片文件 + 片内偏移，TS/fMP4 分片 AVAsset
+            // 可解；失败再走下方物化/引擎抽帧。
+            if cgImage == nil, cached,
+               let segment = SparseMediaCache.shared
+                   .cachedSegmentPreviewFile(
+                       proxyURL: proxyURL, fraction: fraction),
+               let local = await Self.localFileThumbnail(
+                   fileURL: segment.file,
+                   seconds: segment.offsetSeconds) {
+                cgImage = local
+                hitSource = "落盘分片本地抽帧"
+            }
+            let materialized: URL? = cached && cgImage == nil
                 ? await Task.detached(priority: .utility) {
                     SparseMediaCache.shared.materializedPreviewFile(
                         proxyURL: proxyURL, fraction: fraction)

@@ -95,11 +95,13 @@ struct tvboxApp: App {
     @StateObject private var networkMonitor = NetworkMonitor.shared
 
     init() {
+        CrashLogStore.breadcrumb("App init")
         // 退出删除开关开时清上次会话全部影视资源缓存
         // （返回退出未删净/后台被彻底关闭；TMDB/弹幕/
         // 图片缓存保留）；开关关保留复用。切后台不触发
         // 此路径（进程未重启）。
         SparseMediaCache.shared.handleLaunchCleanup()
+        CrashLogStore.breadcrumb("App init清理已排程")
     }
     
     /// 全局共享的 SwiftData 容器。
@@ -204,7 +206,10 @@ class AppState: ObservableObject {
         guard !didAttemptStartupRestore, !isConfigLoaded, !isLoadingConfig,
               !savedConfiguration.vodURL.isEmpty else { return }
         didAttemptStartupRestore = true
+        CrashLogStore.breadcrumb("启动恢复配置开始")
         await loadConfig(vodUrl: savedConfiguration.vodURL, liveUrl: savedConfiguration.liveURL)
+        CrashLogStore.breadcrumb(
+            "启动恢复配置结束 loaded=\(isConfigLoaded)")
         if Task.isCancelled, !isConfigLoaded { didAttemptStartupRestore = false }
     }
 

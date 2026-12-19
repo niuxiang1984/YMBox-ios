@@ -68,6 +68,10 @@ enum CrashLogStore {
     /// 上次会话面包屑快照（install 时读入后轮转新文件）。
     nonisolated(unsafe) private static var previousBreadcrumbs = ""
     private static let breadcrumbLock = NSLock()
+    /// App.init 阶段（CrashLogStore.install 之前）的面包屑
+    /// 先排队，install 轮转完上次会话后补写，避免写进
+    /// 上次会话文件被误读成崩溃前阶段。
+    nonisolated(unsafe) private static var pendingBreadcrumbs: [String] = []
 
     static func install() {
         guard !installed else { return }
@@ -111,6 +115,11 @@ enum CrashLogStore {
         previousExceptionHandler = NSGetUncaughtExceptionHandler()
         NSSetUncaughtExceptionHandler(crashExceptionHandler)
         breadcrumb("启动")
+        breadcrumbLock.lock()
+        let pending = pendingBreadcrumbs
+        pendingBreadcrumbs = []
+        breadcrumbLock.unlock()
+        pending.forEach { breadcrumb($0) }
     }
 
     /// 进后台清 marker（干净退出不误报）；面包屑保留，
@@ -120,19 +129,24 @@ enum CrashLogStore {
         breadcrumb("进后台")
     }
 
-    /// 面包屑：关键阶段环形落盘（最近 24 条，Hero 滑动
-    /// 等高频阶段会冲掉关键阶段，12 条不够定位搜索点卡
-    /// 进详情闪退），只写阶段名不含地址凭据。
+    /// 面包屑：关键阶段环形落盘（最近 48 条，启动链细化
+    /// 后 24 条会被 Hero 滑动等高频阶段冲掉），只写阶段名
+    /// 与计数，不含地址凭据。
     static func breadcrumb(_ stage: String) {
-        guard let breadcrumbURL else { return }
         breadcrumbLock.lock()
+        if !installed {
+            pendingBreadcrumbs.append(stage)
+            breadcrumbLock.unlock()
+            return
+        }
         defer { breadcrumbLock.unlock() }
+        guard let breadcrumbURL else { return }
         let line = "\(ISO8601DateFormatter().string(from: Date())) \(stage)"
         var lines = ((try? String(contentsOf: breadcrumbURL,
                                    encoding: .utf8)) ?? "")
             .split(separator: "\n").map(String.init)
         lines.append(line)
-        let text = lines.suffix(24).joined(separator: "\n") + "\n"
+        let text = lines.suffix(48).joined(separator: "\n") + "\n"
         try? Data(text.utf8).write(to: breadcrumbURL, options: .atomic)
     }
 
@@ -148,6 +162,22 @@ enum CrashLogStore {
            let text = try? String(contentsOf: breadcrumbURL, encoding: .utf8),
            !text.isEmpty {
             parts.append("本会话阶段:\n\(text)")
+        }
+        // JS 网关启动阶段（mobile-entry 落盘）：目录请求后
+        // 崩溃时 Swift 面包屑停在「请求引擎」，靠这份看
+        // bundle 求值/start/inject /config 走到哪一步。
+        if let caches = FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask).first {
+            for name in ["startup-stage.prev.log", "startup-stage.log"] {
+                let stageURL = caches.appendingPathComponent(
+                    "TVBox/MobileSpider/\(name)")
+                if let text = try? String(contentsOf: stageURL, encoding: .utf8),
+                   !text.isEmpty {
+                    let tail = text.split(separator: "\n").suffix(32)
+                        .joined(separator: "\n")
+                    parts.append("网关阶段(\(name)):\n\(tail)")
+                }
+            }
         }
         if let crashFileURL,
            let handle = try? FileHandle(forReadingFrom: crashFileURL) {

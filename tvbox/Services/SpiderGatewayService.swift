@@ -97,6 +97,13 @@ final class SpiderGatewayService {
     /// 搜索/详情各自撞 cannotConnect 后才自愈（且旧自愈
     /// 连 restart 端点都够不着，永远救不回）。
     private var lastEngineOKAt: Date?
+    /// 目录请求单飞：启动恢复与设置页/回前台心跳可能并发
+    /// 撞冷启动目录，两份 catalog 同求值同一 bundle 是
+    /// 启动期内存峰值与会话竞态来源（2026-12-19 刚进
+    /// App 闪退，面包屑停在目录请求引擎）。同 bundle 共用
+    /// 一份在途结果，不同 bundle 排队等前一份结束。
+    private let catalogLock = NSLock()
+    private var catalogInFlight: (id: UUID, bundle: String, task: Task<AppConfigData, Error>)?
 
     private init() {}
 
@@ -132,14 +139,53 @@ final class SpiderGatewayService {
     }
 
     func catalog(bundleURL: String) async throws -> AppConfigData {
+        catalogLock.lock()
+        if let inFlight = catalogInFlight {
+            catalogLock.unlock()
+            if inFlight.bundle == bundleURL {
+                CrashLogStore.breadcrumb("猫源目录复用在途请求")
+                return try await inFlight.task.value
+            }
+            CrashLogStore.breadcrumb("猫源目录等待在途请求")
+            _ = try? await inFlight.task.value
+            catalogLock.lock()
+            if catalogInFlight?.id == inFlight.id {
+                catalogInFlight = nil
+            }
+            catalogLock.unlock()
+            return try await catalog(bundleURL: bundleURL)
+        }
+        let task = Task { try await self.performCatalog(bundleURL: bundleURL) }
+        let catalogID = UUID()
+        catalogInFlight = (catalogID, bundleURL, task)
+        catalogLock.unlock()
+        defer {
+            catalogLock.lock()
+            if catalogInFlight?.id == catalogID {
+                catalogInFlight = nil
+            }
+            catalogLock.unlock()
+        }
+        return try await task.value
+    }
+
+    private var isCatalogInFlight: Bool {
+        catalogLock.lock()
+        defer { catalogLock.unlock() }
+        return catalogInFlight != nil
+    }
+
+    private func performCatalog(bundleURL: String) async throws -> AppConfigData {
         CrashLogStore.breadcrumb("猫源目录开始")
         // 本地包相对标识先落当前容器（命名文件缺失时 SHA
         // 副本恢复）；请求仍传相对标识，站点 jar 不带绝对路径。
         LocalBundleStore.prepareForLoading(bundleURL)
+        CrashLogStore.breadcrumb("猫源目录拉起引擎")
         try await prepareGatewayIfNeeded(
             bundleURL: bundleURL,
             replacingBundleAllowlist: true
         )
+        CrashLogStore.breadcrumb("猫源目录引擎就绪")
         guard SpiderGatewaySettings.isConfigured else { throw SpiderGatewayError.notConfigured }
         let connection = SpiderGatewaySettings.connection
         let endpoint = connection.baseURL + "/v1/catvod/catalog"
@@ -155,11 +201,14 @@ final class SpiderGatewayService {
         } catch NetworkError.serverError(_, let message) {
             throw SpiderGatewayError.remote(message)
         }
+        CrashLogStore.breadcrumb("猫源目录响应 \(response.utf8.count / 1024)KB")
         guard let data = response.data(using: .utf8),
               let config = try? JSONDecoder().decode(AppConfigData.self, from: data),
               config.hasUsableContent else {
+            CrashLogStore.breadcrumb("猫源目录响应解码失败")
             throw SpiderGatewayError.invalidResponse
         }
+        CrashLogStore.breadcrumb("猫源目录完成 站数\(config.sites?.count ?? 0)")
         return config
     }
 
@@ -601,6 +650,12 @@ final class SpiderGatewayService {
     /// 不应答或排队 invoke 积压（陈旧请求堵死单 worker）走
     /// 共用自愈。搜索分批批间、回前台时调用。
     func heartbeatOrHeal() async {
+        // 冷启动目录求值期间事件循环忙，/health 迟答不等于
+        // 引擎死了；此时 repair/restart 会与目录会话竞态。
+        guard !isCatalogInFlight else {
+            CrashLogStore.breadcrumb("引擎心跳跳过 目录在途")
+            return
+        }
         let health = await engineHealth()
         guard health.configured else { return }
         if health.ok, health.queuedInvokes <= 12 { return }
@@ -651,6 +706,10 @@ final class SpiderGatewayService {
     }
 
     private func restartEngineSession(bundleURL: String?) async -> Bool {
+        guard !isCatalogInFlight else {
+            CrashLogStore.breadcrumb("引擎自愈跳过 目录在途")
+            return false
+        }
         let bundle = bundleURL ?? rememberedBundle
         // ReelFlow 式监听修复优先：健康检查连不上多半是后台
         // 挂起杀了 loopback socket、引擎与接口包状态还活着。

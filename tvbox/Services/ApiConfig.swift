@@ -48,6 +48,11 @@ class ApiConfig: ObservableObject {
         let fetchedAt: Date
     }
     private var rawConfigCache: [String: RawConfigCacheEntry] = [:]
+    /// 同参配置加载合并：启动恢复与设置页可能同刻触发，
+    /// 两份 loadConfigs 并发会重复拉目录/解析且 token 互
+    /// 相作废（2026-12-19 启动闪退排查）。不同参仍走
+    /// token 作废旧结果的原口径。
+    private var inFlightLoad: (key: String, task: Task<Void, Error>)?
     
     private init() {}
     
@@ -58,6 +63,24 @@ class ApiConfig: ObservableObject {
     
     /// 分别加载点播配置和直播配置
     func loadConfigs(vodApiUrl: String, liveApiUrl: String) async throws {
+        let coalesceKey = vodApiUrl + "\u{1}" + liveApiUrl
+        if let inFlightLoad, inFlightLoad.key == coalesceKey {
+            CrashLogStore.breadcrumb("配置加载复用在途")
+            return try await inFlightLoad.task.value
+        }
+        let task = Task { @MainActor in
+            try await self.performLoadConfigs(
+                vodApiUrl: vodApiUrl, liveApiUrl: liveApiUrl)
+        }
+        inFlightLoad = (coalesceKey, task)
+        defer {
+            if inFlightLoad?.key == coalesceKey { inFlightLoad = nil }
+        }
+        return try await task.value
+    }
+
+    private func performLoadConfigs(vodApiUrl: String, liveApiUrl: String) async throws {
+        CrashLogStore.breadcrumb("配置加载开始")
         // 本地导入旧记录是带容器 UUID 的绝对 file:// 路径，
         // 加载入口统一迁移成相对标识，configUrl 不再存绝对路径。
         let trimmedVod = LocalBundleStore.migratedReference(vodApiUrl)
@@ -77,6 +100,7 @@ class ApiConfig: ObservableObject {
         if trimmedVod == resolvedLive {
             let configResult = try await fetchConfig(from: trimmedVod)
             guard activeLoadToken == loadToken else { return }
+            CrashLogStore.breadcrumb("配置解析点播")
             await parseConfig(
                 configResult.config,
                 apiUrl: configResult.loadedFrom,
@@ -108,12 +132,13 @@ class ApiConfig: ObservableObject {
             )
         }
         guard activeLoadToken == loadToken else { return }
-        
+        CrashLogStore.breadcrumb("配置加载完成 源数\(sourceBeanList.count)")
         self.isLoaded = true
     }
 
     /// 直播分组改为后台解析，避免阻塞首页首屏进入。
     private func scheduleLiveParsing(config: AppConfigData, apiUrl: String, loadToken: UUID) {
+        CrashLogStore.breadcrumb("直播后台解析排程")
         liveParseTask?.cancel()
         liveParseTask = Task { [config, apiUrl] in
             await parseConfig(

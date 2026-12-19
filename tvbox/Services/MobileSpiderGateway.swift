@@ -16,6 +16,12 @@ final class MobileSpiderGateway {
     private var activeAllowedURLs: Set<String> = []
     private var lifecycleObserversInstalled = false
     private var suspendBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// ensureStarted 串行化：MainActor 上 await 睡眠会让出，
+    /// 并发调用方会交错改 activeAllowedURLs 并重复 start
+    /// 原生引擎（启动期目录+心跳/首页并发时）。后到者等
+    /// 在途启动结束再按自己的 allowlist 重新评估。
+    private var startInFlight: (id: UUID, task: Task<String, Error>)?
+    private var didBreadcrumbListening = false
 
     init(resourcesDirectory: URL? = nil, entryPoint: URL? = nil, cacheDirectory: URL? = nil) {
         let resources = resourcesDirectory
@@ -28,6 +34,29 @@ final class MobileSpiderGateway {
     }
 
     func ensureStarted(allowedBundleURL: String? = nil, replacingAllowlist: Bool = false) async throws -> String {
+        if let startInFlight {
+            _ = try? await startInFlight.task.value
+            if self.startInFlight?.id == startInFlight.id {
+                self.startInFlight = nil
+            }
+            return try await ensureStarted(
+                allowedBundleURL: allowedBundleURL,
+                replacingAllowlist: replacingAllowlist)
+        }
+        let task = Task { @MainActor in
+            try await self.performEnsureStarted(
+                allowedBundleURL: allowedBundleURL,
+                replacingAllowlist: replacingAllowlist)
+        }
+        let startID = UUID()
+        startInFlight = (startID, task)
+        defer {
+            if startInFlight?.id == startID { startInFlight = nil }
+        }
+        return try await task.value
+    }
+
+    private func performEnsureStarted(allowedBundleURL: String?, replacingAllowlist: Bool) async throws -> String {
         guard FileManager.default.fileExists(atPath: entryPoint.path) else {
             throw MobileSpiderError.missingResources
         }
@@ -57,6 +86,9 @@ final class MobileSpiderGateway {
         guard config.count <= 64 * 1024, let json = String(data: config, encoding: .utf8) else {
             throw MobileSpiderError.invalidConfiguration
         }
+        if !didBreadcrumbListening {
+            CrashLogStore.breadcrumb("网关原生引擎start")
+        }
         TVBoxNodeRuntime.start(script: entryPoint.path, assetsDirectory: resourcesDirectory.path,
                               runtimeDirectory: cacheDirectory.path,
                               configDirectory: configDirectory.path, configuration: json)
@@ -67,6 +99,10 @@ final class MobileSpiderGateway {
                 throw MobileSpiderError.startupFailed(error)
             }
             if let url = TVBoxNodeRuntime.listeningURL() {
+                if !didBreadcrumbListening {
+                    didBreadcrumbListening = true
+                    CrashLogStore.breadcrumb("网关原生引擎监听就绪")
+                }
                 SpiderGatewaySettings.useEmbeddedGateway(at: url, token: authenticationToken)
                 return url
             }

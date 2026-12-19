@@ -394,4 +394,15 @@ extension SparseMediaCacheConcurrencyTests {
                 mode: "恢复播放提速"),
             2)
     }
+
+    func testUnavailableBackoff() {
+        XCTAssertEqual(
+            SparseMediaCache.unavailableBackoffSeconds(attempt: 1), 30)
+        XCTAssertEqual(
+            SparseMediaCache.unavailableBackoffSeconds(attempt: 2), 60)
+        XCTAssertEqual(
+            SparseMediaCache.unavailableBackoffSeconds(attempt: 3), 120)
+        XCTAssertEqual(
+            SparseMediaCache.unavailableBackoffSeconds(attempt: 9), 240)
+    }
 }

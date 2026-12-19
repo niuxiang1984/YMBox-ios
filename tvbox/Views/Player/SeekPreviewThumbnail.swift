@@ -50,6 +50,7 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
         if url.host == "127.0.0.1" || url.host == "localhost" {
             return ["/playlist.m3u8", "/localplaylist.m3u8"]
                 .contains(url.path)
+                || url.path.hasSuffix("/m3u8")
                 || ["m3u8", "m3u", "mp4", "mov", "m4v"].contains(ext)
         }
         if ["m3u8", "m3u", "mp4", "mov", "m4v"].contains(ext) {

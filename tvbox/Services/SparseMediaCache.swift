@@ -341,6 +341,41 @@ final class SparseMediaCache: @unchecked Sendable {
     private var cumulativeContinuousFetchedBytes: Int64 = 0
     private var prefetchCompletedKey: String?
     private var prefetchStartedAt: Date?
+    /// 预缓存不可用退避（上游不支持 Range/playlist 空）：
+    /// 旧版 finish 不记完成、播放器 5 秒轮询每轮重启
+    /// 空转刷日志（2026-12-19 诊断每 5 秒启动/结束
+    /// 拉 0MB、已连续到播放点假象）。退避期内轮询只
+    /// 更新锚点不启动；seek 强制重启清退避重试一次。
+    private var prefetchUnavailableKey: String?
+    private var prefetchUnavailableUntil = Date.distantPast
+    private var prefetchUnavailableAttempts = 0
+    static func unavailableBackoffSeconds(attempt: Int) -> Double {
+        min(30 * pow(2, Double(max(attempt - 1, 0))), 240)
+    }
+    /// 标记不可用并起退避（须持 lock 外调用，内部加锁）。
+    private func markPrefetchUnavailable(key: String, state: String) {
+        lock.lock()
+        if prefetchUnavailableKey != key {
+            prefetchUnavailableKey = key
+            prefetchUnavailableAttempts = 0
+        }
+        prefetchUnavailableAttempts += 1
+        let backoff = Self.unavailableBackoffSeconds(
+            attempt: prefetchUnavailableAttempts)
+        prefetchUnavailableUntil = Date()
+            .addingTimeInterval(backoff)
+        prefetchState = state + "（退避\(Int(backoff))秒）"
+        lock.unlock()
+    }
+    private func clearPrefetchUnavailable(key: String) {
+        lock.lock()
+        if prefetchUnavailableKey == key {
+            prefetchUnavailableKey = nil
+            prefetchUnavailableAttempts = 0
+            prefetchUnavailableUntil = .distantPast
+        }
+        lock.unlock()
+    }
     /// 块级单飞：同集同块并发请求（引擎多路 Range/预拉/
     /// 抽帧）合并为一次上游拉取，等待者吃同一结果；
     /// 首拉者边收边喂，其余等整块落盘后读切片。
@@ -1474,7 +1509,71 @@ final class SparseMediaCache: @unchecked Sendable {
             log("启动保留影视缓存（退出删除开关关）")
             return
         }
-        clearAll(reason: "启动清理上次会话")
+        // 启动期不整树枚举+删除：缓存可达数 GB/上千稀疏块，
+        // App.init 同步 clearAll 会把首帧与目录加载全堵在
+        // 文件系统上（2026-12-19 启动闪退排查）。先原子改名
+        // 隔离（O(1)，新会话缓存目录另建、旧块永不复用），
+        // 枚举计大小与删除放后台 utility 队列。
+        cancelPrefetch(reason: "启动清理上次会话")
+        let cacheDir = PrebufferCacheService.cacheDirectory
+        let trashDir = cacheDir.deletingLastPathComponent()
+            .appendingPathComponent(
+                "PrebufferCache-launch-trash-\(UUID().uuidString)",
+                isDirectory: true)
+        lock.lock()
+        approxTotalBytes = 0
+        validatedUpstream.removeAll()
+        uncacheableUpstream.removeAll()
+        hlsSegments.removeAll()
+        hlsDurations.removeAll()
+        contexts.removeAll()
+        contextOrder.removeAll()
+        materializedBlocks.removeAll()
+        continuousAnchor.removeAll()
+        lastReportedFraction.removeAll()
+        capStoppedKey = nil
+        lastEvictFreedBytes = -1
+        prefetchCompletedKey = nil
+        suspendedPrefetch = nil
+        lastPrefetchRequest = nil
+        currentKey = nil
+        lock.unlock()
+        CrashLogStore.breadcrumb("启动清理缓存改名隔离")
+        guard FileManager.default.fileExists(atPath: cacheDir.path) else {
+            log("删除全部影视缓存 启动清理上次会话 释放0MB"
+                + "（TMDB/弹幕/图片缓存保留）")
+            return
+        }
+        do {
+            try FileManager.default.moveItem(at: cacheDir, to: trashDir)
+        } catch {
+            // 改名失败（跨卷/权限）回退原同步整清，宁慢勿留。
+            clearAll(reason: "启动清理上次会话")
+            return
+        }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let size = Self.directorySize(trashDir)
+            try? FileManager.default.removeItem(at: trashDir)
+            // 上次启动后台删除没跑完就崩/被杀的残留隔离目录
+            // 一并清，防数 GB 垃圾堆积占满缓存卷。
+            let parent = trashDir.deletingLastPathComponent()
+            for item in (try? FileManager.default
+                .contentsOfDirectory(atPath: parent.path)) ?? []
+            where item.hasPrefix("PrebufferCache-launch-trash-") {
+                try? FileManager.default.removeItem(
+                    at: parent.appendingPathComponent(item))
+            }
+            let tmp = FileManager.default.temporaryDirectory
+            for item in (try? FileManager.default
+                .contentsOfDirectory(atPath: tmp.path)) ?? []
+            where item.hasPrefix("ymbox-cache-preview-") {
+                try? FileManager.default.removeItem(
+                    at: tmp.appendingPathComponent(item))
+            }
+            self?.log("删除全部影视缓存 启动清理上次会话 释放\(size / 1024 / 1024)MB"
+                + "（TMDB/弹幕/图片缓存保留）")
+            CrashLogStore.breadcrumb("启动清理缓存后台删完")
+        }
     }
 
     /// 删除全部影视资源缓存：只清 PrebufferCache 目录
@@ -1530,6 +1629,13 @@ final class SparseMediaCache: @unchecked Sendable {
         let range = prefetchRanges[key] ?? 0...1
         lock.unlock()
         guard let rawAnchor else { return [] }
+        // 不可用退避期不画缓存条：无落盘连续段时锚点
+        // 跟随播放点会画出假连续到播放点。
+        lock.lock()
+        let unavailable = prefetchUnavailableKey == key
+            && Date() < prefetchUnavailableUntil
+        lock.unlock()
+        if unavailable { return [] }
         // 缓存条只画片头片尾范围内连续段：anchor 钳进
         // 范围，段端点再钳，范围外已落盘散段不画。
         let anchor = Self.clampedPrefetchFraction(
@@ -1780,6 +1886,22 @@ final class SparseMediaCache: @unchecked Sendable {
         // 存满等待期间靠它判断哪些最早块已可删。用真实
         // 播放点（范围外拖动时淘汰口径不钳）。
         lastReportedFraction[key] = rawFraction
+        if forceRestart, prefetchUnavailableKey == key {
+            // seek 换锚点：清退避重试一次（上游可能已恢复/
+            // 新位置形态不同），仍不可用再起更长退避。
+            prefetchUnavailableKey = nil
+            prefetchUnavailableAttempts = 0
+            prefetchUnavailableUntil = .distantPast
+        } else if prefetchTask == nil,
+                  prefetchUnavailableKey == key,
+                  Date() < prefetchUnavailableUntil {
+            // 退避期内 5 秒轮询不空转重启；锚点跟随播放
+            // 点但前沿不假推进，缓存条不画（见
+            // cachedFractions 不可用守卫）。
+            continuousAnchor[key] = fraction
+            lock.unlock()
+            return
+        }
         if rawFraction >= range.upperBound {
             // 已在片尾段（或集尾）：不预缓存。正在跑的
             // 连续流停掉，锚点/前沿收至范围终点，缓存
@@ -2084,7 +2206,14 @@ final class SparseMediaCache: @unchecked Sendable {
         } ?? 0.1
         let frontier = continuousFrontier
         lock.unlock()
-        log("连续预缓存结束 已连续到\(Int(frontier * 100))% 本轮拉取\(fetched / 1024 / 1024)MB 全速均速\(String(format: "%.1f", Double(fetched) / 1048576 / elapsed))MB/s 完成耗时\(String(format: "%.1f", elapsed))s 现有缓存\(totalCachedBytes() / 1024 / 1024)MB")
+        lock.lock()
+        let unavailable = prefetchUnavailableKey == key
+        lock.unlock()
+        if unavailable, fetched == 0 {
+            log("连续预缓存不可用 本轮拉取0MB 退避中 现有缓存\(totalCachedBytes() / 1024 / 1024)MB")
+        } else {
+            log("连续预缓存结束 已连续到\(Int(frontier * 100))% 本轮拉取\(fetched / 1024 / 1024)MB 全速均速\(String(format: "%.1f", Double(fetched) / 1048576 / elapsed))MB/s 完成耗时\(String(format: "%.1f", elapsed))s 现有缓存\(totalCachedBytes() / 1024 / 1024)MB")
+        }
     }
 
     /// 播放器上报播放健康度：缓冲领先（墙钟秒，已按倍速
@@ -2553,10 +2682,12 @@ final class SparseMediaCache: @unchecked Sendable {
               let validated = await validate(
                 key: ctx.key, upstream: upstream,
                 headers: ctx.headers) else {
-            lock.lock(); prefetchState = "连续预缓存不可用（上游不支持Range）"
-            lock.unlock()
+            markPrefetchUnavailable(
+                key: ctx.key,
+                state: "连续预缓存不可用（上游不支持Range）")
             return
         }
+        clearPrefetchUnavailable(key: ctx.key)
         let total = validated.total
         let startBlock = max(
             Int64(positionFraction * Double(total)) / Self.blockSize, 0)
@@ -2739,10 +2870,12 @@ final class SparseMediaCache: @unchecked Sendable {
                 await fetchPlaylistSegments(segmentURLs[0])
         }
         guard !segmentURLs.isEmpty else {
-            lock.lock(); prefetchState = "连续预缓存不可用（playlist为空）"
-            lock.unlock()
+            markPrefetchUnavailable(
+                key: ctx.key,
+                state: "连续预缓存不可用（playlist为空）")
             return
         }
+        clearPrefetchUnavailable(key: ctx.key)
         // 分片时长累计映射分数（无 EXTINF 退化等分）：
         // 起点=播放点所在片，终点=片尾开始处所在片
         // （含该片，其后不预缓存）。
@@ -3036,6 +3169,42 @@ final class SparseMediaCache: @unchecked Sendable {
     func isCached(proxyURL: String?, fraction: Double) -> Bool {
         allCachedFractions(proxyURL: proxyURL)
             .contains { $0.contains(min(max(fraction, 0), 1)) }
+    }
+
+    /// HLS 已落盘分片预览：返回分片文件与片内偏移秒，
+    /// 调用方本地抽帧（无第二连接）。分片未落盘/时长
+    /// 未知返回 nil，走引擎抽帧/AVAsset playlist 兜底。
+    func cachedSegmentPreviewFile(proxyURL: String?,
+                                  fraction: Double)
+        -> (file: URL, offsetSeconds: Double)? {
+        guard let key = Self.cacheKey(fromProxyURL: proxyURL),
+              let ctx = context(forKey: key), ctx.isHLS else {
+            return nil
+        }
+        lock.lock()
+        let segments = hlsSegments[key] ?? []
+        let durations = hlsDurations[key] ?? []
+        lock.unlock()
+        guard !segments.isEmpty,
+              durations.count == segments.count,
+              durations.reduce(0, +) > 0 else { return nil }
+        let total = durations.reduce(0, +)
+        let target = min(max(fraction, 0), 1) * total
+        var cursor = 0.0
+        for (index, duration) in durations.enumerated() {
+            if target < cursor + duration
+                || index == durations.count - 1 {
+                let file = PrebufferCacheService.segmentsDirectory
+                    .appendingPathComponent(
+                        PrebufferCacheService.cacheKey(
+                            for: segments[index]) + ".seg")
+                guard FileManager.default.fileExists(
+                    atPath: file.path) else { return nil }
+                return (file, max(target - cursor, 0))
+            }
+            cursor += duration
+        }
+        return nil
     }
 
     /// 物化稀疏预览文件：临时文件截断到总长（空洞不占盘），
@@ -3518,6 +3687,13 @@ final class CachedDirectStream: @unchecked Sendable {
                 return
             }
             guard Int64(outcome.data.count) == blockExpected else {
+                // 失败定性面包屑（不带地址）：块号/状态码/
+                // 错误码区分上游拒绝、Range 不支持与断流，
+                // 备机 No response/正式 load 秒失败靠它定位。
+                cache.log("缓存代理上游块失败 块\(index) "
+                    + "status=\(outcome.http?.statusCode ?? 0) "
+                    + "error=\(outcome.errorCode.map(String.init) ?? "无") "
+                    + "已收\(outcome.data.count)/\(blockExpected)字节")
                 // 已发头后上游真失败（已重试 1 次）：断流
                 // 明示，引擎走换线/重解析；不写半块、不拼
                 // 数据。诊断只在汇总计数，不逐块刷屏。

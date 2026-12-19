@@ -109,6 +109,11 @@ final class DiscNativeSceneView: UIView {
     func configure(posterURL: URL?, mode: DiscTransitionMode,
                    detailSnapshot: UIImage?, posterHeight: CGFloat?,
                    startDate: Date, suspended: Bool, duration: Double) {
+        // 出场整层恒黑不透：旧版视图 clear 只靠 hosting
+        // 黑底，任一层重建/换 phase 透一帧即露下层白底
+        // （用户 2026-12-19）；入场前段需透详情页保 clear。
+        backgroundColor = mode == .exit ? .black : .clear
+        isOpaque = mode == .exit
         let key = "\(mode)-\(posterURL?.absoluteString ?? "")"
             + "-\(startDate.timeIntervalSince1970)-\(suspended)"
             + "-\(duration)-\(detailSnapshot != nil)"

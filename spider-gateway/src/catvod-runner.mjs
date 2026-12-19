@@ -9,6 +9,7 @@ import { createResourceContext, forceCloseResources, installResourceTracking, wr
 import fs from "node:fs";
 import path from "node:path";
 import { startParentWatchdog } from "./process-lifecycle.mjs";
+import { recordStage } from "./startup-stage.mjs";
 
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -399,6 +400,7 @@ export async function createCatVodEngine(bundlePath, options = {}) {
   globalThis.DB_NAME = path.join(runtimeDir, "db.json");
 
   const source = await readFile(bundlePath, "utf8");
+  recordStage(`bundle已读 ${Math.round(source.length / 1024)}KB`);
   const baseRequire = createRequire(pathToFileURL(bundlePath));
   const scopedPath = value => typeof value === "string" && !path.isAbsolute(value)
     ? path.resolve(runtimeDir, value) : value;
@@ -462,7 +464,9 @@ export async function createCatVodEngine(bundlePath, options = {}) {
     bundlePath, bundleDir);
   try {
     const patched = patchBundle(source, { listen: !options.disableListen });
+    recordStage("bundle patch完成 开始求值");
     evaluate(patched, { exports: {} });
+    recordStage("bundle求值完成");
   } catch (error) {
     // 通用兜底（参考 ReelFlow 跑法，用户 2026-12-15）：
     // 不 patch 结构，原样 eval，拿 module.exports.start
@@ -483,6 +487,7 @@ export async function createCatVodEngine(bundlePath, options = {}) {
   if (!globalThis.__catvodExports?.start) throw new Error("CatVod start export is unavailable");
   // Account credentials remain in the trusted Gateway parent process. Remote
   // CatVod bundles receive only an empty compatibility configuration.
+  recordStage("bundle start调用");
   const startPromise = globalThis.__catvodExports.start({
     biliCookie: "",
     pans: { list: [] },
@@ -546,6 +551,7 @@ export async function createCatVodEngine(bundlePath, options = {}) {
       listening: true, host: "127.0.0.1", port, error: ""
     };
   }
+  recordStage(`bundle start已过 监听=${globalThis.__catvodListenStatus?.listening === true}`);
   if (!server?.inject) throw new Error("CatVod injection server is unavailable");
   // 自监听 bundle（mini 版）不走 __catvodListen：按实际
   // 绑定地址回填状态，配置页/代理地址归一才有数。
@@ -585,7 +591,9 @@ export async function createCatVodEngine(bundlePath, options = {}) {
       await resumeListen();
     }
     if (message.type === "catalog") {
+      recordStage("目录inject /config开始");
       const config = await inject("get", "/config");
+      recordStage("目录inject /config完成");
       const sites = Array.isArray(config?.video?.sites) ? config.video.sites : [];
       // flags (vipParseFlags) and parses ride along: playerContent
       // needs the config flags to decide VIP-line parsing; dropping

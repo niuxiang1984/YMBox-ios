@@ -154,23 +154,53 @@ final class PrebufferCacheService {
         return true
     }
 
-    nonisolated static func isHLS(_ urlString: String) -> Bool {
+    /// 内容格式判定（与是否套自家代理分离）：spider 回环
+    /// HLS（127.0.0.1:9988/spider/…/proxy/…/m3u8?domain=…）
+    /// 也是 HLS。旧版回环一律 false，这类线落入直链稀疏
+    /// 缓存：playlist 文本无 Range、预缓存每 5 秒空转、
+    /// 缓存条假连续、拖动预览抽帧全未命中（2026-12-19
+    /// 《免费分享》线）。网盘回环直链无 m3u8 标记仍 false。
+    nonisolated static func isHLSContent(_ urlString: String) -> Bool {
         guard let url = validatedHTTPURL(urlString) else { return false }
-        // 本机地址一律不二次代理：127 是自家预缓冲代理，
-        // localhost:9988 是猫源引擎网盘代理（UC 等），
-        // 再套一层会消费一次性 pst/token 且端口对不上。
-        // 按 host 精确判定，localhoster 之类远端 host 不误伤。
-        if isLoopbackHost(url.host) { return false }
         let path = url.path.lowercased()
         let query = (url.query ?? "").lowercased()
         let pathQuery = path + "?" + query
         return path.hasSuffix(".m3u8") || path.hasSuffix(".m3u")
+            || path.hasSuffix("/m3u8") || path.hasSuffix("/m3u")
             || pathQuery.contains(".m3u8/") || pathQuery.contains("/m3u8/")
             || pathQuery.contains("getm3u8") || query.contains(".m3u8")
             || pathQuery.contains("type=hls")
             || pathQuery.contains("format=hls")
             || pathQuery.contains("type=m3u8")
             || pathQuery.contains("format=m3u8")
+    }
+
+    /// 是否应套自家 playlist 缓存代理：HLS 内容且不是自家
+    /// 代理地址（防套自己成环）。spider 回环 HLS 要套：
+    /// 分片经 /seg 落盘、预缓存按分片拉；净化层另有回环
+    /// 排除，不受本判定影响。
+    nonisolated static func isHLS(_ urlString: String) -> Bool {
+        isHLSContent(urlString) && !isOwnProxyURL(urlString)
+    }
+
+    /// 采集站防盗链默认头：站点/猫源没给 UA 时补浏览器
+    /// UA（引擎直连已有同口径，代理拉 playlist/分片旧版
+    /// 用 CFNetwork 默认 UA，许多采集 CDN 直接 403/502）。
+    nonisolated static let defaultBrowserUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+        + "Version/17.0 Mobile/15E148 Safari/604.1"
+
+    nonisolated static func effectiveHeaders(
+        _ headers: [String: String]
+    ) -> [String: String] {
+        var result = headers
+        if !result.keys.contains(where: {
+            $0.lowercased() == "user-agent"
+        }) {
+            result["User-Agent"] = defaultBrowserUserAgent
+        }
+        return result
     }
 
     /// HLS 地址改写为本地缓存代理地址；开关关/非 HLS/代理
@@ -274,7 +304,7 @@ final class PrebufferCacheService {
         // 已是本机代理 playlist（预载先改写再预拉的常态）：
         // 直接拉它分片。旧版再走 proxiedPlaylistURL 被回环
         // 守卫挡回 nil、落到直链分支跳过，HLS 片头从未预拉。
-        if Self.isHLS(urlString),
+        if Self.isHLSContent(urlString),
            Self.isLoopbackHost(URL(string: urlString)?.host),
            let playlistURL = URL(string: urlString) {
             return await prefetchSegments(
@@ -398,13 +428,15 @@ final class PrebufferCacheService {
                 continue
             }
             guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
-                  let url = URL(string: trimmed) else { continue }
+                  let url = URL(string: Self.encodedSegmentURI(trimmed),
+                                relativeTo: playlistURL)?
+                      .absoluteURL else { continue }
             segmentURLs.append(url)
             segmentDurations.append(pendingDuration)
             pendingDuration = 0
         }
         if segmentURLs.count == 1,
-           segmentURLs[0].absoluteString.contains("/playlist.m3u8?") {
+           Self.isHLSContent(segmentURLs[0].absoluteString) {
             return await prefetchSegments(
                 playlistURL: segmentURLs[0], byteLimit: byteLimit,
                 outroSeconds: outroSeconds,
@@ -582,7 +614,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                                  cacheKey: String? = nil) -> String {
         let token = UUID().uuidString
         queue.sync {
-            sessions[token] = headers
+            sessions[token] = PrebufferCacheService.effectiveHeaders(headers)
             if let cacheKey { sessionCacheKeys[token] = cacheKey }
             sessionOrder.append(token)
             if let localContent {
@@ -843,30 +875,47 @@ final class PrebufferProxyServer: @unchecked Sendable {
               let upstream = String(data: upstreamData, encoding: .utf8),
               let upstreamURL = PrebufferCacheService
                 .validatedHTTPURL(upstream),
-              !PrebufferCacheService.isLoopbackHost(upstreamURL.host)
+              // spider 回环 HLS/分片是正常上游（同 direct
+              // 口径放行），只挡自家代理套自己成环。
+              !PrebufferCacheService.isOwnProxyURL(upstream)
         else {
             return Self.httpResponse(status: 400, body: Data(),
                                      contentType: "text/plain")
         }
         let headers = queue.sync { sessions[request.query["t"] ?? ""] ?? [:] }
         if request.path == "/playlist.m3u8" {
-            guard let (data, _) = await Self.fetch(url: upstreamURL,
-                                                   headers: headers),
+            guard let (data, http) = await Self.fetch(
+                    url: upstreamURL, headers: headers,
+                    route: "playlist"),
                   let text = String(data: data, encoding: .utf8)
-                    ?? String(data: data, encoding: .isoLatin1) else {
+                    ?? String(data: data, encoding: .isoLatin1),
+                  text.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                    .hasPrefix("#EXTM3U")
+                    || text.hasPrefix("\u{FEFF}#EXTM3U") else {
+                // 上游 200 回防盗链 HTML 页也走这里：回 502
+                // 让失败梯队绕代理/换线，不把 HTML 当
+                // playlist 喂引擎报 sourceRefused 无从定性。
                 return Self.httpResponse(status: 502, body: Data(),
                                          contentType: "text/plain")
             }
+            // 302 落点才是相对分片的基准：采集站 playlist
+            // 常 302 到 CDN 另一路径，旧版按原地址解析相对
+            // 分片全错位 404。重定向落本机已在 fetch 挡。
+            let baseURL = http.url.flatMap {
+                PrebufferCacheService.validatedHTTPURL(
+                    $0.absoluteString)
+            } ?? upstreamURL
             if let key = queue.sync(execute: {
                 sessionCacheKeys[request.query["t"] ?? ""]
             }) {
-                let parsed = Self.playlistSegments(text, base: upstreamURL)
+                let parsed = Self.playlistSegments(text, base: baseURL)
                 SparseMediaCache.shared.noteHLSPlaylist(
                     key: key, segmentUpstreams: parsed.upstreams,
                     durations: parsed.durations)
             }
             let rewritten = Self.rewritePlaylist(
-                text, base: upstreamURL, port: port,
+                text, base: baseURL, port: port,
                 token: request.query["t"] ?? "")
             return Self.httpResponse(
                 status: 200, body: Data(rewritten.utf8),
@@ -892,8 +941,9 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     return existing
                 }
                 let task = Task<Data?, Never> {
-                    let result = await Self.fetch(url: upstreamURL,
-                                                  headers: headers)
+                    let result = await Self.fetch(
+                        url: upstreamURL, headers: headers,
+                        route: "seg")
                     return (result?.0.isEmpty == false) ? result?.0 : nil
                 }
                 segInFlight[upstream] = task
@@ -931,6 +981,15 @@ final class PrebufferProxyServer: @unchecked Sendable {
                                  contentType: "text/plain")
     }
 
+    /// 分片 URI 含空格/竖线等未编码字符时先编码再解析：
+    /// 旧版 validatedHTTPURL 拒空白，相对分片原样留下，
+    /// 引擎按 127 代理地址解析必 404。
+    static func encodedSegmentURI(_ uri: String) -> String {
+        uri.replacingOccurrences(of: " ", with: "%20")
+            .replacingOccurrences(of: "|", with: "%7C")
+            .replacingOccurrences(of: "\"", with: "%22")
+    }
+
     /// playlist 分片清单（绝对上游地址 + EXTINF 时长）：
     /// 供缓存条按分片时长映射区间、退出删除定位分片文件。
     static func playlistSegments(_ text: String, base: URL)
@@ -946,13 +1005,14 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     line.dropFirst(8).split(separator: ",").first
                         ?? "") ?? 0
             } else if !line.isEmpty, !line.hasPrefix("#"),
-                      let absolute = URL(string: line, relativeTo: base)?
+                      let absolute = URL(
+                        string: encodedSegmentURI(line),
+                        relativeTo: base)?
                         .absoluteURL.absoluteString,
                       PrebufferCacheService.validatedHTTPURL(absolute)
                         != nil,
-                      !PrebufferCacheService.isLoopbackHost(
-                        URL(string: absolute)?.host),
-                      !PrebufferCacheService.isHLS(absolute) {
+                      !PrebufferCacheService.isOwnProxyURL(absolute),
+                      !PrebufferCacheService.isHLSContent(absolute) {
                 upstreams.append(absolute)
                 durations.append(pendingDuration)
                 pendingDuration = 0
@@ -977,18 +1037,18 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 || lower.hasPrefix("file:") || lower.hasPrefix("about:") {
                 return uri
             }
-            guard let absolute = URL(string: trimmed, relativeTo: base)?
+            guard let absolute = URL(
+                string: encodedSegmentURI(trimmed),
+                relativeTo: base)?
                     .absoluteURL.absoluteString,
                   PrebufferCacheService.validatedHTTPURL(absolute) != nil,
-                  // 本机分片（引擎代理）直连不二次代理：
-                  // 旧版 isHLS 对 localhost 返回 false 后走
-                  // /seg 路由，变体 playlist 也被当分片，
-                  // 其相对分片再解析到代理 /seg 必坏。
-                  !PrebufferCacheService.isLoopbackHost(
-                    URL(string: absolute)?.host) else {
+                  // spider 回环分片/变体也要进代理落盘，
+                  // 只挡自家代理套自己；变体按内容判定走
+                  // /playlist，不再被当分片。
+                  !PrebufferCacheService.isOwnProxyURL(absolute) else {
                 return uri
             }
-            let route = PrebufferCacheService.isHLS(absolute)
+            let route = PrebufferCacheService.isHLSContent(absolute)
                 ? "playlist.m3u8" : "seg"
             let encoded = base64URL(Data(absolute.utf8))
             let result = "http://127.0.0.1:\(port)/\(route)?u=\(encoded)&t=\(token)"
@@ -1017,29 +1077,80 @@ final class PrebufferProxyServer: @unchecked Sendable {
         return out.joined(separator: "\n")
     }
 
+    private static var lastFetchFailureLog = Date.distantPast
+    private static let fetchLogLock = NSLock()
+
     private static func fetch(url: URL,
-                              headers: [String: String]) async -> (Data, HTTPURLResponse)? {
+                              headers: [String: String],
+                              route: String = "seg") async -> (Data, HTTPURLResponse)? {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 30
-        for (key, value) in headers {
+        request.timeoutInterval = route == "playlist" ? 15 : 30
+        for (key, value) in PrebufferCacheService
+            .effectiveHeaders(headers) {
             request.setValue(value, forHTTPHeaderField: key)
         }
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForRequest = request.timeoutInterval
         config.timeoutIntervalForResource = 60
+        // 每拉取独立 delegate：证书接受 + 302 时把会话头
+        // 重新带上（URLSession 跨域重定向默认丢手工
+        // Cookie/Referer，采集 CDN 落点无头即拒）。
+        let delegate = ProxyFetchDelegate(headers: headers)
         let session = URLSession(configuration: config,
-                                 delegate: ProxyTrustDelegate.shared,
+                                 delegate: delegate,
                                  delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              // 重定向落到本机（引擎/自家代理）不跟随消费。
-              !PrebufferCacheService.isLoopbackHost(http.url?.host)
-        else { return nil }
-        SparseMediaCache.shared
-            .noteUpstreamReceived(bytes: Int64(data.count))
-        return (data, http)
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                logFetchFailure(route: route, url: url,
+                                detail: "非HTTP响应")
+                return nil
+            }
+            // 远程重定向落到本机不跟随消费；上游本身是
+            // spider 回环（playlist/分片）时落点回环正常。
+            let finalIsOwnProxy = http.url.map {
+                PrebufferCacheService.isOwnProxyURL($0.absoluteString)
+            } ?? false
+            let redirectedToLoopback =
+                PrebufferCacheService.isLoopbackHost(http.url?.host)
+                && !PrebufferCacheService.isLoopbackHost(url.host)
+            guard (200..<300).contains(http.statusCode),
+                  !finalIsOwnProxy, !redirectedToLoopback
+            else {
+                logFetchFailure(route: route, url: url,
+                                detail: "HTTP \(http.statusCode)")
+                return nil
+            }
+            SparseMediaCache.shared
+                .noteUpstreamReceived(bytes: Int64(data.count))
+            return (data, http)
+        } catch {
+            logFetchFailure(route: route, url: url,
+                            detail: "错误码\((error as NSError).code)")
+            return nil
+        }
+    }
+
+    /// 上游失败面包屑（10 秒节流，只记路由/打码 host/状态，
+    /// 不带地址参数）：502 定性到 playlist 还是分片、
+    /// 403 防盗链还是 404 分片错位。
+    private static func logFetchFailure(route: String, url: URL,
+                                        detail: String) {
+        fetchLogLock.lock()
+        let now = Date()
+        let shouldLog = now.timeIntervalSince(lastFetchFailureLog) > 10
+        if shouldLog { lastFetchFailureLog = now }
+        fetchLogLock.unlock()
+        guard shouldLog else { return }
+        let host = url.host ?? "?"
+        let masked = host.split(separator: ".").map {
+            String($0.prefix(1)) + "***"
+        }.joined(separator: ".")
+        Task { @MainActor in
+            AppDiagnosticStore.shared.appendCacheNote(
+                "采集代理上游失败 \(route) \(detail) host=\(masked)")
+        }
     }
 
     private static func contentType(for url: URL) -> String {
@@ -1394,6 +1505,45 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
     }
 }
 
+
+/// 代理拉取 delegate：证书接受（自配源）+ 重定向保留
+/// 会话头（防采集 CDN 302 落点丢 UA/Referer/Cookie）。
+final class ProxyFetchDelegate: NSObject, URLSessionDataDelegate,
+    @unchecked Sendable {
+    private let headers: [String: String]
+    init(headers: [String: String]) { self.headers = headers }
+
+    func urlSession(_ session: URLSession,
+                    didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod
+            == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard !(request.url.map {
+            PrebufferCacheService.isOwnProxyURL($0.absoluteString)
+                || PrebufferCacheService.isLoopbackHost($0.host)
+        } ?? false) else {
+            completionHandler(nil)
+            return
+        }
+        var redirected = request
+        for (key, value) in PrebufferCacheService
+            .effectiveHeaders(headers) {
+            redirected.setValue(value, forHTTPHeaderField: key)
+        }
+        completionHandler(redirected)
+    }
+}
 
 /// 本机代理上游证书接受（见 DirectProxyStream 同口径）。
 final class ProxyTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {

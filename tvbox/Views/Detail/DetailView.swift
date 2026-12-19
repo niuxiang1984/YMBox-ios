@@ -312,6 +312,10 @@ struct DetailView: View {
     /// exitReveal：真页等比缩放+窗口裁切长开，不是
     /// 快照图片，用户 2026-12-15 纠正）。
     @State private var discRevealProgress: CGFloat = 0
+    /// 出场收尾黑底保持：快照窗淡出完成前真页下黑底
+    /// 不撤、主窗底色不恢复，防浅色主题露白一帧
+    /// （用户 2026-12-19 多次报告出场白底）。
+    @State private var discExitBlackHold = false
     /// 出场共享时钟起点：cover 内覆盖层与详情页 reveal
     /// 覆盖层同传此值，关 cover 交棒逐帧同几何（见
     /// DetailDiscTransitionOverlay）。
@@ -869,7 +873,8 @@ struct DetailView: View {
                 active: discRevealing,
                 size: containerSize))
             .background {
-                if discRevealing || showFullScreen || discEntering {
+                if discRevealing || showFullScreen || discEntering
+                    || discExitBlackHold {
                     Color.black.ignoresSafeArea()
                 }
             }
@@ -2864,7 +2869,7 @@ struct DetailView: View {
                         ForEach(castMembers) { member in
                           Button { selectedCast = member } label: {
                             VStack(spacing: 6) {
-                                CachedAsyncImage(url: member.profileURL) { image in
+                                CachedAsyncImage(url: member.profileURL, maxPixelSize: 240) { image in
                                     image.resizable().aspectRatio(contentMode: .fill)
                                 } placeholder: {
                                     Circle()
@@ -3279,7 +3284,12 @@ struct DetailView: View {
         // 走下面真页逐帧兜底。
         if DiscTransitionWindowController.shared
             .revealSnapshot(duration: 0.26) {
-            discRevealProgress = 1
+            // 快照 reveal 期间真页保持 progress=0 全隐、
+            // 下垫纯黑：旧版置 1 让浅色真页整页提前全显，
+            // 快照窗口外只要转场窗任一层透一帧就露白底
+            // （用户 2026-12-19）。收尾撤 modifier 时
+            // 真页在快照淡出下交叉接管。
+            discRevealProgress = 0
             return
         }
         DiscTransitionWindowController.shared
@@ -3303,6 +3313,7 @@ struct DetailView: View {
         guard discExiting, showFullScreen, !discExitBlackWait else { return }
         isFullScreenDismissing = true
         #if os(iOS)
+        discExitBlackHold = true
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -3315,13 +3326,21 @@ struct DetailView: View {
             .snapshotRevealActive {
             DiscTransitionWindowController.shared
                 .clearSnapshotReveal()
+            // 主窗底色与真页黑底等淡出完成再恢复：旧版
+            // 淡出刚起就恢复，浅色主窗/真页在半透快照
+            // 下露白（用户 2026-12-19）。
             DiscTransitionWindowController.shared
-                .fadeOutAndDismiss(duration: 0.12)
+                .fadeOutAndDismiss(duration: 0.12) {
+                    discExitBlackHold = false
+                    DiscTransitionWindowController.shared
+                        .restoreMainWindowBackgrounds()
+                }
         } else {
             DiscTransitionWindowController.shared.dismiss()
+            discExitBlackHold = false
+            DiscTransitionWindowController.shared
+                .restoreMainWindowBackgrounds()
         }
-        DiscTransitionWindowController.shared
-            .restoreMainWindowBackgrounds()
         #else
         discExiting = false
         discRevealing = false

@@ -10,6 +10,7 @@ import { cloudPanSite, handleCloudPanAction, isCloudPanSite } from "./cloud-pan.
 import { handlePanSearchAction, isPanSearchSite } from "./pan-search.mjs";
 import { isCatVodCloudEpisode, resolveCatVodCloudPlayer } from "./catvod-cloud-player.mjs";
 import { requiresPlaybackConfirmation } from "./readonly-player.mjs";
+import { recordStage } from "./startup-stage.mjs";
 
 function sendJSON(response, status, value) {
   if (response.destroyed || response.writableEnded) return;
@@ -125,9 +126,12 @@ export function createGateway(config, dependencies = {}) {
         return;
       }
       if (url.pathname === "/v1/catvod/catalog") {
+        recordStage("目录请求到达网关");
         const catalog = validateCatalogRequest(body);
         const artifact = await nodeBundleCache.resolve(catalog.bundle);
+        recordStage("目录bundle已解析");
         const result = await catVod.catalog(artifact);
+        recordStage(`目录完成 站数${Array.isArray(result?.sites) ? result.sites.length : 0}`);
         let sites = Array.isArray(result?.sites)
           ? result.sites.map((site) => ({ ...site, type: 3, jar: catalog.bundle }))
           : [];

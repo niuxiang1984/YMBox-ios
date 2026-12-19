@@ -661,7 +661,12 @@ struct HomeView: View {
             // 上滑偏移 UIKit KVO 直读（PreferenceKey 真机读数停在 0，
             // 变色/纯白底不生效，2026-12-12 报告）；macOS 保留下方偏好读数。
             .trackScrollOffset({ offset in
-                scrollOffset = offset
+                // 量化 0.5pt：KVO 亚像素回调逐帧发布会整页
+                // body 重算（iPad 大屏卡顿面），视觉无差。
+                let quantized = (offset * 2).rounded() / 2
+                if quantized != scrollOffset {
+                    scrollOffset = quantized
+                }
                 DockVisibilityStore.shared.setHomeScrolledPast(offset > 240)
             }, onDragging: { handleScrollDragging($0) })
         }

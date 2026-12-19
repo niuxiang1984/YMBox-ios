@@ -146,6 +146,10 @@ class DetailViewModel: ObservableObject {
     private var cacheRetryTried = false
     /// fail-open 重解析已试（每集每线一次）。
     private var rawRetryTried = false
+    /// 绕过自家缓存代理直连上游已试（每集每线一次）：
+    /// 双层回环（自家 direct 套 spider 代理）load 秒失败
+    /// 时的中间档，判代理层还是上游层故障。
+    private var directRetryTried = false
     /// fail-open 新鲜地址重试进行中：publishPlayUrl 不重置
     /// cacheRetryTried/rawRetryTried，防新地址与旧不同
     /// 导致无限重试。
@@ -339,6 +343,7 @@ class DetailViewModel: ObservableObject {
         // 换线（含自动换线）新线自带一轮缓存重试/重解析。
         cacheRetryTried = false
         rawRetryTried = false
+        directRetryTried = false
 
         selectedFlag = flag
         vodInfo?.playFlag = flag
@@ -394,6 +399,7 @@ class DetailViewModel: ObservableObject {
         autoSwitchTriedFlags = []
         cacheRetryTried = false
         rawRetryTried = false
+        directRetryTried = false
         selectedEpisodeIndex = index
         vodInfo?.playIndex = index
         resumeSeconds = 0
@@ -477,6 +483,7 @@ class DetailViewModel: ObservableObject {
         autoSwitchTriedFlags = []
         cacheRetryTried = false
         rawRetryTried = false
+        directRetryTried = false
         isPlaying = true
         beginPlayback(episodeID: episode.url, flag: selectedFlag,
                       reason: "点播当前集")
@@ -530,13 +537,15 @@ class DetailViewModel: ObservableObject {
     /// 经总长/ETag 校验后复用，不再直连弃缓存。
     private func publishPlayUrl(_ url: String,
                                 localProxy: Bool = false,
-                                diagnostic: String? = nil) {
+                                diagnostic: String? = nil,
+                                bypassCacheProxy: Bool = false) {
         if let diagnostic {
             AppDiagnosticStore.shared.resolveNote = diagnostic
         }
         if rawPlayURL != url, !failOpenRetryInFlight {
             cacheRetryTried = false
             rawRetryTried = false
+            directRetryTried = false
         }
         failOpenRetryInFlight = false
         rawPlayURL = url
@@ -544,16 +553,22 @@ class DetailViewModel: ObservableObject {
         purifyTask?.cancel()
         let token = UUID()
         purifyToken = token
-        let needsPurify = M3u8Purifier.shouldPurify(url, flag: selectedFlag)
-        let needsProxy = AppSettings.prebufferToFile
+        // 绕代理直连档必须真绕：旧版 bypass 只挡直链代理，
+        // HLS 仍净化+套缓存代理，采集线代理层失败时
+        // 直连档与上一档同路必再失败。
+        let needsPurify = !bypassCacheProxy
+            && M3u8Purifier.shouldPurify(url, flag: selectedFlag)
+        let needsProxy = !bypassCacheProxy
+            && AppSettings.prebufferToFile
             && PrebufferCacheService.isHLS(url)
         // 百度探活全拒的本地直链代理不可跳过：直连已被
         // 探活+真机双证被拒，跳过等于必失败。
-        let needsDirectProxy = localProxy
+        let needsDirectProxy = !bypassCacheProxy && localProxy
             && !PrebufferCacheService.isHLS(url)
         // 全资源落盘：预缓冲开时直链/网盘/远程直链统一走
         // 本机代理稀疏落盘缓存。
-        let needsDirectCache = AppSettings.prebufferToFile
+        let needsDirectCache = !bypassCacheProxy
+            && AppSettings.prebufferToFile
             && !PrebufferCacheService.isHLS(url)
             && PrebufferCacheService.validatedHTTPURL(url) != nil
             && !PrebufferCacheService.isOwnProxyURL(url)
@@ -714,9 +729,35 @@ class DetailViewModel: ObservableObject {
     func autoSwitchLine(allowSameAddressRetry: Bool = true) -> Bool {
         guard isPlaying || playUrl != nil || playbackResolveFailedCount > 0,
               let info = vodInfo else { return false }
+        // 备机已用同一代理地址 load 失败过：同地址缓存
+        // 重试必重蹈，跳过直进直连档（2026-12-19 诊断
+        // 备机 No response 后正式 load 46ms 同样失败）。
+        if let current = playUrl,
+           AetherPlayerSessionController.standbyFailed(for: current) {
+            cacheRetryTried = true
+        }
         if allowSameAddressRetry,
            retrySameAddressViaCache(
                progress: max(currentPlaybackSeconds(), 0)) {
+            return true
+        }
+        // 中间档：绕过自家缓存代理、直连上游（spider
+        // 回环代理/远程直链）一次。双层回环任一层对
+        // Range/连接处理异常时本档可播；本档也失败则
+        // 定性上游地址/线路问题，进重解析/换线。
+        if !directRetryTried, let raw = rawPlayURL, !raw.isEmpty,
+           let current = playUrl,
+           PrebufferCacheService.isOwnProxyURL(current),
+           !PrebufferCacheService.isOwnProxyURL(raw) {
+            directRetryTried = true
+            let progress = max(currentPlaybackSeconds(), 0)
+            resumeSeconds = progress
+            realtimeProgressSeconds = progress
+            isPlaying = true
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "绕代理直连重试 第\(selectedEpisodeIndex + 1)集 "
+                + "不经自家缓存代理 保进度\(Int(progress))s")
+            publishPlayUrl(raw, bypassCacheProxy: true)
             return true
         }
         // fail-open 第二级：重新解析新鲜地址重试，跳过预载
@@ -916,6 +957,11 @@ class DetailViewModel: ObservableObject {
         // 外层 Task，prepareTasks 里的解析照跑 24 秒）。
         if let oldKey = detailPreloadArmedKey, oldKey != key {
             prepareTasks[oldKey]?.cancel()
+            // 旧目标备机一并取消：换线后旧集备机还占引擎
+            // 与上游连接，新目标备机起时才被换掉，期间
+            // 双路抢 spider 代理（换线取消误杀/抢连接）。
+            AetherPlayerSessionController.cancelStandby(
+                reason: "详情预载换目标")
             AppDiagnosticStore.shared.appendPreloadNote(
                 "详情预载取消旧集 改预载第\(index + 1)集")
         }
@@ -1025,7 +1071,11 @@ class DetailViewModel: ObservableObject {
     /// 200MB/详情 50MB，短集按总长）且备机已待命可
     /// 接管才置 100% 变绿；只预拉满备机未就绪封顶
     /// 99.99%（采集 HLS 2026-12-15 实证只预拉切集
-    /// 仍缓冲约 8 秒，报满是误报）。与预备并行轮询，
+    /// 仍缓冲约 8 秒，报满是误报）。例外：预拉 0KB
+    /// 直连待命无落盘进度，备机就绪即 100%（线路二
+    /// 2026-12-19 备机缓冲到 149s 仍不显示百分比）；
+    /// 0KB 且备机失败/超时取消则清百分比不挂 0.00%。
+    /// 与预备并行轮询，
     /// 至多等 600 秒（慢线续拉 200MB 可数分钟）；切集
     /// 消费/取消清模型后 isActive 失效即退出，不串集。
     /// 下一集额外要求仍在播上一集，详情要求仍停在
@@ -1034,27 +1084,51 @@ class DetailViewModel: ObservableObject {
         key: String, index: Int, source: String,
         requirePlayingPrevious: Bool) async {
         let deadline = Date().addingTimeInterval(600)
+        var sawActive = false
         while Date() < deadline, !Task.isCancelled {
             if requirePlayingPrevious {
-                guard isPlaying,
-                      selectedEpisodeIndex == index - 1 else { return }
+                // 暂停不退出：恢复播放后备机已就绪仍要
+                // 置 100%（旧版暂停即退、prepared 已在
+                // 不再重起 watch，百分比永不到 100%）。
+                guard selectedEpisodeIndex == index - 1 else { return }
             } else {
                 guard selectedEpisodeIndex == index else { return }
             }
             // 预备尚未开始（详情防抖期）模型未 begin，
-            // 继续等；begin 后被清（失败/取消/消费）退出
-            // 由 prepared 消失+模型不活跃共同判定，见下。
-            if let prepared = preparedPlaybacks[key],
-               PreloadProgressModel.shared.isActive(key: key),
-               (PreloadProgressModel.shared.fraction ?? 0) >= 0.999,
-               AetherPlayerSessionController.standbyReady(
-                   for: prepared.playURL) {
-                PreloadProgressModel.shared.finish(key: key)
-                AppDiagnosticStore.shared.appendPreloadNote(
-                    "\(source)就绪100% 第\(index + 1)集 "
-                    + "预拉\(prepared.fetchedBytes / 1024)KB "
-                    + "备机就绪true")
+            // 继续等；begin 过后模型被清（失败/取消/
+            // 消费）即退出，不空等到 deadline。
+            if PreloadProgressModel.shared.isActive(key: key) {
+                sawActive = true
+            } else if sawActive {
                 return
+            }
+            if let prepared = preparedPlaybacks[key],
+               PreloadProgressModel.shared.isActive(key: key) {
+                let standbyReady =
+                    AetherPlayerSessionController.standbyReady(
+                        for: prepared.playURL)
+                if PreloadProgressMath.isReady(
+                    fraction: PreloadProgressModel.shared.fraction ?? 0,
+                    fetchedBytes: prepared.fetchedBytes,
+                    standbyReady: standbyReady) {
+                    PreloadProgressModel.shared.finish(key: key)
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "\(source)就绪100% 第\(index + 1)集 "
+                        + "预拉\(prepared.fetchedBytes / 1024)KB "
+                        + "备机就绪true")
+                    return
+                }
+                // 0KB 直连待命备机已失败/超时取消：无进度
+                // 可等，清百分比（备机在途时继续等就绪）。
+                if prepared.fetchedBytes == 0, !standbyReady,
+                   !AetherPlayerSessionController.standbyInFlight(
+                       for: prepared.playURL) {
+                    PreloadProgressModel.shared.clear(key: key)
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "\(source)百分比清除 第\(index + 1)集 "
+                        + "预拉0KB备机未就绪")
+                    return
+                }
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
@@ -1103,7 +1177,9 @@ class DetailViewModel: ObservableObject {
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
         guard preparedPlaybacks[key] == nil else { return true }
         // 百分比从预载触发起显示（没到预载点不显示）；
-        // 失败/取消/预拉 0KB 清除，不留假进度。
+        // 解析失败/取消清除；预拉 0KB 直连待命保留，
+        // 等备机就绪置 100%（watchPreloadReady 判定，
+        // 备机失败/超时由其清除不挂 0.00%）。
         PreloadProgressModel.shared.begin(key: key)
         var preloadSucceeded = false
         defer {
@@ -1221,7 +1297,7 @@ class DetailViewModel: ObservableObject {
         // 只拉一次；旧版串行预拉 28-38 秒后才起备机，
         // 切集等备机花瓣。备机先 load 探 playlist/首片，
         // 预取随后补齐片头落盘。
-        let isHLS = PrebufferCacheService.isHLS(finalURL)
+        let isHLS = PrebufferCacheService.isHLSContent(finalURL)
         let prefetchTarget = isHLS ? finalURL : resolvedURL
         if isHLS, let url = URL(string: finalURL) {
             let rawName = vodInfo?.name ?? ""
@@ -1252,7 +1328,7 @@ class DetailViewModel: ObservableObject {
         var fetched = 0
         var usedSparseHead = false
         if let preparedIdentity,
-           !PrebufferCacheService.isHLS(resolvedURL) {
+           !PrebufferCacheService.isHLSContent(resolvedURL) {
             fetched = await SparseMediaCache.shared.prefetchHeadBlocks(
                 identity: preparedIdentity, upstreamString: resolvedURL,
                 headers: headers, byteLimit: initialLimit,
@@ -1272,7 +1348,7 @@ class DetailViewModel: ObservableObject {
         // 本集不走落盘缓存，下一集重新判定。
         if fetched == 0,
            PrebufferCacheService.isOwnProxyURL(finalURL),
-           !PrebufferCacheService.isHLS(resolvedURL) {
+           !PrebufferCacheService.isHLSContent(resolvedURL) {
             AppDiagnosticStore.shared.appendPreloadNote(
                 "\(source)预拉0KB回退直连备机 第\(index + 1)集 不经落盘代理")
             finalURL = resolvedURL
@@ -1287,12 +1363,12 @@ class DetailViewModel: ObservableObject {
             AetherPlayerSessionController.preloadStandby(
                 url: url, headers: headers, subtitles: subtitles,
                 source: source,
-                startPosition: PrebufferCacheService.isHLS(resolvedURL)
+                startPosition: PrebufferCacheService.isHLSContent(resolvedURL)
                     ? 0 : Double(intro),
                 showKeys: [rawName, TmdbService.cleanTitle(rawName),
                            tmdbTitleForSkipMarks])
         }
-        let kind = PrebufferCacheService.isHLS(resolvedURL)
+        let kind = PrebufferCacheService.isHLSContent(resolvedURL)
             ? "HLS" : "直链"
         AppDiagnosticStore.shared.appendPreloadNote(
             "\(source)完成 第\(index + 1)集 \(kind) 预拉\(fetched / 1024)KB 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms\(fetched == 0 ? "（未拉到数据，备机直连待命）" : "")")
@@ -1341,9 +1417,11 @@ class DetailViewModel: ObservableObject {
                     "\(source)续拉完成 第\(index + 1)集 \(kind) 预拉\(full / 1024)KB 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
             }
         }
-        // 预拉到数据才留百分比等 100% 判定；0KB 备机
-        // 直连待命无进度可报，清掉不显 0.00% 挂屏。
-        preloadSucceeded = fetched > 0
+        // 预备已登记即留百分比等 100% 判定：0KB 直连
+        // 待命备机常在登记后数秒才就绪（线路二预拉
+        // 完成 02:45:04、备机就绪 02:45:05），旧版按
+        // fetched>0 清模型，备机就绪也永不显示 100%。
+        preloadSucceeded = true
         return true
     }
 
@@ -1505,6 +1583,7 @@ class DetailViewModel: ObservableObject {
         if rawPlayURL != prepared.qualityBaseURL {
             cacheRetryTried = false
             rawRetryTried = false
+            directRetryTried = false
         }
         rawPlayURL = prepared.qualityBaseURL
         lastLocalProxy = prepared.localProxy

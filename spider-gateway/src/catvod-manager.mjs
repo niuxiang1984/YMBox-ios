@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { attachBoundedLineReader } from "./bounded-lines.mjs";
 import { GatewayError } from "./errors.mjs";
 import { CatVodResponseCache, responseCacheKey } from "./catvod-response-cache.mjs";
+import { recordStage } from "./startup-stage.mjs";
 
 const runnerPath = fileURLToPath(new URL("./catvod-runner.mjs", import.meta.url));
 
@@ -444,6 +445,7 @@ export class CatVodManager {
   }
 
   async catalog(artifact) {
+    recordStage("目录取会话");
     if (this.suspended) await this.resume();
     this.activeDigest = artifact.digest;
     try {
@@ -744,6 +746,7 @@ export class CatVodManager {
     // Node 26 also gates network access. CatVod providers inherently need
     // outbound HTTP, while older supported Node releases do not expose this flag.
     if (this.createEngine) {
+      recordStage("目录建引擎求值bundle");
       const engine = await this.createEngine({
         bundlePath: artifact.path, runtimeDir,
         maxLineBytes: this.maxLineBytes, disableListen });

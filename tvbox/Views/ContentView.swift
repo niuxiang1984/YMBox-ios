@@ -315,6 +315,7 @@ struct ContentView: View {
     ) -> some View {
         if padVisitedTabs.contains(tab) {
             content()
+                .environment(\.pageIsActive, selectedTab == tab)
                 .opacity(selectedTab == tab ? 1 : 0)
                 .allowsHitTesting(selectedTab == tab)
                 .accessibilityHidden(selectedTab != tab)

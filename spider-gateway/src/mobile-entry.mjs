@@ -4,11 +4,14 @@ import { createGateway } from './server.mjs';
 import { CatVodManager } from './catvod-manager.mjs';
 import { NodeBundleCache } from './node-bundle-cache.mjs';
 import { createCatVodEngine } from './catvod-runner.mjs';
+import { recordStage, setStartupStageFile } from './startup-stage.mjs';
 
 // This binding is available only on the native engine thread. Credentials never
 // enter argv, environment variables, bootstrap files or provider workers.
 export async function startMobileGateway(bridge, dependencies = {}) {
   const initial = JSON.parse(bridge.configuration());
+  setStartupStageFile(path.join(initial.cacheRoot, 'startup-stage.log'));
+  recordStage('网关启动');
   const config = loadConfig(initial);
   Object.assign(config, {
     host: '127.0.0.1', port: 0, workerCommand: '',
@@ -50,6 +53,7 @@ export async function startMobileGateway(bridge, dependencies = {}) {
     }
   });
   let address = await gateway.listen();
+  recordStage('网关监听就绪');
   bridge.ready(`http://127.0.0.1:${address.port}`);
   // Lifecycle commands from native (background suspend /
   // foreground resume / listener repair) arrive through the

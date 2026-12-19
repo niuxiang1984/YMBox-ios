@@ -179,9 +179,11 @@ final class DiscTransitionWindowController {
     /// 进度等文字已过期），硬撤窗与真详情瞬时交换会
     /// 闪一下；整窗 0.18 秒淡出盖在真详情上交叉，
     /// 过期文字与布局差都被淡出吞掉。
-    func fadeOutAndDismiss(duration: TimeInterval = 0.18) {
+    func fadeOutAndDismiss(duration: TimeInterval = 0.18,
+                           completion: (() -> Void)? = nil) {
         guard let window, !isFadingOut else {
             dismiss()
+            completion?()
             return
         }
         isFadingOut = true
@@ -191,6 +193,7 @@ final class DiscTransitionWindowController {
             guard let self, self.isFadingOut else { return }
             self.isFadingOut = false
             self.dismiss()
+            completion?()
         })
     }
 
@@ -347,9 +350,14 @@ private final class DiscTransitionViewController: UIViewController {
         let iv = UIImageView(image: image)
         iv.contentMode = .scaleToFill
         iv.clipsToBounds = true
+        iv.backgroundColor = .black
+        iv.isOpaque = true
         iv.frame = CGRect(origin: .zero, size: pinned)
         iv.center = CGPoint(x: w * 0.5, y: h * 0.5)
         container.addSubview(iv)
+        // 快照必须压 hosting 黑层之上且容器/根视图恒黑，
+        // reveal 窗口外不许透出下层（白底排查 2026-12-19）。
+        container.bringSubviewToFront(iv)
         snapshotView = iv
         let scale = disc / w
         let startTransform = CATransform3DConcat(

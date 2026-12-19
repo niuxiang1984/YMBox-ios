@@ -94,6 +94,18 @@ final class PlayerChromeStateTests: XCTestCase {
             0.9999, accuracy: 0.00001)
         XCTAssertEqual(PreloadProgressMath.text(fraction: 1), "100.00%")
         XCTAssertEqual(PreloadProgressMath.text(fraction: 0.5), "50.00%")
+        // 预拉 0KB 直连待命：备机就绪即 100%，未就绪不报满。
+        XCTAssertTrue(PreloadProgressMath.isReady(
+            fraction: 0, fetchedBytes: 0, standbyReady: true))
+        XCTAssertFalse(PreloadProgressMath.isReady(
+            fraction: 0, fetchedBytes: 0, standbyReady: false))
+        // 有预拉数据仍须拉满+备机就绪，半拉不报满。
+        XCTAssertFalse(PreloadProgressMath.isReady(
+            fraction: 0.5, fetchedBytes: 100, standbyReady: true))
+        XCTAssertTrue(PreloadProgressMath.isReady(
+            fraction: 0.9999, fetchedBytes: 200, standbyReady: true))
+        XCTAssertFalse(PreloadProgressMath.isReady(
+            fraction: 0.9999, fetchedBytes: 200, standbyReady: false))
     }
 
     func testPreloadProgressModelKeyGuardAndMonotonic() {

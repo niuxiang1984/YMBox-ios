@@ -41,6 +41,20 @@ final class PrebufferCacheTests: XCTestCase {
         XCTAssertTrue(rewritten.contains("/playlist.m3u8?u="))
     }
 
+    func testRewriteSpiderLoopbackPlaylistSegments() {
+        let base = URL(string:
+            "http://127.0.0.1:9988/spider/x/3/proxy/y/m3u8?domain=a")!
+        let content = "#EXTM3U\n#EXTINF:10,\nseg1.ts\n"
+            + "#EXTINF:10,\n/spider/x/3/proxy/y/seg2.ts\n"
+        let rewritten = PrebufferProxyServer.rewritePlaylist(
+            content, base: base, port: 18080, token: "tok")
+        XCTAssertEqual(
+            rewritten.components(separatedBy: "/seg?u=").count - 1, 2)
+        let parsed = PrebufferProxyServer.playlistSegments(
+            content, base: base)
+        XCTAssertEqual(parsed.upstreams.count, 2)
+    }
+
     func testIsHLSDetection() {
         XCTAssertTrue(PrebufferCacheService.isHLS(
             "https://cdn.example.com/vod/index.m3u8?token=1"))
@@ -57,13 +71,22 @@ final class PrebufferCacheTests: XCTestCase {
     }
 
     func testLoopbackHostExactMatchNotSubstring() {
-        // 引擎代理本机地址不二次代理/不净化。
-        XCTAssertFalse(PrebufferCacheService.isHLS(
+        // spider 回环 HLS 是 HLS 内容且要套 playlist 代理
+        // 落盘分片（旧版判直链致预缓存空转/预览全灭）；
+        // 自家代理 playlist 不再套自己，内容判定仍 true。
+        XCTAssertTrue(PrebufferCacheService.isHLS(
             "http://localhost:9988/proxy/player/wexYueYue/3/proxy/yueyue/m3u8?domain=a&path=b&ck=c&type=1"))
-        XCTAssertFalse(PrebufferCacheService.isHLS(
+        XCTAssertTrue(PrebufferCacheService.isHLS(
+            "http://127.0.0.1:9988/spider/wexYueYue/3/proxy/yueyue/m3u8?domain=a"))
+        XCTAssertTrue(PrebufferCacheService.isHLS(
             "http://[::1]:9988/a.m3u8"))
         XCTAssertFalse(PrebufferCacheService.isHLS(
-            "http://127.5.0.1:8080/a.m3u8"))
+            "http://127.0.0.1:18080/playlist.m3u8?u=abc"))
+        XCTAssertTrue(PrebufferCacheService.isHLSContent(
+            "http://127.0.0.1:18080/playlist.m3u8?u=abc"))
+        // 网盘回环直链无 m3u8 标记仍非 HLS。
+        XCTAssertFalse(PrebufferCacheService.isHLSContent(
+            "http://127.0.0.1:9988/spider/wogg/3/proxy/baidu/abc"))
         // localhost 打头的远端 host 不是本机，正常走代理判定。
         XCTAssertTrue(PrebufferCacheService.isHLS(
             "https://localhoster.example.com/vod/index.m3u8"))
@@ -166,5 +189,25 @@ final class PrebufferCacheTests: XCTestCase {
             "file:///tmp/M3u8Purify/abc.m3u8").hasPrefix("file:/tmp/"))
         XCTAssertTrue(AppDiagnosticStore.maskedURL(
             "data:text/plain;base64,AAAA").hasPrefix("data:（长"))
+    }
+
+    func testRewriteEncodesSpacesInSegmentURI() {
+        let base = URL(string: "https://cdn.example.com/vod/index.m3u8")!
+        let content = "#EXTM3U\n#EXTINF:10,\nseg 1.ts\n#EXT-X-ENDLIST\n"
+        let rewritten = PrebufferProxyServer.rewritePlaylist(
+            content, base: base, port: 18080, token: "tok")
+        let encoded = PrebufferProxyServer.base64URL(
+            Data("https://cdn.example.com/vod/seg%201.ts".utf8))
+        XCTAssertTrue(rewritten.contains(encoded))
+    }
+
+    func testEffectiveHeadersAddsBrowserUAOnlyWhenMissing() {
+        let filled = PrebufferCacheService.effectiveHeaders([:])
+        XCTAssertEqual(filled["User-Agent"],
+                       PrebufferCacheService.defaultBrowserUserAgent)
+        let kept = PrebufferCacheService.effectiveHeaders(
+            ["user-agent": "Custom/1.0", "Referer": "https://a/"])
+        XCTAssertEqual(kept["user-agent"], "Custom/1.0")
+        XCTAssertNil(kept["User-Agent"])
     }
 }

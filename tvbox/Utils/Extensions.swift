@@ -830,12 +830,21 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
 
     static func cachedImage(url: URL?, maxPixelSize: CGFloat) -> PlatformImage? {
         guard let url else { return nil }
-        let tiers: [CGFloat] = [1600, 1280, 1200, 800, 540, 420]
+        // 档位按升序找最小够用档：旧版从 1600 往下找，
+        // 卡片 420 也会顶上 Hero 1600 大图常驻内存。
+        let tiers: [CGFloat] = [192, 240, 288, 320, 370, 420, 540,
+                                600, 640, 780, 800, 1200, 1280, 1600, 2048]
         if let exact = ImageCache.shared.get(
             forKey: url.absoluteString + "|" + String(Int(maxPixelSize))) {
             return exact
         }
-        for tier in tiers where tier != maxPixelSize {
+        for tier in tiers where tier > maxPixelSize {
+            if let hit = ImageCache.shared.get(
+                forKey: url.absoluteString + "|" + String(Int(tier))) {
+                return hit
+            }
+        }
+        for tier in tiers.reversed() where tier < maxPixelSize {
             if let hit = ImageCache.shared.get(
                 forKey: url.absoluteString + "|" + String(Int(tier))) {
                 return hit
@@ -859,8 +868,20 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
         .task(id: (url?.absoluteString ?? "") + "|" + String(Int(maxPixelSize))) {
             await loadImage()
         }
-        // 不在 onDisappear 清空 loadedImage：列表滚动复用时会闪回占位图。
-        // 内存由 ImageCache(NSCache) 在压力下自动回收，@State 随视图身份释放。
+        .onDisappear {
+            // 离屏回收解码位图：@State 持有会绕过 NSCache
+            // 成本上限，keep-alive 页/长列表离屏图全常驻。
+            // 回屏 onAppear 同步查缓存恢复，不闪占位。
+            loadedImage = nil
+        }
+        .onAppear {
+            if loadedImage == nil {
+                loadedImage = Self.cachedImage(
+                    url: url, maxPixelSize: maxPixelSize)
+                    ?? Self.cachedPreview(
+                        previewURLs: previewURLs, excluding: url)
+            }
+        }
     }
     
     private func loadImage() async {
@@ -880,6 +901,12 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
         let cacheKey = url.absoluteString + "|" + String(Int(maxPixelSize))
         if let cached = ImageCache.shared.get(forKey: cacheKey) {
             loadedImage = cached
+            return
+        }
+        // 主图已有任一档位缓存且已上屏：不再为精确档位
+        // 重复下载解码一份（多档同图常驻是运存大头）。
+        if loadedImage != nil,
+           Self.cachedImage(url: url, maxPixelSize: maxPixelSize) != nil {
             return
         }
         // 低清先行：高清未缓存且无垫底图时，并发主动加载本片
@@ -925,7 +952,7 @@ typealias PlatformImage = UIImage
 final class ImageLoader {
     static let shared = ImageLoader()
 
-    private static let memoryCacheCapacity = 32 * 1024 * 1024
+    private static let memoryCacheCapacity = 8 * 1024 * 1024
     private static let diskCacheCapacity = 300 * 1024 * 1024
     static let maximumImagePayloadBytes = 20 * 1024 * 1024
     
@@ -1261,7 +1288,9 @@ final class ImageLoader {
             #endif
         }
 
-        return PlatformImage(data: data)
+        // 缩略图解码失败不再回退全尺寸解码：原图可达数千
+        // 像素，一张就几十 MB 运存。失败走占位/重试。
+        return nil
     }
 }
 
@@ -1286,8 +1315,8 @@ final class ImageCache: @unchecked Sendable {
     private let cache = NSCache<NSString, PlatformImage>()
     
     private init() {
-        cache.countLimit = 200
-        cache.totalCostLimit = 48 * 1024 * 1024
+        cache.countLimit = 120
+        cache.totalCostLimit = 32 * 1024 * 1024
     }
     
     func get(forKey key: String) -> PlatformImage? {

@@ -1065,7 +1065,7 @@ struct DetailSourceSwitchSheet: View {
     private func resultCard(_ result: Movie.Video) -> some View {
         Button { onSelect(result) } label: {
             HStack(alignment: .top, spacing: 12) {
-                CachedAsyncImage(url: URL.posterURL(from: result.pic)) { image in
+                CachedAsyncImage(url: URL.posterURL(from: result.pic), maxPixelSize: 192) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: {
                     VodCardView.placeholderColor(for: result.name)

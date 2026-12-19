@@ -27,6 +27,19 @@ import UIKit
 ///   叠三团同色柔光（alpha 0.22/0.16/0.12，深色全量、
 ///   浅色 0.55 倍，随上滑淡出，90 秒线性漂移）。
 /// - 开启「减弱动态效果」时红雾静止。
+/// keep-alive 页是否当前选中：未选中页 opacity 0 仍在
+/// 视图树，雾效 CA 动画与 TimelineView 不会自动停，
+/// iPad 多页常驻时合成器白跑。背景层读此值暂停。
+private struct PageIsActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+extension EnvironmentValues {
+    var pageIsActive: Bool {
+        get { self[PageIsActiveKey.self] }
+        set { self[PageIsActiveKey.self] = newValue }
+    }
+}
+
 struct AnimatedMistBackground: View, Equatable {
     /// Hero 海报取色底（已按 Android heroBackdropTintOf 拉亮收饱和）。
     /// 非 nil 时整页只有这一层底色：Hero 羽化尾部与下方分区同色，无硬边。
@@ -60,6 +73,7 @@ struct AnimatedMistBackground: View, Equatable {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pageIsActive) private var pageIsActive
 
     /// 红雾游走周期（秒，Android GradientCycleMs）。
     private static let mistPeriod: Double = 18
@@ -96,7 +110,7 @@ struct AnimatedMistBackground: View, Equatable {
                 // 机制下随上滑进度淡入（进度已是 smoothstep），
                 // 停顶进度为 0 时不渲染，海报区不出现。
                 if scrollMists, heroColor != nil, heroProgress > 0.01 {
-                    FlowingLightMists(paused: mistPaused)
+                    FlowingLightMists(paused: mistPaused || !pageIsActive)
                         .opacity(heroProgress)
                 }
             }
@@ -199,11 +213,11 @@ struct AnimatedMistBackground: View, Equatable {
                             dark: colorScheme == .dark),
                 alphaScale: (colorScheme == .dark ? 1.0 : 0.55)
                     * (1 - heroProgress),
-                paused: mistPaused, reduceMotion: reduceMotion)
+                paused: mistPaused || !pageIsActive, reduceMotion: reduceMotion)
                 .frame(width: size.width, height: size.height)
         } else {
             NativeMistView(kind: .theme(dark: colorScheme == .dark),
-                           alphaScale: 1, paused: mistPaused,
+                           alphaScale: 1, paused: mistPaused || !pageIsActive,
                            reduceMotion: reduceMotion)
                 .frame(width: size.width, height: size.height)
         }
@@ -213,7 +227,7 @@ struct AnimatedMistBackground: View, Equatable {
             mistContent(size: size, phase: 0.18)
         } else {
             TimelineView(.animation(minimumInterval: 1.0 / 20.0,
-                                    paused: mistPaused)) { timeline in
+                                    paused: mistPaused || !pageIsActive)) { timeline in
                 let elapsed = timeline.date.timeIntervalSinceReferenceDate
                 let phase = elapsed.truncatingRemainder(dividingBy: period) / period
                 mistContent(size: size, phase: phase)
@@ -348,6 +362,7 @@ struct FlowingLightMists: View {
     var scheme: ColorScheme? = nil
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pageIsActive) private var pageIsActive
 
     var body: some View {
         #if os(iOS)
@@ -357,7 +372,7 @@ struct FlowingLightMists: View {
         // rasterized 不再需要（纹理本身即离屏栅格）。
         GeometryReader { geo in
             NativeMistView(kind: .flowing(dark: (scheme ?? colorScheme) == .dark),
-                           alphaScale: 1, paused: paused,
+                           alphaScale: 1, paused: paused || !pageIsActive,
                            reduceMotion: reduceMotion)
                 .frame(width: geo.size.width, height: geo.size.height)
         }
@@ -365,7 +380,7 @@ struct FlowingLightMists: View {
         .accessibilityHidden(true)
         #else
         TimelineView(.animation(minimumInterval: 1.0 / 30.0,
-                                paused: reduceMotion || paused)) { context in
+                                paused: reduceMotion || paused || !pageIsActive)) { context in
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
             GeometryReader { geo in
                 ForEach(Array(glows.enumerated()), id: \.offset) { _, glow in
