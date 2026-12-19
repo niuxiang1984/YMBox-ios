@@ -428,7 +428,7 @@ final class PrebufferCacheService {
                 continue
             }
             guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
-                  let url = URL(string: Self.encodedSegmentURI(trimmed),
+                  let url = URL(string: PrebufferProxyServer.encodedSegmentURI(trimmed),
                                 relativeTo: playlistURL)?
                       .absoluteURL else { continue }
             segmentURLs.append(url)
