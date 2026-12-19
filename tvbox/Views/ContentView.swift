@@ -29,8 +29,6 @@ struct ContentView: View {
     @State private var dockMinimizedTabs: Set<Int> = []
     @State private var dockExpandOverrideTabs: Set<Int> = []
     @ObservedObject private var dockVisibility = DockVisibilityStore.shared
-    /// 状态栏隐藏单一控制源（见 StatusBarChromeStore）。
-    @ObservedObject private var statusBarChrome = StatusBarChromeStore.shared
     /// iPad 顶部 dock 宽度按屏宽算，旋转时由背景量测更新。
     @State private var padScreenWidth: CGFloat = 0
     /// iPad 自绘 tab 容器已访问页（首页/记录/我的保活，
@@ -94,19 +92,6 @@ struct ContentView: View {
             if hidden, selectedTab == 1 { selectedTab = 0 }
             #endif
         }
-        #if os(iOS)
-        // 状态栏隐藏单一控制源 StatusBarChromeStore：根
-        // 视图与详情页双声明同一值。根声明在 TabView
-        // 外层，偏好穿不过 TabView/NavigationStack 子
-        // 控制器，详情为顶层 VC 时靠本页声明生效；根
-        // 声明覆盖 setup/非 Tab 形态。回前台只有首页/
-        // 详情闪、其余页不闪，且只有白色状态栏先闪黑
-        // 再回白（2026-12-19 实测）：两页深色 Hero 下
-        // 无状态栏样式声明，系统采样自适应首帧未落定；
-        // 两页已按文字切换点固定声明 toolbarColorScheme，
-        // 顶部 scroll edge 材质亦已在滚动视图关掉。
-        .statusBarHidden(statusBarChrome.hidden)
-        #endif
         .overlay(multiRepoSelectionOverlay)
         .overlay(alignment: .top) {
             networkStatusBanner
@@ -1043,17 +1028,6 @@ struct DockHiddenPreferenceKey: PreferenceKey {
 /// dock 隐藏共享状态：详情页 onAppear 登记 token、onDisappear 注销，
 /// ContentView 观察集合非空即隐藏。token 集合防多详情叠栈/弹窗
 /// 覆盖时计数错乱。
-/// 状态栏隐藏共享状态：光碟进出场/收尾保持段由详情页
-/// 写入，根视图统一声明 .statusBarHidden。单一控制源防
-/// 子页偏好在回前台/撤窗时被系统重算翻转闪烁。
-final class StatusBarChromeStore: ObservableObject {
-    static let shared = StatusBarChromeStore()
-    @Published private(set) var hidden = false
-    func setHidden(_ value: Bool) {
-        if hidden != value { hidden = value }
-    }
-}
-
 final class DockVisibilityStore: ObservableObject {
     static let shared = DockVisibilityStore()
     @Published private(set) var hiddenTokens: Set<UUID> = []

@@ -269,7 +269,10 @@ private struct OfflinePlaybackView: View {
             .background(Color.black)
             .navigationTitle(title)
             #if os(iOS)
-            .onAppear { fullScreen = true }
+            .onAppear {
+                PlayerOrientation.beginExplicitPlaybackEntry()
+                fullScreen = true
+            }
             .fullScreenCover(isPresented: $fullScreen, onDismiss: {
                 system.stop(); ks.stop()
                 dismiss()

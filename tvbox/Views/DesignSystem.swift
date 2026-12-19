@@ -782,58 +782,6 @@ struct HomeHeroTint: Equatable {
 /// 挂载传不到 NavigationStack 内的首页 ScrollView。须直接
 /// 挂到滚动视图本体。仅 iPad 门控，手机路径零变化。
 extension View {
-    /// 首页/详情状态栏样式固定（2026-12-19）：两页此前
-    /// 没有任何 preferredColorScheme/toolbarColorScheme
-    /// 声明，深色 Hero 压到状态栏下时白色字形全靠系统
-    /// 按下方内容自适应采样。回前台/光碟出场收尾首帧
-    /// 采样未落定，先按浅色外观给黑字、再翻回白字，
-    /// 只有白色状态栏闪、黑色不闪（用户实测）。按页
-    /// 文字同切换点显式声明：白字段声明 dark（状态栏
-    /// 浅色内容）、黑字段声明 light，不再让系统采样。
-    /// 只作用状态栏，不改整页 colorScheme，玻璃与页面
-    /// 配色口径不变。iOS 27 起有状态栏专用 placement
-    /// 直接声明（用户机 iOS 27.3）；低版本退回导航栏
-    /// 声明（导航栏背景隐藏时系统可能不采纳，属兜底）。
-    @ViewBuilder
-    func heroStatusBarColorScheme(lightContent: Bool) -> some View {
-        #if compiler(>=6.4) && os(iOS)
-        if #available(iOS 27.0, *) {
-            self.toolbarColorScheme(lightContent ? .dark : .light,
-                                    for: .statusBar)
-        } else {
-            self.toolbarColorScheme(lightContent ? .dark : .light,
-                                    for: .navigationBar)
-        }
-        #elseif os(iOS)
-        self.toolbarColorScheme(lightContent ? .dark : .light,
-                                for: .navigationBar)
-        #else
-        self
-        #endif
-    }
-
-    /// 首页/详情顶部 scroll edge 材质关闭（2026-12-19）：
-    /// 两页独有 ScrollView 顶边 ignoresSafeArea、大图压到
-    /// 状态栏下且自带顶部黑渐变遮罩；直播/记录/我的/
-    /// 搜索滚动区不压顶（顶栏/导航栏占位），回前台不闪。
-    /// iOS 26 系统给压顶滚动区补的顶部 scroll edge 模糊
-    /// 材质在场景回前台时重物化，压在状态栏区闪一下
-    /// （用户实测只有首页/详情闪）。两页已有自绘顶遮罩，
-    /// 系统材质多余，挂滚动视图本体关掉（容器层挂载
-    /// 传不进来，见 padBottomScrollEdgeHidden 实证）。
-    @ViewBuilder
-    func topScrollEdgeHidden() -> some View {
-        #if compiler(>=6.2) && os(iOS)
-        if #available(iOS 26.0, *) {
-            self.scrollEdgeEffectHidden(true, for: .top)
-        } else {
-            self
-        }
-        #else
-        self
-        #endif
-    }
-
     @ViewBuilder
     func padBottomScrollEdgeHidden(isPad: Bool) -> some View {
         #if compiler(>=6.2) && os(iOS)

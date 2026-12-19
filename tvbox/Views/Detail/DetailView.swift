@@ -206,6 +206,9 @@ struct DetailView: View {
     @StateObject private var sharedSystemController = SystemPlayerSessionController()
     @StateObject private var sharedAetherController = AetherPlayerSessionController()
     @ObservedObject private var followStore = FollowStore.shared
+    /// 失败层互斥门：播放器错误层出现时解析花瓣让路，
+    /// 不与播放失败重试/关闭叠成两层（2026-12-19 录屏）。
+    @ObservedObject private var petalGate = PlaybackPetalGate.shared
     @EnvironmentObject var appState: AppState
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
@@ -316,29 +319,6 @@ struct DetailView: View {
     /// 不撤、主窗底色不恢复，防浅色主题露白一帧
     /// （用户 2026-12-19 多次报告出场白底）。
     @State private var discExitBlackHold = false
-    /// 出场收尾顶栏保持：finish 时 discExiting 先落
-    /// false、快照窗还要等帧+淡出，状态栏若随
-    /// discExiting 立即恢复，会在撤窗 makeKey 时
-    /// 突然弹出（时间/信号/电池闪一下，用户
-    /// 2026-12-19）；原生顶栏同刻才挂载，液态玻璃
-    /// 物化与快照里烘焙的返回/收藏图标重叠交叉，
-    /// 偶尔也闪。保持位把状态栏隐藏延长到详情页
-    /// 落定（淡出完成）后半秒再动画淡入（用户
-    /// 提议）；顶栏则提前到 reveal 段挂载（见
-    /// detailTopBar 条件），保持位只防收尾重建。
-    @State private var discExitChromeHold = false
-    @State private var discExitChromeGeneration = 0
-    #if os(iOS)
-    /// 状态栏隐藏共享状态（根视图同源声明）：根声明在
-    /// TabView 外层，偏好穿不过 TabView/NavigationStack
-    /// 子控制器，详情为顶层 VC 时须在本页再声明同一
-    /// 值，chromeHold 半秒保持才真生效；值只来自
-    /// StatusBarChromeStore 单一控制源，两处声明恒同值
-    /// 不翻转。首页回前台闪与声明无关（首页无声明也
-    /// 闪，2026-12-19 实测），是顶部 scroll edge 材质。
-    @ObservedObject private var statusBarChrome =
-        StatusBarChromeStore.shared
-    #endif
     /// 出场共享时钟起点：cover 内覆盖层与详情页 reveal
     /// 覆盖层同传此值，关 cover 交棒逐帧同几何（见
     /// DetailDiscTransitionOverlay）。
@@ -802,21 +782,7 @@ struct DetailView: View {
     var body: some View {
         detailLifecycle(detailSheets(detailRoot))
         #if os(iOS)
-        // 状态栏隐藏写共享状态单一控制源；根视图与本页
-        // 双声明同一值：根声明在 TabView 外层穿不过子
-        // 控制器，本页是顶层 VC 声明才真生效（见
-        // statusBarChrome 注释）。回前台/出场尾部闪：
-        // 只有白色状态栏先闪黑再回白、黑色不闪（用户
-        // 2026-12-19 实测），是无样式声明时系统按深色
-        // Hero 采样自适应、首帧未落定；按页文字同切换
-        // 点固定声明样式（见 heroStatusBarColorScheme），
-        // 顶部 scroll edge 材质已在滚动视图关掉。
-        .statusBarHidden(statusBarChrome.hidden)
-        .heroStatusBarColorScheme(lightContent: statusBarLightContent)
-        .onChange(of: discEntering || discExiting
-                  || discExitChromeHold, initial: true) { _, hidden in
-            StatusBarChromeStore.shared.setHidden(hidden)
-        }
+        .statusBarHidden(discEntering || discExiting)
         #endif
     }
 
@@ -877,8 +843,7 @@ struct DetailView: View {
                 // 出现两次）；出场起挂载多黑屏等待+出碟
                 // 约 0.8 秒，玻璃与几何早落定。
                 if !usesNativeTopBar
-                    && (!showFullScreen || discExiting
-                        || discExitChromeHold) {
+                    && (!showFullScreen || discExiting) {
                     topBar
                         .padding(.horizontal, 12)
                         .padding(.top, 4)
@@ -954,12 +919,11 @@ struct DetailView: View {
         // reveal 段挂载物化窗仅 0.26 秒，二十几次仍
         // 闪两次；改出场一开始就挂载，黑屏等待转屏
         // +出碟约 0.8 秒全藏在不透明黑窗下，淡出时
-        // 真图标已与快照同位落定；chromeHold 段保持
-        // 挂载防重建。播放中（未出场）仍摘掉，顶栏
+        // 真图标已与快照同位落定。播放中（未出场）
+        // 仍摘掉，顶栏
         // 不透到播放层。
         .detailTopBar(native: usesNativeTopBar
-                      && (!showFullScreen || discExiting
-                          || discExitChromeHold)) { nativeTopBarContent }
+                      && (!showFullScreen || discExiting)) { nativeTopBarContent }
         .toolbar(.hidden, for: .tabBar)
         // 详情全屏：通知根视图隐藏悬浮 dock（旧版 dock 浮层一直盖在
         // 详情底部，看起来不是全屏）。
@@ -1433,8 +1397,6 @@ struct DetailView: View {
         discExiting = false
         discEnterBlackWait = false
         discExitBlackWait = false
-        discExitChromeHold = false
-        discExitChromeGeneration += 1
         DiscTransitionWindowController.shared.dismiss()
         #endif
         sharedSystemController.stop()
@@ -1507,7 +1469,8 @@ struct DetailView: View {
                 // 切集解析中：上一集尾帧保留，花瓣/解析文案
                 // 宽限 1.2 秒后才叠加（预载命中/备机接管
                 // 宽限内出画，全程不黑屏不挂占位）。
-                if viewModel.isResolvingPlayback, resolveOverlayVisible {
+                if viewModel.isResolvingPlayback, resolveOverlayVisible,
+                   !petalGate.errorLayerVisible {
                     VStack(spacing: 16) {
                         YimiPetalLoadingView(size: 44)
                         Text("正在解析播放地址…")
@@ -1522,35 +1485,20 @@ struct DetailView: View {
                 // 重试/关闭，用户 2026-12-19），不再与
                 // 播放器错误层叠加重复显示。
                 if let message = viewModel.errorMessage, !message.isEmpty,
-                   !viewModel.isPlaying, !viewModel.isResolvingPlayback {
+                   !viewModel.isPlaying, !viewModel.isResolvingPlayback,
+                   !petalGate.errorLayerVisible {
                     ZStack {
                         Color.black.ignoresSafeArea()
-                        VStack(spacing: 16) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 36))
-                            .foregroundStyle(AppTheme.primary)
-                        Text("播放失败")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 32)
-                        HStack(spacing: 12) {
-                            Button("重试") {
+                        PlaybackFailureView(
+                            onRetry: {
                                 viewModel.errorMessage = nil
                                 if viewModel.playCurrent() {
                                     saveHistoryForCurrentEpisode()
                                 }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            Button("关闭") {
+                            },
+                            onClose: {
                                 closeFullScreenCoverAfterPortraitRestore()
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(.white)
-                        }
-                        }
-                        .padding(24)
-                        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20))
+                            })
                     }
                 }
             } else {
@@ -1571,32 +1519,19 @@ struct DetailView: View {
                             PlayerOrientation.unregisterPlaybackOverlay(placeholderMountID)
                         }
                     if let message = viewModel.errorMessage, !message.isEmpty,
-                       !viewModel.isPlaying {
-                        VStack(spacing: 16) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 36))
-                                .foregroundStyle(AppTheme.primary)
-                            Text("播放失败")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.9))
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 32)
-                            HStack(spacing: 12) {
-                                Button("重试") {
-                                    viewModel.errorMessage = nil
-                                    if viewModel.playCurrent() {
-                                        saveHistoryForCurrentEpisode()
-                                    }
+                       !viewModel.isPlaying, !petalGate.errorLayerVisible {
+                        PlaybackFailureView(
+                            onRetry: {
+                                viewModel.errorMessage = nil
+                                if viewModel.playCurrent() {
+                                    saveHistoryForCurrentEpisode()
                                 }
-                                .buttonStyle(.borderedProminent)
-                                Button("关闭") {
-                                    closeFullScreenCoverAfterPortraitRestore()
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(.white)
-                            }
-                        }
-                    } else if resolveOverlayVisible {
+                            },
+                            onClose: {
+                                closeFullScreenCoverAfterPortraitRestore()
+                            })
+                    } else if resolveOverlayVisible,
+                              !petalGate.errorLayerVisible {
                         // 首次点播无尾帧可保留：黑底与光碟入场衔接，
                         // 花瓣/文案宽限后才显，不闪占位。
                         VStack(spacing: 16) {
@@ -1738,9 +1673,6 @@ struct DetailView: View {
             }
             .coordinateSpace(name: "detailScroll")
             .ignoresSafeArea(.container, edges: .top)
-            // 顶部 scroll edge 材质关（回前台状态栏区闪，
-            // 只有首页/详情压顶滚动，见 DesignSystem）。
-            .topScrollEdgeHidden()
             .onPreferenceChange(DetailScrollOffsetKey.self) { minY in
                 updateScrollOffset(-minY)
             }
@@ -1852,13 +1784,6 @@ struct DetailView: View {
     }
 
     private var pageSecondaryColor: Color { pageTextColor.opacity(0.72) }
-
-    /// 状态栏是否浅色内容：与页文字同切换点——浅色未过
-    /// 播放/四键行中线白字、过点黑字，深色恒白。固定
-    /// 声明防系统按 Hero 采样时首帧黑白翻转。
-    private var statusBarLightContent: Bool {
-        colorScheme == .dark || scrollOffset < pageTextSwitchOffset
-    }
 
     @ViewBuilder
     private func hero(size: CGSize, topInset: CGFloat) -> some View {
@@ -3424,11 +3349,6 @@ struct DetailView: View {
         episodeScrollID = viewModel.selectedEpisodeIndex
         #if os(iOS)
         discExitBlackHold = true
-        // 状态栏不随 discExiting 立即恢复：保持隐藏到
-        // 淡出完成（详情落定）后半秒再淡入，见
-        // discExitChromeHold 注释。
-        discExitChromeHold = true
-        discExitChromeGeneration += 1
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -3462,7 +3382,6 @@ struct DetailView: View {
                     episodeScrollID =
                         viewModel.selectedEpisodeIndex
                     viewModel.restorePreparedAfterExit()
-                    scheduleDiscExitChromeReveal()
                 }
         } else {
             DiscTransitionWindowController.shared
@@ -3472,7 +3391,6 @@ struct DetailView: View {
             DiscTransitionWindowController.shared
                 .restoreMainWindowBackgrounds()
             PlayerOrientation.reassertPortraitAfterExit()
-            scheduleDiscExitChromeReveal()
         }
         #else
         discExiting = false
@@ -3490,43 +3408,6 @@ struct DetailView: View {
         // 再点播免重新解析（用户 2026-12-15）。
         viewModel.restorePreparedAfterExit()
     }
-
-    #if os(iOS)
-    /// 详情页落定后半秒状态栏淡入（用户 2026-12-19
-    /// 提议）：落定点 = 快照窗淡出完成/无快照撤窗，
-    /// 此后状态栏只显一次且带动画，不与撤窗 makeKey
-    /// 的突然弹出叠在一起。半秒内重进播放/新一轮
-    /// 出场由 generation 与状态守卫作废，保持位在
-    /// startDiscEnter/handleDetailDisappear 清理防残留。
-    private func scheduleDiscExitChromeReveal() {
-        discExitChromeGeneration += 1
-        let generation = discExitChromeGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            guard generation == discExitChromeGeneration,
-                  discExitChromeHold, !discExiting else { return }
-            withAnimation(.easeInOut(duration: 0.35)) {
-                discExitChromeHold = false
-            }
-            // SwiftUI 状态栏偏好变更的动画不保证走
-            // fade：同步在 UIKit 动画块里请求主窗根 VC
-            // 重算状态栏外观（preferredStatusBarUpdate
-            // Animation 默认 fade），双路同向不冲突。
-            if let scene = UIApplication.shared.connectedScenes
-                .compactMap({ $0 as? UIWindowScene })
-                .first(where: {
-                    $0.activationState == .foregroundActive
-                }),
-               let main = scene.windows.first(where: {
-                   $0.windowLevel == .normal && !$0.isHidden
-               }) {
-                UIView.animate(withDuration: 0.35) {
-                    main.rootViewController?
-                        .setNeedsStatusBarAppearanceUpdate()
-                }
-            }
-        }
-    }
-    #endif
 
     /// 无光碟动画的关 cover（减动效退出、解析占位关闭）：
     /// 同样先恢复竖屏掩码+几何，界面转回竖屏后才关，
@@ -4133,8 +4014,6 @@ struct DetailView: View {
         guard !discEntering, !showFullScreen else { return }
         // 落定后半秒内重进播放：作废状态栏淡入排程，
         // 进场段状态栏由 discEntering 继续隐藏。
-        discExitChromeHold = false
-        discExitChromeGeneration += 1
         #if os(iOS)
         // 快照已在详情空闲时提前拍好；缺失才同步补拍
         // （首帧卡顿只剩兜底路径）。
@@ -4281,6 +4160,9 @@ struct DetailView: View {
 
     private func openFullScreenPlayer(afterSheetDismiss: Bool = false) {
         #if os(iOS)
+        // 显式点播解锁退出竖屏锁；出场期间播放层重挂载
+        // 的方向请求不经此入口，被锁拦截不拉回横屏。
+        PlayerOrientation.beginExplicitPlaybackEntry()
         if reduceMotion {
             presentFullScreenPlayer(afterSheetDismiss: afterSheetDismiss)
         } else if afterSheetDismiss {

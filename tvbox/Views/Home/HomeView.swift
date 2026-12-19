@@ -154,12 +154,6 @@ struct HomeView: View {
                         homeScreenHeight = height
                     }
                 }
-                // 状态栏样式与顶栏文字同切换点固定声明，
-                // 不靠系统按 Hero 内容采样（回前台白字先
-                // 闪黑再回白，用户 2026-12-19 实测）。
-                .heroStatusBarColorScheme(
-                    lightContent: statusBarLightContent(
-                        containerSize: containerSize))
             }
             .environment(\.homePushAction, HomePushAction(
                 pushVideo: { navigationPath.append($0) },
@@ -410,17 +404,6 @@ struct HomeView: View {
             return colorScheme == .dark ? .white : .black
         }
         return chromePrimaryColor(containerSize: containerSize)
-    }
-
-    /// 状态栏是否浅色内容：与顶栏文字同口径——沉浸有
-    /// Hero 时未过切换点白字、过点黑字，深色恒白；无
-    /// Hero/普通布局按主题底（深色白、浅色黑）。
-    private func statusBarLightContent(containerSize: CGSize) -> Bool {
-        guard isImmersive, !viewModel.heroVideos.isEmpty else {
-            return colorScheme == .dark
-        }
-        return colorScheme == .dark
-            || scrollOffset < textSwitchOffset(containerSize: containerSize)
     }
 
     /// 分区文字色与顶栏同源同切换点，整页同位置切换（内容规格仍 YMBox）。
@@ -695,9 +678,6 @@ struct HomeView: View {
         .onPreferenceChange(HomeScrollOffsetKey.self) { scrollOffset = $0 }
         #endif
         .ignoresSafeArea(.container, edges: .top)
-        // 顶部 scroll edge 材质关（回前台状态栏区闪，
-        // 只有首页/详情压顶滚动，见 DesignSystem）。
-        .topScrollEdgeHidden()
         // iPad 底部白条：scroll edge 材质须挂滚动视图本体
         // 才生效（挂 TabView 容器传不进来，b0ff985 实证无效）。
         .padBottomScrollEdgeHidden(isPad: Self.isPadDevice)

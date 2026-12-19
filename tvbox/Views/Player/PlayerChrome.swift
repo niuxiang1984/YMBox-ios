@@ -383,11 +383,65 @@ final class PlayerChromeState: ObservableObject {
 /// 缓冲花瓣整段抑制；解析结束（地址发布进 load）才轮
 /// 缓冲花瓣，且重走 1.2 秒宽限防交接闪现。由
 /// DetailViewModel.isResolvingPlayback didSet 同步。
+/// 失败层同门互斥：播放器错误层（延迟 3 秒后）出现时
+/// 宿主解析花瓣整段让路——fail-open 重解析期间错误层
+/// 还挂着，解析花瓣再叠上去就是两层（用户
+/// 2026-12-19 录屏：播放失败重试/关闭与花瓣正在解析
+/// 重叠）。由 PlayerChromeOverlay 同步 delayedErrorMessage。
 @MainActor
 final class PlaybackPetalGate: ObservableObject {
     static let shared = PlaybackPetalGate()
     @Published var resolveActive = false
+    @Published var errorLayerVisible = false
     private init() {}
+}
+
+/// 播放失败唯一组件（用户 2026-12-19）：播放器错误层
+/// 与详情宿主两处解析失败共用同一尺寸，避免点重试后
+/// 第二次失败比第一次大/小一圈。只显三角叹号、
+/// 播放失败、重试、关闭。
+struct PlaybackFailureView: View {
+    var onRetry: (() -> Void)?
+    var onClose: (() -> Void)?
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 36))
+                .foregroundStyle(AppTheme.primary)
+            Text("播放失败")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+            HStack(spacing: 12) {
+                if let onRetry {
+                    failureButton("重试", prominent: true, action: onRetry)
+                }
+                if let onClose {
+                    failureButton("关闭", action: onClose)
+                }
+            }
+        }
+        .padding(24)
+        .background(Color.black.opacity(0.55),
+                    in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    private func failureButton(_ title: String,
+                               prominent: Bool = false,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 22)
+                .padding(.vertical, 9)
+                .background(prominent ? AppTheme.primary
+                            : Color.white.opacity(0.16),
+                            in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
 }
 
 /// 预载百分比纯计算：分母取预拉目标与文件总长较小者
@@ -758,6 +812,15 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 let sources = badgeSources(context: context)
                 guard !sources.isEmpty else { return }
                 _ = await BadgeStore.shared.match(candidates: sources)
+            }
+            .onChange(of: delayedErrorMessage) { _, message in
+                // 失败层与宿主解析花瓣互斥（见 PlaybackPetalGate）。
+                petalGate.errorLayerVisible = message != nil
+            }
+            .onDisappear {
+                if delayedErrorMessage != nil {
+                    petalGate.errorLayerVisible = false
+                }
             }
             .onAppear {
                 let marks = AppSettings.skipMarks(show: context?.showName ?? "")
@@ -1803,45 +1866,13 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     /// （诊断入口在设置/我的「诊断导出」），换线路/
     /// 切换内核/复制分享诊断按钮一并去掉。
     private var errorLayer: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 36))
-                .foregroundStyle(AppTheme.primary)
-            Text("播放失败")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white)
-            HStack(spacing: 12) {
-                if let onRetry = actions.onRetry {
-                    errorButton("重试", prominent: true) { onRetry() }
-                }
-                if let onClose = context?.onClose {
-                    errorButton("关闭") { onClose() }
-                }
-            }
-        }
-        .padding(24)
-        .background(Color.black.opacity(0.55),
-                    in: RoundedRectangle(cornerRadius: 20))
-    }
-
-    private func errorButton(_ title: String,
-                             prominent: Bool = false,
-                             action: @escaping () -> Void) -> some View {
-        Button {
-            actions.onInteract()
-            action()
-        } label: {
-            Text(title)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 22)
-                .padding(.vertical, 9)
-                .background(prominent ? AppTheme.primary
-                            : Color.white.opacity(0.16),
-                            in: Capsule())
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
+        PlaybackFailureView(
+            onRetry: actions.onRetry.map { retry in
+                { actions.onInteract(); retry() }
+            },
+            onClose: context?.onClose.map { close in
+                { actions.onInteract(); close() }
+            })
     }
 }
 

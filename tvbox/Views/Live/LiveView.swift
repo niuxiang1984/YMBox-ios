@@ -138,6 +138,7 @@ struct LiveView: View {
             // 布局不转屏，直播不能横屏（用户 2026-12-15）。
             #if os(iOS)
             if full {
+                PlayerOrientation.beginExplicitPlaybackEntry()
                 PlayerOrientation.allowLandscape()
                 PlayerOrientation.markEntrySettled()
             } else {

@@ -106,6 +106,32 @@ enum PlayerOrientation {
     @MainActor private static var entryLandscapePending = false
     @MainActor private static var entryGeneration = 0
 
+    /// 真退出后的竖屏锁：出场期间播放层/解析占位可能因
+    /// 地址清空、内核重建、失败重解析而重挂载，其
+    /// onAppear 的 allowLandscape/keepCurrent 在会话已
+    /// 结束时会被误判为首次进播放，重新把掩码+几何打
+    /// 回横屏——详情已竖屏落定又转横屏（用户
+    /// 2026-12-19）。锁定期内一切非显式方向请求拦截，
+    /// 只有用户显式点播/直播全屏/下载播放入口
+    /// beginExplicitPlaybackEntry 解锁。
+    @MainActor private static var portraitLockAfterExit = false
+
+    @MainActor
+    static func beginExplicitPlaybackEntry() {
+        portraitLockAfterExit = false
+    }
+
+    @MainActor
+    private static func blockedByExitPortraitLock(
+        _ event: String
+    ) -> Bool {
+        guard portraitLockAfterExit, !sessionActive else {
+            return false
+        }
+        logOrientation("退出竖屏锁拦截\(event)")
+        return true
+    }
+
     @MainActor static var isPlaybackSessionActive: Bool {
         sessionActive || !overlayMounts.isEmpty
     }
@@ -199,6 +225,7 @@ enum PlayerOrientation {
 
     @MainActor
     static func allowLandscape() {
+        if blockedByExitPortraitLock("横屏请求") { return }
         pendingRestore?.cancel()
         pendingRestore = nil
         guard UIDevice.current.userInterfaceIdiom == .phone else {
@@ -250,6 +277,7 @@ enum PlayerOrientation {
     /// 默认横屏口径。
     @MainActor
     static func keepCurrentForEpisodeSwitch() {
+        if blockedByExitPortraitLock("占位保持方向") { return }
         pendingRestore?.cancel()
         pendingRestore = nil
         guard UIDevice.current.userInterfaceIdiom == .phone else { return }
@@ -275,6 +303,7 @@ enum PlayerOrientation {
     /// 也不再强制竖屏几何，保留用户已转到的方向。
     @MainActor
     static func enterAudioMode() {
+        if blockedByExitPortraitLock("音频模式") { return }
         pendingRestore?.cancel()
         pendingRestore = nil
         // 音频默认竖屏是用户意图，解除进场横屏拦截。
@@ -298,6 +327,7 @@ enum PlayerOrientation {
     /// 关闭播放路径已 restore() 清除时不抢方向。
     @MainActor
     static func exitAudioModeToVideo() {
+        if blockedByExitPortraitLock("退出音频回视频") { return }
         guard UIDevice.current.userInterfaceIdiom == .phone,
               let saved = savedVideoMask else { return }
         savedVideoMask = nil
@@ -306,6 +336,7 @@ enum PlayerOrientation {
 
     @MainActor
     static func rotate() {
+        if blockedByExitPortraitLock("旋转请求") { return }
         // 用户手动旋转是明确意图，解除进场横屏拦截，
         // 缓冲期转竖屏也不被自愈打回。
         entryLandscapePending = false
@@ -355,15 +386,24 @@ enum PlayerOrientation {
         guard UIDevice.current.userInterfaceIdiom == .phone else {
             return
         }
-        for delay in [0.0, 0.35, 0.8] {
+        for delay in [0.0, 0.35, 0.8, 1.6, 2.5] {
             Task { @MainActor in
                 if delay > 0 {
                     try? await Task.sleep(
                         nanoseconds: UInt64(delay * 1_000_000_000))
                 }
-                guard !sessionActive, mask == .portrait,
-                      isPhoneLandscape else { return }
+                // 竖屏锁在且会话未重开：掩码被迟到请求改回
+                // 横屏/全方向同样纠正，不只看界面已横屏——
+                // 详情先竖屏落定、几何迟到才转横屏正是
+                // 掩码先被改、界面后跟（用户 2026-12-19）。
+                // 用户已显式重进播放时锁已解，不抢方向。
+                guard portraitLockAfterExit, !sessionActive,
+                      mask != .portrait || isPhoneLandscape
+                else { return }
                 logOrientation("出场收尾自愈竖屏")
+                sessionActive = false
+                entryLandscapePending = false
+                savedVideoMask = nil
                 apply(.portrait)
             }
         }
@@ -442,6 +482,7 @@ enum PlayerOrientation {
         entryLandscapePending = false
         savedVideoMask = nil
         if UIDevice.current.userInterfaceIdiom == .phone {
+            portraitLockAfterExit = true
             apply(.portrait)
         } else {
             mask = .allButUpsideDown
