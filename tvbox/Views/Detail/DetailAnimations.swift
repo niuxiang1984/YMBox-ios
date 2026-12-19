@@ -35,6 +35,24 @@ private enum TicketTimeline {
 }
 
 #if os(iOS)
+/// 加速度计是设备坐标（x 向右、y 向机身顶部），票根漂移要的是
+/// 屏幕横轴分量，必须按界面方向映射：竖屏取 x、倒竖屏取 -x、
+/// 横屏左（机身顶部朝屏幕右）取 y、横屏右（机身顶部朝屏幕左）
+/// 取 -y。旧版恒取 x，横屏时重力几乎全落在设备 x 轴（约 ±1），
+/// 票根不随左右倾斜、恒往一侧跑满（iPad 横屏恒往左）。
+enum TicketGravityMath {
+    static func screenHorizontalComponent(
+        x: Double, y: Double, orientation: UIInterfaceOrientation
+    ) -> Double {
+        switch orientation {
+        case .landscapeLeft: return y
+        case .landscapeRight: return -y
+        case .portraitUpsideDown: return -x
+        default: return x
+        }
+    }
+}
+
 private final class TiltFilterBox {
     /// 低通滤波内部值（不经死区截断，保持连续）。
     var value: CGFloat = 0
@@ -193,7 +211,7 @@ struct FollowTicketOverlay: View {
         guard motionManager.isAccelerometerAvailable else { return }
         motionManager.accelerometerUpdateInterval = 1.0 / 60.0
         motionManager.startAccelerometerUpdates(to: .main) { data, _ in
-            guard let x = data?.acceleration.x else { return }
+            guard let acceleration = data?.acceleration else { return }
             // 落地（pFall）起冻结倾斜输入：driftX/rot 不再被手抖与
             // 落地触觉震动驱动，票根停在落脚点；rot 的衰减公式
             // 乘冻结 tilt 仍平滑回正。stopTilt 在动画结束才停传感器，
@@ -206,10 +224,21 @@ struct FollowTicketOverlay: View {
             // 抖动根源：原始加速度计含手抖高频噪声，60Hz 直驱
             // rotation/drift 使票根肉眼抖。低通滤波（α=0.12）+
             // 死区平滑，只保留缓慢倾斜趋势（Android 传感器同有滤波）。
-            // 符号：iOS acceleration 是重力方向（右倾 x>0），与 Android
+            // 符号：iOS acceleration 是重力方向，与 Android
             // TYPE_ACCELEROMETER 符号相反，照搬 Android 的 -x 会左右反。
-            // tilt>0 = 向右漂移落点 + 顺时针倾斜，与 driftX/rot 同号。
-            let raw = min(max(CGFloat(x / 0.4), -1), 1)
+            // 先按界面方向把设备坐标映射到屏幕横轴（横屏取 ±y，
+            // 见 TicketGravityMath），tilt>0 = 屏幕右侧低、向右漂移
+            // 落点 + 顺时针倾斜，与 driftX/rot 同号；竖屏映射为 x，
+            // 手机口径不变。每采样现读方向，动画中转屏也跟随。
+            let scenes = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+            let orientation = (scenes.first {
+                $0.activationState == .foregroundActive
+            } ?? scenes.first)?.interfaceOrientation ?? .portrait
+            let horizontal = TicketGravityMath.screenHorizontalComponent(
+                x: acceleration.x, y: acceleration.y,
+                orientation: orientation)
+            let raw = min(max(CGFloat(horizontal / 0.4), -1), 1)
             let filtered = tiltBox.value + (raw - tiltBox.value) * 0.12
             tiltBox.value = filtered
             // 平滑死区：旧版 abs<0.02 直接归零，滤波值在阈值附近

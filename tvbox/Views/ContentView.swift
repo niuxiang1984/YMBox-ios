@@ -76,6 +76,14 @@ struct ContentView: View {
             }
         }
         .tint(seedColor)
+        .onChange(of: seedColorHex) { _, _ in
+            // 原生 dock 选中色走 UITabBar appearance，SwiftUI
+            // tint 动态变更不落到实例（换蓝 dock 仍红实测）；
+            // 状态落定后直刷现有 tab bar，不重建 TabView。
+            #if os(iOS)
+            TVBoxAppDelegate.refreshSeedTint()
+            #endif
+        }
         .onChange(of: hideLiveTab) { _, hidden in
             // 隐藏直播时若正停在直播页，回首页，避免落到无入口的页面。
             #if os(iOS)

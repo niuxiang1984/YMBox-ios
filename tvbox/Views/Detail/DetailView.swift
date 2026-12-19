@@ -3377,6 +3377,9 @@ struct DetailView: View {
                     discExitBlackHold = false
                     DiscTransitionWindowController.shared
                         .restoreMainWindowBackgrounds()
+                    // 撤窗后界面若仍横屏（转屏被收尾撤层
+                    // 打断），自愈重申竖屏，不卡横屏。
+                    PlayerOrientation.reassertPortraitAfterExit()
                     episodeScrollID =
                         viewModel.selectedEpisodeIndex
                     viewModel.restorePreparedAfterExit()
@@ -3388,6 +3391,7 @@ struct DetailView: View {
             discExitBlackHold = false
             DiscTransitionWindowController.shared
                 .restoreMainWindowBackgrounds()
+            PlayerOrientation.reassertPortraitAfterExit()
         }
         #else
         discExiting = false
@@ -4140,6 +4144,12 @@ struct DetailView: View {
             }
             return
         }
+        // 等待过半仍横屏：首发几何请求可能被拒/被转场窗
+        // 呈现吞掉，重发一次恢复，不等封顶硬闯 reveal
+        // 撞转屏尾段（尾部闪屏/卡横屏同源）。
+        if attempt == 20, PlayerOrientation.isPhoneLandscape {
+            PlayerOrientation.restore(force: true)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             guard discExiting, discExitBlackWait else { return }
             waitForPortraitThenStartDiscExit(attempt: attempt + 1)
@@ -4350,15 +4360,21 @@ struct FullScreenPlayerView: View {
 
     private func close() {
         #if os(iOS)
-        // 关播放前先恢复竖屏掩码+几何（iPhone 一律回竖屏，
-        // iPad 不限）：详情页路径随后走光碟出场，旋转与
-        // 托盘滑出重叠；无宿主路径（下载页）等转回竖屏
-        // 再 dismiss，底层页不闪横屏。播放器 onDisappear
-        // 的恢复只作兜底。
-        PlayerOrientation.restore(force: true)
+        // 详情页路径不在此先恢复竖屏：startDiscExit 要先
+        // 捕获 discExitWasLandscape、盖黑窗，再 restore。
+        // 旧版此处先 restore，几何请求一发界面方向即被
+        // 系统翻成竖屏，startDiscExit 捕获到 wasLandscape
+        // =false，黑屏等待判定被绕过，出碟在横转竖动画
+        // 中段就起播；出碟 0.47 秒时 reveal 落在转屏结束
+        // 后看不出，压缩到 0.27 秒后 reveal/收尾正撞转屏
+        // 尾段尾部闪屏，偶发收尾撤层打断转屏、整界面卡
+        // 横屏不回竖（用户 2026-12-19）。无宿主路径
+        // （下载页）在此恢复并等转回竖屏再 dismiss，
+        // 底层页不闪横屏。播放器 onDisappear 的恢复只作兜底。
         if let onCloseRequested {
             onCloseRequested()
         } else {
+            PlayerOrientation.restore(force: true)
             dismissAfterPortraitRestore()
         }
         #else

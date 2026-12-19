@@ -1888,7 +1888,7 @@ enum SeekBarTierMath {
     }
 }
 
-/// Rex 玻璃进度条：8pt 半透明玻璃轨道（trueGlass clear，
+/// Rex 玻璃进度条：7pt 半透明玻璃轨道（trueGlass clear，
 /// iOS 26 Liquid Glass/低版本材质兜底）+ 已播/缓存两档
 /// + 片头片尾标记；拇指半径 6→9 与拖动手势不变。
 struct PlayerSeekBar: View {
@@ -1929,7 +1929,7 @@ struct PlayerSeekBar: View {
                 // 玻璃轨道本体：半透明折射面 + 高光描边，
                 // 画面透过轨道可见（Rex 同款）。
                 Color.clear
-                    .frame(height: 8)
+                    .frame(height: 7)
                     .trueGlass(in: Capsule(),
                                tint: Color.white.opacity(0.22),
                                clear: true)
@@ -1943,7 +1943,7 @@ struct PlayerSeekBar: View {
                        cachedCount: cachedFractions.count) {
                     Capsule()
                         .fill(Color.white.opacity(0.45))
-                        .frame(width: width * bufferedProgress, height: 8)
+                        .frame(width: width * bufferedProgress, height: 7)
                 }
                 // 连续缓存区间（与 AE 缓冲同色并集）：整条
                 // 连起画，拖到已缓存段秒播。
@@ -1954,7 +1954,7 @@ struct PlayerSeekBar: View {
                         .frame(width: max(
                             width * CGFloat(range.upperBound
                                             - range.lowerBound), 2),
-                               height: 8)
+                               height: 7)
                         .offset(x: width * CGFloat(range.lowerBound))
                 }
                 if progress > 0 {
@@ -1964,15 +1964,15 @@ struct PlayerSeekBar: View {
                             colors: [Color.white.opacity(0.98),
                                      Color.white.opacity(0.82)],
                             startPoint: .top, endPoint: .bottom))
-                        .frame(width: max(width * progress, 8), height: 8)
+                        .frame(width: max(width * progress, 7), height: 7)
                 }
-                // 片头/片尾标记与 8pt 轨道齐平，上下不冒头
+                // 片头/片尾标记与 7pt 轨道齐平，上下不冒头
                 // （用户 2026-12-19）。
                 ForEach(Array(skipMarkFractions.enumerated()),
                         id: \.offset) { _, fraction in
                     Capsule()
                         .fill(Color.white.opacity(0.95))
-                        .frame(width: 2.5, height: 8)
+                        .frame(width: 2.5, height: 7)
                         .shadow(color: .black.opacity(0.45),
                                 radius: 1)
                         .offset(x: min(max(

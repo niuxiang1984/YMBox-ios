@@ -331,7 +331,42 @@ enum PlayerOrientation {
         setMask(targetMask)
         let scene = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }.first
-        scene?.requestGeometryUpdate(.iOS(interfaceOrientations: geometry)) { _ in }
+        scene?.requestGeometryUpdate(
+            .iOS(interfaceOrientations: geometry)) { error in
+            // 几何请求被拒曾被静默吞掉：掩码已竖屏、界面
+            // 仍横屏且无人重发，整界面卡横屏到切后台才
+            // 恢复（用户 2026-12-19）。记诊断定位拒因，
+            // 收尾自愈见 reassertPortraitAfterExit。
+            guard error != nil else { return }
+            Task { @MainActor in
+                logOrientation("几何请求被拒 \(maskText(geometry))")
+            }
+        }
+    }
+
+    /// 出场收尾自愈：掩码已恢复竖屏、会话已结束，但
+    /// 界面仍横屏（转屏动画被收尾撤播放层/撤转场窗
+    /// 打断，或几何请求被拒），重申竖屏掩码+几何。
+    /// 立即与 0.35/0.8 秒后各查一次，覆盖撤层落定
+    /// 前后；期间用户已重进播放（sessionActive）或
+    /// 掩码已不是竖屏则不抢方向。
+    @MainActor
+    static func reassertPortraitAfterExit() {
+        guard UIDevice.current.userInterfaceIdiom == .phone else {
+            return
+        }
+        for delay in [0.0, 0.35, 0.8] {
+            Task { @MainActor in
+                if delay > 0 {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(delay * 1_000_000_000))
+                }
+                guard !sessionActive, mask == .portrait,
+                      isPhoneLandscape else { return }
+                logOrientation("出场收尾自愈竖屏")
+                apply(.portrait)
+            }
+        }
     }
 
     @MainActor

@@ -89,6 +89,12 @@ struct AppearanceSettingsView: View {
                     .foregroundStyle(.primary)
                 Slider(value: brightnessBinding, in: 0.15...1)
                     .tint(seedColor)
+                    // SwiftUI Slider 的 tint 动态变更不落到
+                    // UISlider（换蓝后亮度滑杆仍红实测）；背景
+                    // representable 在每次更新时直刷轨道色。
+                    // 不用 .id(seed) 重建——拖亮度本身连续写
+                    // 种子色，重建会打断拖动手势。
+                    .background(SeedSliderTintUpdater(hex: normalizedSeed))
                     .accessibilityLabel("主题色亮度")
             }
 
@@ -221,3 +227,67 @@ struct AppearanceSettingsView: View {
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 }
+
+#if canImport(UIKit)
+import UIKit
+
+/// 把种子色直刷到同层 UISlider 的已走轨道色。SwiftUI `.tint`
+/// 只在控件创建时写入，种子色变更后不更新（用户 2026-12-19
+/// 实测换蓝后亮度滑杆仍红）。本视图挂在 Slider 背景，每次
+/// SwiftUI 更新都向上找宿主、向下找 UISlider 设色；拖动亮度
+/// 连续写种子色时同样跟随，不重建控件、不打断手势。
+private struct SeedSliderTintUpdater: UIViewRepresentable {
+    let hex: String
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        let color = Self.uiColor(fromHex: hex)
+        // Slider 宿主可能在本轮布局后才挂上，延一轮再找一次。
+        apply(color, from: uiView)
+        DispatchQueue.main.async { [weak uiView] in
+            guard let uiView else { return }
+            apply(color, from: uiView)
+        }
+    }
+
+    private func apply(_ color: UIColor, from view: UIView) {
+        var ancestor: UIView? = view.superview
+        while let current = ancestor {
+            if let slider = Self.firstSlider(in: current) {
+                slider.minimumTrackTintColor = color
+                return
+            }
+            ancestor = current.superview
+        }
+    }
+
+    private static func firstSlider(in view: UIView) -> UISlider? {
+        if let slider = view as? UISlider { return slider }
+        for subview in view.subviews {
+            if let slider = firstSlider(in: subview) { return slider }
+        }
+        return nil
+    }
+
+    private static func uiColor(fromHex hex: String) -> UIColor {
+        var value: UInt64 = 0
+        Scanner(string: hex).scanHexInt64(&value)
+        return UIColor(
+            red: CGFloat((value >> 16) & 0xFF) / 255,
+            green: CGFloat((value >> 8) & 0xFF) / 255,
+            blue: CGFloat(value & 0xFF) / 255,
+            alpha: 1
+        )
+    }
+}
+#else
+private struct SeedSliderTintUpdater: View {
+    let hex: String
+    var body: some View { Color.clear }
+}
+#endif

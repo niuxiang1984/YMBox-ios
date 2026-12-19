@@ -66,35 +66,73 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    /// 种子色变更后即时刷新 UIKit 侧染色。ContentView 的
+    /// @AppStorage onChange 与 UserDefaults 通知双路调用，
+    /// 保证 SwiftUI 状态落定后也刷到。
     @MainActor
-    private func applySeedTint() {
+    static func refreshSeedTint() {
         let tint = UIColor(AppTheme.primary)
         UIView.appearance().tintColor = tint
         for scene in UIApplication.shared.connectedScenes {
             (scene as? UIWindowScene)?.windows.forEach { $0.tintColor = tint }
         }
-        // iOS 26 原生 dock（手机 TabView）：SwiftUI .tint 只在
-        // tab bar 创建时写入实例 tintColor，种子色变更后不重刷，
-        // 且实例已有 tint 不再继承 window tint——换主题色后
-        // dock 选中色/搜索圆钮仍旧色，重启建新实例才变
-        // （用户 2026-12-19 实测）。直接遍历现有 UITabBar 实例
-        // 设 tintColor 即时生效，不重建 TabView（导航栈/滚动
-        // 位置不丢）；只染色不动 appearance 背景，玻璃不杀。
-        // 延一轮 runloop 再设一次，压过 SwiftUI 本轮更新可能
-        // 回写的旧 tint。
         applyTabBarTint(tint)
-        Task { @MainActor [weak self] in
-            self?.applyTabBarTint(UIColor(AppTheme.primary))
+        // SwiftUI 可能在本轮更新后段把旧 tint 回写进 tab bar
+        // （9251209 只延一轮 runloop 仍被覆盖、dock 不变色，
+        // 用户 2026-12-19 实测）。多时点重刷压过回写；每次
+        // 现读种子色，连续换色以最后一次为准。
+        for delay in [0.05, 0.2, 0.5] {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                applyTabBarTint(UIColor(AppTheme.primary))
+            }
         }
     }
 
     @MainActor
-    private func applyTabBarTint(_ tint: UIColor) {
+    private func applySeedTint() {
+        Self.refreshSeedTint()
+    }
+
+    @MainActor
+    private static func applyTabBarTint(_ tint: UIColor) {
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
             for window in windowScene.windows {
-                Self.forEachTabBar(in: window) { $0.tintColor = tint }
+                forEachTabBar(in: window) { tabBar in
+                    tabBar.tintColor = tint
+                    // iOS 26 选中色实际由 tab bar appearance 的
+                    // selected icon/title 色决定，只设 tintColor
+                    // 不生效（9251209 实测仍红）。在现有
+                    // appearance 副本上只改 item 颜色再赋回，
+                    // 背景/玻璃材质原样保留；appearance 为 nil
+                    // 时不新建（新建默认背景会杀液态玻璃），
+                    // 靠 tintColor 兜底。
+                    if let standard = tabBar.standardAppearance.copy() as? UITabBarAppearance {
+                        tintItemAppearances(of: standard, tint: tint)
+                        tabBar.standardAppearance = standard
+                    }
+                    if let scrollEdge = tabBar.scrollEdgeAppearance?.copy() as? UITabBarAppearance {
+                        tintItemAppearances(of: scrollEdge, tint: tint)
+                        tabBar.scrollEdgeAppearance = scrollEdge
+                    }
+                    tabBar.setNeedsLayout()
+                }
             }
+        }
+    }
+
+    private static func tintItemAppearances(of appearance: UITabBarAppearance, tint: UIColor) {
+        for layout in [appearance.stackedLayoutAppearance,
+                       appearance.inlineLayoutAppearance,
+                       appearance.compactInlineLayoutAppearance] {
+            layout.selected.iconColor = tint
+            layout.selected.titleTextAttributes = [.foregroundColor: tint]
+            // 未选中保持纯黑/纯白口径（启动时 appearance 代理
+            // unselectedItemTintColor = .label，副本上显式同值，
+            // 防赋回 appearance 时未选中色漂移）。
+            layout.normal.iconColor = .label
+            layout.normal.titleTextAttributes = [.foregroundColor: UIColor.label]
         }
     }
 
