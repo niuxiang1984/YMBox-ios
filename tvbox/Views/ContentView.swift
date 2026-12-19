@@ -967,6 +967,8 @@ private struct LegacyWindowTitleVisibility: NSViewRepresentable {
 
 /// 配置恢复状态显示在首页内部，不再短暂展示首次使用表单。
 struct ConfigRestoreView: View {
+    @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
+    private var seedColor: Color { Color(hex: AppTheme.normalizedSeedColorHex(seedColorHex) ?? AppTheme.defaultSeedColorHex) }
     let error: String?
     let isLoading: Bool
     let retry: () -> Void
