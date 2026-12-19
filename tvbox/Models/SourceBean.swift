@@ -75,6 +75,17 @@ struct SourceBean: Codable, Identifiable, Hashable {
     var isSearchOnly: Bool {
         key == Self.cloudPanKey || api == Self.panSearchAPI
     }
+    /// CatVod 搜索聚合站（TG搜/盘搜/频道/盘链）：本身就是为全站搜
+    /// 存在的网盘分享聚合，结果量大且上游通常几秒返回；配置里
+    /// quickSearch 常为 0，若按普通站排队会被快搜站整批插队、
+    /// 排到后面的批次才开跑（2026-12-19 TG搜三壳对比：结果靠前
+    /// 很快，我们却搜不到）。搜索调度按网盘源优先队处理。
+    var isSearchAggregator: Bool {
+        type == 3 && [
+            "/spider/tgsou/3", "/spider/pansou/3",
+            "/spider/tgchannel/3", "/spider/panlian/3"
+        ].contains(api)
+    }
     /// 已知以网盘分享提供资源的 CatVod 目录；仅用于分配搜索名额，
     /// 不表示其中每条线路都可用，也不改变首页和播放能力。
     var isCloudShareCatalog: Bool {

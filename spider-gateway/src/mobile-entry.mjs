@@ -46,7 +46,7 @@ export async function startMobileGateway(bridge, dependencies = {}) {
     nodeBundleCache, catVod, ...dependencies,
     beforeRequest() {
       const current = JSON.parse(bridge.configuration());
-      nodeBundleCache.allowedURLs = current.nodeBundleAllowedURLs;
+      nodeBundleCache.setAllowedURLs(current.nodeBundleAllowedURLs);
       nodeBundleCache.allowHTTP = current.nodeBundleAllowedURLs.some(url => url.startsWith('http://'));
       config.cloudConfig = current.cloudConfig || {};
       config.token = current.token;

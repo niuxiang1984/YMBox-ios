@@ -120,6 +120,32 @@ final class SpiderGatewayService {
         return lastBundleURL
     }
 
+    /// 接口切换后旧 bundle 不再是心跳/自愈的重启目标：
+    /// JSON 接口不走 catalog，若不清掉，回前台心跳会把
+    /// 上一个 CatVod 接口（如 luyett）重启回来顶掉新接口。
+    func forgetRememberedBundle() {
+        bundleLock.lock()
+        lastBundleURL = nil
+        bundleLock.unlock()
+    }
+
+    /// 站点是否属于当前接口。切换接口后旧搜索/详情的在途
+    /// invoke 必须在这里拦下，否则网关会把旧 bundle 会话
+    /// 复活、顶掉新接口（切换后新接口失效，2026-12-19）。
+    /// 内置网盘聚合与配置未加载时放行。
+    private func isCurrentSource(_ source: SourceBean) async -> Bool {
+        if source.key == SourceBean.cloudPanKey
+            || source.key == SourceBean.kkPanSearchKey {
+            return true
+        }
+        let sources = await MainActor.run { ApiConfig.shared.sourceBeanList }
+        if sources.isEmpty { return true }
+        return sources.contains {
+            $0.key == source.key && $0.api == source.api
+                && $0.jar == source.jar && $0.ext == source.ext
+        }
+    }
+
     static func isCatVodBundleURL(_ value: String) -> Bool {
         // 本地导入相对标识 local-bundle://<名>.js?sha256=…，
         // 加载时按当前容器拼路径，不存绝对路径。文件名在
@@ -519,6 +545,13 @@ final class SpiderGatewayService {
         action: String,
         arguments: [String: AnyCodableValue]
     ) async throws -> [String: Any] {
+        guard source.api.hasPrefix("csp_") || source.api.hasPrefix("/spider/") else {
+            throw SpiderGatewayError.unsupportedAPI(source.api)
+        }
+        guard let jar = source.jar, !jar.isEmpty else { throw SpiderGatewayError.missingJar }
+        guard await isCurrentSource(source) else {
+            throw SpiderGatewayError.remote("接口已切换，旧站点请求已取消")
+        }
         // 搜索为低优先：有详情/播放/首页调用在途时，新搜索先在 Swift 侧排队，
         // 不再往单会话引擎里塞请求饿死详情；已发出的搜索无法抢占，只能等其超时/完成。
         let isHighPriority = action != "search"
@@ -540,10 +573,6 @@ final class SpiderGatewayService {
             }
         }
         defer { priorityGate.release(isHighPriority: isHighPriority) }
-        guard source.api.hasPrefix("csp_") || source.api.hasPrefix("/spider/") else {
-            throw SpiderGatewayError.unsupportedAPI(source.api)
-        }
-        guard let jar = source.jar, !jar.isEmpty else { throw SpiderGatewayError.missingJar }
         LocalBundleStore.prepareForLoading(jar)
 #if os(iOS)
         let connection: (baseURL: String, token: String)

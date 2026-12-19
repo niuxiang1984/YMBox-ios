@@ -556,12 +556,14 @@ class SourceService {
         case timedOut
     }
 
-    /// Spider（type=3）同时在途的搜索路数上限。旧版 12 路齐发会把
-    /// 单会话网关队列塞满，后排源在队列里耗尽超时、详情也被饿死；
-    /// 保持 4 路滑动窗口，超时从真正开跑时起算。全局搜索已改全站搜
-    /// （不再优先截断 12 个），靠限流+单站超时+流式 partial 保证
-    /// 慢站只占自己那一路，不拖死整轮。
-    static let searchMaxConcurrency = 5
+    /// Spider（type=3）同时在途的搜索路数上限。93 站接口绝大多数
+    /// 是蜘蛛站，旧 5 路要跑约 19 波，同接口 Arcane/UZN 明显更快
+    /// （2026-12-19 对比）；蜘蛛搜索绝大部分时间在等上游网络，
+    /// 同 isolate 事件循环可承载 10 路并发等待。网关并发与 URLSession
+    /// 同 host 连接池同步放宽（见 catvod-manager / NetworkManager），
+    /// 不再出现车道放行、网关排队的隐藏串行。慢站仍只占自己一路，
+    /// 单站超时+流式 partial 不变。
+    static let searchMaxConcurrency = 10
 
     /// 普通 HTTP 源（type 0/1/4，不走网关）单独车道上限：不与
     /// Spider 抢网关队列，CMS 配置全站搜不必被 4 路卡住；
@@ -570,15 +572,15 @@ class SourceService {
     static let searchHTTPMaxConcurrency = 10
 
     /// 整轮搜索看门狗时限：按最坏情况（全是 Spider 源、每波都
-    /// 吃满 25 秒单站超时）推导，站数越多时限越长，全站搜不会被
-    /// 旧 60 秒固定看门狗腰斩；下限 60 秒、上限 420 秒——旧版
+    /// 吃满 40 秒单站超时）推导，站数越多时限越长，全站搜不会被
+    /// 旧 60 秒固定看门狗腰斩；下限 60 秒、上限 600 秒——旧版
     /// 无上限缩放下 200 站要等约 21 分钟才触发，等于没有看门狗，
     /// 真机表现为搜索卡死只能杀 App。触顶取消保留已到结果可重试；
-    /// 另有 ViewModel 的无进展停滞看门狗（45 秒）先行兜底真卡死。
+    /// 另有 ViewModel 的无进展停滞看门狗（75 秒）先行兜底真卡死。
     static func searchWatchdogNanoseconds(sourceCount: Int) -> UInt64 {
         let waves = max(1, (max(0, sourceCount) + searchMaxConcurrency - 1) / searchMaxConcurrency)
-        return min(420_000_000_000,
-                   max(60_000_000_000, UInt64(waves) * 25_000_000_000 + 15_000_000_000))
+        return min(600_000_000_000,
+                   max(60_000_000_000, UInt64(waves) * 40_000_000_000 + 15_000_000_000))
     }
 
     /// 多源并发搜索。`sources` 非 nil 时只搜指定站源（详情页换源勾选、
@@ -631,17 +633,16 @@ class SourceService {
         CrashLogStore.breadcrumb("搜索开始 站数\(sources.count)")
 
         await withTaskGroup(of: (isSpider: Bool, result: SourceSearchResult).self) { group in
-            // 双车道滑动窗口：Spider 4 路（护网关队列）+ HTTP 8 路
+            // 双车道滑动窗口：Spider 10 路 + HTTP 10 路
             // （直连不经网关）。哪一路先空哪一路先补，排在前面的
             // Spider 慢站不会挡住后面的 HTTP 站，反之亦然；
             // 每站超时从进窗口开跑起算，排队不计入。
-            // 分批搜索：每批 24 站，批间做引擎心跳/自愈检查，
-            // 93 站不再一口气全压单 worker；批内双车道滑动窗口，
-            // 结果仍增量上屏（partial）。
-            let batchSize = 24
-            var batchStart = 0
-            var pending = Array(sources.prefix(batchSize))
-            var completedInBatch = 0
+            // 不再分批屏障：旧版每批 24 站须整批跑完才进下一批，
+            // 批内几个慢站（吃满超时）会把后面批次的快站（如 TG搜）
+            // 挡几十秒才开跑，其他壳全并发时它们结果靠前。车道
+            // 并发本身已限流，pending 全量排队、空位即补即可；
+            // 引擎心跳/自愈由回前台与调用失败路径负责，不靠批间。
+            var pending = sources
             var spiderInFlight = 0
             var httpInFlight = 0
             func fillLanes() {
@@ -711,17 +712,6 @@ class SourceService {
                     group.cancelAll()
                     break
                 }
-                completedInBatch += 1
-                if completedInBatch >= batchSize, pending.isEmpty,
-                   spiderInFlight == 0, httpInFlight == 0 {
-                    batchStart += batchSize
-                    guard batchStart < sources.count else { break }
-                    pending = Array(sources[batchStart..<min(batchStart + batchSize, sources.count)])
-                    completedInBatch = 0
-                    // 批间心跳：引擎断连先自愈再进下一批，
-                    // 不让剩余站全报 Could not connect。
-                    await SpiderGatewayService.shared.heartbeatOrHeal()
-                }
                 fillLanes()
             }
         }
@@ -753,7 +743,11 @@ class SourceService {
         }
 
         let remaining = eligible.filter { $0.element.key != homeKey }
-        let panSources = remaining.filter(\.element.isSearchOnly).sorted { left, right in
+        // TG搜/盘搜等搜索聚合站与内置网盘源同队优先：它们 quickSearch
+        // 常为 0，按普通站排序会被快搜站整批插队（见 isSearchAggregator）。
+        let panSources = remaining.filter {
+            $0.element.isSearchOnly || $0.element.isSearchAggregator
+        }.sorted { left, right in
             let leftPriority = panSearchPriority(left.element)
             let rightPriority = panSearchPriority(right.element)
             if leftPriority != rightPriority {
@@ -761,7 +755,9 @@ class SourceService {
             }
             return left.offset < right.offset
         }
-        let regularSources = remaining.filter { !$0.element.isSearchOnly }.sorted { left, right in
+        let regularSources = remaining.filter {
+            !$0.element.isSearchOnly && !$0.element.isSearchAggregator
+        }.sorted { left, right in
             if left.element.isQuickSearchEnabled != right.element.isQuickSearchEnabled {
                 return left.element.isQuickSearchEnabled
             }
@@ -834,7 +830,10 @@ class SourceService {
     private static func panSearchPriority(_ source: SourceBean) -> Int {
         if source.key == SourceBean.cloudPanKey { return 0 }
         if source.key == SourceBean.kkPanSearchKey { return 1 }
-        return 2
+        // TG搜/盘搜在其他壳结果靠前且快，排在普通网盘分享目录之前。
+        if source.api == "/spider/tgsou/3" { return 2 }
+        if source.api == "/spider/pansou/3" { return 3 }
+        return 4
     }
 
     /// 单源搜索超时竞速：超时/失败都如实回传，不再一律吞成空结果。
@@ -845,7 +844,8 @@ class SourceService {
     /// 改非结构化竞速：先到者胜出立即返回，败者只发取消不等它收尾。
     private func searchWithTimeout(source: SourceBean, keyword: String) async -> SourceSearchResult {
         let race = SearchTimeoutRace()
-        return await withTaskCancellationHandler {
+        let startedAt = Date()
+        let result = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 race.setContinuation(continuation)
                 let searchTask = Task { [self] in
@@ -870,6 +870,24 @@ class SourceService {
         } onCancel: {
             race.finish(.failure("搜索已取消"))
         }
+        // 单站定性面包屑：失败/超时/慢成功记站名+耗时+条数。
+        // 旧版只计数，TG搜搜不到时诊断里看不出是排队、超时、
+        // 上游报错还是真空结果（2026-12-19 Arcane 对比）。
+        let elapsed = Int(Date().timeIntervalSince(startedAt))
+        switch result {
+        case .success(let videos) where elapsed >= 10 || videos.isEmpty && source.type == 3:
+            CrashLogStore.breadcrumb(
+                "搜索单站 \(source.name) 成功 \(videos.count)条 耗时\(elapsed)s")
+        case .failure(let message) where message != "搜索已取消":
+            CrashLogStore.breadcrumb(
+                "搜索单站 \(source.name) 失败 耗时\(elapsed)s \(String(message.prefix(80)))")
+        case .timedOut:
+            CrashLogStore.breadcrumb(
+                "搜索单站 \(source.name) 超时 耗时\(elapsed)s")
+        default:
+            break
+        }
+        return result
     }
 
     /// 超时竞速的先到者裁决：只 resume 一次，胜出即取消败者但不等待。
@@ -919,10 +937,12 @@ class SourceService {
         }
     }
 
-    /// Spider 源走网关，网关单次调用超时 20 秒，Swift 侧给 25 秒
-    /// （含排队/回传余量），不再 8/12 秒先掐断；普通 HTTP 源 12 秒。
+    /// Spider 源走网关，搜索执行预算 40 秒（网关侧同下限）：网盘
+    /// 聚合类蜘蛛上游偶有十几秒，预算留足避免排队+超时误杀；
+    /// TG搜搜不到的真因是 config.tgsou 缺键抛错（见 catvod-runner
+    /// 兼容配置），不是慢站掐断。普通 HTTP 源 12 秒不变。
     static func searchTimeoutNanoseconds(for source: SourceBean) -> UInt64 {
-        (source.type == 3 || source.isSearchOnly) ? 25_000_000_000 : 12_000_000_000
+        (source.type == 3 || source.isSearchOnly) ? 40_000_000_000 : 12_000_000_000
     }
 
     /// type=3 剧集在播放前调用 Spider playerContent；其他类型保持原地址。

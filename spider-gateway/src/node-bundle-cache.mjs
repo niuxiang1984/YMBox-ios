@@ -123,10 +123,7 @@ async function copyOver(source, destination) {
 export class NodeBundleCache {
   constructor(options) {
     this.cacheDir = options.nodeBundleCacheDir;
-    this.allowedURLs = options.nodeBundleAllowedURLs
-      .filter((value) => !value.trim().startsWith("file://")
-        && !value.trim().toLowerCase().startsWith("local-bundle://"))
-      .map((value) => parseBundleURL(value, true).url.toString());
+    this.setAllowedURLs(options.nodeBundleAllowedURLs);
     this.allowHTTP = options.nodeBundleAllowHTTP === true;
     this.allowChecksumRedirects = options.nodeBundleAllowChecksumRedirects === true;
     this.allowPrivateNetwork = options.nodeBundleAllowPrivateNetwork === true;
@@ -143,6 +140,25 @@ export class NodeBundleCache {
         : null);
     this.artifactCacheTTLms = options.artifactCacheTTLms || 30_000;
     this.artifactCacheEntries = options.artifactCacheEntries || 32;
+  }
+
+  // Runtime allowlist updates (iOS interface switch) must go
+  // through the same normalization as construction: assertAllowedURL
+  // compares against URL.toString() form, so raw Swift strings with
+  // percent-encoding/default-port/case differences never matched
+  // and the switched-to interface failed as not-allowed.
+  setAllowedURLs(values) {
+    this.allowedURLs = (values || [])
+      .filter((value) => typeof value === "string"
+        && !value.trim().startsWith("file://")
+        && !value.trim().toLowerCase().startsWith("local-bundle://"))
+      .flatMap((value) => {
+        try {
+          return [parseBundleURL(value, true).url.toString()];
+        } catch {
+          return [];
+        }
+      });
   }
 
   async #localArtifact(filePath, sourceURL, maxBytes = this.maxBytes) {

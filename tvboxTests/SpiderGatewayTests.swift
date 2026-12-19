@@ -90,6 +90,29 @@ final class SpiderGatewayTests: XCTestCase {
         XCTAssertEqual(ordered.map(\.key), ["home", "good", "unknown", "bad"])
     }
 
+    func testSearchAggregatorsRunEarlyDespiteQuickSearchOff() {
+        // TG搜/盘搜配置 quickSearch=0：按普通站排序会被快搜站整批
+        // 插队排到后面批次；聚合站须进网盘优先队靠前开跑。
+        let streaming = (0..<20).map {
+            SourceBean(key: "stream-\($0)", api: "/spider/appv7fixture\($0)/3",
+                       quickSearch: 1, type: 3, jar: SourceBean.cloudPanBundleURL)
+        }
+        let tgSou = SourceBean(key: "nodejs_tgsou", name: "🔍 TG搜",
+                               api: "/spider/tgsou/3", quickSearch: 0,
+                               type: 3, jar: SourceBean.cloudPanBundleURL)
+        let panSou = SourceBean(key: "nodejs_pansou", name: "🔍 盘搜",
+                                api: "/spider/pansou/3", quickSearch: 0,
+                                type: 3, jar: SourceBean.cloudPanBundleURL)
+        let ordered = SourceService.prioritizedSearchSources(
+            streaming + [tgSou, panSou], homeSource: streaming[0])
+        XCTAssertTrue(tgSou.isSearchAggregator)
+        XCTAssertEqual(Set(ordered.map(\.key)).count, ordered.count)
+        let tgIndex = ordered.firstIndex { $0.key == tgSou.key } ?? .max
+        let panIndex = ordered.firstIndex { $0.key == panSou.key } ?? .max
+        XCTAssertLessThan(tgIndex, 6)
+        XCTAssertLessThan(panIndex, 9)
+    }
+
     func testCatVodShareCatalogsCannotCrowdStreamingSourcesOutOfSearch() {
         let shares = (0..<12).map {
             SourceBean(key: "share-\($0)", api: "/spider/kuaiying/3", quickSearch: 1,
@@ -589,17 +612,17 @@ final class SpiderGatewayTests: XCTestCase {
     }
 
     func testBuiltInCloudSearchAllowsAsyncAggregationToFinish() {
-        // Spider 源与网关 20 秒超时对齐并留余量，Swift 侧不再先掐断。
+        // Spider 搜索预算 40 秒（网关同下限），慢上游不被先掐断。
         XCTAssertEqual(
             SourceService.searchTimeoutNanoseconds(for: .cloudPan),
-            25_000_000_000
+            40_000_000_000
         )
         XCTAssertEqual(
             SourceService.searchTimeoutNanoseconds(
                 for: SourceBean(key: "spider", api: "/spider/demo/3", type: 3,
                                 jar: SourceBean.cloudPanBundleURL)
             ),
-            25_000_000_000
+            40_000_000_000
         )
         XCTAssertEqual(
             SourceService.searchTimeoutNanoseconds(
@@ -607,8 +630,8 @@ final class SpiderGatewayTests: XCTestCase {
             ),
             12_000_000_000
         )
-        XCTAssertEqual(SourceService.searchMaxConcurrency, 3)
-        XCTAssertEqual(SourceService.searchHTTPMaxConcurrency, 6)
+        XCTAssertEqual(SourceService.searchMaxConcurrency, 10)
+        XCTAssertEqual(SourceService.searchHTTPMaxConcurrency, 10)
     }
 
     func testGlobalSearchCoversAllSearchableSourcesWithoutLimit() {
@@ -651,8 +674,8 @@ final class SpiderGatewayTests: XCTestCase {
         // 小站数保留 60 秒下限；全站搜按波次推导，不被固定时限腰斩。
         XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 0), 60_000_000_000)
         XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 4), 60_000_000_000)
-        XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 12), 90_000_000_000)
-        XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 60), 390_000_000_000)
+        XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 12), 135_000_000_000)
+        XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 60), 495_000_000_000)
     }
 
     func testRecommendationAndUpdateCatalogsAreNotHomeEligible() {

@@ -293,11 +293,15 @@ class InProcessCatVodSession {
     }
     this.lastUsedAt = Date.now();
     const id = randomUUID();
-    this.pending.set(id, true);
+    let rejectPending;
+    this.pending.set(id, {
+      reject: error => rejectPending?.(error)
+    });
     let timer;
     try {
       const result = await Promise.race([
         this.engine.handle(payload),
+        new Promise((_, reject) => { rejectPending = reject; }),
         new Promise((_, reject) => {
           timer = setTimeout(() => {
             reject(new GatewayError("CATVOD_TIMEOUT",
@@ -340,6 +344,15 @@ class InProcessCatVodSession {
     this.closeRequested = true;
     this.closed = true;
     try { this.onClose?.(this); } catch {}
+    // Reject in-flight requests immediately: switching interfaces
+    // must free the manager's invoke slots now, not when each old
+    // search hits its 40s timeout and the new interface's invokes
+    // queue behind dead work (切换后新接口全失效/慢，2026-12-19).
+    for (const pending of this.pending.values()) {
+      pending.reject(new GatewayError("CATVOD_STOPPED",
+        "CatVod stopped", 502));
+    }
+    this.pending.clear();
     // Engine stop force-closes tracked sockets/timers, races bundle
     // stop() at 1s and clears require cache. Never rejects.
     Promise.resolve()
@@ -383,12 +396,28 @@ export class CatVodManager {
     // All spawn attempts (including ensureListen/degraded paths
     // that bypass #session) serialize through this tail.
     this.attemptTail = Promise.resolve();
-    // Digest of the interface the user last explicitly selected
-    // (catalog/ensureListen/restart). Stale invokes for a previous
-    // interface (search/verification still in flight during a
-    // switch) must fail fast instead of recreating the old worker
-    // and ping-ponging creations against the new interface.
+    // activeDigest: bundle whose session is resident.
+    // catalogDigest: bundle the user last explicitly selected via
+    // catalog/ensureListen/restart. They differ after switching to
+    // an online JSON interface: JSON configs never call catalog,
+    // their sites invoke with the config's spider jar, so invoke
+    // must be allowed to switch the resident session (invoke-led
+    // switch). The old guard rejected every such invoke as stale,
+    // so after adding a CatVod interface (luyett) every other
+    // online JSON interface failed wholesale (2026-12-19). Stale
+    // invokes for the catalog interface after an invoke-led switch
+    // away still fail fast; stale JSON invokes are suppressed on
+    // the Swift side by current-config source membership.
     this.activeDigest = null;
+    this.catalogDigest = null;
+    // Builtin cloudpan/kk sites invoke with their own bundle jar
+    // inside another interface; switching to it and back is legit,
+    // not a stale catalog invoke.
+    this.builtinDigest = null;
+    // Digest of an in-flight catalog/ensureListen/restart: invoke-led
+    // switches for other digests must not fight it.
+    this.explicitInFlightDigest = null;
+    this.activeInvokeDigests = new Map();
     this.closed = false;
     // Background light-suspend: bundle listeners are down but
     // sessions/module state stay resident (Arcane-style). Demand
@@ -401,7 +430,12 @@ export class CatVodManager {
     // Single resident worker serves every site: cap in-flight invokes
     // so a 93-site search cannot flood it (memory/event-loop overload),
     // and let detail/player jump queued searches.
-    this.maxConcurrentInvokes = options.catVodMaxConcurrentInvokes ?? 3;
+    // 与 Swift 侧 Spider 搜索车道（10 路）对齐：旧值 3/5 让搜索
+    // 在网关内排队，93 站接口整轮明显慢于 Arcane/UZN（2026-12-19
+    // 同接口对比），排队时间还算进 Swift 单站预算。蜘蛛 invoke
+    // 绝大部分时间等上游网络，10 路并发等待不压事件循环；详情/
+    // 播放仍靠 priority 插队。队列上限与排队超时不变兜底。
+    this.maxConcurrentInvokes = options.catVodMaxConcurrentInvokes ?? 10;
     this.activeInvokes = 0;
     this.invokeWaiters = [];
     this.persistentRuntime = options.catVodPersistentRuntime === true;
@@ -419,6 +453,25 @@ export class CatVodManager {
       closing.exited.then(() => this.closingSessions.delete(closing));
     };
     return session;
+  }
+
+  #setActiveDigest(digest, { explicit = false } = {}) {
+    if (explicit) this.catalogDigest = digest;
+    if (this.activeDigest === digest) return;
+    this.activeDigest = digest;
+    // Queued invokes for the previous interface are stale by
+    // construction; reject them now instead of letting them occupy
+    // slots ahead of the new interface's invokes.
+    const waiters = this.invokeWaiters;
+    this.invokeWaiters = [];
+    for (const waiter of waiters) {
+      if (waiter.digest === digest) {
+        this.invokeWaiters.push(waiter);
+      } else {
+        waiter.reject(new GatewayError("CATVOD_STOPPED",
+          "CatVod stopped", 502));
+      }
+    }
   }
 
   // Gate every worker spawn on all terminating workers having
@@ -444,10 +497,25 @@ export class CatVodManager {
     await new Promise(resolve => setTimeout(resolve, 250));
   }
 
+  async #explicit(artifact, operation) {
+    this.explicitInFlightDigest = artifact.digest;
+    try {
+      return await operation();
+    } finally {
+      if (this.explicitInFlightDigest === artifact.digest) {
+        this.explicitInFlightDigest = null;
+      }
+    }
+  }
+
   async catalog(artifact) {
+    return this.#explicit(artifact, () => this.#catalogInner(artifact));
+  }
+
+  async #catalogInner(artifact) {
     recordStage("目录取会话");
     if (this.suspended) await this.resume();
-    this.activeDigest = artifact.digest;
+    this.#setActiveDigest(artifact.digest, { explicit: true });
     try {
       const session = await this.#session(artifact);
       const result = await session.request({ type: "catalog" },
@@ -477,8 +545,12 @@ export class CatVodManager {
   // back to a degraded session again so catalog/site calls stay alive,
   // and the concrete error is returned for display.
   async ensureListen(artifact) {
+    return this.#explicit(artifact, () => this.#ensureListenInner(artifact));
+  }
+
+  async #ensureListenInner(artifact) {
     if (this.suspended) await this.resume();
-    this.activeDigest = artifact.digest;
+    this.#setActiveDigest(artifact.digest, { explicit: true });
     let session = await this.#session(artifact);
     if (!session.degraded) {
       const result = await session.request({ type: "listenStatus", ensure: true });
@@ -530,7 +602,11 @@ export class CatVodManager {
   }
 
   async restart(artifact) {
-    this.activeDigest = artifact.digest;
+    return this.#explicit(artifact, () => this.#restartInner(artifact));
+  }
+
+  async #restartInner(artifact) {
+    this.#setActiveDigest(artifact.digest, { explicit: true });
     // Flush queued invokes: they belong to the dead/stale session
     // generation (often already abandoned by the client) and would
     // otherwise occupy the fresh worker ahead of new detail/search.
@@ -546,7 +622,7 @@ export class CatVodManager {
     return { restarted: true, degraded: session.degraded === true };
   }
 
-  async #acquireInvoke(action, signal) {
+  async #acquireInvoke(action, signal, digest) {
     if (signal?.aborted) {
       throw new GatewayError("CLIENT_ABORTED", "Client disconnected", 499);
     }
@@ -566,7 +642,7 @@ export class CatVodManager {
     const priority = action === "search" ? 0 : 1;
     // Slot is handed over by #releaseInvoke (active count unchanged).
     await new Promise((resolve, reject) => {
-      const waiter = { priority, resolve, reject, timer: null, onAbort: null };
+      const waiter = { priority, digest, resolve, reject, timer: null, onAbort: null };
       const remove = () => {
         const index = this.invokeWaiters.indexOf(waiter);
         if (index >= 0) this.invokeWaiters.splice(index, 1);
@@ -579,7 +655,7 @@ export class CatVodManager {
       // stale by construction; fail it instead of running it late.
       waiter.timer = setTimeout(() => waiter.reject(
         new GatewayError("CATVOD_QUEUE_TIMEOUT", "CatVod queue wait timed out", 504)
-      ), this.timeoutMs);
+      ), action === "search" ? Math.max(this.timeoutMs, 40_000) : this.timeoutMs);
       waiter.timer.unref?.();
       if (signal) {
         waiter.onAbort = () => waiter.reject(
@@ -599,10 +675,30 @@ export class CatVodManager {
 
   async invoke(artifact, site, action, argumentsValue, options = {}) {
     if (this.suspended) await this.resume();
-    await this.#acquireInvoke(action, options.signal);
+    if (site.key === "builtin_cloudpan" || site.key === "builtin_kkpans") {
+      this.builtinDigest = artifact.digest;
+    }
+    if (this.maxSessions <= 1 && this.catalogDigest
+        && artifact.digest === this.catalogDigest
+        && this.activeDigest && this.activeDigest !== this.catalogDigest
+        && this.activeDigest !== this.builtinDigest) {
+      // Stale invoke from the catalog interface after the user
+      // switched away to a JSON interface (invoke-led switch).
+      // Recreating its session would close the new interface's
+      // session and ping-pong bundle evaluations. Switching back
+      // from the builtin cloudpan bundle is legit same-interface
+      // traffic; stale sources are suppressed Swift-side.
+      throw new GatewayError("CATVOD_STOPPED", "CatVod stopped", 502);
+    }
+    await this.#acquireInvoke(action, options.signal, artifact.digest);
+    this.activeInvokeDigests.set(artifact.digest,
+      (this.activeInvokeDigests.get(artifact.digest) || 0) + 1);
     try {
       return await this.#invokeInner(artifact, site, action, argumentsValue);
     } finally {
+      const remaining = (this.activeInvokeDigests.get(artifact.digest) || 1) - 1;
+      if (remaining > 0) this.activeInvokeDigests.set(artifact.digest, remaining);
+      else this.activeInvokeDigests.delete(artifact.digest);
       this.#releaseInvoke();
     }
   }
@@ -611,15 +707,34 @@ export class CatVodManager {
     // The parent resolves site.jar; it may contain private bundle credentials.
     // Remote code needs only the provider route and its initialization value.
     const runnerSite = { key: site.key, api: site.api, ext: site.ext || "" };
+    // Invoke-led switch: online JSON interfaces never call catalog,
+    // so a site invoke with a different spider jar IS the interface
+    // switch. #session closes the previous resident session.
     if (this.maxSessions <= 1 && this.activeDigest
         && artifact.digest !== this.activeDigest) {
-      // Stale invoke from the previous interface (search/source
-      // verification still running while the user switched).
-      // Recreating its worker would close the new interface's
-      // session and ping-pong bundle workers until jetsam.
-      throw new GatewayError("CATVOD_STOPPED", "CatVod stopped", 502);
+      if (this.explicitInFlightDigest
+          && artifact.digest !== this.explicitInFlightDigest) {
+        throw new GatewayError("CATVOD_STOPPED", "CatVod stopped", 502);
+      }
+      // Multi-jar configs (builtin cloudpan + interface spider)
+      // invoke both jars concurrently; switching mid-flight would
+      // close the session under the other jar's active invokes.
+      // Drain other-digest invokes first (bounded: a hung old
+      // invoke times out at 40s, then the switch proceeds and
+      // close() rejects its pending request).
+      const deadline = Date.now() + 50_000;
+      while ([...this.activeInvokeDigests.keys()]
+          .some(digest => digest !== artifact.digest)
+          && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        if (this.explicitInFlightDigest
+            && artifact.digest !== this.explicitInFlightDigest) {
+          throw new GatewayError("CATVOD_STOPPED", "CatVod stopped", 502);
+        }
+        if (this.activeDigest === artifact.digest) break;
+      }
     }
-    this.activeDigest = artifact.digest;
+    this.#setActiveDigest(artifact.digest);
     const session = await this.#session(artifact);
     let cache = this.responseCaches.get(session);
     if (!cache) {
@@ -628,7 +743,11 @@ export class CatVodManager {
     }
     session.lastUsedAt = Date.now();
     return cache.load(responseCacheKey(runnerSite, action, argumentsValue), action, async () => {
-      const result = await session.request({ type: "invoke", site: runnerSite, action, arguments: argumentsValue });
+      // 搜索执行预算下限 40 秒：通用 worker 超时 20 秒会先于 Swift
+      // 单站预算掐断慢上游（TG搜/网盘聚合单请求常十几到几十秒）。
+      const result = await session.request(
+        { type: "invoke", site: runnerSite, action, arguments: argumentsValue },
+        action === "search" ? { timeoutMs: Math.max(this.timeoutMs, 40_000) } : {});
       if (!result || typeof result !== "object" || Array.isArray(result)) {
         throw new GatewayError("INVALID_CATVOD_RESPONSE", "CatVod result must be a JSON object", 502);
       }
@@ -924,6 +1043,10 @@ export class CatVodManager {
     this.sessions.clear();
     this.creating.clear();
     this.activeDigest = null;
+    this.catalogDigest = null;
+    this.builtinDigest = null;
+    this.explicitInFlightDigest = null;
+    this.activeInvokeDigests.clear();
     this.activeInvokes = 0;
     this.suspended = false;
     this.closed = false;

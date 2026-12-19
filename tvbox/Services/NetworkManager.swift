@@ -64,7 +64,9 @@ class NetworkManager {
         // 2026-12-18）。invoke 仍由 40 秒看门狗封顶。
         longConfig.timeoutIntervalForRequest = 160
         longConfig.timeoutIntervalForResource = 180
-        longConfig.httpMaximumConnectionsPerHost = 5
+        // 网关同 host：10 路蜘蛛搜索占满时心跳/详情还要进，
+        // 连接池放宽到 16 不在 URLSession 层隐藏排队。
+        longConfig.httpMaximumConnectionsPerHost = 16
         longConfig.waitsForConnectivity = false
         self.longTimeoutSession = URLSession(configuration: longConfig)
     }
@@ -157,7 +159,9 @@ class NetworkManager {
         let (data, response) = try await performRequest(
             request, maxRetries: maxRetries,
             session: longTimeout ? longTimeoutSession : session,
-            watchdogSeconds: watchdogSeconds ?? (longTimeout ? 40 : 20)
+            // 长超时看门狗 55 秒：搜索执行预算已放宽到 40 秒，
+            // 旧 40 秒看门狗会与执行预算同刻掐断慢站结果。
+            watchdogSeconds: watchdogSeconds ?? (longTimeout ? 55 : 20)
         )
         guard let value = Self.decodeString(data: data, response: response) else {
             throw NetworkError.decodingError("文本解码失败")

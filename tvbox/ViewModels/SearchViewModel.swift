@@ -38,20 +38,26 @@ class SearchViewModel: ObservableObject {
     private var latestSearchRequestId: UUID = UUID()
     /// 当前搜索任务；新搜索会取消旧任务，避免后台继续占用连接。
     private var searchTask: Task<Void, Never>?
-    /// 整轮搜索看门狗：总时限按站数缩放但封顶 420 秒（见
+    /// 整轮搜索看门狗：总时限按站数缩放但封顶 600 秒（见
     /// SourceService.searchWatchdogNanoseconds），另加无进展
-    /// 停滞判定——单站超时竞速保证任一车道至多 25 秒必有站点
-    /// 返回，45 秒零进展即真卡死（网关/主线程被堵），立即取消
+    /// 停滞判定——单站超时竞速保证任一车道至多 40 秒必有站点
+    /// 返回，75 秒零进展即真卡死（网关/主线程被堵），立即取消
     /// 并保留已到结果可重试，不必杀 App。
     private var searchWatchdogTask: Task<Void, Never>?
-    private static let stallTimeout: TimeInterval = 45
+    // 单站 Spider 预算已放宽到 40 秒，一批全是慢站时 45 秒零进展
+    // 是正常等待不是卡死；停滞判定放宽到 75 秒防误杀整轮。
+    private static let stallTimeout: TimeInterval = 75
     /// 最近一次站点返回（进度/partial）时刻，停滞判定基准。
     private var lastProgressAt: Date?
     /// 流式上屏节流：首批立即显示，之后至多约 3 次/秒；节流窗
     /// 内到达的尾批存 pending 由 flush 任务补上屏（旧版直接丢弃
     /// 靠最终 outcome 补齐，整轮卡住时尾批结果永远不上屏）。
-    private static let partialThrottle: TimeInterval = 0.35
+    private static let partialThrottle: TimeInterval = 0.25
     private var lastPartialAt: Date?
+    /// 进度上屏节流：93 站并发提到 10 路后站点返回更密，每站都
+    /// 写 @Published 会整页重渲染与结果列表 diff 抢主线程；计数
+    /// 至多 4 次/秒上屏，末站必达。停滞判定仍按每次返回刷新。
+    private var lastProgressPublishAt: Date?
     private var pendingPartialResults: [Movie.Video]?
     private var partialFlushTask: Task<Void, Never>?
     private var suggestTask: Task<Void, Never>?
@@ -160,6 +166,7 @@ class SearchViewModel: ObservableObject {
         pendingPartialResults = nil
         completedSourceCount = 0
         lastProgressAt = Date()
+        lastProgressPublishAt = nil
         resourceKind = .all
 
         // 搜索一旦触发就先落历史，保持行为与移动端常见搜索体验一致。
@@ -173,9 +180,15 @@ class SearchViewModel: ObservableObject {
             },
             onProgress: { [weak self] completed, total in
                 guard let self, requestId == self.latestSearchRequestId else { return }
+                self.lastProgressAt = Date()
+                let now = Date()
+                let due = self.lastProgressPublishAt.map {
+                    now.timeIntervalSince($0) >= 0.25
+                } ?? true
+                guard due || completed >= total else { return }
+                self.lastProgressPublishAt = now
                 self.completedSourceCount = completed
                 self.totalSourceCount = total
-                self.lastProgressAt = Date()
             }
         )
         guard requestId == latestSearchRequestId, !Task.isCancelled else { return }

@@ -88,6 +88,11 @@ class ApiConfig: ObservableObject {
         guard !trimmedVod.isEmpty else {
             throw ConfigError.parseError("点播接口地址不能为空")
         }
+        // 换接口先忘掉旧 bundle：JSON 接口不走 catalog，
+        // 心跳/自愈不能把上一个 CatVod 接口重启回来。
+        if trimmedVod != configUrl {
+            SpiderGatewayService.shared.forgetRememberedBundle()
+        }
         let loadToken = UUID()
         activeLoadToken = loadToken
         liveParseTask?.cancel()

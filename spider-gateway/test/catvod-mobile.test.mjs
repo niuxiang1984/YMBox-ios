@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
-import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { CatVodManager } from '../src/catvod-manager.mjs';
 import { createCatVodEngine } from '../src/catvod-runner.mjs';
+import { NodeBundleCache } from '../src/node-bundle-cache.mjs';
 
 const artifact = {
   path: fileURLToPath(new URL('../fixtures/fake-catvod-mobile.js', import.meta.url)),
@@ -137,7 +138,7 @@ test('switching interfaces waits for the old worker to really exit, not a fixed 
   assert.deepEqual(events, ['spawn-1', 'kill-1', 'exit-1', 'spawn-2']);
 });
 
-test('stale invoke for previous interface does not resurrect its worker; restart waits for exit', async t => {
+test('invoke-led switch to a JSON interface jar works; stale catalog invoke does not resurrect; restart waits for exit', async t => {
   const events = [];
   let spawned = 0;
   const createProcess = () => {
@@ -184,9 +185,14 @@ test('stale invoke for previous interface does not resurrect its worker; restart
   const first = { path: artifact.path, digest: 'first' };
   const second = { path: artifact.path, digest: 'second' };
   await manager.catalog(first);
-  await manager.catalog(second);
-  // Search/verification invoke still holding the old interface
-  // must fail fast, not close the new session and respawn.
+  // Online JSON interfaces never call catalog: their sites invoke
+  // with the config spider jar, and that invoke IS the switch.
+  // Rejecting it made every other online interface fail after
+  // adding a CatVod interface (luyett, 2026-12-19).
+  await manager.invoke(second, site, 'search', { keyword: 'x' });
+  assert.equal(spawned, 2);
+  // A stale invoke still holding the catalog interface must fail
+  // fast, not close the new session and respawn.
   await assert.rejects(manager.invoke(first, site, 'search', { keyword: 'x' }),
     { code: 'CATVOD_STOPPED' });
   assert.equal(spawned, 2);
@@ -287,4 +293,112 @@ test('catalog timeout preserves warm session and retries once instead of re-eval
   assert.equal(enginesCreated, 1, 'bundle evaluated once, no degraded re-evaluation');
   assert.equal(catalogCalls, 2, 'one automatic catalog retry');
   assert.equal(manager.sessions.get(artifact.digest).closed, false);
+});
+
+test('switching away restores globals/prototypes/env/cwd and re-scopes bare fs', async t => {
+  const { manager, root } = await setup(t);
+  manager.persistentRuntime = true;
+  const bundle = pollute => `
+${pollute ? `globalThis.__polluted='x';
+globalThis.fetch=async()=>{throw new Error('polluted fetch');};
+Object.prototype.__polluted='x';
+process.env.CATVOD_POLLUTED='x';
+console.warn=()=>{};
+try{process.chdir('/tmp');}catch{}` : ''}
+var A=null,B=1,D={},activeExt="";async function C(t){A={register(){},async ready(){},async listen(){},async close(){},inject(){
+const response=value=>({body:JSON.stringify(value),statusCode:200,json(){return value;}});
+return {get:async()=>response({video:{sites:[{key:'mobile-fixture',name:'Fixture',api:'/spider/mobile/3'}]}}),
+post(route){return {payload:async payload=>{
+if(route.endsWith('/search')){
+  globalThis.fs.writeFileSync('bare.txt',
+    globalThis.path.basename(globalThis.path.dirname(globalThis.DB_NAME)));
+  return response({list:[{vod_id:payload.wd,vod_name:'ok'}]});
+}
+return response({});}};}};}},A.register(D),A.listen({port:process.env.DEV_HTTP_PORT||0,host:"127.0.0.1"})}
+async function E(){A&&(await A.close()),A=null}0&&(module.exports={start,stop});
+`;
+  const polluterPath = path.join(root, 'polluter.js');
+  const cleanPath = path.join(root, 'clean.js');
+  await writeFile(polluterPath, bundle(true));
+  await writeFile(cleanPath, bundle(false));
+  const polluter = { path: polluterPath, digest: 'polluter' };
+  const clean = { path: cleanPath, digest: 'clean' };
+  const originalFetch = globalThis.fetch;
+  const originalWarn = console.warn;
+  const originalCwd = process.cwd();
+  await manager.catalog(polluter);
+  await manager.invoke(polluter, site, 'search', { keyword: 'x' });
+  assert.equal(await readFile(path.join(root, 'polluter', 'bare.txt'), 'utf8'), 'polluter');
+  await manager.catalog(clean);
+  // The polluter's leftovers must be gone before the next bundle runs.
+  assert.equal(globalThis.__polluted, undefined);
+  assert.equal({}.__polluted, undefined);
+  assert.equal(process.env.CATVOD_POLLUTED, undefined);
+  assert.equal(console.warn, originalWarn);
+  assert.equal(process.cwd(), originalCwd);
+  await manager.invoke(clean, site, 'search', { keyword: 'x' });
+  // Bare fs follows the current interface's runtime dir, not the first.
+  assert.equal(await readFile(path.join(root, 'clean', 'bare.txt'), 'utf8'), 'clean');
+  assert.equal(await readFile(path.join(root, 'polluter', 'bare.txt'), 'utf8'), 'polluter');
+  manager.close();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(globalThis.fetch, originalFetch);
+});
+
+test('switching interfaces rejects pending and queued old invokes immediately', async t => {
+  const staging = fileURLToPath(new URL('../../build/DerivedData/Tests/MobileSpider/', import.meta.url));
+  await mkdir(staging, { recursive: true });
+  const root = await mkdtemp(path.join(staging, 'pending-'));
+  const manager = new CatVodManager({
+    nodeBundleRuntimeDir: root, workerTimeoutMs: 30000, catVodIdleMs: 60000,
+    catVodMaxSessions: 1, workerMaxLineBytes: 1024 * 1024,
+    catVodMaxConcurrentInvokes: 1,
+    createEngine: async ({ bundlePath }) => ({
+      listenStatus: { listening: true, host: '127.0.0.1', port: 9988, error: '' },
+      async handle(message) {
+        if (message.type === 'catalog') return { sites: [{ key: site.key }] };
+        if (bundlePath.endsWith('hang.js')) return new Promise(() => {});
+        return { list: [] };
+      },
+      async suspendListen() { return this.listenStatus; },
+      async resumeListen() { return this.listenStatus; },
+      async repairListen() { return this.listenStatus; },
+      async stop() {}
+    })
+  });
+  t.after(async () => {
+    manager.close();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await rm(root, { recursive: true, force: true });
+  });
+  const hang = { path: path.join(root, 'hang.js'), digest: 'hang' };
+  const next = { path: path.join(root, 'next.js'), digest: 'next' };
+  await manager.catalog(hang);
+  const active = manager.invoke(hang, site, 'search', { keyword: 'x' });
+  const queued = manager.invoke(hang, site, 'search', { keyword: 'y' });
+  const activeRejects = assert.rejects(active, { code: 'CATVOD_STOPPED' });
+  const queuedRejects = assert.rejects(queued, { code: 'CATVOD_STOPPED' });
+  const started = Date.now();
+  await manager.catalog(next);
+  await activeRejects;
+  await queuedRejects;
+  assert.ok(Date.now() - started < 5000, 'old invokes freed slots immediately');
+  const result = await manager.invoke(next, site, 'search', { keyword: 'x' });
+  assert.deepEqual(result.list, []);
+});
+
+test('runtime allowlist updates are normalized like construction', async t => {
+  const { root } = await setup(t);
+  const cache = new NodeBundleCache({
+    nodeBundleCacheDir: root,
+    nodeBundleAllowedURLs: [],
+    nodeBundleMaxBytes: 1024 * 1024,
+    nodeBundleDownloadTimeoutMs: 1000
+  });
+  cache.setAllowedURLs([
+    'https://EXAMPLE.com:443/a%20b/index.js.md5',
+    'local-bundle://fixture.js?sha256=abc',
+    'not a url'
+  ]);
+  assert.deepEqual(cache.allowedURLs, ['https://example.com/a%20b/index.js.md5']);
 });

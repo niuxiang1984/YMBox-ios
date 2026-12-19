@@ -369,6 +369,52 @@ export function createSiteRequestQueue() {
   };
 }
 
+// Same-isolate residue guard: a bundle can add/overwrite globals
+// (fetch, timers, its own caches), patch prototypes/console, mutate
+// process.env or chdir. Without restoring the pre-bundle state on
+// stop, the next interface evaluates on top of the previous bundle's
+// leftovers and can fail wholesale (添加 luyett 后切换其它在线接口
+// 都失效，2026-12-19). Snapshot descriptors before host injection
+// and restore them when the engine stops or fails to start.
+function snapshotHostState() {
+  const targets = [globalThis, console, Object.prototype,
+    Array.prototype, Function.prototype];
+  return {
+    targets: targets.map(target => [target, new Map(
+      Reflect.ownKeys(target).map(key => [
+        key, Object.getOwnPropertyDescriptor(target, key)]))]),
+    env: { ...process.env },
+    cwd: process.cwd()
+  };
+}
+
+function restoreHostState(snapshot) {
+  if (!snapshot) return;
+  for (const [target, descriptors] of snapshot.targets) {
+    for (const key of Reflect.ownKeys(target)) {
+      if (!descriptors.has(key)) {
+        try { delete target[key]; } catch {}
+      }
+    }
+    for (const [key, descriptor] of descriptors) {
+      const current = Object.getOwnPropertyDescriptor(target, key);
+      if (current?.value === descriptor.value
+          && current?.get === descriptor.get
+          && current?.set === descriptor.set) continue;
+      try { Object.defineProperty(target, key, descriptor); } catch {}
+    }
+  }
+  for (const key of Object.keys(process.env)) {
+    if (!(key in snapshot.env)) delete process.env[key];
+  }
+  for (const [key, value] of Object.entries(snapshot.env)) {
+    if (process.env[key] !== value) process.env[key] = value;
+  }
+  try {
+    if (process.cwd() !== snapshot.cwd) process.chdir(snapshot.cwd);
+  } catch {}
+}
+
 // In-process engine (Arcane-style model, our own implementation): the
 // bundle is evaluated in the gateway's own isolate, no worker. Switching
 // interfaces is then stop-old -> clear require cache -> evaluate new,
@@ -381,6 +427,8 @@ export async function createCatVodEngine(bundlePath, options = {}) {
     || createResourceContext(bundlePath);
   const runtimeDir = options.runtimeDir || process.cwd();
   return resourceContext.run(async () => {
+  const hostSnapshot = snapshotHostState();
+  try {
   globalThis.__catvodListen = listenCatVodServer;
   globalThis.__catvodListenStatus = options.disableListen
     ? { listening: false, host: "", port: 9988, error: "listener disabled (degraded session)" }
@@ -438,20 +486,21 @@ export async function createCatVodEngine(bundlePath, options = {}) {
   // as a global (bare `fs`/`http`/`crypto`/... in bundle code), routed
   // through engineRequire so fs relative paths stay scoped to the
   // credential runtimeDir and net/http/timers stay resource-tracked
-  // for force-close on interface switch. Existing globals (console,
-  // Buffer, URL, process, timers) are never clobbered.
+  // for force-close on interface switch. Refresh them on EVERY
+  // engine creation: the first bundle's bare fs/http globals are
+  // scoped/tracked to its runtimeDir and resource context, and
+  // keeping them made later interfaces read/write the first
+  // interface's runtime dir (切换接口残留，2026-12-19). Native
+  // globals that share a builtin name (process) stay untouched;
+  // crypto is replaced because the WebCrypto global has no
+  // createHash and node:crypto is a superset.
   for (const name of builtinModules) {
     const bare = name.replace(/^node:/, "");
     if (!/^[a-z][a-z0-9_]*$/.test(bare)) continue;
     // Requiring these has host side effects; bundles can still
     // require() them explicitly like any other builtin.
-    if (["test", "repl", "cluster", "domain"].includes(bare)) continue;
-    // Existing globals stay, except crypto: the WebCrypto global has
-    // no createHash, and node:crypto is a superset (subtle/randomUUID
-    // included), so bundles expecting the Node module get it.
-    if (bare in globalThis && bare !== "crypto") continue;
+    if (["test", "repl", "cluster", "domain", "process"].includes(bare)) continue;
     try {
-      // crypto is a getter-only global; redefine it (configurable).
       Object.defineProperty(globalThis, bare, {
         value: engineRequire(bare), writable: true, configurable: true
       });
@@ -487,12 +536,48 @@ export async function createCatVodEngine(bundlePath, options = {}) {
   if (!globalThis.__catvodExports?.start) throw new Error("CatVod start export is unavailable");
   // Account credentials remain in the trusted Gateway parent process. Remote
   // CatVod bundles receive only an empty compatibility configuration.
+  // Section keys must exist even when empty: some spiders read
+  // config.<section>[field] without optional chaining (luyett TG搜:
+  // config.tgsou[t]), so a missing section throws on every search and
+  // the site silently counts as failed while other shells (which pass
+  // a full index.config.js) return results immediately. Empty objects
+  // let each spider fall back to its own defaults / config-center db.
   recordStage("bundle start调用");
+  const emptySection = () => ({});
   const startPromise = globalThis.__catvodExports.start({
     biliCookie: "",
     pans: { list: [] },
     cms: { list: [] },
-    sites: { list: [] }
+    sites: { list: [] },
+    tgsou: emptySection(),
+    tgchannel: emptySection(),
+    pansou: emptySection(),
+    panlian: emptySection(),
+    filejin: emptySection(),
+    wouniu: emptySection(),
+    wanoujuhe: emptySection(),
+    jying: emptySection(),
+    dongpian: emptySection(),
+    duse: emptySection(),
+    gyweb: emptySection(),
+    lxyy: emptySection(),
+    bilibili_all: emptySection(),
+    danmu: emptySection(),
+    t4: { list: [] },
+    catpaw: { list: [] },
+    quark: emptySection(),
+    uc: emptySection(),
+    baidu: emptySection(),
+    ali: emptySection(),
+    pan123: emptySection(),
+    tianyi: emptySection(),
+    y115: emptySection(),
+    xunlei: emptySection(),
+    pikpak: emptySection(),
+    sharemount: emptySection(),
+    mycloud: emptySection(),
+    dudb: emptySection(),
+    live: emptySection()
   });
   // 有些 bundle start() 里等网络自检永不 resolve，但服务
   // 已监听（smdl 接口本地实测）。监听就绪即继续，不等
@@ -862,11 +947,21 @@ export async function createCatVodEngine(bundlePath, options = {}) {
         delete globalThis.__catvodServer;
         delete globalThis.__catvodGenericHTTP;
       }
+      // Restore pre-bundle globals/prototypes/env/cwd so the next
+      // interface does not evaluate on this bundle's leftovers.
+      restoreHostState(hostSnapshot);
       // Same-isolate residue only dies by GC; collect on switch
       // instead of letting it balloon toward SIGABRT/jetsam.
       try { globalThis.gc?.(); } catch {}
     }
   };
+  } catch (error) {
+    // A bundle that fails to evaluate/start must not leave its
+    // globals behind for the degraded retry or the next interface.
+    forceCloseResources(resourceContext);
+    restoreHostState(hostSnapshot);
+    throw error;
+  }
   });
 }
 
