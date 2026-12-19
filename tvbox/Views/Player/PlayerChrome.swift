@@ -1888,7 +1888,9 @@ enum SeekBarTierMath {
     }
 }
 
-/// 轨 5 / 拇指半径 6→9 / 缓冲段 / 拖动时间气泡 / 拖动跟随（对齐 PlayerSeekRow）。
+/// Rex 玻璃进度条：8pt 半透明玻璃轨道（trueGlass clear，
+/// iOS 26 Liquid Glass/低版本材质兜底）+ 已播/缓存两档
+/// + 片头片尾标记；拇指半径 6→9 与拖动手势不变。
 struct PlayerSeekBar: View {
     var currentTime: Double
     var duration: Double
@@ -1924,9 +1926,14 @@ struct PlayerSeekBar: View {
             let width = max(proxy.size.width, 1)
             let thumbRadius: CGFloat = dragging ? 9 : 6
             ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.white.opacity(0.30))
-                    .frame(height: 5)
+                // 玻璃轨道本体：半透明折射面 + 高光描边，
+                // 画面透过轨道可见（Rex 同款）。
+                Color.clear
+                    .frame(height: 8)
+                    .trueGlass(in: Capsule(),
+                               tint: Color.white.opacity(0.22),
+                               clear: true)
+                    .allowsHitTesting(false)
                 // 真统一两档（Rex 模型）：有落盘缓存区间时
                 // 只画缓存档，引擎缓冲是同一批缓存内容
                 // 的内存段，不再单独画第三档；无缓存路径
@@ -1935,33 +1942,39 @@ struct PlayerSeekBar: View {
                    SeekBarTierMath.showsBufferedTier(
                        cachedCount: cachedFractions.count) {
                     Capsule()
-                        .fill(Color.white.opacity(0.40))
-                        .frame(width: width * bufferedProgress, height: 5)
+                        .fill(Color.white.opacity(0.45))
+                        .frame(width: width * bufferedProgress, height: 8)
                 }
                 // 连续缓存区间（与 AE 缓冲同色并集）：整条
                 // 连起画，拖到已缓存段秒播。
                 ForEach(Array(cachedFractions.enumerated()),
                         id: \.offset) { _, range in
                     Capsule()
-                        .fill(Color.white.opacity(0.40))
+                        .fill(Color.white.opacity(0.45))
                         .frame(width: max(
                             width * CGFloat(range.upperBound
                                             - range.lowerBound), 2),
-                               height: 5)
+                               height: 8)
                         .offset(x: width * CGFloat(range.lowerBound))
                 }
                 if progress > 0 {
+                    // 已播档：玻璃内亮芯，上亮下透渐变。
                     Capsule()
-                        .fill(Color.white.opacity(0.95))
-                        .frame(width: max(width * progress, 5), height: 5)
+                        .fill(LinearGradient(
+                            colors: [Color.white.opacity(0.98),
+                                     Color.white.opacity(0.82)],
+                            startPoint: .top, endPoint: .bottom))
+                        .frame(width: max(width * progress, 8), height: 8)
                 }
+                // 片头/片尾标记与 8pt 轨道齐平，上下不冒头
+                // （用户 2026-12-19）。
                 ForEach(Array(skipMarkFractions.enumerated()),
                         id: \.offset) { _, fraction in
                     Capsule()
                         .fill(Color.white.opacity(0.95))
-                        .frame(width: 2.5, height: 12)
+                        .frame(width: 2.5, height: 8)
                         .shadow(color: .black.opacity(0.45),
-                                radius: 1, y: 0.5)
+                                radius: 1)
                         .offset(x: min(max(
                             width * CGFloat(fraction) - 1.25, 0),
                             max(width - 2.5, 0)))
@@ -1970,7 +1983,14 @@ struct PlayerSeekBar: View {
                 Circle()
                     .fill(Color.white)
                     .frame(width: thumbRadius * 2, height: thumbRadius * 2)
-                    .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 2))
+                    .overlay(Circle().stroke(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.9),
+                                     Color.white.opacity(0.25)],
+                            startPoint: .top, endPoint: .bottom),
+                        lineWidth: 1))
+                    .shadow(color: .black.opacity(0.30),
+                            radius: 3, y: 1)
                     .offset(x: width * progress - thumbRadius)
                 if dragging, previewEnabled {
                     // 开关开时预览窗口恒显（时间恒在，有图显图

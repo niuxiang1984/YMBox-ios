@@ -25,6 +25,28 @@ final class DiscTransitionWindowController {
     /// 终帧交叉淡出在途：状态 onChange 的 dismiss 不许
     /// 抢先硬撤窗（闪一下根源之一）。
     private var isFadingOut = false
+    /// 收尾淡出预备：真页状态先落定（触发 onChange
+    /// 撤窗）再起淡出，期间撤窗请求一律让路。旧版
+    /// 状态变更的 onChange 抢在 fadeOut 前 dismiss，
+    /// 快照窗瞬撤、播放 cover 还在关闭中，露一帧黑
+    /// 再跳真页（用户 2026-12-19 录屏逐帧）。
+    private var isDismissHeld = false
+    /// 快照 reveal 动画真正播完时刻：finish 计时与
+    /// 动画起点有同步开销差，未播完不许起淡出。
+    private var snapshotRevealEndTime: CFTimeInterval = 0
+
+    var snapshotRevealFinished: Bool {
+        !snapshotRevealActive
+            || CACurrentMediaTime() >= snapshotRevealEndTime
+    }
+
+    func holdDismissForRevealFinish() {
+        isDismissHeld = true
+    }
+
+    func releaseDismissHold() {
+        isDismissHeld = false
+    }
 
     private init() {}
 
@@ -69,9 +91,14 @@ final class DiscTransitionWindowController {
         }
         snapshotRevealActive = true
         isFadingOut = false
+        isDismissHeld = false
         window?.alpha = 1
         root.showSnapshotReveal(
             image: image, duration: duration)
+        // 动画下一帧才真正起播，播完时刻留一帧余量，
+        // finish 据此等齐再淡出，不截断展开末段。
+        snapshotRevealEndTime = CACurrentMediaTime()
+            + duration + 1.0 / 60.0
         return true
     }
 
@@ -182,10 +209,12 @@ final class DiscTransitionWindowController {
     func fadeOutAndDismiss(duration: TimeInterval = 0.18,
                            completion: (() -> Void)? = nil) {
         guard let window, !isFadingOut else {
+            isDismissHeld = false
             dismiss()
             completion?()
             return
         }
+        isDismissHeld = false
         isFadingOut = true
         UIView.animate(withDuration: duration, animations: {
             window.alpha = 0
@@ -211,9 +240,9 @@ final class DiscTransitionWindowController {
     }
 
     func dismiss() {
-        // 淡出在途时状态 onChange 的撤窗请求让路，
-        // 淡出完成回调再真撤。
-        guard !isFadingOut else { return }
+        // 淡出在途/收尾预备时状态 onChange 的撤窗
+        // 请求让路，淡出完成回调再真撤。
+        guard !isFadingOut, !isDismissHeld else { return }
         guard let window else {
             if !keepMainWindowBlack { restoreMainWindowBackgrounds() }
             return

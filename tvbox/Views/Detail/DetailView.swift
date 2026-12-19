@@ -902,7 +902,10 @@ struct DetailView: View {
         // 透明度跟随系统清透/着色/降低透明度），导航栏背景隐藏、
         // 海报仍延伸到栏下；低版本隐藏系统导航栏走自绘圆钮。
         // dock 两条路径都隐藏。
-        .detailTopBar(native: usesNativeTopBar && !discRevealing && !showFullScreen) { nativeTopBarContent }
+        // reveal 期间原生顶栏保持挂载（转场窗盖住看不见）：
+        // 摘掉会改安全区几何，真页收尾恢复时整页下跳一截
+        // 与快照终帧错位（用户 2026-12-19 录屏）。
+        .detailTopBar(native: usesNativeTopBar && !showFullScreen) { nativeTopBarContent }
         .toolbar(.hidden, for: .tabBar)
         // 详情全屏：通知根视图隐藏悬浮 dock（旧版 dock 浮层一直盖在
         // 详情底部，看起来不是全屏）。
@@ -1080,7 +1083,7 @@ struct DetailView: View {
             guard TmdbSettings.isActive else { tmdbMatch = nil; return }
             tmdbMatch = await TmdbService.shared.match(name: displayName, year: displayYear)
             // 备机按片头点预 load 需试 TMDB 名口径的片头标记。
-            viewModel.tmdbTitleForSkipMarks = tmdbMatch?.title ?? "" 
+            viewModel.tmdbTitleForSkipMarks = tmdbMatch?.title ?? ""
         }
         // 海报样式=轮播：仅详情头图 10 秒交叉淡入轮换 TMDB 海报组（交叉淡入淡出）；
         // 固定/随机档不启动。Reduce Motion 不自动轮换。
@@ -3284,12 +3287,14 @@ struct DetailView: View {
         // 走下面真页逐帧兜底。
         if DiscTransitionWindowController.shared
             .revealSnapshot(duration: 0.26) {
-            // 快照 reveal 期间真页保持 progress=0 全隐、
-            // 下垫纯黑：旧版置 1 让浅色真页整页提前全显，
-            // 快照窗口外只要转场窗任一层透一帧就露白底
-            // （用户 2026-12-19）。收尾撤 modifier 时
-            // 真页在快照淡出下交叉接管。
-            discRevealProgress = 0
+            // 快照 reveal 期间真页 progress=1 全尺寸
+            // 预渲染在不透明转场窗下（窗/黑幕/容器/
+            // hosting/快照图全黑不透明，白底排查
+            // 2026-12-19 已逐层封死）：收尾淡出时真页
+            // 已是终帧几何，交叉淡出无黑闪无跳。旧版
+            // progress=0 全隐垫黑，淡出先露黑底、真页
+            // 再整页跳入（用户 2026-12-19 录屏）。
+            discRevealProgress = 1
             return
         }
         DiscTransitionWindowController.shared
@@ -3311,7 +3316,26 @@ struct DetailView: View {
     /// 终帧即真详情本身，无快照交换、无闪。
     private func finishDiscExit() {
         guard discExiting, showFullScreen, !discExitBlackWait else { return }
+        #if os(iOS)
+        // 快照展开未真正播完先等齐：finish 计时与动画
+        // 起点有同步差，提前淡出截断末段露黑边跳帧。
+        if DiscTransitionWindowController.shared
+            .snapshotRevealActive,
+           !DiscTransitionWindowController.shared
+            .snapshotRevealFinished {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.02) { finishDiscExit() }
+            return
+        }
+        // 先锁撤窗再改状态：状态 onChange 的 dismiss
+        // 抢在淡出前撤窗是黑闪根源（见控制器注释）。
+        DiscTransitionWindowController.shared
+            .holdDismissForRevealFinish()
+        #endif
         isFullScreenDismissing = true
+        // 选集行钉位在淡出前落定，真页终帧几何与快照
+        // 交叉时不再滚动跳动。
+        episodeScrollID = viewModel.selectedEpisodeIndex
         #if os(iOS)
         discExitBlackHold = true
         var transaction = Transaction()
@@ -3326,16 +3350,21 @@ struct DetailView: View {
             .snapshotRevealActive {
             DiscTransitionWindowController.shared
                 .clearSnapshotReveal()
-            // 主窗底色与真页黑底等淡出完成再恢复：旧版
-            // 淡出刚起就恢复，浅色主窗/真页在半透快照
-            // 下露白（用户 2026-12-19）。
-            DiscTransitionWindowController.shared
-                .fadeOutAndDismiss(duration: 0.12) {
-                    discExitBlackHold = false
-                    DiscTransitionWindowController.shared
-                        .restoreMainWindowBackgrounds()
-                }
+            // 等真页终帧提交一帧再起淡出：同帧淡出时
+            // 真页还没渲染到合成器，半透快照下先露黑底
+            // 一帧（用户 2026-12-19 录屏）。主窗底色与
+            // 真页黑底等淡出完成再恢复，防露白。
+            DispatchQueue.main.async {
+                DiscTransitionWindowController.shared
+                    .fadeOutAndDismiss(duration: 0.12) {
+                        discExitBlackHold = false
+                        DiscTransitionWindowController.shared
+                            .restoreMainWindowBackgrounds()
+                    }
+            }
         } else {
+            DiscTransitionWindowController.shared
+                .releaseDismissHold()
             DiscTransitionWindowController.shared.dismiss()
             discExitBlackHold = false
             DiscTransitionWindowController.shared

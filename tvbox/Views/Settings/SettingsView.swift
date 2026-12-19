@@ -2028,6 +2028,10 @@ struct SectionCard<Content: View>: View {
 }
 
 struct SettingsRow: View {
+    /// 绑定种子色直接算色：AppTheme.primary 静态读 UserDefaults，
+    /// NavigationLink 标签在换主题返回时不会自行重算，曾出现上方四行仍红。
+    @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
+    private var seedColor: Color { Color(hex: AppTheme.normalizedSeedColorHex(seedColorHex) ?? AppTheme.defaultSeedColorHex) }
     let icon: String
     let title: String
     var subtitle: String? = nil
@@ -2046,13 +2050,14 @@ struct SettingsRow: View {
                 rowContent
             }
         }
+        .id(seedColorHex)
     }
-    
+
     private var rowContent: some View {
         HStack(spacing: 16) {
             Image(systemName: icon)
                 .font(.system(size: 16))
-                .foregroundColor(AppTheme.primary)
+                .foregroundColor(seedColor)
                 .frame(width: 24)
             
             VStack(alignment: .leading, spacing: 2) {
@@ -2088,13 +2093,15 @@ struct SettingsRow: View {
 
 /// 与设置项共用同一图标列和内容起点的说明行。
 struct SettingsHelpRow: View {
+    @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
+    private var seedColor: Color { Color(hex: AppTheme.normalizedSeedColorHex(seedColorHex) ?? AppTheme.defaultSeedColorHex) }
     let text: String
 
     var body: some View {
         HStack(alignment: .top, spacing: 16) {
             Image(systemName: "info.circle")
                 .font(.system(size: 16))
-                .foregroundColor(AppTheme.primary)
+                .foregroundColor(seedColor)
                 .frame(width: 24)
 
             Text(text)
@@ -2106,11 +2113,14 @@ struct SettingsHelpRow: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .id(seedColorHex)
     }
 }
 
 /// 开关行：整行可点切换（开关本身不接收点击，避免与整行手势双触发）。
 struct SettingsToggleRow: View {
+    @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
+    private var seedColor: Color { Color(hex: AppTheme.normalizedSeedColorHex(seedColorHex) ?? AppTheme.defaultSeedColorHex) }
     let icon: String
     let title: String
     var subtitle: String? = nil
@@ -2120,7 +2130,7 @@ struct SettingsToggleRow: View {
         HStack(spacing: 16) {
             Image(systemName: icon)
                 .font(.system(size: 16))
-                .foregroundColor(AppTheme.primary)
+                .foregroundColor(seedColor)
                 .frame(width: 24)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -2139,7 +2149,7 @@ struct SettingsToggleRow: View {
 
             Toggle("", isOn: $isOn)
                 .labelsHidden()
-                .tint(AppTheme.primary)
+                .tint(seedColor)
                 .allowsHitTesting(false)
         }
         .padding(.horizontal, 16)
@@ -2150,11 +2160,14 @@ struct SettingsToggleRow: View {
         .accessibilityLabel(title)
         .accessibilityValue(isOn ? "开" : "关")
         .accessibilityAddTraits(.isButton)
+        .id(seedColorHex)
     }
 }
 
 /// 滑杆行：拖动中只改草稿值，松手（onEditingChanged=false）才回调落盘。
 struct SettingsSliderRow: View {
+    @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
+    private var seedColor: Color { Color(hex: AppTheme.normalizedSeedColorHex(seedColorHex) ?? AppTheme.defaultSeedColorHex) }
     let icon: String
     let title: String
     let valueText: String
@@ -2168,7 +2181,7 @@ struct SettingsSliderRow: View {
             HStack(spacing: 16) {
                 Image(systemName: icon)
                     .font(.system(size: 16))
-                    .foregroundColor(AppTheme.primary)
+                    .foregroundColor(seedColor)
                     .frame(width: 24)
                 Text(title)
                     .font(.body)
@@ -2183,11 +2196,12 @@ struct SettingsSliderRow: View {
                     onCommit()
                 }
             }
-            .tint(AppTheme.primary)
+            .tint(seedColor)
             .padding(.leading, 40)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
+        .id(seedColorHex)
     }
 }
 

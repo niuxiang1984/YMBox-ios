@@ -60,6 +60,8 @@ struct ContentView: View {
     @State private var setupInputTarget: ApiInputTarget = .vod
     /// 种子色（首页批次写入）；绑定它使种子色变化时根视图重绘，tint 随 AppTheme.primary 更新。
     @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
+    /// 由绑定值直接算色：静态 AppTheme.primary 在原生 TabView tint 上曾不刷新（换蓝后 dock 仍红）。
+    private var seedColor: Color { Color(hex: AppTheme.normalizedSeedColorHex(seedColorHex) ?? AppTheme.defaultSeedColorHex) }
     /// 导航栏隐藏直播（偏好设置）：隐藏底栏/侧栏直播入口。
     @AppStorage(HawkConfig.PREF_HIDE_LIVE_TAB) private var hideLiveTab = false
     
@@ -73,7 +75,7 @@ struct ContentView: View {
                 setupView
             }
         }
-        .tint(AppTheme.primary)
+        .tint(seedColor)
         .onChange(of: hideLiveTab) { _, hidden in
             // 隐藏直播时若正停在直播页，回首页，避免落到无入口的页面。
             #if os(iOS)
@@ -413,7 +415,7 @@ struct ContentView: View {
         // dock 玻璃自带折射，不需要这层边缘材质。只关底部
         // 一边，dock 本体玻璃/收缩不变。
         .scrollEdgeEffectHidden(true, for: .bottom)
-        .tint(AppTheme.primary)
+        .tint(seedColor)
         .onChange(of: selectedTab) { _, _ in
             HapticManager.shared.selection()
         }
@@ -472,7 +474,7 @@ struct ContentView: View {
                         } label: {
                             Image(systemName: dockItems.first(where: { $0.tab == selectedTab })?.icon ?? "house")
                                 .font(.system(size: 20, weight: .semibold))
-                                .foregroundStyle(AppTheme.primary)
+                                .foregroundStyle(seedColor)
                                 .frame(width: 64, height: 64)
                                 .contentShape(Circle())
                         }
@@ -545,7 +547,7 @@ struct ContentView: View {
                 Text("搜索")
                     .font(.system(size: 10, weight: .semibold))
             }
-            .foregroundStyle(selectedTab == 5 ? AppTheme.primary
+            .foregroundStyle(selectedTab == 5 ? seedColor
                              : (colorScheme == .dark ? Color.white : Color.black))
             .frame(width: 64, height: 64)
             .contentShape(Circle())
@@ -983,7 +985,7 @@ struct ConfigRestoreView: View {
                 Text(error).font(.callout).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center).textSelection(.enabled)
                 HStack(spacing: 16) {
-                    Button("重试", action: retry).buttonStyle(.borderedProminent).tint(AppTheme.primary)
+                    Button("重试", action: retry).buttonStyle(.borderedProminent).tint(seedColor)
                     Button("修改接口", action: edit).buttonStyle(.bordered)
                 }
             } else {
@@ -1073,6 +1075,8 @@ struct YMMusicGlassTabBar: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
+    private var seedColor: Color { Color(hex: AppTheme.normalizedSeedColorHex(seedColorHex) ?? AppTheme.defaultSeedColorHex) }
 
     /// Finger x (in content space) while actively dragging the pill; nil at rest.
     @State private var dragX: CGFloat?
@@ -1129,7 +1133,7 @@ struct YMMusicGlassTabBar: View {
             Text(item.title)
                 .font(.system(size: titleSize, weight: .semibold))
         }
-        .foregroundStyle(isSelected ? AppTheme.primary : unselectedColor)
+        .foregroundStyle(isSelected ? seedColor : unselectedColor)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
     }
