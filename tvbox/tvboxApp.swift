@@ -61,7 +61,16 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
             forName: UIApplication.willEnterForegroundNotification,
             object: nil, queue: .main
         ) { _ in
-            Task { await SpiderGatewayService.shared.heartbeatOrHeal() }
+            // 延后心跳：空闲后台网关监听已被轻量停服，回
+            // 前台 resume 命令经 JS 0.5 秒轮询才重监听。
+            // 心跳立刻探活必然连不上、误判引擎死走 repair
+            // 重建，与 resume 竞态（2026-12-19 暂停熄屏
+            // 唤醒闪退，末条面包屑「网关回前台恢复监听」，
+            // 未到「回前台播放恢复」）。先等 resume 落地。
+            Task {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                await SpiderGatewayService.shared.heartbeatOrHeal()
+            }
         }
         return true
     }

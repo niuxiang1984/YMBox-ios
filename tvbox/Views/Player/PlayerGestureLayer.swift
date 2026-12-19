@@ -26,20 +26,18 @@ enum PlayerDoubleTapZone {
 ///   右半竖滑真改系统音量（MPVolumeView 滑杆，见 PlayerSystemVolume）
 /// - 捏合缩放 1~3；锁定态只响应单击（闪现解锁钮）
 ///
-/// 挂载方式（2026-12-18 iPad 手势全灭修复）：不再作独立
-/// overlay 层压在控制栏之下——控制栏可见时其覆盖层
-/// （GeometryReader/VStack 全屏容器）在 iPad 上拦截命中，
-/// 单击隐藏/双击/滑动全无反应，隐藏时关命中又能呼出。
-/// 改 ViewModifier 以 simultaneousGesture 挂播放器根容器：
-/// 无论命中落在哪个子层手势都识别，按钮区靠
-/// isInChromeZone 守卫让给按钮，中间播放圆钮靠
-/// centerPlayButtonVisible 守卫让给圆钮。
-/// 单击/双击也必须 simultaneous（2026-12-18 回归修复）：
-/// 祖先 .gesture 独占识别会取消子层 Button 按压，守卫只挡
-/// 回调挡不住手势消费，表现为手机控制栏很多按钮点不了；
-/// simultaneous 与按钮并行识别，按钮照常触发，空白区
-/// 点按仍由本层处理，按钮区回调被守卫吞掉不误切控制栏。
-struct PlayerGestureLayer: ViewModifier {
+/// 挂载方式（2026-12-19 iPad 按钮全灭修复）：独立 overlay
+/// 层压在控制栏之下、画面之上。祖先 simultaneousGesture
+/// 挂根容器在 iPad 上仍与子层 SwiftUI Button 竞争并取消
+/// 按压（守卫只挡回调挡不住手势消费），表现为只能呼出
+/// 控制栏、除投屏（UIKit AVRoutePickerView，不走 SwiftUI
+/// 手势图）外按钮全无反应；手机端同构风险一并消除。
+/// 本层只吃空白区命中：控制栏按钮/进度条/弹窗在上层
+/// 天然优先，空白区点按/双击/滑动落到本层；按钮区另有
+/// isInChromeZone 守卫防底栏空白误切控制栏。控制栏
+/// 容器（VStack/Spacer/frame）不自带命中形状，空白穿透
+/// 到本层；渐变底已关命中。
+struct PlayerGestureLayer: View {
     // MARK: - Callbacks
     /// 横滑预览目标秒数；nil 表示预览结束。
     var onSeekPreview: (Double?) -> Void = { _ in }
@@ -181,27 +179,29 @@ struct PlayerGestureLayer: ViewModifier {
 
     // MARK: - Body
 
-    func body(content: Content) -> some View {
-        content
-            // 单击/双击：simultaneousGesture 挂根容器，控制栏
-            // 覆盖层拦截命中也不影响识别（祖先手势在识别链
-            // 上），且不取消子层 Button 按压——.gesture 独占
-            // 识别会吞按钮点击（守卫只挡回调），已证伪。
-            // 按钮区另有 isInChromeZone 守卫吞回调不误切。
-            // 弹窗/报错层/停用时全停。
-            .simultaneousGesture(tapGestures,
-                                 including: gesturesActive ? .all : .none)
+    var body: some View {
+        // 全屏透明命中面：只接控制栏之下的空白区触摸，
+        // 按钮/进度条/弹窗在上层先命中，本层不与之竞争。
+        Color.clear
+            .contentShape(Rectangle())
+            // 单击/双击：本层独占识别（双击优先），按钮区
+            // 触摸根本落不到本层；底栏空白另有
+            // isInChromeZone 守卫吞回调不误切。
+            // 弹窗/报错层/停用时整层关命中。
+            .gesture(tapGestures,
+                     including: gesturesActive ? .all : .none)
             // 拖动（横滑进度/左亮度/右音量）控制栏显隐都可用：
-            // minimumDistance 12，按钮点按无位移不识别、不吞点；
-            // 起手在按钮区由 isInChromeZone 守卫让给按钮。
+            // minimumDistance 12，点按无位移不识别；
+            // 起手在底栏区由 isInChromeZone 守卫让给进度条。
             .simultaneousGesture(dragGesture,
                                  including: gesturesActive ? .all : .none)
             // 长按串联 DragGesture(minimumDistance: 0) 落指即识别，
-            // 会取消按钮按压，控制栏可见时仍停用。
+            // 控制栏可见时仍停用（保持既有口径）。
             .simultaneousGesture(longPressGesture,
                                  including: gesturesActive && !controlsVisible ? .all : .none)
             .simultaneousGesture(pinchGesture,
                                  including: gesturesActive ? .all : .none)
+            .allowsHitTesting(gesturesActive)
             .overlay {
                 if enabled {
                     gestureIndicatorOverlay

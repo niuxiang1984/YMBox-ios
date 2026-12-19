@@ -130,7 +130,12 @@ struct AudioModeView: View {
             let size = Self.fullScreenSize(proxySize: proxy.size,
                                            insets: insets)
             ZStack {
+                // 点按呼出控制栏挂背景层（控件之下）：祖先
+                // simultaneousGesture 在 iPad 取消 SwiftUI
+                // 按钮按压（2026-12-19 点播面实证）。
                 background
+                    .contentShape(Rectangle())
+                    .onTapGesture { showControls() }
                 if size.height >= size.width {
                     portraitLayout(size: size, insets: insets)
                 } else {
@@ -142,8 +147,6 @@ struct AudioModeView: View {
                 }
             }
         }
-        .contentShape(Rectangle())
-        .simultaneousGesture(TapGesture().onEnded { showControls() })
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.35),
                    value: controlsVisible)
         .task(id: interactionToken) { await autoHideControls() }

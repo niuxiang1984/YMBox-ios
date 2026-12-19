@@ -390,6 +390,20 @@ final class SparseMediaCache: @unchecked Sendable {
     private var blockFailureCount = 0
     private var blockCancelCount = 0
     private var blockRetryCount = 0
+    /// 块失败熔断（2026-12-19 诊断：块184 error=-1004
+    /// 失败/重试各19261次刷屏）：上游连接拒绝时引擎
+    /// 立即重发同一 Range，每次又重试一遍形成风暴，
+    /// 耗电且把诊断刷没。同集同上游连续失败3次熔断
+    /// 5秒，期间立即回失败让引擎走换线/重解析，不再
+    /// 真连上游；过期或换上游自动恢复。日志10秒节流。
+    private var blockFailureCircuit: [String: (upstream: String,
+        until: Date, consecutive: Int, errorCode: Int?)] = [:]
+    private var blockFailureLogAt = Date.distantPast
+    private var blockFailureSuppressed = 0
+    /// 删除前快照：诊断常在退出删除后导出，实扫0/
+    /// 登记集0是删后口径，与会话累计命中/拉取对不上
+    /// 易误判没缓存。删前留实扫/登记集/前沿供对账。
+    private var lastDeleteSnapshot = ""
 
     struct BlockFetchOutcome {
         var http: HTTPURLResponse?
@@ -1144,6 +1158,18 @@ final class SparseMediaCache: @unchecked Sendable {
         upstream: URL, headers: [String: String],
         onChunk: ((Data) -> Void)?) async -> BlockFetchOutcome {
         let blockStart = index * Self.blockSize
+        lock.lock()
+        if let circuit = blockFailureCircuit[key],
+           circuit.upstream == upstream.absoluteString,
+           circuit.until > Date() {
+            blockFailureSuppressed += 1
+            let errorCode = circuit.errorCode
+            lock.unlock()
+            return BlockFetchOutcome(http: nil, data: Data(),
+                                     errorCode: errorCode,
+                                     cancelled: false)
+        }
+        lock.unlock()
         var last = BlockFetchOutcome(http: nil, data: Data(),
                                      errorCode: nil, cancelled: false)
         for attempt in 0..<2 {
@@ -1176,6 +1202,9 @@ final class SparseMediaCache: @unchecked Sendable {
                Int64(last.data.count) == expected {
                 writeBlock(key: key, index: index, data: last.data,
                            expected: expected)
+                lock.lock()
+                blockFailureCircuit.removeValue(forKey: key)
+                lock.unlock()
                 return last
             }
             // 403/429 是上游拒绝（签名失效/并发风控）：
@@ -1188,8 +1217,32 @@ final class SparseMediaCache: @unchecked Sendable {
                 break
             }
         }
-        lock.lock(); blockFailureCount += 1; lock.unlock()
+        lock.lock()
+        blockFailureCount += 1
+        let prior = blockFailureCircuit[key]
+        let consecutive = (prior?.upstream
+            == upstream.absoluteString ? prior!.consecutive : 0) + 1
+        blockFailureCircuit[key] = (
+            upstream: upstream.absoluteString,
+            until: consecutive >= 3
+                ? Date().addingTimeInterval(5) : .distantPast,
+            consecutive: consecutive, errorCode: last.errorCode)
+        lock.unlock()
         return last
+    }
+
+    /// 块失败日志节流：10秒一条，附抑制条数。
+    func shouldLogBlockFailure() -> Int? {
+        lock.lock(); defer { lock.unlock() }
+        guard Date().timeIntervalSince(blockFailureLogAt) >= 10
+        else {
+            blockFailureSuppressed += 1
+            return nil
+        }
+        blockFailureLogAt = Date()
+        let suppressed = blockFailureSuppressed
+        blockFailureSuppressed = 0
+        return suppressed
     }
 
     /// 预载片头走稀疏缓存块：已落盘块直接复用计数，
@@ -1715,6 +1768,12 @@ final class SparseMediaCache: @unchecked Sendable {
     func clearAll(reason: String) {
         cancelPrefetch(reason: reason)
         let size = Self.directorySize(PrebufferCacheService.cacheDirectory)
+        lock.lock()
+        lastDeleteSnapshot = "删前快照 \(reason) 实扫\(size / 1024 / 1024)MB"
+            + " 登记集\(contexts.count)"
+            + " 已连续\(Int(continuousFrontier * 100))%"
+            + " @\(ISO8601DateFormatter().string(from: Date()))"
+        lock.unlock()
         try? FileManager.default.removeItem(
             at: PrebufferCacheService.cacheDirectory)
         let tmp = FileManager.default.temporaryDirectory
@@ -3462,6 +3521,8 @@ final class SparseMediaCache: @unchecked Sendable {
         let concurrency = prefetchConcurrencyLimit
         let headStates = headPrefetchStates
         let lastHeadKey = lastHeadPrefetchKey
+        let deleteSnapshot = lastDeleteSnapshot
+        let suppressed = blockFailureSuppressed
         lock.unlock()
         let total = hit + miss
         let rate = total > 0 ? Int(Double(hit) * 100 / Double(total)) : 0
@@ -3489,6 +3550,13 @@ final class SparseMediaCache: @unchecked Sendable {
             + " 并发上限\(concurrency) 在途块\(inflight)"
             + " 预载闸门\(gateCount) 挂起\(suspended)"
             + " 不可用退避剩余\(unavailableLeft)s")
+        if !deleteSnapshot.isEmpty {
+            lines.append(deleteSnapshot
+                + "（导出时实扫/登记集为删后口径）")
+        }
+        if suppressed > 0 {
+            lines.append("块失败熔断/日志节流抑制\(suppressed)次")
+        }
         lines.append("守卫 \(guardNote)")
         lines.append("探活 \(probeNote)")
         lines.append(
@@ -3941,10 +4009,14 @@ final class CachedDirectStream: @unchecked Sendable {
                 // 失败定性面包屑（不带地址）：块号/状态码/
                 // 错误码区分上游拒绝、Range 不支持与断流，
                 // 备机 No response/正式 load 秒失败靠它定位。
-                cache.log("缓存代理上游块失败 块\(index) "
-                    + "status=\(outcome.http?.statusCode ?? 0) "
-                    + "error=\(outcome.errorCode.map(String.init) ?? "无") "
-                    + "已收\(outcome.data.count)/\(blockExpected)字节")
+                if let suppressed = cache.shouldLogBlockFailure() {
+                    cache.log("缓存代理上游块失败 块\(index) "
+                        + "status=\(outcome.http?.statusCode ?? 0) "
+                        + "error=\(outcome.errorCode.map(String.init) ?? "无") "
+                        + "已收\(outcome.data.count)/\(blockExpected)字节"
+                        + (suppressed > 0
+                            ? "（节流抑制\(suppressed)条/熔断拦截）" : ""))
+                }
                 // 已发头后上游真失败（已重试 1 次）：断流
                 // 明示，引擎走换线/重解析；不写半块、不拼
                 // 数据。诊断只在汇总计数，不逐块刷屏。

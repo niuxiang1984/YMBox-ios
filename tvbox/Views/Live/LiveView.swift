@@ -253,8 +253,25 @@ struct LiveView: View {
             // 上下滑动换频道（用户 2026-12-15）：上滑下一台、
             // 下滑上一台，换台反转设置取反。透明层接手势，
             // 播放面不重建；单击全屏/OSD 走外层 onTapGesture。
+            // 单击/长按同挂此层（控制按钮之下）：祖先
+            // onTapGesture 在 iPad 取消 SwiftUI 按钮按压
+            // （2026-12-19 点播面实证），按钮天然优先。
             Color.clear
                 .contentShape(Rectangle())
+                .onTapGesture {
+                    // 非全屏单击进全屏；全屏单击切换 OSD（对齐 Android）。
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if isFullScreen {
+                            overlayVisible.toggle()
+                        } else {
+                            isFullScreen = true
+                            overlayVisible = true
+                        }
+                    }
+                }
+                .onLongPressGesture {
+                    showSettingsSheet = true
+                }
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 40)
                         .onEnded { value in
@@ -341,9 +358,7 @@ struct LiveView: View {
         .clipped()
         #if os(macOS)
         .simultaneousGesture(channelSwipeGesture)
-        #endif
         .onTapGesture {
-            // 非全屏单击进全屏；全屏单击切换 OSD（对齐 Android）。
             withAnimation(.easeInOut(duration: 0.2)) {
                 if isFullScreen {
                     overlayVisible.toggle()
@@ -356,6 +371,7 @@ struct LiveView: View {
         .onLongPressGesture {
             showSettingsSheet = true
         }
+        #endif
     }
 
     @ViewBuilder

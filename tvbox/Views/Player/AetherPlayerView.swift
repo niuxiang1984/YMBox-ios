@@ -2143,6 +2143,15 @@ final class AetherPlayerSessionController: ObservableObject {
                         text = NetSpeedFormat.display(
                             bytesPerSecond: rate)
                     } else if upstream == self.lastUpstreamBytes,
+                              // 缓存代理/回环地址不回退遥测：
+                              // 遥测测引擎从本机代理收数据
+                              // （命中缓存的回环交付可冲
+                              // 100+MB/s），缓存条却不动，
+                              // 与真实下载脱节（2026-12-19）。
+                              // 此路径只显上游到达速率，
+                              // 不动即0。真直连才回退遥测。
+                              !(self.currentURLString?.contains(
+                                "127.0.0.1") ?? false),
                               let mbps = telemetry?
                                 .networkThroughputMbps, mbps > 0 {
                         text = NetSpeedFormat.display(
@@ -2877,20 +2886,10 @@ struct AetherPlayerContentView: View {
                     onSelectRate: { controller.setPlaybackRate($0) }))
             }
         }
-        .overlay {
-            if interactive, audioMode?.wrappedValue != true {
-                PlayerChromeOverlay(
-                    state: chrome,
-                    context: chromeContext,
-                    model: chromeModel,
-                    actions: chromeActions
-                ) {
-                    EmptyView()
-                }
-            }
-        }
         #if os(iOS)
-        .modifier(
+        // 手势层在控制栏之下：只吃空白区，按钮天然优先
+        // （祖先手势在 iPad 取消 SwiftUI 按钮按压）。
+        .overlay {
             PlayerGestureLayer(
                 onSeekPreview: { seconds in
                     scrubPreviewSeconds = seconds
@@ -2921,8 +2920,20 @@ struct AetherPlayerContentView: View {
                 currentTime: controller.currentTimeSeconds,
                 duration: controller.durationSeconds
             )
-        )
+        }
         #endif
+        .overlay {
+            if interactive, audioMode?.wrappedValue != true {
+                PlayerChromeOverlay(
+                    state: chrome,
+                    context: chromeContext,
+                    model: chromeModel,
+                    actions: chromeActions
+                ) {
+                    EmptyView()
+                }
+            }
+        }
         // 弹幕弹窗走播放器内 overlay（非系统 sheet）：系统
         // sheet dimming 会把整屏压黑且 SwiftUI 关不掉，
         // overlay 单层轻 scrim 下播放画面保留可见。

@@ -171,10 +171,21 @@ final class MobileSpiderGateway {
         MPNowPlayingInfoCenter.default().playbackState == .playing
     }
 
+    /// 暂停中的播放会话（Now Playing 信息还在）：熄屏唤醒
+    /// 要立刻续播，网关/bundle 监听拆掉再重建正是唤醒
+    /// 闪退的竞态面（2026-12-19 暂停一分钟自动熄屏，
+    /// 开屏闪退；末条面包屑「网关回前台恢复监听」）。
+    /// 监听 socket 空闲常驻耗电可忽略，暂停会话期间不
+    /// 轻量停服；退出播放清 Now Playing 后恢复停服。
+    private var hasPausedPlaybackSession: Bool {
+        MPNowPlayingInfoCenter.default().nowPlayingInfo != nil
+    }
+
     private func suspendIfIdle() {
         guard UIApplication.shared.applicationState == .background,
               !BackgroundKeepAlive.shared.hasActiveReason,
-              !isPlayingNow else { return }
+              !isPlayingNow,
+              !hasPausedPlaybackSession else { return }
         // 给 JS 线程留出关监听的时间：无后台任务时进程
         // 可能立刻被挂起，命令要等回前台才被轮询到，那时
         // 又会被 resume 覆盖（队列只保留最新意图），等于

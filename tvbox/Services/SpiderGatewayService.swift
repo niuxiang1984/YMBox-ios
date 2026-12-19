@@ -656,9 +656,24 @@ final class SpiderGatewayService {
             CrashLogStore.breadcrumb("引擎心跳跳过 目录在途")
             return
         }
-        let health = await engineHealth()
+        var health = await engineHealth()
         guard health.configured else { return }
+        if !health.ok {
+            // 回前台 resume 重监听可能还没落地（JS 轮询
+            // 0.5 秒一拍 + bundle 监听重建），首探连不上
+            // 不等于引擎死。隔 2.5 秒复查一次，仍死才
+            // 自愈，避免 repair 与 resume 双路重建竞态
+            // （2026-12-19 暂停熄屏唤醒闪退）。
+            CrashLogStore.breadcrumb("引擎心跳首探失败 复查中")
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            health = await engineHealth()
+            if health.ok {
+                CrashLogStore.breadcrumb("引擎心跳复查恢复")
+            }
+        }
         if health.ok, health.queuedInvokes <= 12 { return }
+        CrashLogStore.breadcrumb(
+            "引擎心跳自愈 ok=\(health.ok) 队列=\(health.queuedInvokes)")
         _ = await healGate.heal { [self] in
             await self.restartEngineSession(bundleURL: nil)
         }

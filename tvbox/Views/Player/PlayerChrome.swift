@@ -751,22 +751,24 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             let portraitActions = isFullScreen && width < 560
             ZStack {
                 // 顶栏（内联无顶栏；竖屏动作行下移到底栏，对齐 Android portraitActions）
+                // 顶/底栏只占自身高度贴边（不用 VStack+Spacer
+                // 全屏容器）：空白区命中穿透到下层手势层，
+                // 控制栏可见时点空白仍能隐藏（2026-12-19
+                // 手势层改控制栏之下 overlay）。
                 if let context, isFullScreen {
-                    VStack(spacing: 0) {
-                        topBar(context: context, showActions: !portraitActions, width: width, insets: insets)
-                        Spacer()
-                    }
-                    .opacity(state.showControls && !state.locked && delayedErrorMessage == nil ? 1 : 0)
-                    .allowsHitTesting(controlsHitTesting)
+                    topBar(context: context, showActions: !portraitActions, width: width, insets: insets)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity,
+                               alignment: .top)
+                        .opacity(state.showControls && !state.locked && delayedErrorMessage == nil ? 1 : 0)
+                        .allowsHitTesting(controlsHitTesting)
                 }
 
                 // 底栏：隐形时禁用点击（修复旧版 opacity 0 仍可点）
-                VStack(spacing: 0) {
-                    Spacer()
-                    bottomBar(width: width, portraitActions: portraitActions, insets: insets)
-                }
-                .opacity(state.showControls && !state.locked && delayedErrorMessage == nil ? 1 : 0)
-                .allowsHitTesting(controlsHitTesting)
+                bottomBar(width: width, portraitActions: portraitActions, insets: insets)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: .bottom)
+                    .opacity(state.showControls && !state.locked && delayedErrorMessage == nil ? 1 : 0)
+                    .allowsHitTesting(controlsHitTesting)
 
                 if delayedErrorMessage == nil {
                     sideButtons(width: width, insets: insets)
@@ -1869,7 +1871,8 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 .transition(.opacity)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // 不设全屏 frame：中心圆钮靠父 ZStack 居中，
+        // 空白命中穿透到下层手势层。
     }
 
     @ViewBuilder

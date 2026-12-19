@@ -93,13 +93,24 @@ export async function startMobileGateway(bridge, dependencies = {}) {
           console.error("CatVod suspend skipped: requests still in flight");
           return;
         }
+        recordStage("网关停服开始");
         await gateway.suspend();
+        // Reclaim same-isolate residue before iOS freezes the
+        // process: a bloated heap is the standing SIGABRT/
+        // jetsam suspect on wake (2026-12-19 paused screen-off
+        // wake crash), and suspend is the last cheap moment.
+        try { globalThis.gc?.(); } catch {}
+        recordStage("网关停服完成");
       } else if (command === "resume") {
+        recordStage("网关恢复开始");
         address = await gateway.resume();
         bridge.ready(`http://127.0.0.1:${address.port}`);
+        recordStage("网关恢复完成");
       } else if (command === "repair") {
+        recordStage("网关修复开始");
         address = await gateway.relisten();
         bridge.ready(`http://127.0.0.1:${address.port}`);
+        recordStage("网关修复完成");
       }
     }).catch(error =>
       console.error("CatVod lifecycle", command, "failed:",

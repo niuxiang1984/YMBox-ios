@@ -517,9 +517,10 @@ struct HeroCarouselView: View {
             refreshRenderedPages()
             reportColor()
             dragEndCount += 1
-            CrashLogStore.breadcrumb(
-                "Hero滑到 \(newIndex + 1)/\(videos.count) "
-                + "高清匹配\(tmdbCache[videos[newIndex].resourceID] == nil ? "无" : "有")")
+            // 不写崩溃面包屑：16 秒自动轮播一条，48 条环形
+            // 约 13 分钟就把启动/回前台等关键阶段冲掉
+            // （2026-12-19 两次 SIGABRT 定位时上次会话阶段
+            // 只剩 Hero 滑动）。Hero 状态诊断 [海报] 段已有。
             seedTmdbFromDisk()
             refreshPageData()
             applyPendingTmdb()
