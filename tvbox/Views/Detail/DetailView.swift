@@ -316,6 +316,18 @@ struct DetailView: View {
     /// 不撤、主窗底色不恢复，防浅色主题露白一帧
     /// （用户 2026-12-19 多次报告出场白底）。
     @State private var discExitBlackHold = false
+    /// 出场收尾顶栏保持：finish 时 discExiting 先落
+    /// false、快照窗还要等帧+淡出，状态栏若随
+    /// discExiting 立即恢复，会在撤窗 makeKey 时
+    /// 突然弹出（时间/信号/电池闪一下，用户
+    /// 2026-12-19）；原生顶栏同刻才挂载，液态玻璃
+    /// 物化与快照里烘焙的返回/收藏图标重叠交叉，
+    /// 偶尔也闪。保持位把状态栏隐藏延长到详情页
+    /// 落定（淡出完成）后半秒再动画淡入（用户
+    /// 提议）；顶栏则提前到 reveal 段挂载（见
+    /// detailTopBar 条件），保持位只防收尾重建。
+    @State private var discExitChromeHold = false
+    @State private var discExitChromeGeneration = 0
     /// 出场共享时钟起点：cover 内覆盖层与详情页 reveal
     /// 覆盖层同传此值，关 cover 交棒逐帧同几何（见
     /// DetailDiscTransitionOverlay）。
@@ -604,7 +616,9 @@ struct DetailView: View {
         CachedAsyncImage(
             url: posterURL,
             maxPixelSize: 1600,
-            keepPreviousOnURLChange: true
+            keepPreviousOnURLChange: true,
+            previewURLs: [URL.posterURL(from: effectiveVideo.pic)]
+                .compactMap { $0 }
         ) { image in
             if let topAlignedSize {
                 // iPad 定框 fill 放大：横屏顶对齐底裁，
@@ -780,7 +794,8 @@ struct DetailView: View {
         // 光碟进出场全程隐藏状态栏：独立窗口根 VC 隐藏
         // 之外，主层级 SwiftUI 偏好同步隐藏，防 hosting
         // 子层接管后状态栏露出并随转屏旋转。
-        .statusBarHidden(discEntering || discExiting)
+        .statusBarHidden(discEntering || discExiting
+                         || discExitChromeHold)
         #endif
     }
 
@@ -834,7 +849,15 @@ struct DetailView: View {
                 // iOS 26 原生 toolbar 承接返回/收藏（见
                 // nativeTopBarContent），overlay 只在低版本/macOS
                 // 显示自绘圆钮。
-                if !usesNativeTopBar && !discRevealing && !showFullScreen {
+                // 出场全程提前挂载（黑窗+播放 cover 双层
+                // 盖住，看不见）：只 reveal 段挂载只有
+                // 0.26 秒物化窗，偶发赶不上淡出、返回/
+                // 收藏闪一下（用户 2026-12-19 二十几次
+                // 出现两次）；出场起挂载多黑屏等待+出碟
+                // 约 0.8 秒，玻璃与几何早落定。
+                if !usesNativeTopBar
+                    && (!showFullScreen || discExiting
+                        || discExitChromeHold) {
                     topBar
                         .padding(.horizontal, 12)
                         .padding(.top, 4)
@@ -902,10 +925,20 @@ struct DetailView: View {
         // 透明度跟随系统清透/着色/降低透明度），导航栏背景隐藏、
         // 海报仍延伸到栏下；低版本隐藏系统导航栏走自绘圆钮。
         // dock 两条路径都隐藏。
-        // reveal 期间原生顶栏保持挂载（转场窗盖住看不见）：
-        // 摘掉会改安全区几何，真页收尾恢复时整页下跳一截
-        // 与快照终帧错位（用户 2026-12-19 录屏）。
-        .detailTopBar(native: usesNativeTopBar && !showFullScreen) { nativeTopBarContent }
+        // 出场全程原生顶栏提前挂载（黑窗+播放 cover
+        // 双层盖住看不见）：旧版 showFullScreen 期间
+        // 摘掉、finish 才挂载，安全区几何在收尾才变、
+        // 液态玻璃物化与快照烘焙的返回/收藏图标在
+        // 淡出中交叉闪一下（用户 2026-12-19）。只
+        // reveal 段挂载物化窗仅 0.26 秒，二十几次仍
+        // 闪两次；改出场一开始就挂载，黑屏等待转屏
+        // +出碟约 0.8 秒全藏在不透明黑窗下，淡出时
+        // 真图标已与快照同位落定；chromeHold 段保持
+        // 挂载防重建。播放中（未出场）仍摘掉，顶栏
+        // 不透到播放层。
+        .detailTopBar(native: usesNativeTopBar
+                      && (!showFullScreen || discExiting
+                          || discExitChromeHold)) { nativeTopBarContent }
         .toolbar(.hidden, for: .tabBar)
         // 详情全屏：通知根视图隐藏悬浮 dock（旧版 dock 浮层一直盖在
         // 详情底部，看起来不是全屏）。
@@ -1379,6 +1412,8 @@ struct DetailView: View {
         discExiting = false
         discEnterBlackWait = false
         discExitBlackWait = false
+        discExitChromeHold = false
+        discExitChromeGeneration += 1
         DiscTransitionWindowController.shared.dismiss()
         #endif
         sharedSystemController.stop()
@@ -2750,7 +2785,10 @@ struct DetailView: View {
                     CachedAsyncImage(
                         url: meta?.stillURL ?? tmdbMatch?.backdropURL
                             ?? URL.posterURL(from: displayPic),
-                        maxPixelSize: 640
+                        maxPixelSize: 640,
+                        keepPreviousOnURLChange: true,
+                        previewURLs: [URL.posterURL(from: displayPic)]
+                            .compactMap { $0 }
                     ) { image in
                         image.resizable().aspectRatio(contentMode: .fill)
                     } placeholder: {
@@ -2882,13 +2920,9 @@ struct DetailView: View {
                                 CachedAsyncImage(url: member.profileURL, maxPixelSize: 240) { image in
                                     image.resizable().aspectRatio(contentMode: .fill)
                                 } placeholder: {
-                                    Circle()
-                                        .fill(VodCardView.placeholderColor(for: member.name))
-                                        .overlay(
-                                            Text(VodCardView.placeholderInitial(for: member.name))
-                                                .font(.system(size: 32, weight: .bold))
-                                                .foregroundStyle(.white)
-                                        )
+                                    NeutralImagePlaceholder(
+                                        systemImage: "person.fill",
+                                        iconSize: 30)
                                 }
                                 .frame(width: 80, height: 80)
                                 .clipShape(Circle())
@@ -3350,6 +3384,11 @@ struct DetailView: View {
         episodeScrollID = viewModel.selectedEpisodeIndex
         #if os(iOS)
         discExitBlackHold = true
+        // 状态栏不随 discExiting 立即恢复：保持隐藏到
+        // 淡出完成（详情落定）后半秒再淡入，见
+        // discExitChromeHold 注释。
+        discExitChromeHold = true
+        discExitChromeGeneration += 1
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -3373,7 +3412,7 @@ struct DetailView: View {
                 .clearSnapshotReveal()
             DiscTransitionWindowController.shared
                 .fadeOutAndDismissAfterRenderedFrames(
-                    frames: 4, duration: 0.12) {
+                    frames: 8, duration: 0.12) {
                     discExitBlackHold = false
                     DiscTransitionWindowController.shared
                         .restoreMainWindowBackgrounds()
@@ -3383,6 +3422,7 @@ struct DetailView: View {
                     episodeScrollID =
                         viewModel.selectedEpisodeIndex
                     viewModel.restorePreparedAfterExit()
+                    scheduleDiscExitChromeReveal()
                 }
         } else {
             DiscTransitionWindowController.shared
@@ -3392,6 +3432,7 @@ struct DetailView: View {
             DiscTransitionWindowController.shared
                 .restoreMainWindowBackgrounds()
             PlayerOrientation.reassertPortraitAfterExit()
+            scheduleDiscExitChromeReveal()
         }
         #else
         discExiting = false
@@ -3409,6 +3450,43 @@ struct DetailView: View {
         // 再点播免重新解析（用户 2026-12-15）。
         viewModel.restorePreparedAfterExit()
     }
+
+    #if os(iOS)
+    /// 详情页落定后半秒状态栏淡入（用户 2026-12-19
+    /// 提议）：落定点 = 快照窗淡出完成/无快照撤窗，
+    /// 此后状态栏只显一次且带动画，不与撤窗 makeKey
+    /// 的突然弹出叠在一起。半秒内重进播放/新一轮
+    /// 出场由 generation 与状态守卫作废，保持位在
+    /// startDiscEnter/handleDetailDisappear 清理防残留。
+    private func scheduleDiscExitChromeReveal() {
+        discExitChromeGeneration += 1
+        let generation = discExitChromeGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            guard generation == discExitChromeGeneration,
+                  discExitChromeHold, !discExiting else { return }
+            withAnimation(.easeInOut(duration: 0.35)) {
+                discExitChromeHold = false
+            }
+            // SwiftUI 状态栏偏好变更的动画不保证走
+            // fade：同步在 UIKit 动画块里请求主窗根 VC
+            // 重算状态栏外观（preferredStatusBarUpdate
+            // Animation 默认 fade），双路同向不冲突。
+            if let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: {
+                    $0.activationState == .foregroundActive
+                }),
+               let main = scene.windows.first(where: {
+                   $0.windowLevel == .normal && !$0.isHidden
+               }) {
+                UIView.animate(withDuration: 0.35) {
+                    main.rootViewController?
+                        .setNeedsStatusBarAppearanceUpdate()
+                }
+            }
+        }
+    }
+    #endif
 
     /// 无光碟动画的关 cover（减动效退出、解析占位关闭）：
     /// 同样先恢复竖屏掩码+几何，界面转回竖屏后才关，
@@ -4013,6 +4091,10 @@ struct DetailView: View {
     /// 计时不随覆盖层身份取消，时长必满入场总时长。
     private func startDiscEnter() {
         guard !discEntering, !showFullScreen else { return }
+        // 落定后半秒内重进播放：作废状态栏淡入排程，
+        // 进场段状态栏由 discEntering 继续隐藏。
+        discExitChromeHold = false
+        discExitChromeGeneration += 1
         #if os(iOS)
         // 快照已在详情空闲时提前拍好；缺失才同步补拍
         // （首帧卡顿只剩兜底路径）。
@@ -4986,13 +5068,9 @@ private struct DetailCastSheet: View {
                                  maxPixelSize: 370) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: {
-                    Circle()
-                        .fill(VodCardView.placeholderColor(for: member.name))
-                        .overlay(
-                            Text(VodCardView.placeholderInitial(for: member.name))
-                                .font(.system(size: 40, weight: .bold))
-                                .foregroundStyle(.white)
-                        )
+                    NeutralImagePlaceholder(
+                        systemImage: "person.fill",
+                        iconSize: 36)
                 }
                 .frame(width: 96, height: 96)
                 .clipShape(Circle())

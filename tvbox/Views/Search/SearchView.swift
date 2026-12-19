@@ -781,12 +781,7 @@ struct SearchView: View {
                 CachedAsyncImage(url: URL.posterURL(from: video.pic), maxPixelSize: 288) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: {
-                    ZStack {
-                        Color(hex: VodCardView.placeholderPalette[0])
-                        Text(String(video.name.prefix(1)))
-                            .font(.system(size: 26, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
+                    NeutralImagePlaceholder()
                 }
                 .frame(width: 68, height: 96)
                 .clipped()

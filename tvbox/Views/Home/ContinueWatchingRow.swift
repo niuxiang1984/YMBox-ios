@@ -104,7 +104,13 @@ struct ContinueWatchingRow: View {
             } label: {
                 VStack(alignment: .leading, spacing: 6) {
                     ZStack(alignment: .bottomLeading) {
-                        CachedAsyncImage(url: stillURLs[item.vodId] ?? URL.posterURL(from: item.vodPic)) { image in
+                        CachedAsyncImage(
+                            url: stillURLs[item.vodId]
+                                ?? URL.posterURL(from: item.vodPic),
+                            keepPreviousOnURLChange: true,
+                            previewURLs: [URL.posterURL(from: item.vodPic)]
+                                .compactMap { $0 }
+                        ) { image in
                             image.resizable().aspectRatio(contentMode: .fill)
                         } placeholder: {
                             Rectangle().fill(Color.primary.opacity(0.08))

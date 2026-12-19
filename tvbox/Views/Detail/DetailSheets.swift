@@ -1068,12 +1068,7 @@ struct DetailSourceSwitchSheet: View {
                 CachedAsyncImage(url: URL.posterURL(from: result.pic), maxPixelSize: 192) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: {
-                    VodCardView.placeholderColor(for: result.name)
-                        .overlay(
-                            Text(VodCardView.placeholderInitial(for: result.name))
-                                .font(.system(size: 26, weight: .bold))
-                                .foregroundStyle(.white)
-                        )
+                    NeutralImagePlaceholder()
                 }
                 .frame(width: 64, height: 64)
                 .clipped()

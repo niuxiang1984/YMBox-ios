@@ -861,6 +861,24 @@ struct VodCardSkeleton: View {
     }
 }
 
+/// 中性图片占位（全局口径 2026-12-19）：无图/加载中/失败
+/// 只显浅灰骨架底 + 淡图标，禁止首字占位图。
+struct NeutralImagePlaceholder: View {
+    var systemImage: String = "film.fill"
+    var iconSize: CGFloat = 22
+
+    var body: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.08))
+            .overlay(
+                Image(systemName: systemImage)
+                    .font(.system(size: iconSize))
+                    .foregroundStyle(.secondary.opacity(0.6))
+            )
+            .accessibilityHidden(true)
+    }
+}
+
 // MARK: - YMBox 花瓣加载动画
 
 /// YMBox Android `YimiLoadingIndicator` 原样移植（用户

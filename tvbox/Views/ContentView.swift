@@ -426,6 +426,10 @@ struct ContentView: View {
         .tint(seedColor)
         .onChange(of: selectedTab) { _, _ in
             HapticManager.shared.selection()
+            // 切 tab 时 SwiftUI 可能把烘焙旧色的 item 图标
+            // 回写（图标不跟主题、文字跟，2026-12-19 实测），
+            // 顺手重刷 template 染色，防选中图标回旧色。
+            TVBoxAppDelegate.refreshSeedTint()
         }
     }
     #endif

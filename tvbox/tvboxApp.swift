@@ -116,6 +116,7 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
                         tintItemAppearances(of: scrollEdge, tint: tint)
                         tabBar.scrollEdgeAppearance = scrollEdge
                     }
+                    tintTabBarItems(of: tabBar, tint: tint)
                     tabBar.setNeedsLayout()
                 }
             }
@@ -126,13 +127,46 @@ final class TVBoxAppDelegate: NSObject, UIApplicationDelegate {
         for layout in [appearance.stackedLayoutAppearance,
                        appearance.inlineLayoutAppearance,
                        appearance.compactInlineLayoutAppearance] {
-            layout.selected.iconColor = tint
-            layout.selected.titleTextAttributes = [.foregroundColor: tint]
-            // 未选中保持纯黑/纯白口径（启动时 appearance 代理
-            // unselectedItemTintColor = .label，副本上显式同值，
-            // 防赋回 appearance 时未选中色漂移）。
-            layout.normal.iconColor = .label
-            layout.normal.titleTextAttributes = [.foregroundColor: UIColor.label]
+            tintItemAppearance(layout, tint: tint)
+        }
+    }
+
+    private static func tintItemAppearance(_ layout: UITabBarItemAppearance, tint: UIColor) {
+        layout.selected.iconColor = tint
+        layout.selected.titleTextAttributes = [.foregroundColor: tint]
+        // 未选中保持纯黑/纯白口径（启动时 appearance 代理
+        // unselectedItemTintColor = .label，副本上显式同值，
+        // 防赋回 appearance 时未选中色漂移）。
+        layout.normal.iconColor = .label
+        layout.normal.titleTextAttributes = [.foregroundColor: UIColor.label]
+    }
+
+    /// 图标单独刷（用户 2026-12-19 实测：文字已即时变色，
+    /// 图标仍要重启）：SwiftUI 建 Tab 时把当时 tint 烘进
+    /// item 的 selectedImage 且非 template 渲染，appearance
+    /// 的 selected.iconColor 压不过烘焙色，重启重建 item
+    /// 才吃新色。把现有 image/selectedImage 转 template
+    /// （只留 alpha 形状，选中填充形态不变），颜色改由
+    /// tintColor/未选中色决定；item 级 appearance 若存在
+    /// 同步刷色（不新建，防杀液态玻璃）。多时点重刷的
+    /// 既有排程会覆盖 SwiftUI 后段回写的旧图。
+    private static func tintTabBarItems(of tabBar: UITabBar, tint: UIColor) {
+        tabBar.unselectedItemTintColor = .label
+        for item in tabBar.items ?? [] {
+            if let image = item.image {
+                item.image = image.withRenderingMode(.alwaysTemplate)
+            }
+            if let selectedImage = item.selectedImage {
+                item.selectedImage = selectedImage.withRenderingMode(.alwaysTemplate)
+            }
+            if let standard = item.standardAppearance?.copy() as? UITabBarItemAppearance {
+                tintItemAppearance(standard, tint: tint)
+                item.standardAppearance = standard
+            }
+            if let scrollEdge = item.scrollEdgeAppearance?.copy() as? UITabBarItemAppearance {
+                tintItemAppearance(scrollEdge, tint: tint)
+                item.scrollEdgeAppearance = scrollEdge
+            }
         }
     }
 

@@ -18,7 +18,8 @@ struct VodCardPressStyle: ButtonStyle {
 ///
 /// - 海报 2:3，无阴影；备注在右上角深色半透明圆角徽标中（字号 13）。
 /// - 评分型备注（纯数字 /「豆瓣8.5」等）只显示数字，其余备注原样显示。
-/// - 无图（加载中或失败）时显示 19 色 hash 首字占位：白粗首字，字号 = 卡宽 × 0.46。
+/// - 站点图垫底直转 TMDB 高清图，匹配不到/高清失败保持站点图；
+///   站点图也没有时中性骨架占位，禁止首字图（2026-12-19）。
 /// - 标题居中、14pt、单行，与海报间距 6。
 /// 卡片宽度由外部布局决定（货架 110 / 网格列宽，见 `AppTheme` 布局常量）。
 struct VodCardView: View {
@@ -98,7 +99,7 @@ struct VodCardView: View {
                                 .aspectRatio(contentMode: .fit)
                                 .padding(10)
                         } placeholder: {
-                            placeholderImage(width: geometry.size.width)
+                            NeutralImagePlaceholder(systemImage: "qrcode")
                         }
                     }
                     .frame(width: geometry.size.width,
@@ -128,17 +129,25 @@ struct VodCardView: View {
         }
     }
 
-    /// 站点/TMDB 海报图。
+    /// 站点/TMDB 海报图：站点图先上屏垫底，TMDB 匹配回来
+    /// 直接换高清图（keepPrevious 保留站点图直到高清就绪，
+    /// 中间不闪占位）；匹配不到保持站点图；高清下载失败
+    /// keepPrevious 同样保留站点图。站点图未缓存时 preview
+    /// 通道并发加载站点图垫底。id 按片隔离防列表复用串图。
     private func sitePoster(width: CGFloat) -> some View {
-        // CachedAsyncImage 无失败回调：加载中与失败都走 placeholder，
-        // 因此占位即首字图，失败时自然停留在首字占位。
-        CachedAsyncImage(url: displayPosterURL, maxPixelSize: 540) { image in
+        CachedAsyncImage(
+            url: displayPosterURL,
+            maxPixelSize: 540,
+            keepPreviousOnURLChange: true,
+            previewURLs: [URL.posterURL(from: video.pic)].compactMap { $0 }
+        ) { image in
             image
                 .resizable()
                 .aspectRatio(contentMode: .fill)
         } placeholder: {
-            placeholderImage(width: width)
+            NeutralImagePlaceholder()
         }
+        .id(video.resourceID)
         .clipped()
     }
 
@@ -184,46 +193,5 @@ struct VodCardView: View {
         if trimmedPrefix.contains("豆瓣") || trimmedPrefix.contains("评分") { return number }
         if trimmedPrefix.isEmpty && trimmedSuffix == "分" { return number }
         return nil
-    }
-
-    // MARK: 无图首字占位
-
-    /// 19 色占位色板（按片名稳定 hash 取色，同一影片每次同色）。
-    /// 详情页 Hero / 演职员头像复用同一色板与 hash，保证同名同色。
-    static let placeholderPalette: [String] = [
-        "C62828", "AD1457", "6A1B9A", "4527A0", "283593",
-        "1565C0", "0277BD", "00838F", "00695C", "2E7D32",
-        "558B2F", "9E9D24", "F9A825", "EF6C00", "D84315",
-        "4E342E", "37474F", "00897B", "5E35B1"
-    ]
-
-    private var placeholderColor: Color { Self.placeholderColor(for: video.name) }
-
-    private var placeholderInitial: String { Self.placeholderInitial(for: video.name) }
-
-    /// 按名称稳定 hash 取 19 色占位色（不用 Swift hashValue，其种子每进程随机）。
-    static func placeholderColor(for name: String) -> Color {
-        var hash: UInt64 = 5381
-        for scalar in name.unicodeScalars {
-            hash = hash &* 33 &+ UInt64(scalar.value)
-        }
-        return Color(hex: placeholderPalette[Int(hash % UInt64(placeholderPalette.count))])
-    }
-
-    /// 占位首字：去空白后首字符大写，空名回退「影」。
-    static func placeholderInitial(for name: String) -> String {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let first = trimmed.first else { return "影" }
-        return String(first).uppercased()
-    }
-
-    private func placeholderImage(width: CGFloat) -> some View {
-        placeholderColor
-            .overlay(
-                Text(placeholderInitial)
-                    .font(.system(size: width * 0.46, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-            )
     }
 }
