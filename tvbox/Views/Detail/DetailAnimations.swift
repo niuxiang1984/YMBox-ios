@@ -506,15 +506,16 @@ enum DiscTransitionMode {
 struct DetailDiscTransitionOverlay: View {
     /// 入场总时长 EnterMs（详情页所有者计时与覆盖层共用）。
     static let enterDuration: Double = 1.25
-    /// 出场在全屏 cover 内的时长 DiscExitOutMs+DiscExitTailMs：
-    /// 到点关 cover，reveal 覆盖层凭同一时钟继续后段。
-    static let exitDuration: Double = 0.47
-    /// 出场全程：出碟 820ms + 交棒后真详情页放大
-    /// 200ms（YMBox exitReveal 同式，真页缩放+裁切，
-    /// 不再快照 morph 650ms，用户 2026-12-15 纠正）。
-    static let exitTotalDuration: Double = 0.73
+    /// 出场在全屏 cover 内的时长：碟机出来到交棒点，
+    /// 用户 2026-12-19 由 0.47 秒缩到 0.27 秒，出碟
+    /// 两段按比例压缩、交棒点几何不变。到点关 cover，
+    /// reveal 覆盖层凭同一时钟继续后段。
+    static let exitDuration: Double = 0.27
+    /// 出场全程：出碟 0.27 秒 + 交棒后 reveal 0.26 秒
+    /// （reveal 不变，用户 2026-12-19）。
+    static let exitTotalDuration: Double = 0.53
     /// 交棒时刻：光碟落到交棒点、reveal 开始。
-    static let handOverTime: Double = 0.47
+    static let handOverTime: Double = 0.27
 
     let posterURL: URL?
     let mode: DiscTransitionMode
@@ -670,6 +671,10 @@ struct DetailDiscTransitionOverlay: View {
         } else {
             p = CGFloat(min(t / Self.enterDuration, 1))
         }
+        // 出碟编舞写死时刻按 0.47 秒原轴标定，et 把真实
+        // t 映回原轴，出碟段缩到 0.27 秒时各段等比压缩、
+        // 交棒帧几何与原版逐项一致（用户 2026-12-19）。
+        let et = isExit ? t * (0.47 / Self.exitDuration) : t
         let introFrac: CGFloat = 480.0 / 980.0
         let introT = isExit ? 1 : clamp01(p / introFrac)
         let flyP = isExit ? p : clamp01((p - introFrac) / (1 - introFrac))
@@ -697,19 +702,19 @@ struct DetailDiscTransitionOverlay: View {
         // 逐帧可见先回弹再放大；现光碟锚点脱离后固定，
         // 托盘同步回收拽不回去。
         let exitMachineAlpha = isExit
-            ? clamp01(CGFloat(t / 0.06))
-                * (1 - clamp01(CGFloat((t - 0.31) / 0.16)))
+            ? clamp01(CGFloat(et / 0.06))
+                * (1 - clamp01(CGFloat((et - 0.31) / 0.16)))
             : machineAlpha
         let exitTrayOut = isExit
-            ? clamp01(CGFloat((t - 0.04) / 0.16))
-                * (1 - clamp01(CGFloat((t - 0.20) / 0.27)))
+            ? clamp01(CGFloat((et - 0.04) / 0.16))
+                * (1 - clamp01(CGFloat((et - 0.20) / 0.27)))
             : trayOut
         let trayCenterY = lerp(trayInsideY, trayOutY, exitTrayOut)
 
         let discInCard = unit * 0.56
         let discInTray = unit * 0.36
         let fly = isExit
-            ? 1 - clamp01(CGFloat((t - 0.20) / 0.27))
+            ? 1 - clamp01(CGFloat((et - 0.20) / 0.27))
             : clamp01((q - 0.25) / 0.25)
         // 进场飞入中心二次加速；出场线性落交棒点（到位带速度）。
         let flyEase = isExit ? fly : fly * fly
@@ -728,12 +733,12 @@ struct DetailDiscTransitionOverlay: View {
         // 往回拽（回弹根源）。
         let exitAnchorY = lerp(
             trayOutY, trayCenterY,
-            clamp01(CGFloat((0.20 - t) / 0.04)))
+            clamp01(CGFloat((0.20 - et) / 0.04)))
         var discCenterY = isExit
             ? lerp(baseCenterY, exitAnchorY, flyEase)
             : lerp(baseCenterY, trayCenterY, flyEase)
         var discAlpha = isExit
-            ? clamp01(CGFloat(t / 0.12))
+            ? clamp01(CGFloat(et / 0.12))
             : clamp01((introT - 0.28) / 0.30)
                 * (1 - clamp01((q - 0.88) / 0.12))
         var baseAlpha: CGFloat = isExit

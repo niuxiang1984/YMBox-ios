@@ -80,4 +80,19 @@ final class PerShowSettingsTests: XCTestCase {
         let dict = UserDefaults.standard.dictionary(forKey: keys[0]) ?? [:]
         XCTAssertEqual(Set(dict.keys), ["新聊斋"])
     }
+
+    func testNextPreloadTriggerCountsFromOutroStart() {
+        // 没设片尾：距集尾 5 分钟。
+        XCTAssertEqual(
+            DetailViewModel.nextPreloadTriggerRemaining(outroSeconds: 0),
+            300)
+        // 片尾 120 秒：距片尾开始 5 分钟，即距集尾 420 秒。
+        XCTAssertEqual(
+            DetailViewModel.nextPreloadTriggerRemaining(outroSeconds: 120),
+            420)
+        // 异常负值按没设处理。
+        XCTAssertEqual(
+            DetailViewModel.nextPreloadTriggerRemaining(outroSeconds: -5),
+            300)
+    }
 }

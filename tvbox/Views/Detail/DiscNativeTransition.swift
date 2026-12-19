@@ -405,6 +405,12 @@ final class DiscNativeSceneView: UIView {
         } else {
             p = CGFloat(min(t / DetailDiscTransitionOverlay.enterDuration, 1))
         }
+        // 出碟编舞写死时刻按 0.47 秒原轴标定，et 把真实
+        // t 映回原轴，出碟段缩到 0.27 秒时各段等比压缩、
+        // 交棒帧几何与原版逐项一致（用户 2026-12-19）。
+        let et = isExit
+            ? t * (0.47 / DetailDiscTransitionOverlay.exitDuration)
+            : t
         let introFrac: CGFloat = 480.0 / 980.0
         let introT = isExit ? 1 : clamp01(p / introFrac)
         let flyP = isExit ? p : clamp01((p - introFrac) / (1 - introFrac))
@@ -413,12 +419,12 @@ final class DiscNativeSceneView: UIView {
 
         let morph = clamp01(q / 0.15)
         let machineAlpha = isExit
-            ? clamp01(CGFloat(t / 0.06))
-                * (1 - clamp01(CGFloat((t - 0.31) / 0.16)))
+            ? clamp01(CGFloat(et / 0.06))
+                * (1 - clamp01(CGFloat((et - 0.31) / 0.16)))
             : clamp01(q / 0.08) * (1 - clamp01((q - 0.88) / 0.12))
         let trayOut = isExit
-            ? clamp01(CGFloat((t - 0.04) / 0.16))
-                * (1 - clamp01(CGFloat((t - 0.20) / 0.27)))
+            ? clamp01(CGFloat((et - 0.04) / 0.16))
+                * (1 - clamp01(CGFloat((et - 0.20) / 0.27)))
             : clamp01(q / 0.25) * (1 - clamp01((q - 0.50) / 0.35))
         let trayInsideY = geo.bodyTop + geo.bodyH - geo.trayH * 0.5
         let trayOutY = geo.slotCenterY + geo.trayH * 0.5
@@ -427,7 +433,7 @@ final class DiscNativeSceneView: UIView {
         let discInCard = unit * 0.56
         let discInTray = unit * 0.36
         let fly = isExit
-            ? 1 - clamp01(CGFloat((t - 0.20) / 0.27))
+            ? 1 - clamp01(CGFloat((et - 0.20) / 0.27))
             : clamp01((q - 0.25) / 0.25)
         let flyEase = isExit ? fly : fly * fly
         let handOverY = trayOutY + unit * 0.45
@@ -440,12 +446,12 @@ final class DiscNativeSceneView: UIView {
         var discW = lerp(baseSize, discInTray, fly)
         var discH = discW
         let exitAnchorY = lerp(
-            trayOutY, trayCenterY, clamp01(CGFloat((0.20 - t) / 0.04)))
+            trayOutY, trayCenterY, clamp01(CGFloat((0.20 - et) / 0.04)))
         var discCenterY = isExit
             ? lerp(baseCenterY, exitAnchorY, flyEase)
             : lerp(baseCenterY, trayCenterY, flyEase)
         var discAlpha = isExit
-            ? clamp01(CGFloat(t / 0.12))
+            ? clamp01(CGFloat(et / 0.12))
             : clamp01((introT - 0.28) / 0.30)
                 * (1 - clamp01((q - 0.88) / 0.12))
         var baseAlpha: CGFloat = isExit

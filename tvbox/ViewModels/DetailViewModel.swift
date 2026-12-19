@@ -948,16 +948,39 @@ class DetailViewModel: ObservableObject {
         }
     }
 
-    /// 预载下一集：剩余时长进入阈值（300 秒即 5 分钟，
-    /// 2 倍速下有 150 秒墙钟，备机解析+load 需提前量）且本集已在播
+    /// 本剧片尾秒数：站点剧名/清洗剧名/TMDB 名三候选
+    /// 取最大值，换站后仍读得到片尾标记（与续拉终点、
+    /// 备机起播点同口径）。
+    private var skipOutroSecondsMax: Int {
+        [vodInfo?.name ?? "",
+         TmdbService.cleanTitle(vodInfo?.name ?? ""),
+         tmdbTitleForSkipMarks]
+            .map { AppSettings.skipMarks(show: $0).outro }
+            .max() ?? 0
+    }
+
+    /// 预载下一集触发阈值（距集尾剩余秒数）：有片尾
+    /// 设置从片尾开始倒计时 5 分钟（300+片尾），没
+    /// 设置从集尾倒计时 5 分钟（300）。旧版不算片尾，
+    /// 片尾 120 秒时实际只剩 180 秒正片就切集，2 倍速
+    /// 仅约 90 秒墙钟准备（2026-12-19 用户定）。
+    static func nextPreloadTriggerRemaining(outroSeconds: Int) -> Double {
+        300 + Double(max(outroSeconds, 0))
+    }
+
+    /// 预载下一集：剩余时长进入阈值（见
+    /// nextPreloadTriggerRemaining）且本集已在播
     /// 时后台预备下一集（地址解析+净化+片头落盘），切集/
     /// 自动连播直接消费。预拉上限 200MB（2026-12-18
     /// 用户定，5GB/集 2 倍速约撑 53 秒）：先拉约 20MB
     /// 备机登记可消费，其余后台续拉，切集不等整份拉完。
     private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
+        let outroSeconds = skipOutroSecondsMax
         guard AppSettings.preloadNextEpisode, isPlaying,
               duration > 0, seconds > 0,
-              duration - seconds <= 300,
+              duration - seconds
+                <= Self.nextPreloadTriggerRemaining(
+                    outroSeconds: outroSeconds),
               let info = vodInfo else { return }
         let episodes = info.playUrlMap[selectedFlag] ?? []
         let nextIndex = selectedEpisodeIndex + 1
@@ -971,7 +994,7 @@ class DetailViewModel: ObservableObject {
            Date().timeIntervalSince(failAt) < 30 { return }
         nextPreloadArmedKey = key
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 线路\(selectedFlag) 预拉上限200MB")
+            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限200MB")
         let flag = selectedFlag
         let byteLimit = 200 * 1024 * 1024
         // 百分比 100% 判定与预备并行等：预拉满 200MB
@@ -1225,11 +1248,7 @@ class DetailViewModel: ObservableObject {
         // 续拉终点不越片尾（HLS 按 EXTINF 精确截停；
         // 直链预载期无总时长，靠 200/50MB 上限，短集
         // 整集拉完含片尾属边界）。
-        let outroSeconds = [vodInfo?.name ?? "",
-                            TmdbService.cleanTitle(vodInfo?.name ?? ""),
-                            tmdbTitleForSkipMarks]
-            .map { AppSettings.skipMarks(show: $0).outro }
-            .max() ?? 0
+        let outroSeconds = skipOutroSecondsMax
         var fetched = 0
         var usedSparseHead = false
         if let preparedIdentity,
