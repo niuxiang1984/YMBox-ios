@@ -1569,7 +1569,10 @@ final class AetherPlayerSessionController: ObservableObject {
                         proxyURL: proxyURL, fraction: fraction)
                 }.value
                 : nil
-            if let fileURL = materialized {
+            if let fileURL = materialized,
+               fileURL.pathExtension.lowercased() != "mkv" {
+                // MKV AVAsset 解不了，跳过五次无效尝试
+                // 直走 FrameExtractor（旧版每桶先耗一轮）。
                 // 已缓存段本地抽帧多试邻近秒（关键帧稀疏时
                 // 精确秒常落空），确保缓存段命中。
                 for offset in [0.0, -5, 5, -15, 15] {
@@ -1602,7 +1605,7 @@ final class AetherPlayerSessionController: ObservableObject {
                     // spider 连接慢时单次拖动等 20 秒才报未
                     // 命中，期间还抢播放带宽。超时只显时间。
                     if Task.isCancelled
-                        || Date().timeIntervalSince(startedAt) > 4 {
+                        || Date().timeIntervalSince(startedAt) > 8 {
                         break
                     }
                     let target = Double(bucket) * 5 + 2.5 + offset
@@ -1628,14 +1631,14 @@ final class AetherPlayerSessionController: ObservableObject {
                         }
                         Task {
                             try? await Task.sleep(
-                                nanoseconds: 4_000_000_000)
+                                nanoseconds: 8_000_000_000)
                             if once.claim() {
                                 continuation.resume(returning: nil)
                             }
                         }
                     }
                     if frame == nil,
-                       Date().timeIntervalSince(startedAt) > 4 {
+                       Date().timeIntervalSince(startedAt) > 8 {
                         extractTask.cancel()
                         frameExtractor = nil
                         frameExtractorURLString = nil
@@ -1652,7 +1655,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 }
                 if cgImage == nil {
                     let elapsed = Date().timeIntervalSince(startedAt)
-                    failureReason = elapsed > 4
+                    failureReason = elapsed > 8
                         ? "抽帧超时/连接慢(\(String(format: "%.1f", elapsed))s)"
                         : "抽帧无关键帧/连接失败"
                 }

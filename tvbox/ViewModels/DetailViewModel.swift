@@ -1354,6 +1354,9 @@ class DetailViewModel: ObservableObject {
             fetched = await SparseMediaCache.shared.prefetchHeadBlocks(
                 identity: preparedIdentity, upstreamString: resolvedURL,
                 headers: headers, byteLimit: initialLimit,
+                // 首段也让路：旧版只续拉让路，首段 20MB
+                // 串行拉与正式播放抢上游照样卡几秒。
+                yieldToFormalPlayback: source == "预载下一集",
                 onProgress: reportProgress)
             usedSparseHead = fetched > 0
         }

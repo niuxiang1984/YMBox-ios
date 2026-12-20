@@ -908,7 +908,7 @@ final class SparseMediaCache: @unchecked Sendable {
         }
         guard let formalKey, formalKey != key else { return false }
         if playbackStruggling { return true }
-        if let ahead = playbackBufferAheadSeconds, ahead < 4 {
+        if let ahead = playbackBufferAheadSeconds, ahead < 8 {
             return true
         }
         return false
@@ -2969,8 +2969,16 @@ final class SparseMediaCache: @unchecked Sendable {
         }
         clearPrefetchUnavailable(key: ctx.key)
         let total = validated.total
+        // 起点回退 3%（封顶 64 块）：时间%≠字节%（VBR），
+        // seek 到 82% 时间点 demand 字节在 79.8%，锚点
+        // 后方洞永不补、播放等上游卡几秒（2026-12-20
+        // 诊断前沿 85% 内未命中）。回退段多为已落盘，
+        // hasBlock 扫描跳过，代价小。
+        let marginBlocks = min(Int64(64), max(Int64(16),
+            Int64(Double(total) * 0.03) / Self.blockSize))
         let startBlock = max(
-            Int64(positionFraction * Double(total)) / Self.blockSize, 0)
+            Int64(positionFraction * Double(total)) / Self.blockSize
+                - marginBlocks, 0)
         // 终点片尾开始处：其后块不预缓存（拖到片尾段
         // 播放按需拉取不受影响）。
         let blockCount = Self.prefetchEndBlock(
@@ -3529,9 +3537,17 @@ final class SparseMediaCache: @unchecked Sendable {
 
     // MARK: - 本地缓存抽帧（拖动预览优先落盘）
 
-    private func previewFileURL(_ key: String) -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("ymbox-cache-preview-\(key).bin")
+    private func previewFileURL(_ key: String,
+                                upstream: String = "") -> URL {
+        // 扩展名跟上游：.bin 时 AVAsset 判不出容器，
+        // MP4 物化抽帧也恒失败。MKV 仍走 FrameExtractor。
+        let ext = URL(string: upstream)?.pathExtension
+            .lowercased() ?? ""
+        let known = ["mp4", "mov", "m4v", "mkv", "ts"]
+        return FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "ymbox-cache-preview-\(key)."
+                + (known.contains(ext) ? ext : "bin"))
     }
 
     /// 目标位置是否落在已落盘区间（预览/秒播判定）。
@@ -3697,7 +3713,7 @@ final class SparseMediaCache: @unchecked Sendable {
         guard hasBlock(key: key, index: 0, expected: expected(0)),
               hasBlock(key: key, index: targetBlock,
                        expected: expected(targetBlock)) else { return nil }
-        let url = previewFileURL(key)
+        let url = previewFileURL(key, upstream: ctx.upstream)
         let fm = FileManager.default
         lock.lock()
         var done = materializedBlocks[key] ?? []
