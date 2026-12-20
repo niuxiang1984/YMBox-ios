@@ -2150,15 +2150,20 @@ final class AetherPlayerSessionController: ObservableObject {
                         text = NetSpeedFormat.display(
                             bytesPerSecond: rate)
                     } else if upstream == self.lastUpstreamBytes,
-                              // 缓存代理/回环地址不回退遥测：
+                              // 自家缓存代理不回退遥测：
                               // 遥测测引擎从本机代理收数据
                               // （命中缓存的回环交付可冲
                               // 100+MB/s），缓存条却不动，
                               // 与真实下载脱节（2026-12-19）。
                               // 此路径只显上游到达速率，
-                              // 不动即0。真直连才回退遥测。
-                              !(self.currentURLString?.contains(
-                                "127.0.0.1") ?? false),
+                              // 不动即0。spider 回环直连
+                              // （9988）不是自家代理、无缓存
+                              // 命中交付，遥测即上游速率，
+                              // 须回退（旧版按 127 一刀切，
+                              // 绕代理后网速恒 0B/s，
+                              // 2026-12-20）。
+                              !PrebufferCacheService.isOwnProxyURL(
+                                self.currentURLString ?? ""),
                               let mbps = telemetry?
                                 .networkThroughputMbps, mbps > 0 {
                         text = NetSpeedFormat.display(

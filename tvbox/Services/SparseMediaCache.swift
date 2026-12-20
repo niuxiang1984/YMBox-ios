@@ -595,6 +595,23 @@ final class SparseMediaCache: @unchecked Sendable {
         return components.queryItems?.first { $0.name == "k" }?.value
     }
 
+    /// 播放地址→集键：自家代理带 k 直接取；绕代理
+    /// 直连（失败链直连档，spider 回环/远程原址）无 k，
+    /// 按已登记上下文的上游原址精确匹配找回集键，
+    /// 连续预缓存/缓存条/预览不因绕代理整条停摆
+    /// （2026-12-20 夸克线绕代理后 kfalse 预缓存未启动、
+    /// 网速恒 0）。无登记（从未套过代理）返回 nil。
+    func resolvedKey(forPlaybackURL urlString: String?) -> String? {
+        if let key = Self.cacheKey(fromProxyURL: urlString) {
+            return key
+        }
+        guard let urlString, !urlString.isEmpty else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        return contextOrder.reversed().first {
+            contexts[$0]?.upstream == urlString
+        }
+    }
+
     func noteHLSPlaylist(key: String, segmentUpstreams: [String],
                          durations: [Double] = []) {
         guard !segmentUpstreams.isEmpty else { return }
@@ -1434,25 +1451,11 @@ final class SparseMediaCache: @unchecked Sendable {
                         waited += 0.5
                     }
                 }
-                // 预载慢速拉：下一集预载限速约 6MB/s，
-                // 不与正式播放/落盘预缓存抢上游；领先
-                // 见底已在上方暂停，恢复后仍慢速续拉。
-                // 200MB 约 35 秒拉满，片尾窗口足够。
-                let fetchStarted = Date()
+                // 预载全速+健康门：不限速，领先<8/卡顿
+                // 已在上方暂停让路，恢复后直接全速续拉。
                 let (outcome, _) = await fetchBlock(
                     key: key, index: index, expected: expected,
                     upstream: upstream, headers: headers)
-                if yieldToFormalPlayback, !outcome.cancelled {
-                    let minInterval = Double(expected)
-                        / (6 * 1024 * 1024)
-                    let elapsed = Date()
-                        .timeIntervalSince(fetchStarted)
-                    if elapsed < minInterval {
-                        try? await Task.sleep(nanoseconds:
-                            UInt64((minInterval - elapsed)
-                                * 1_000_000_000))
-                    }
-                }
                 if outcome.cancelled {
                     noteHeadPrefetch(
                         key: key, target: byteLimit,
@@ -1980,7 +1983,7 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 播放已落盘的连续段先画（时间比例与字节比例因 VBR
     /// 有偏差，旧版 anchor 块缺失整条不画、看着没预缓存）。
     func cachedFractions(proxyURL: String?) -> [ClosedRange<Double>] {
-        guard let key = Self.cacheKey(fromProxyURL: proxyURL),
+        guard let key = resolvedKey(forPlaybackURL: proxyURL),
               let ctx = context(forKey: key) else { return [] }
         lock.lock()
         let rawAnchor = continuousAnchor[key]
@@ -2090,7 +2093,7 @@ final class SparseMediaCache: @unchecked Sendable {
 
     /// 全部落盘区间（含散段，预览命中判定用，不上缓存条）。
     func allCachedFractions(proxyURL: String?) -> [ClosedRange<Double>] {
-        guard let key = Self.cacheKey(fromProxyURL: proxyURL),
+        guard let key = resolvedKey(forPlaybackURL: proxyURL),
               let ctx = context(forKey: key) else { return [] }
         if ctx.isHLS {
             lock.lock()
@@ -2183,7 +2186,7 @@ final class SparseMediaCache: @unchecked Sendable {
                        range: ClosedRange<Double> = 0...1,
                        durationSeconds: Double = 0) {
         guard AppSettings.prebufferToFile,
-              let key = Self.cacheKey(fromProxyURL: proxyURL),
+              let key = resolvedKey(forPlaybackURL: proxyURL),
               let ctx = context(forKey: key) else {
             // 缓存条一直不动定位：记守卫失败原因
             // （用户 2026-12-16 百度原画无缓存条）。
@@ -2202,8 +2205,8 @@ final class SparseMediaCache: @unchecked Sendable {
                 return url.hasPrefix("file://") ? "本地文件" : "远程直连"
             } ?? "无"
             let reason = "连续预缓存未启动 开关\(AppSettings.prebufferToFile) "
-                + "k\(Self.cacheKey(fromProxyURL: proxyURL) != nil) "
-                + "ctx\(Self.cacheKey(fromProxyURL: proxyURL).flatMap { context(forKey: $0) } != nil)"
+                + "k\(resolvedKey(forPlaybackURL: proxyURL) != nil) "
+                + "ctx\(resolvedKey(forPlaybackURL: proxyURL).flatMap { context(forKey: $0) } != nil)"
                 + " 形态\(form) 地址\(urlNote)"
             lock.lock()
             let changed = prefetchState != reason
@@ -3753,7 +3756,7 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 调用方走 spider 抽帧兜底。已物化块不重复写。
     func materializedPreviewFile(proxyURL: String?,
                                  fraction: Double) -> URL? {
-        guard let key = Self.cacheKey(fromProxyURL: proxyURL),
+        guard let key = resolvedKey(forPlaybackURL: proxyURL),
               let ctx = context(forKey: key), !ctx.isHLS,
               let meta = loadMeta(key), meta.total > 0 else { return nil }
         let targetByte = Int64(min(max(fraction, 0), 1)
