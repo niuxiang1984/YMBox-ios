@@ -131,7 +131,7 @@ struct BadgeImportSheet: View {
                 }
                 .padding(20)
             }
-            .themedPageBackground(paused: showImport)
+            .themedPageBackground(paused: showFilePicker)
             .navigationTitle("添加徽章")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)

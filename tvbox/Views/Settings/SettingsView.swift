@@ -371,7 +371,7 @@ struct SettingsView: View {
             .padding(.bottom, DockLayout.settingsContentBottomPadding)
             .settingsDockScroll()
         }
-        .themedPageBackground(paused: showApiInput || showLocalBundleImporter || settingsVM.pendingMultiRepoSelection != nil || showingPicker != .none)
+        .themedPageBackground(paused: showApiInput || showLocalBundleImporter || viewModel.pendingMultiRepoSelection != nil || showingPicker != .none)
         .settingsDockAutoHide()
         .navigationTitle("配置管理")
         #if os(iOS)
