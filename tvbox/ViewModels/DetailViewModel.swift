@@ -1036,14 +1036,15 @@ class DetailViewModel: ObservableObject {
         // Rex 对齐（2026-12-20）：本集预缓存 frontier 拉到
         // 片尾才预载下一集，不与本集冲刺抢带宽。兜底：
         // 预缓存开关关（无 frontier 可等）、或已临近切集
-        // （剩余<=片尾+60s，慢源 frontier 等不到）仍触发，
-        // 防切集裸奔。旧片尾前5分钟触发口径退役。
+        // （剩余<=片尾+180s，慢源 frontier 等不到）仍触发
+        // 并停本集预缓存优先预载——旧+60s窗口2倍速仅
+        // 30秒墙钟且本集预缓存一直抢，预载来不及。
         let remaining = duration - seconds
         let frontierDone = !AppSettings.prebufferToFile
             || SparseMediaCache.shared
                 .currentPrefetchReachedOutro()
         let imminent = remaining
-            <= Double(max(outroSeconds, 0)) + 60
+            <= Double(max(outroSeconds, 0)) + 180
         guard AppSettings.preloadNextEpisode, isPlaying,
               duration > 0, seconds > 0,
               frontierDone || imminent,
@@ -1092,7 +1093,9 @@ class DetailViewModel: ObservableObject {
             let ok = await self?.trackedPrepare(
                 key: key, flag: flag, index: nextIndex,
                 episodeID: episode.url, byteLimit: byteLimit,
-                source: "预载下一集") ?? false
+                source: "预载下一集",
+                prioritizeOverPrefetch: imminent && !frontierDone)
+                ?? false
             // 失败清 armed 允许重试（30 秒节流）；旧版 armed
             // 永不清，一次失败整集不再预载且无日志。
             if self?.nextPreloadArmedKey == key {
@@ -1184,7 +1187,8 @@ class DetailViewModel: ObservableObject {
     private func trackedPrepare(key: String, flag: String, index: Int,
                                 episodeID: String, byteLimit: Int,
                                 source: String,
-                                initialLimit: Int = 20 * 1024 * 1024)
+                                initialLimit: Int = 20 * 1024 * 1024,
+                                prioritizeOverPrefetch: Bool = false)
         async -> Bool {
         if let existing = prepareTasks[key] {
             return await existing.value
@@ -1193,7 +1197,9 @@ class DetailViewModel: ObservableObject {
             await self?.preparePlayback(
                 flag: flag, index: index, episodeID: episodeID,
                 byteLimit: byteLimit, source: source,
-                initialLimit: initialLimit) ?? false
+                initialLimit: initialLimit,
+                prioritizeOverPrefetch: prioritizeOverPrefetch)
+                ?? false
         }
         prepareTasks[key] = task
         let ok = await task.value
@@ -1209,7 +1215,8 @@ class DetailViewModel: ObservableObject {
     private func preparePlayback(flag: String, index: Int,
                                  episodeID: String, byteLimit: Int,
                                  source: String = "预载",
-                                 initialLimit: Int = 20 * 1024 * 1024)
+                                 initialLimit: Int = 20 * 1024 * 1024,
+                                 prioritizeOverPrefetch: Bool = false)
         async -> Bool {
         let startedAt = Date()
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
@@ -1243,7 +1250,8 @@ class DetailViewModel: ObservableObject {
         // 预载优先：解析+片头拉取期间暂停缓存预拉，
         // 防抢上游连接致片头 0KB。备机 load 由其自身
         // 继续持有闸门（见 preloadStandby）。
-        let gate = SparseMediaCache.shared.beginPreloadPriority()
+        let gate = SparseMediaCache.shared.beginPreloadPriority(
+            pauseCurrentPrefetch: prioritizeOverPrefetch)
         defer {
             SparseMediaCache.shared.endPreloadPriority(generation: gate)
         }
@@ -1347,7 +1355,7 @@ class DetailViewModel: ObservableObject {
             // 超等备机窗口（2026-12-15 诊断两次超时转
             // 正式 load 8.2 秒）；从头 load 吃预拉片头
             // 快速就绪，接管后 seek 到片头点补齐。
-            if source == "预载下一集" {
+            if source == "预载下一集", !prioritizeOverPrefetch {
                 await SparseMediaCache.shared
                     .waitFormalHealthy(timeout: 30)
             }
@@ -1410,7 +1418,7 @@ class DetailViewModel: ObservableObject {
                 .max() ?? 0
             // 备机 load+scrub 爬帧最重：正式领先不足
             // 推迟起备机（封顶 30 秒），续拉让路同口径。
-            if source == "预载下一集" {
+            if source == "预载下一集", !prioritizeOverPrefetch {
                 await SparseMediaCache.shared
                     .waitFormalHealthy(timeout: 30)
             }

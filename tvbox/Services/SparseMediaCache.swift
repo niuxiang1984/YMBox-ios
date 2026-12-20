@@ -89,6 +89,10 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 暂停缓存预拉，防抢上游连接致预拉片头 0KB、备机
     /// load 拖到十几秒。计数嵌套，归零恢复被挂起的预拉。
     private var preloadPriorityCount = 0
+    /// 临近片尾预载优先：本集 frontier 未到片尾时停
+    /// 本集连续预缓存给下一集预载让带宽（旧版闸门
+    /// 不停预缓存+20秒强制恢复，预载来不及）。
+    private var preloadPausesPrefetch = false
     private var preloadPriorityGeneration = 0
     private var preloadPriorityWatchdog: Task<Void, Never>?
     private var suspendedPrefetch: (proxyURL: String?, fraction: Double,
@@ -1071,27 +1075,44 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 不恢复（真机缓存条基本不动）。超时强制释放并恢
     /// 复预缓存，旧租约迟到 end 按代次忽略，不误关新闸门。
     @discardableResult
-    func beginPreloadPriority() -> Int {
+    func beginPreloadPriority(
+        pauseCurrentPrefetch: Bool = false) -> Int {
         lock.lock()
         if preloadPriorityCount == 0 {
             preloadPriorityGeneration += 1
             prefetchResumeCooldownUntil = .distantPast
             prefetchRampUntil = .distantPast
-            // Rex 对齐：预载不暂停本集连续预缓存（下一集
-            // 已改本集拉到片尾才触发，无正面抢带宽）。
+            preloadPausesPrefetch = pauseCurrentPrefetch
+            if pauseCurrentPrefetch, suspendedPrefetch == nil {
+                suspendedPrefetch = lastPrefetchRequest
+            }
+        } else if pauseCurrentPrefetch {
+            preloadPausesPrefetch = true
+            if suspendedPrefetch == nil {
+                suspendedPrefetch = lastPrefetchRequest
+            }
         }
         preloadPriorityCount += 1
         let generation = preloadPriorityGeneration
         let first = preloadPriorityCount == 1
+        let pauses = preloadPausesPrefetch
         lock.unlock()
+        if pauses {
+            cancelPrefetch(reason: "临近片尾预载优先",
+                           keepSuspended: true)
+        }
         if first {
-            // 预载解析/片头拉取期切后台同样保活；先 begin
-            // 再 cancelPrefetch（其 end 只抵预缓存那一份）。
             BackgroundKeepAlive.shared.begin(.preload)
-            log("预载开始 不暂停本集连续预缓存")
+            log(pauses
+                ? "预载开始 临近片尾暂停本集连续预缓存"
+                : "预载开始 不暂停本集连续预缓存")
             preloadPriorityWatchdog?.cancel()
+            // 临近片尾优先封顶 180 秒（续拉200MB全速+
+            // 解析备机），普通闸门 20 秒防挂死。
+            let cap: UInt64 = pauses
+                ? 180_000_000_000 : 20_000_000_000
             preloadPriorityWatchdog = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                try? await Task.sleep(nanoseconds: cap)
                 guard let self, !Task.isCancelled else { return }
                 self.forceReleasePreloadPriority(generation: generation)
             }
@@ -1110,6 +1131,7 @@ final class SparseMediaCache: @unchecked Sendable {
         var resume: (proxyURL: String?, fraction: Double, playing: Bool,
                      range: ClosedRange<Double>)?
         if preloadPriorityCount == 0 {
+            preloadPausesPrefetch = false
             BackgroundKeepAlive.shared.end(.preload)
             resume = suspendedPrefetch
             suspendedPrefetch = nil
@@ -1161,6 +1183,7 @@ final class SparseMediaCache: @unchecked Sendable {
             return
         }
         preloadPriorityCount = 0
+        preloadPausesPrefetch = false
         BackgroundKeepAlive.shared.end(.preload)
         preloadPriorityGeneration += 1
         let resume = suspendedPrefetch
@@ -2262,6 +2285,16 @@ final class SparseMediaCache: @unchecked Sendable {
         // 新范围进来即生效，不等切集。
         let forceRestart = forceRestart || rangeChanged
         lastPrefetchRequest = (proxyURL, fraction, playing, range)
+        if preloadPausesPrefetch, preloadPriorityCount > 0 {
+            // 临近片尾预载优先：轮询只更新挂起点，
+            // 不重启本集预缓存抢下一集预载带宽；
+            // 闸门归零/超时后从最新点恢复（切集后
+            // 新集请求覆盖挂起点）。
+            suspendedPrefetch = (proxyURL, fraction, playing, range)
+            prefetchState = "临近片尾预载优先暂停本集预缓存"
+            lock.unlock()
+            return
+        }
         // 滚动淘汰的播放点依据：轮询每次都更新，预缓
         // 存满等待期间靠它判断哪些最早块已可删。用真实
         // 播放点（范围外拖动时淘汰口径不钳）。
