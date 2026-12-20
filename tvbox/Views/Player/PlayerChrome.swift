@@ -490,6 +490,31 @@ enum PreloadProgressMath {
     }
 }
 
+/// HLS 预拉 0KB 死预备重备预算（2026-12-20 循环
+/// 修复）：分片上游持续拒绝（夸克极速 400）时旧版
+/// 每 30 秒删死预备重新解析+备机 load，整集无限
+/// 轮转与正式播放抢上游、百分比恒 0.00%。现限
+/// 重备 2 次（首备+2 共 3 轮），退避 30→120 秒，
+/// 耗尽本集放弃预载，到片尾走正式解析；换集/换线
+/// key 变自动重置。
+enum ZeroKBPreloadRetryPolicy {
+    static let maxReprepares = 2
+
+    /// 已重备次数对应的下次重备冷却；耗尽返回 nil。
+    static func cooldown(repreparesDone: Int) -> TimeInterval? {
+        switch repreparesDone {
+        case ..<0: return 30
+        case 0: return 30
+        case 1: return 120
+        default: return nil
+        }
+    }
+
+    static func shouldGiveUp(repreparesDone: Int) -> Bool {
+        repreparesDone >= maxReprepares
+    }
+}
+
 /// 预载百分比独立模型（2026-12-20 用户定：预载与
 /// 预缓存串行排队，百分比正常显示推进、100% 时在
 /// 网速前绿色闪电；内部 fraction 仍逐块跟踪供

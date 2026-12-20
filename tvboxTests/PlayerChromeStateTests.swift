@@ -108,6 +108,26 @@ final class PlayerChromeStateTests: XCTestCase {
             fraction: 0.9999, fetchedBytes: 200, standbyReady: false))
     }
 
+    func testZeroKBPreloadRetryPolicyBudgetAndBackoff() {
+        // HLS 0KB 死预备：首备后重备 2 次封顶，
+        // 退避 30→120 秒，耗尽放弃不再无限循环。
+        XCTAssertEqual(ZeroKBPreloadRetryPolicy.maxReprepares, 2)
+        XCTAssertEqual(
+            ZeroKBPreloadRetryPolicy.cooldown(repreparesDone: 0), 30)
+        XCTAssertEqual(
+            ZeroKBPreloadRetryPolicy.cooldown(repreparesDone: 1), 120)
+        XCTAssertNil(
+            ZeroKBPreloadRetryPolicy.cooldown(repreparesDone: 2))
+        XCTAssertFalse(
+            ZeroKBPreloadRetryPolicy.shouldGiveUp(repreparesDone: 0))
+        XCTAssertFalse(
+            ZeroKBPreloadRetryPolicy.shouldGiveUp(repreparesDone: 1))
+        XCTAssertTrue(
+            ZeroKBPreloadRetryPolicy.shouldGiveUp(repreparesDone: 2))
+        XCTAssertTrue(
+            ZeroKBPreloadRetryPolicy.shouldGiveUp(repreparesDone: 3))
+    }
+
     func testPreloadProgressModelKeyGuardAndMonotonic() {
         let model = PreloadProgressModel.shared
         model.clear()

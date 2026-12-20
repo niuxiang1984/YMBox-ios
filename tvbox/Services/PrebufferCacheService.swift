@@ -417,7 +417,15 @@ final class PrebufferCacheService {
               (playlistResponse as? HTTPURLResponse).map({
                   (200..<300).contains($0.statusCode)
               }) ?? false,
-              let text = String(data: data, encoding: .utf8) else { return 0 }
+              let text = String(data: data, encoding: .utf8) else {
+            // 0KB 定性：playlist 拉不到（代理 502=上游
+            // 一次性签名二次拉被拒）与分片拉不到分开记。
+            let status = (playlistResponse as? HTTPURLResponse)?
+                .statusCode ?? 0
+            AppDiagnosticStore.shared.appendCacheNote(
+                "HLS片头预拉0KB playlist HTTP\(status)")
+            return 0
+        }
         // 主 playlist：先跟随第一个变体（同样经代理改写）。
         let parsed = SparseMediaCache.parsePlaylistLines(
             text, base: playlistURL)
@@ -480,7 +488,13 @@ final class PrebufferCacheService {
             }
             fetched += bytes
             onProgress?(fetched)
-            if bytes == 0 { break }
+            if bytes == 0 {
+                if fetched == 0 {
+                    AppDiagnosticStore.shared.appendCacheNote(
+                        "HLS片头预拉0KB 首窗分片全失败 清单\(segmentURLs.count)片")
+                }
+                break
+            }
         }
         evictIfNeeded()
         return fetched
@@ -605,6 +619,13 @@ final class PrebufferProxyServer: @unchecked Sendable {
     private var directStreams: [UUID: DirectProxyStream] = [:]
     private var cachedStreams: [UUID: CachedDirectStream] = [:]
     private var sessionCacheKeys: [String: String] = [:]
+    /// playlist 上游响应缓存（token|upstream -> 文本+落点）：
+    /// getM3u8 类地址带一次性签名，备机 load 首拉成功后
+    /// 片头预拉/正式 load 再拉同一 playlist 上游回 HTML/
+    /// 空体、代理 502、预拉恒 0KB（2026-12-20 热播线路二，
+    /// 正式播放只拉一次+预缓存用已登记清单故正常）。
+    /// 同会话同地址只拉上游一次，后续 serve 缓存改写。
+    private var playlistCache: [String: (text: String, base: URL)] = [:]
     /// /seg 在途单飞：备机先行与并行分片预取同片只拉
     /// 一次上游，后到者等同一结果（防双路抢采集源）。
     private var segInFlight: [String: Task<Data?, Never>] = [:]
@@ -625,6 +646,9 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 sessions.removeValue(forKey: old)
                 localPlaylists.removeValue(forKey: old)
                 sessionCacheKeys.removeValue(forKey: old)
+                playlistCache = playlistCache.filter {
+                    !$0.key.hasPrefix(old + "|")
+                }
             }
         }
         return token
@@ -884,28 +908,48 @@ final class PrebufferProxyServer: @unchecked Sendable {
         }
         let headers = queue.sync { sessions[request.query["t"] ?? ""] ?? [:] }
         if request.path == "/playlist.m3u8" {
-            guard let (data, http) = await Self.fetch(
-                    url: upstreamURL, headers: headers,
-                    route: "playlist"),
-                  let text = String(data: data, encoding: .utf8)
-                    ?? String(data: data, encoding: .isoLatin1),
-                  text.trimmingCharacters(
-                    in: .whitespacesAndNewlines)
-                    .hasPrefix("#EXTM3U")
-                    || text.hasPrefix("\u{FEFF}#EXTM3U") else {
-                // 上游 200 回防盗链 HTML 页也走这里：回 502
-                // 让失败梯队绕代理/换线，不把 HTML 当
-                // playlist 喂引擎报 sourceRefused 无从定性。
-                return Self.httpResponse(status: 502, body: Data(),
-                                         contentType: "text/plain")
+            let cacheID = (request.query["t"] ?? "")
+                + "|" + upstream
+            let cachedPlaylist = queue.sync {
+                playlistCache[cacheID]
             }
-            // 302 落点才是相对分片的基准：采集站 playlist
-            // 常 302 到 CDN 另一路径，旧版按原地址解析相对
-            // 分片全错位 404。重定向落本机已在 fetch 挡。
-            let baseURL = http.url.flatMap {
-                PrebufferCacheService.validatedHTTPURL(
-                    $0.absoluteString)
-            } ?? upstreamURL
+            let text: String
+            let baseURL: URL
+            if let cachedPlaylist {
+                text = cachedPlaylist.text
+                baseURL = cachedPlaylist.base
+            } else {
+                guard let (data, http) = await Self.fetch(
+                        url: upstreamURL, headers: headers,
+                        route: "playlist"),
+                      let fetchedText = String(
+                        data: data, encoding: .utf8)
+                        ?? String(data: data,
+                                  encoding: .isoLatin1),
+                      fetchedText.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                        .hasPrefix("#EXTM3U")
+                        || fetchedText.hasPrefix(
+                            "\u{FEFF}#EXTM3U") else {
+                    // 上游 200 回防盗链 HTML 页也走这里：回 502
+                    // 让失败梯队绕代理/换线，不把 HTML 当
+                    // playlist 喂引擎报 sourceRefused 无从定性。
+                    return Self.httpResponse(
+                        status: 502, body: Data(),
+                        contentType: "text/plain")
+                }
+                // 302 落点才是相对分片的基准：采集站 playlist
+                // 常 302 到 CDN 另一路径，旧版按原地址解析相对
+                // 分片全错位 404。重定向落本机已在 fetch 挡。
+                text = fetchedText
+                baseURL = http.url.flatMap {
+                    PrebufferCacheService.validatedHTTPURL(
+                        $0.absoluteString)
+                } ?? upstreamURL
+                queue.sync {
+                    playlistCache[cacheID] = (text, baseURL)
+                }
+            }
             if let key = queue.sync(execute: {
                 sessionCacheKeys[request.query["t"] ?? ""]
             }) {

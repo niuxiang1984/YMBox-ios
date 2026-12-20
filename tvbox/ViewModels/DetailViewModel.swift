@@ -197,6 +197,12 @@ class DetailViewModel: ObservableObject {
     private var nextPreloadTask: Task<Void, Never>?
     private var nextPreloadArmedKey: String?
     private var nextPreloadLastFailAt: Date?
+    /// HLS 0KB 死预备重备预算状态（key 口径同
+    /// preparedKey）：已重备次数与放弃 key，防整集
+    /// 每 30 秒重新解析循环抢上游。
+    private var nextPreloadZeroKBKey: String?
+    private var nextPreloadZeroKBReprepares = 0
+    private var nextPreloadZeroKBGaveUpKey: String?
     private var nextPreloadDeferLogAt: Date?
     /// 百分比 100% 判定在途 key：已预备但百分比模型被清
     /// 时可重起 watch 恢复显示，不重复起多个轮询。
@@ -1030,8 +1036,8 @@ class DetailViewModel: ObservableObject {
     /// 与本集预缓存放一起排队——预缓存真拉到片尾
     /// 完成后再接着预载，不并行抢上游；预缓存没
     /// 完成（含不可用/达上限/未拉满）就不预载，到
-    /// 片尾走自动切集正式解析。进度不显示，只到
-    /// 100% 才露出（见 PreloadProgressModel）。
+    /// 片尾走自动切集正式解析。预载开始即正常
+    /// 显示百分比推进，100% 变绿。
     /// 预拉上限 50MB：首段 8MB 先行备机登记，续拉
     /// 到 50MB 停。预缓存开关关时无队列可等，按
     /// nextPreloadTriggerRemaining 阈值触发。
@@ -1060,6 +1066,17 @@ class DetailViewModel: ObservableObject {
         let key = preparedKey(flag: selectedFlag, index: nextIndex,
                               episodeID: episode.url)
         guard nextPreloadArmedKey != key else { return }
+        // 换集/换线 key 变：0KB 重备预算重置。
+        if nextPreloadZeroKBKey != key {
+            nextPreloadZeroKBKey = key
+            nextPreloadZeroKBReprepares = 0
+            if nextPreloadZeroKBGaveUpKey != key {
+                nextPreloadZeroKBGaveUpKey = nil
+            }
+        }
+        // 0KB 重备预算耗尽：本集不再预载（不 begin
+        // 百分比、不解析、不起备机），到片尾正式解析。
+        guard nextPreloadZeroKBGaveUpKey != key else { return }
         var reprepareDeadPrepared = false
         if let prepared = preparedPlaybacks[key] {
             let standbyReady =
@@ -1068,26 +1085,44 @@ class DetailViewModel: ObservableObject {
             let standbyInFlight =
                 AetherPlayerSessionController.standbyInFlight(
                     for: prepared.playURL)
-            // HLS 预拉 0KB 且备机已失败/被取消：旧版
-            // prepared 永久占位，百分比清掉后永不重备、
-            // 永不显示（采集/夸克极速 2026-12-20）。
-            // 节流到期后删死预备重新解析新鲜地址；
-            // 节流期内保留内部进度跟踪（不显示）。
+            // HLS 预拉 0KB 且备机已失败/被取消：删死
+            // 预备重新解析新鲜地址，但限次+退避
+            // （ZeroKBPreloadRetryPolicy）：旧版每 30 秒
+            // 无限重备整集轮转抢上游（2026-12-20）。
+            // 预算耗尽放弃本集预载，清百分比与死预备，
+            // 到片尾自动切集正式解析。
             if prepared.fetchedBytes == 0, !standbyReady,
                !standbyInFlight {
+                if ZeroKBPreloadRetryPolicy.shouldGiveUp(
+                    repreparesDone: nextPreloadZeroKBReprepares) {
+                    preparedPlaybacks.removeValue(forKey: key)
+                    PreloadProgressModel.shared.clear(key: key)
+                    nextPreloadZeroKBGaveUpKey = key
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "预载下一集0KB放弃 第\(nextIndex + 1)集 已重备\(nextPreloadZeroKBReprepares)次仍0KB备机未就绪 本集不再预载 到片尾正式解析")
+                    return
+                }
                 if !PreloadProgressModel.shared.isActive(key: key) {
                     PreloadProgressModel.shared.begin(
                         key: key, targetBytes: 50 * 1024 * 1024)
                 }
+                let cooldown = ZeroKBPreloadRetryPolicy.cooldown(
+                    repreparesDone: nextPreloadZeroKBReprepares) ?? 120
                 if let failAt = nextPreloadLastFailAt,
-                   Date().timeIntervalSince(failAt) < 30 {
+                   Date().timeIntervalSince(failAt) < cooldown {
                     return
                 }
                 preparedPlaybacks.removeValue(forKey: key)
+                nextPreloadZeroKBReprepares += 1
                 reprepareDeadPrepared = true
                 AppDiagnosticStore.shared.appendPreloadNote(
-                    "预载下一集死预备重备 第\(nextIndex + 1)集 预拉0KB备机未就绪 重新解析")
+                    "预载下一集死预备重备 第\(nextIndex + 1)集 预拉0KB备机未就绪 重新解析 第\(nextPreloadZeroKBReprepares)/\(ZeroKBPreloadRetryPolicy.maxReprepares)次")
             } else {
+                // 已拉到数据/备机就绪：0KB 预算清零，
+                // 后续偶发失败不背旧账。
+                if prepared.fetchedBytes > 0 || standbyReady {
+                    nextPreloadZeroKBReprepares = 0
+                }
                 // 已预备但进度模型被清（备机重试耗尽/
                 // 详情预载先备好）：恢复内部进度跟踪并
                 // 重起 100% 判定，不因 prepared 占位
@@ -1251,6 +1286,10 @@ class DetailViewModel: ObservableObject {
                     fetchedBytes: prepared.fetchedBytes,
                     standbyReady: standbyReady) {
                     PreloadProgressModel.shared.finish(key: key)
+                    if source == "预载下一集" {
+                        nextPreloadZeroKBReprepares = 0
+                        nextPreloadZeroKBGaveUpKey = nil
+                    }
                     AppDiagnosticStore.shared.appendPreloadNote(
                         "\(source)就绪100% 第\(index + 1)集 "
                         + "预拉\(prepared.fetchedBytes / 1024)KB "
@@ -1265,14 +1304,18 @@ class DetailViewModel: ObservableObject {
                 // 门放行），按缓存就绪置 100% 不再挂 99.99%。
                 let fraction = PreloadProgressModel.shared.fraction ?? 0
                 // HLS 预拉 0KB（分片上游拒绝）同理重试
-                // 备机；重试期间内部跟踪保留、UI 不显示，
-                // 备机就绪才置 100% 露出。备机被取消/
+                // 备机；重试期间百分比保留，备机就绪
+                // 才置 100% 变绿。备机被取消/
                 // 从未起（既非失败也非在途）同样重试。
+                // 0KB 同地址备机只重试 1 次：分片上游
+                // 拒绝时同址重试多半同结果， fresh 地址
+                // 靠调度限次重备；有数据 99.99% 保持 2 次。
+                let standbyRetryLimit = prepared.fetchedBytes == 0 ? 1 : 2
                 if (fraction >= 0.999 || prepared.fetchedBytes == 0),
                    !standbyReady,
                    !AetherPlayerSessionController.standbyInFlight(
                        for: prepared.playURL) {
-                    if standbyRetries < 2,
+                    if standbyRetries < standbyRetryLimit,
                        Date().timeIntervalSince(lastStandbyRetryAt) >= 8,
                        let url = URL(string: prepared.playURL) {
                         standbyRetries += 1
@@ -1288,7 +1331,7 @@ class DetailViewModel: ObservableObject {
                             showKeys: [rawName,
                                        TmdbService.cleanTitle(rawName),
                                        tmdbTitleForSkipMarks])
-                    } else if standbyRetries >= 2,
+                    } else if standbyRetries >= standbyRetryLimit,
                               prepared.fetchedBytes > 0 {
                         PreloadProgressModel.shared.finish(key: key)
                         AppDiagnosticStore.shared.appendPreloadNote(
@@ -1298,18 +1341,18 @@ class DetailViewModel: ObservableObject {
                         return
                     }
                 }
-                // 0KB 备机重试耗尽：下一集保留内部跟踪
-                // （UI 不显示），记失败时刻供调度 30 秒
-                // 后删死预备重新解析；详情预载清掉。
+                // 0KB 备机重试耗尽：下一集保留百分比，
+                // 记失败时刻供调度退避后限次删死预备
+                // 重新解析（预算耗尽则放弃）；详情清掉。
                 if prepared.fetchedBytes == 0, !standbyReady,
-                   standbyRetries >= 2,
+                   standbyRetries >= standbyRetryLimit,
                    !AetherPlayerSessionController.standbyInFlight(
                        for: prepared.playURL) {
                     if source == "预载下一集" {
                         nextPreloadLastFailAt = Date()
                         AppDiagnosticStore.shared.appendPreloadNote(
-                            "\(source)进度内部保留不显示 第\(index + 1)集 "
-                            + "预拉0KB备机重试耗尽 待重备")
+                            \(source)进度保留 第\(index + 1)集 "
+                            + "预拉0KB备机重试耗尽 待限次重备")
                     } else {
                         PreloadProgressModel.shared.clear(key: key)
                         AppDiagnosticStore.shared.appendPreloadNote(
@@ -1575,12 +1618,20 @@ class DetailViewModel: ObservableObject {
             standbyStartPosition =
                 PrebufferCacheService.isHLSContent(resolvedURL)
                 ? 0 : Double(intro)
+            // HLS 首轮备机已失败且预拉 0KB：不再同址
+            // 立刻二起备机（每轮重备双倍 load 抢上游），
+            // 交 watch 限次重试/调度限次重备 fresh 地址。
+            if !(fetched == 0
+                 && PrebufferCacheService.isHLSContent(resolvedURL)
+                 && AetherPlayerSessionController.standbyFailed(
+                     for: finalURL)) {
             AetherPlayerSessionController.preloadStandby(
                 url: url, headers: headers, subtitles: subtitles,
                 source: source,
                 startPosition: standbyStartPosition,
                 showKeys: [rawName, TmdbService.cleanTitle(rawName),
                            tmdbTitleForSkipMarks])
+            }
         }
         let kind = PrebufferCacheService.isHLSContent(resolvedURL)
             ? "HLS" : "直链"
@@ -1763,6 +1814,10 @@ class DetailViewModel: ObservableObject {
         nextPreloadArmedKey = nil
         if clearPrepared {
             preparedPlaybacks = [:]
+            nextPreloadZeroKBKey = nil
+            nextPreloadZeroKBReprepares = 0
+            nextPreloadZeroKBGaveUpKey = nil
+            nextPreloadLastFailAt = nil
         }
     }
 
