@@ -903,17 +903,103 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 命中 55%，旧诊断无 demand 位置无从定性。
     func noteDemandMiss(key: String, index: Int64, total: Int64) {
         lock.lock()
-        guard Date().timeIntervalSince(demandMissLogAt) >= 10
-        else { lock.unlock(); return }
-        demandMissLogAt = Date()
         let frontier = continuousFrontier
+        let formalKey = prefetchKey ?? lastPrefetchRequest.flatMap {
+            Self.cacheKey(fromProxyURL: $0.proxyURL)
+        }
+        let isFormal = prefetchPlaying && formalKey == key
+            && key != promotedPreloadKey
+        if isFormal {
+            demandMissHoldUntil = Date().addingTimeInterval(10)
+            preloadYielding = true
+        }
+        let shouldLog = Date().timeIntervalSince(
+            demandMissLogAt) >= 10
+        if shouldLog { demandMissLogAt = Date() }
         let isPrefetchKey = prefetchKey == key
         lock.unlock()
+        if isFormal {
+            // 未命中即停预载：不等领先跌破阈值/卡顿上报，
+            // 在途预载块真停，续拉进让路保持期。
+            let stopped = cancelPreloadOwnedFlights()
+            if stopped > 0 {
+                log("正式未命中 预载在途块真停 \(stopped)块 块\(index)")
+            }
+            startHoleFillIfNeeded(key: key, missIndex: index,
+                                  total: total, frontier: frontier)
+        }
+        guard shouldLog else { return }
         let percent = total > 0
             ? Double(index * Self.blockSize) / Double(total) * 100 : 0
         log("正式播放未命中块 块\(index) 字节位置"
             + "\(String(format: "%.1f", percent))% 预缓存前沿"
             + "\(Int(frontier * 100))% 同集\(isPrefetchKey)")
+    }
+
+    /// 洞填优先：正式未命中且前沿已越过未命中点
+    /// （区间有洞/淘汰散块）时，单路串行补未命中
+    /// 后方 6 块缺块，正式播到即命中/单飞共享；
+    /// 预载同期被 demandMissHold 压住，上游只做
+    /// 正式马上要用的活。前沿未追上时连续预缓存
+    /// 本就在往这里拉，不另起。已有洞填在跑不叠加。
+    private func startHoleFillIfNeeded(key: String,
+                                       missIndex: Int64,
+                                       total: Int64,
+                                       frontier: Double) {
+        guard total > 0,
+              frontier * Double(total)
+                > Double((missIndex + 1) * Self.blockSize)
+        else { return }
+        lock.lock()
+        guard holeFillTask == nil else { lock.unlock(); return }
+        holeFillKey = key
+        let token = UUID()
+        holeFillToken = token
+        lock.unlock()
+        guard let ctx = context(forKey: key), !ctx.isHLS,
+              let upstream = URL(string: ctx.upstream) else {
+            lock.lock()
+            if holeFillToken == token {
+                holeFillKey = nil; holeFillToken = nil
+            }
+            lock.unlock()
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            var filled = 0
+            for offset in 1...6 {
+                if Task.isCancelled { break }
+                let index = missIndex + Int64(offset)
+                let expected = min(Self.blockSize,
+                                   total - index * Self.blockSize)
+                guard expected > 0 else { break }
+                if hasBlock(key: key, index: index,
+                            expected: expected) { continue }
+                let (outcome, _) = await fetchBlock(
+                    key: key, index: index, expected: expected,
+                    upstream: upstream, headers: ctx.headers,
+                    prefetchOwned: true)
+                if Int64(outcome.data.count) == expected {
+                    filled += 1
+                }
+            }
+            lock.lock()
+            if holeFillToken == token {
+                holeFillTask = nil
+                holeFillKey = nil
+                holeFillToken = nil
+            }
+            lock.unlock()
+            if filled > 0 {
+                log("洞填优先完成 块\(missIndex)后补\(filled)块")
+            }
+        }
+        lock.lock()
+        if holeFillToken == token, holeFillKey == key {
+            holeFillTask = task
+        }
+        lock.unlock()
     }
 
     /// 预载续拉是否应让路正式播放：正式卡顿或领先
@@ -924,6 +1010,19 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 预载让路迟滞状态：领先跌破 12 墙钟秒进入让路，
     /// 回到 15 秒才恢复全速，防阈值附近反复启停突发。
     private var preloadYielding = false
+    /// 正式 demand 未命中让路保持期：健康门只看领先，
+    /// 洞内未命中时领先还高、预载不让路，正式块与
+    /// 预载续拉抢同一上游饿死（50MB 仍卡花瓣，
+    /// 2026-12-20 17:24 诊断领先 21.5s 触发预载、
+    /// 洞内 miss 后卡顿领先 2.6s）。正式集一未命中
+    /// 立即真停预载在途块并保持让路 10 秒（每次
+    /// 未命中刷新），未命中停了才恢复续拉。
+    private var demandMissHoldUntil = Date.distantPast
+    /// 洞填优先任务（正式未命中后方缺块单路串行填，
+    /// 替代预载占用的上游做正式马上要用的活）。
+    private var holeFillTask: Task<Void, Never>?
+    private var holeFillKey: String?
+    private var holeFillToken: UUID?
 
     /// 已切集提升为正式目标的预载集键：用户切到该集
     /// 后它就是正式播放，不再让路/被卡顿真停。旧版
@@ -959,6 +1058,12 @@ final class SparseMediaCache: @unchecked Sendable {
         guard let formalKey, formalKey != key else {
             preloadYielding = false
             return false
+        }
+        // 正式未命中保持期：领先再高也让路，未命中
+        // 刷新保持期，正式连续命中 10 秒后才恢复。
+        if Date() < demandMissHoldUntil {
+            preloadYielding = true
+            return true
         }
         // 领先未知（seek 后 buffered 清零/首帧未报）按
         // 不健康让路：旧版未知放行，预载正好在 seek
@@ -1514,15 +1619,19 @@ final class SparseMediaCache: @unchecked Sendable {
             preloadPaceLogAt) >= 30
         if shouldLog { preloadPaceLogAt = Date() }
         lock.unlock()
-        guard !struggling, let ahead, ahead >= 15,
-              ahead < 20 else { return 0 }
-        let capMBps = ahead >= 18 ? 4.0 : 2.0
+        // 续拉恒定单路限速 2.5MB/s（不再领先够就
+        // 全速）：50MB 续拉约 20 秒拉完，仍远在切集
+        // 前就绪；全速突发正是洞内 miss 饿死源，
+        // 健康门看不见洞。首段不走此口径（备机要快）。
+        guard !struggling else { return 0 }
+        let aheadValue = ahead ?? 0
+        let capMBps = 2.5
         let delay = max(0, Double(bytes) / 1048576 / capMBps
                         - elapsed)
         if delay > 0, shouldLog {
             log("预载续拉限速 领先"
-                + String(format: "%.1f", ahead)
-                + "s 封顶\(Int(capMBps))MB/s")
+                + String(format: "%.1f", aheadValue)
+                + "s 封顶2.5MB/s")
         }
         return delay
     }
