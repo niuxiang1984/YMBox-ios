@@ -1438,6 +1438,7 @@ class DetailViewModel: ObservableObject {
                         identity: preparedIdentity,
                         upstreamString: resolvedURL,
                         headers: headers, byteLimit: byteLimit,
+                        yieldToFormalPlayback: source == "预载下一集",
                         onProgress: reportProgress)
             } else if isHLS {
                 continuationPath = "HLS续拉"

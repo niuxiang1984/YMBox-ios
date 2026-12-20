@@ -410,7 +410,8 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 播放也在等同一块，取消会断正式播放，不取消。
     private var inflightBlocks: [String: (token: UUID,
         task: Task<BlockFetchOutcome, Never>,
-        prefetchOwned: Bool, externalWaiters: Int)] = [:]
+        prefetchOwned: Bool, externalWaiters: Int,
+        hub: BlockChunkHub)] = [:]
     private var blockFailureCount = 0
     private var blockCancelCount = 0
     private var blockRetryCount = 0
@@ -428,6 +429,39 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 登记集0是删后口径，与会话累计命中/拉取对不上
     /// 易误判没缓存。删前留实扫/登记集/前沿供对账。
     private var lastDeleteSnapshot = ""
+
+    /// 单飞块边收边喂广播：首拉者收到的 chunk 带块内
+    /// 起始偏移广播给全部等待者，后到等待者先回放已收
+    /// 前缀再跟直播。旧版只有首拉者边收边喂，正式播放
+    /// 等预缓存首拉的块须等整块 4MB 拉完才喂一口，慢源
+    /// +预载竞争时每块等数百毫秒、领先贴 0 反复卡顿
+    /// （2026-12-20 嫁金钗 ep5：前沿 95% 仍卡、命中
+    /// 仅 55%）。publish 持锁广播，订阅者 sendBlocking
+    /// 背压与旧首拉路径一致（30 秒封顶）。
+    final class BlockChunkHub: @unchecked Sendable {
+        private let hubLock = NSLock()
+        private var buffer = Data()
+        private var subscribers: [(Data, Int64) -> Void] = []
+
+        func publish(_ chunk: Data, start: Int64) {
+            hubLock.lock()
+            if start == Int64(buffer.count) {
+                buffer.append(chunk)
+            }
+            let targets = subscribers
+            for target in targets { target(chunk, start) }
+            hubLock.unlock()
+        }
+
+        func subscribe(_ callback: @escaping (Data, Int64) -> Void) {
+            hubLock.lock()
+            subscribers.append(callback)
+            if !buffer.isEmpty {
+                callback(buffer, 0)
+            }
+            hubLock.unlock()
+        }
+    }
 
     struct BlockFetchOutcome {
         var http: HTTPURLResponse?
@@ -839,6 +873,47 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.lock(); missBytes += bytes; lock.unlock()
     }
 
+    private var demandMissLogAt = Date.distantPast
+
+    /// 正式播放 demand 未命中位置诊断（10 秒节流）：
+    /// 块字节位置 vs 预缓存前沿，区分「前沿在播放点
+    /// 前方却仍未命中」（字节/时间错位、区间有洞）与
+    /// 「前沿未追上」。2026-12-20 ep5 前沿 95% 仍卡、
+    /// 命中 55%，旧诊断无 demand 位置无从定性。
+    func noteDemandMiss(key: String, index: Int64, total: Int64) {
+        lock.lock()
+        guard Date().timeIntervalSince(demandMissLogAt) >= 10
+        else { lock.unlock(); return }
+        demandMissLogAt = Date()
+        let frontier = continuousFrontier
+        let isPrefetchKey = prefetchKey == key
+        lock.unlock()
+        let percent = total > 0
+            ? Double(index * Self.blockSize) / Double(total) * 100 : 0
+        log("正式播放未命中块 块\(index) 字节位置"
+            + "\(String(format: "%.1f", percent))% 预缓存前沿"
+            + "\(Int(frontier * 100))% 同集\(isPrefetchKey)")
+    }
+
+    /// 预载续拉是否应让路正式播放：正式卡顿或领先
+    /// <4 墙钟秒且预载的不是正在播的集。下一集预载
+    /// 改 frontier 到片尾触发后仍与正式 demand miss
+    /// 抢同一 spider/网盘上游（ep5 备机起后 1 秒卡顿
+    /// 领先 0.2s），续拉 180MB 不让路会把领先压死。
+    func shouldYieldPreloadContinuation(key: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard prefetchPlaying else { return false }
+        let formalKey = prefetchKey ?? lastPrefetchRequest.flatMap {
+            Self.cacheKey(fromProxyURL: $0.proxyURL)
+        }
+        guard let formalKey, formalKey != key else { return false }
+        if playbackStruggling { return true }
+        if let ahead = playbackBufferAheadSeconds, ahead < 4 {
+            return true
+        }
+        return false
+    }
+
     /// 上游实际到达字节累计（网速平滑口径）：正式
     /// 播放 miss、连续预缓存、预载预拉、HLS 分片
     /// 经代理到达都计；本地缓存命中不计。
@@ -1094,15 +1169,16 @@ final class SparseMediaCache: @unchecked Sendable {
 
     // MARK: - 块级单飞拉取
 
-    /// 同块单飞：已有在途拉取直接等同一结果（streamed=false，
-    /// 调用方从整块数据切所需段）；首拉者 streamed=true，
-    /// onChunk 边收边喂。真失败重试 1 次；取消类错误
+    /// 同块单飞：已有在途拉取等同一结果，带 onChunk 的
+    /// 等待者订阅广播边收边喂（先回放已收前缀）；
+    /// streamed=true 表示已边收边喂，调用方只补缺口。
+    /// 真失败重试 1 次；取消类错误
     /// （引擎断开/切集）不记失败、不重试。诊断只汇总计数，
     /// 不逐块刷屏。成功整块落盘（只存完整块）。
     func fetchBlock(key: String, index: Int64, expected: Int64,
                     upstream: URL, headers: [String: String],
                     prefetchOwned: Bool = false,
-                    onChunk: ((Data) -> Void)? = nil) async
+                    onChunk: ((Data, Int64) -> Void)? = nil) async
         -> (outcome: BlockFetchOutcome, streamed: Bool) {
         if hasBlock(key: key, index: index, expected: expected),
            let data = try? Data(contentsOf: blockURL(key, index)),
@@ -1122,7 +1198,11 @@ final class SparseMediaCache: @unchecked Sendable {
             }
             let existingTask = existing.task
             let existingToken = existing.token
+            let existingHub = existing.hub
             lock.unlock()
+            // 等待者边收边喂：回放已收前缀+跟直播，不再
+            // 等整块拉完（正式播放等预缓存首拉块的卡顿源）。
+            if let onChunk { existingHub.subscribe(onChunk) }
             let outcome = await existingTask.value
             if !prefetchOwned {
                 lock.lock()
@@ -1134,9 +1214,11 @@ final class SparseMediaCache: @unchecked Sendable {
                 }
                 lock.unlock()
             }
-            return (outcome, false)
+            return (outcome, onChunk != nil)
         }
         let token = UUID()
+        let hub = BlockChunkHub()
+        if let onChunk { hub.subscribe(onChunk) }
         let task = Task<BlockFetchOutcome, Never> { [weak self] in
             guard let self else {
                 return BlockFetchOutcome(http: nil, data: Data(),
@@ -1144,9 +1226,11 @@ final class SparseMediaCache: @unchecked Sendable {
             }
             return await self.fetchBlockWithRetry(
                 key: key, index: index, expected: expected,
-                upstream: upstream, headers: headers, onChunk: onChunk)
+                upstream: upstream, headers: headers) { chunk, start in
+                hub.publish(chunk, start: start)
+            }
         }
-        inflightBlocks[flightKey] = (token, task, prefetchOwned, 0)
+        inflightBlocks[flightKey] = (token, task, prefetchOwned, 0, hub)
         lock.unlock()
         let outcome = await task.value
         lock.lock()
@@ -1160,7 +1244,7 @@ final class SparseMediaCache: @unchecked Sendable {
     private func fetchBlockWithRetry(
         key: String, index: Int64, expected: Int64,
         upstream: URL, headers: [String: String],
-        onChunk: ((Data) -> Void)?) async -> BlockFetchOutcome {
+        onChunk: ((Data, Int64) -> Void)?) async -> BlockFetchOutcome {
         let blockStart = index * Self.blockSize
         lock.lock()
         if let circuit = blockFailureCircuit[key],
@@ -1191,9 +1275,15 @@ final class SparseMediaCache: @unchecked Sendable {
             request.setValue(
                 "bytes=\(blockStart)-\(blockStart + expected - 1)",
                 forHTTPHeaderField: "Range")
+            var received: Int64 = 0
+            let chunkCallback: ((Data) -> Void)? = attempt == 0
+                ? { chunk in
+                    onChunk?(chunk, received)
+                    received += Int64(chunk.count)
+                } : nil
             let result = await RangeBlockFetcher.fetchDetailed(
                 request: request, cap: Int(expected), require206: true,
-                onChunk: attempt == 0 ? onChunk : nil)
+                onChunk: chunkCallback)
             last = BlockFetchOutcome(
                 http: result.http, data: result.data,
                 errorCode: result.errorCode,
@@ -1256,6 +1346,7 @@ final class SparseMediaCache: @unchecked Sendable {
     func prefetchHeadBlocks(
         identity: String, upstreamString: String,
         headers: [String: String], byteLimit: Int,
+        yieldToFormalPlayback: Bool = false,
         onProgress: (@Sendable (Int, Int64) -> Void)? = nil
     ) async -> Int {
         guard let upstream = URL(string: upstreamString) else { return 0 }
@@ -1287,6 +1378,22 @@ final class SparseMediaCache: @unchecked Sendable {
             if hasBlock(key: key, index: index, expected: expected) {
                 prepared += expected
             } else {
+                // 下一集续拉让路：正式卡顿/领先见底时
+                // 暂停续拉（单块封顶等 30 秒防健康状态
+                //  stale 永久挂起），恢复后继续；切集后
+                // 本集变正式集自动不再让路。
+                if yieldToFormalPlayback {
+                    var waited: TimeInterval = 0
+                    while shouldYieldPreloadContinuation(key: key),
+                          waited < 30, !Task.isCancelled {
+                        if waited == 0 {
+                            log("预载续拉让路正式播放 暂停续拉")
+                        }
+                        try? await Task.sleep(
+                            nanoseconds: 500_000_000)
+                        waited += 0.5
+                    }
+                }
                 let (outcome, _) = await fetchBlock(
                     key: key, index: index, expected: expected,
                     upstream: upstream, headers: headers)
@@ -4126,23 +4233,22 @@ final class CachedDirectStream: @unchecked Sendable {
                 position += want
                 continue
             }
-            // 未命中：块级单飞拉取。首拉者边收边喂请求
-            // 所需段；同块等待者（引擎多路 Range/预拉/抽帧
-            // 并发）等整块后从数据补切片，不重复拉上游、
-            // 不互相断流。收满整块落盘（部分块不存）。
-            var forwarded: Int64 = 0
+            // 未命中：块级单飞拉取。首拉者与同块等待者
+            // 都边收边喂（等待者先回放已收前缀），不重复
+            // 拉上游、不互相断流。收满整块落盘（部分块不存）。
+            cache.noteDemandMiss(key: key, index: index, total: total)
+            var sentUpTo = offset
             let (outcome, streamed) = await cache.fetchBlock(
                 key: key, index: index, expected: blockExpected,
-                upstream: upstream, headers: headers) { chunk in
-                // chunk 在 fetcher 串行队列：只转发落在
+                upstream: upstream, headers: headers) { chunk, chunkStart in
+                // chunk 带块内偏移：只转发落在
                 // [offset, offset+want) 的部分，发送完成
                 // 信号做背压，防内存堆积。
-                let chunkStart = forwarded
-                forwarded += Int64(chunk.count)
                 let from = max(offset - chunkStart, 0)
                 let to = min(offset + want - chunkStart,
                              Int64(chunk.count))
                 guard to > from else { return }
+                sentUpTo = max(sentUpTo, chunkStart + to)
                 // 整 chunk 落在所需区间内零拷贝直发。
                 if from == 0, to == Int64(chunk.count) {
                     self.sendBlocking(chunk)
@@ -4174,11 +4280,11 @@ final class CachedDirectStream: @unchecked Sendable {
                 await finishConnection()
                 return
             }
-            if !streamed || forwarded < offset + want {
-                // 等待者或首拉重试补齐：从整块数据补发
-                // 尚未喂出的部分。
-                let sentUpTo = streamed ? max(forwarded, offset) : offset
-                let from = min(sentUpTo, offset + want)
+            if !streamed || sentUpTo < offset + want {
+                // 重试补齐/未边收边喂：从整块数据补发
+                // 尚未喂出的部分（sentUpTo 为已喂连续终点）。
+                let from = min(streamed ? sentUpTo : offset,
+                               offset + want)
                 if from < offset + want {
                     await send(outcome.data.subdata(
                         in: Int(from)..<Int(offset + want)))

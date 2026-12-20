@@ -319,6 +319,17 @@ struct DetailView: View {
     /// 不撤、主窗底色不恢复，防浅色主题露白一帧
     /// （用户 2026-12-19 多次报告出场白底）。
     @State private var discExitBlackHold = false
+    /// 出场快照淡出完成前推迟重型退出清理（落历史/
+    /// 停引擎/删影视缓存）：showFullScreen 翻 false 的
+    /// onChange 同步删数 GB 缓存堵主线程，真详情帧
+    /// 迟迟不提交，快照 CA 淡出却照常跑，淡到黑垫
+    /// 再跳真页（用户 2026-12-20 录屏逐帧：8.50–
+    /// 8.67 快照全幅静止、8.70–8.80 整页淡黑、
+    /// 8.83 真页带状态栏回来；上一批推迟的 0.25 秒
+    /// 工作在淡出之后，盖不住这段）。淡出完成回调
+    /// 再执行清理，真页先落定。
+    @State private var discExitDeferTeardown = false
+    @State private var discExitTeardownPending = false
     /// 出场共享时钟起点：cover 内覆盖层与详情页 reveal
     /// 覆盖层同传此值，关 cover 交棒逐帧同几何（见
     /// DetailDiscTransitionOverlay）。
@@ -1211,17 +1222,14 @@ struct DetailView: View {
             // 返回退出全屏即停播：共享会话不留后台续播，详情页
             // 无小窗。进度先落历史再停（persist 依赖 isPlaying）。
             if !presented {
-                audioMode = false
-                audioReturnToDetail = false
-                persistHistoryIfNeeded(force: true)
-                sharedSystemController.stop()
-                sharedAetherController.stop()
-                viewModel.stopPlayback()
-                // 退出播放器删除全部影视资源缓存（开关默认
-                // 开）：返回退出才删，播放界面切后台不算
-                // 退出不删；彻底关闭 App 由下次启动清理。
-                // TMDB/弹幕/图片缓存与下载文件不受影响。
-                viewModel.deleteAllMediaCacheOnExit()
+                // 光碟出场快照路径：重型清理推迟到快照
+                // 淡出完成（见 discExitDeferTeardown），
+                // 先让真详情帧提交，淡出不露黑垫。
+                if discExitDeferTeardown {
+                    discExitTeardownPending = true
+                } else {
+                    performExitTeardown()
+                }
             }
         }
     }
@@ -3332,6 +3340,23 @@ struct DetailView: View {
     }
     #endif
 
+    /// 退出全屏重型清理：落历史、停引擎、删影视缓存。
+    /// 光碟出场快照路径推迟到淡出完成再跑（见
+    /// discExitDeferTeardown），其余退出立即跑。
+    private func performExitTeardown() {
+        audioMode = false
+        audioReturnToDetail = false
+        persistHistoryIfNeeded(force: true)
+        sharedSystemController.stop()
+        sharedAetherController.stop()
+        viewModel.stopPlayback()
+        // 退出播放器删除全部影视资源缓存（开关默认
+        // 开）：返回退出才删，播放界面切后台不算
+        // 退出不删；彻底关闭 App 由下次启动清理。
+        // TMDB/弹幕/图片缓存与下载文件不受影响。
+        viewModel.deleteAllMediaCacheOnExit()
+    }
+
     /// 出场播完收尾：真页已放大铺满，无动画关播放层，
     /// 终帧即真详情本身，无快照交换、无闪。
     private func finishDiscExit() {
@@ -3358,6 +3383,11 @@ struct DetailView: View {
         episodeScrollID = viewModel.selectedEpisodeIndex
         #if os(iOS)
         discExitBlackHold = true
+        // 状态翻转前先立推迟清理标记，onChange 据此
+        // 让路（见 discExitDeferTeardown）。
+        discExitDeferTeardown =
+            DiscTransitionWindowController.shared
+                .snapshotRevealActive
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -3381,9 +3411,18 @@ struct DetailView: View {
                 .clearSnapshotReveal()
             DiscTransitionWindowController.shared
                 .fadeOutAndDismissAfterRenderedFrames(
-                    frames: 8, duration: 0.12) {
+                    frames: 16, duration: 0.12) {
                     DiscTransitionWindowController.shared
                         .restoreMainWindowBackgrounds()
+                    // 真页已露出，推迟的重型清理现在跑；
+                    // 期间已重新点播则不清理，防停新播放。
+                    discExitDeferTeardown = false
+                    if discExitTeardownPending {
+                        discExitTeardownPending = false
+                        if !showFullScreen {
+                            performExitTeardown()
+                        }
+                    }
                     // 撤窗后界面若仍横屏（转屏被收尾撤层
                     // 打断），自愈重申竖屏，不卡横屏。
                     PlayerOrientation.reassertPortraitAfterExit()
