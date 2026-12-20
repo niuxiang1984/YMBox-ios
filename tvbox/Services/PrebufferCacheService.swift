@@ -413,14 +413,15 @@ final class PrebufferCacheService {
         config.timeoutIntervalForResource = 30
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
-        guard let (data, playlistResponse) = try? await session.data(from: playlistURL),
+        let playlistFetch = try? await session.data(from: playlistURL)
+        guard let (data, playlistResponse) = playlistFetch,
               (playlistResponse as? HTTPURLResponse).map({
                   (200..<300).contains($0.statusCode)
               }) ?? false,
               let text = String(data: data, encoding: .utf8) else {
             // 0KB 定性：playlist 拉不到（代理 502=上游
             // 一次性签名二次拉被拒）与分片拉不到分开记。
-            let status = (playlistResponse as? HTTPURLResponse)?
+            let status = (playlistFetch?.1 as? HTTPURLResponse)?
                 .statusCode ?? 0
             AppDiagnosticStore.shared.appendCacheNote(
                 "HLS片头预拉0KB playlist HTTP\(status)")
