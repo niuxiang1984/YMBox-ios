@@ -3384,10 +3384,11 @@ struct DetailView: View {
         #if os(iOS)
         discExitBlackHold = true
         // 状态翻转前先立推迟清理标记，onChange 据此
-        // 让路（见 discExitDeferTeardown）。
-        discExitDeferTeardown =
-            DiscTransitionWindowController.shared
-                .snapshotRevealActive
+        // 让路（见 discExitDeferTeardown）。音频模式
+        // 返回详情常无快照 reveal（音乐键进场快照未
+        // 备/已清），旧版只快照路径推迟，音频退出同
+        // 步删缓存堵真页提交仍淡黑——全路径推迟。
+        discExitDeferTeardown = true
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -3448,13 +3449,33 @@ struct DetailView: View {
                     }
                 }
         } else {
+            // 无快照路径（音频返回详情等）：同样等真页
+            // 帧提交后淡出撤窗，再跑推迟清理，不同步
+            // 删缓存堵主线程露黑垫淡黑。
+            deferExitWorkToFadeCompletion = true
             DiscTransitionWindowController.shared
-                .releaseDismissHold()
-            DiscTransitionWindowController.shared.dismiss()
-            discExitBlackHold = false
-            DiscTransitionWindowController.shared
-                .restoreMainWindowBackgrounds()
-            PlayerOrientation.reassertPortraitAfterExit()
+                .fadeOutAndDismissAfterRenderedFrames(
+                    frames: 16, duration: 0.12) {
+                    DiscTransitionWindowController.shared
+                        .restoreMainWindowBackgrounds()
+                    discExitDeferTeardown = false
+                    if discExitTeardownPending {
+                        discExitTeardownPending = false
+                        if !showFullScreen {
+                            performExitTeardown()
+                        }
+                    }
+                    PlayerOrientation.reassertPortraitAfterExit()
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.25) {
+                        discExitBlackHold = false
+                        guard !showFullScreen, !discExiting
+                        else { return }
+                        episodeScrollID =
+                            viewModel.selectedEpisodeIndex
+                        viewModel.restorePreparedAfterExit()
+                    }
+                }
         }
         #else
         discExiting = false
