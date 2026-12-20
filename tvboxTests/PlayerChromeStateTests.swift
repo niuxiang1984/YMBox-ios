@@ -118,8 +118,8 @@ final class PlayerChromeStateTests: XCTestCase {
         XCTAssertEqual(model.fraction, 0)
         model.update(key: "a", fraction: 0.5)
         XCTAssertEqual(model.fraction, 0.5)
-        // 未到 100% UI 不显示，只内部跟踪。
-        XCTAssertNil(model.visibleFraction)
+        // 百分比正常显示推进。
+        XCTAssertEqual(model.visibleFraction, 0.5)
         // 乱序回调不回退。
         model.update(key: "a", fraction: 0.3)
         XCTAssertEqual(model.fraction, 0.5)

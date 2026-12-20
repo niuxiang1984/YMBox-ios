@@ -1158,7 +1158,7 @@ class DetailViewModel: ObservableObject {
             + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
         let byteLimit = 50 * 1024 * 1024
-        // 内部进度从触发起跟踪，UI 未到 100% 不显示；
+        // 进度从触发起正常显示推进；
         // preparePlayback 内 begin 同 key 重置仍为 0。
         if !PreloadProgressModel.shared.isActive(key: key) {
             PreloadProgressModel.shared.begin(
@@ -1206,7 +1206,7 @@ class DetailViewModel: ObservableObject {
 
     /// 预载百分比 100% 判定：预拉满目标（下一集
     /// 50MB/详情 50MB，短集按总长）且备机已待命可
-    /// 接管才置 100% 露出；未到 100% UI 不显示，
+    /// 接管才置 100%；推进中正常显示，
     /// 内部进度封顶 99.99%（只预拉满备机未就绪
     /// 切集仍缓冲，报满是误报）。例外：预拉 0KB
     /// 直连待命无落盘进度，备机就绪即 100%；
@@ -1369,9 +1369,8 @@ class DetailViewModel: ObservableObject {
         let startedAt = Date()
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
         guard preparedPlaybacks[key] == nil else { return true }
-        // 内部进度从预载触发起跟踪，未到 100% UI
-        // 不显示；解析失败/取消清除；预拉 0KB 直连
-        // 待命保留，等备机就绪置 100% 露出
+        // 进度从预载触发起正常显示推进；解析失败/取消清除；预拉 0KB 直连
+        // 待命保留，等备机就绪置 100%
         // （watchPreloadReady 判定）。
         PreloadProgressModel.shared.begin(key: key, targetBytes: byteLimit)
         var preloadSucceeded = false

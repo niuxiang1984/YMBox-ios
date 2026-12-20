@@ -491,8 +491,8 @@ enum PreloadProgressMath {
 }
 
 /// 预载百分比独立模型（2026-12-20 用户定：预载与
-/// 预缓存串行排队，进度中不显示、只到 100% 才在
-/// 网速前绿色闪电露出；内部 fraction 仍逐块跟踪供
+/// 预缓存串行排队，百分比正常显示推进、100% 时在
+/// 网速前绿色闪电；内部 fraction 仍逐块跟踪供
 /// 100% 判定与诊断）。独立小模型只让底栏百分比重绘，
 /// 不触发 DetailView/播放层整页重算。key 守卫防续拉
 /// 中切集/取消后旧回调复活百分比；单调递增防回调
@@ -501,11 +501,8 @@ enum PreloadProgressMath {
 final class PreloadProgressModel: ObservableObject {
     static let shared = PreloadProgressModel()
     @Published private(set) var fraction: Double?
-    /// UI 可见百分比：未到 100% 一律不显示。
-    var visibleFraction: Double? {
-        guard let fraction, fraction >= 1 else { return nil }
-        return fraction
-    }
+    /// UI 可见百分比：正常显示推进，100% 变绿。
+    var visibleFraction: Double? { fraction }
     private var activeKey: String?
     /// 真实数据诊断：目标/已拉/总长/起止时刻，百分比
     /// 停滞时与缓存段片头预拉状态对账。
