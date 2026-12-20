@@ -515,6 +515,22 @@ enum ZeroKBPreloadRetryPolicy {
     }
 }
 
+/// 备机不拆继续缓冲（2026-12-20）：load 返回后
+/// 6 秒无缓冲旧版即判失败 stop 引擎，watch 重试/
+/// 调度重备再新建备机 load，缓冲每轮清零重来，
+/// 慢分片线永远攒不到就绪（旧版备机能真实缓冲
+/// 到 149s 秒切）。现 6 秒只作首查点：无缓冲不
+/// 拆机、不判失败，同一引擎暂停待命继续缓冲到
+/// 120 秒，期间 standbyInFlight 保持，watch 不
+/// 同址重试、调度不删死预备重备；到点仍无缓冲
+/// 才判失败拆机，交给限次重备/片尾正式解析。
+/// watchdog 须盖住 load 本身耗时+继续缓冲窗。
+enum StandbyBufferPolicy {
+    static let initialCheckSeconds: TimeInterval = 6
+    static let keepBufferingSeconds: TimeInterval = 120
+    static let watchdogSeconds: TimeInterval = 150
+}
+
 /// 预载百分比独立模型（2026-12-20 用户定：预载与
 /// 预缓存串行排队，百分比正常显示推进、100% 时在
 /// 网速前绿色闪电；内部 fraction 仍逐块跟踪供

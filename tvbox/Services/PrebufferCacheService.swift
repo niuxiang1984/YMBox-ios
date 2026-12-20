@@ -299,6 +299,7 @@ final class PrebufferCacheService {
     func prefetchHead(
         urlString: String, headers: [String: String],
         byteLimit: Int, outroSeconds: Int = 0,
+        introSeconds: Int = 0,
         onProgress: (@Sendable (Int) -> Void)? = nil
     ) async -> Int {
         // 已是本机代理 playlist（预载先改写再预拉的常态）：
@@ -310,6 +311,7 @@ final class PrebufferCacheService {
             return await prefetchSegments(
                 playlistURL: playlistURL, byteLimit: byteLimit,
                 outroSeconds: outroSeconds,
+                introSeconds: introSeconds,
                 onProgress: onProgress)
         }
         if Self.isHLS(urlString),
@@ -318,6 +320,7 @@ final class PrebufferCacheService {
             return await prefetchSegments(
                 playlistURL: playlistURL, byteLimit: byteLimit,
                 outroSeconds: outroSeconds,
+                introSeconds: introSeconds,
                 onProgress: onProgress)
         }
         // 直链（网盘原画等）：Range 预拉片头落盘+片尾
@@ -403,9 +406,26 @@ final class PrebufferCacheService {
         return fetched
     }
 
+    /// 片头预拉起始片：与正式起播/连续预缓存同起点
+    /// （片头点所在片）。旧版恒从第 0 片拉，采集线
+    /// 片头前多为广告/失效片（正式从片头点起播、
+    /// 预缓存从播放点起拉都绕开），首窗全失败即
+    /// 整轮 0KB（2026-12-20 热播线路二：预缓存
+    /// 345MB 正常、预载恒首窗全失败）。
+    static func headSegmentStartIndex(
+        durations: [Double], introSeconds: Int) -> Int {
+        guard introSeconds > 0, !durations.isEmpty else { return 0 }
+        var cursor = 0.0
+        for (i, duration) in durations.enumerated() {
+            cursor += max(duration, 0)
+            if cursor > Double(introSeconds) { return i }
+        }
+        return max(durations.count - 1, 0)
+    }
+
     private func prefetchSegments(
         playlistURL: URL, byteLimit: Int,
-        outroSeconds: Int = 0,
+        outroSeconds: Int = 0, introSeconds: Int = 0,
         onProgress: (@Sendable (Int) -> Void)? = nil
     ) async -> Int {
         let config = URLSessionConfiguration.ephemeral
@@ -442,6 +462,7 @@ final class PrebufferCacheService {
             return await prefetchSegments(
                 playlistURL: segmentURLs[0], byteLimit: byteLimit,
                 outroSeconds: outroSeconds,
+                introSeconds: introSeconds,
                 onProgress: onProgress)
         }
         // 并行分片预取（4 路）：旧版串行逐片拉，采集源
@@ -465,37 +486,63 @@ final class PrebufferCacheService {
             }
         }
         var fetched = 0
-        var index = 0
+        var index = Self.headSegmentStartIndex(
+            durations: segmentDurations,
+            introSeconds: introSeconds)
+        if index >= endIndex { index = 0 }
+        var consecutiveZeroWindows = 0
+        var firstZeroStatuses: [Int] = []
         while index < endIndex, fetched < byteLimit,
               !Task.isCancelled {
             let window = Array(segmentURLs[index..<min(index + 4, endIndex)])
             index += window.count
-            let bytes = await withTaskGroup(of: Int.self) { group in
+            let windowResult = await withTaskGroup(
+                of: (bytes: Int, status: Int).self
+            ) { group in
                 for url in window {
                     group.addTask {
                         // 只计 2xx 非空分片：代理转上游拒绝
                         // 回 502 空体旧版计 0 尚可，带错误体
                         // 时会把错误页字节算成预拉进度。
-                        guard let (data, response) = try? await session.data(from: url),
-                              (response as? HTTPURLResponse).map({
-                                  (200..<300).contains($0.statusCode)
-                              }) ?? false else { return 0 }
-                        return data.count
+                        guard let (data, response) =
+                                try? await session.data(from: url),
+                              let http = response
+                                as? HTTPURLResponse else {
+                            return (0, 0)
+                        }
+                        return (200..<300).contains(http.statusCode)
+                            ? (data.count, http.statusCode)
+                            : (0, http.statusCode)
                     }
                 }
                 var sum = 0
-                for await count in group { sum += count }
-                return sum
-            }
-            fetched += bytes
-            onProgress?(fetched)
-            if bytes == 0 {
-                if fetched == 0 {
-                    AppDiagnosticStore.shared.appendCacheNote(
-                        "HLS片头预拉0KB 首窗分片全失败 清单\(segmentURLs.count)片")
+                var statuses: [Int] = []
+                for await result in group {
+                    sum += result.bytes
+                    statuses.append(result.status)
                 }
-                break
+                return (bytes: sum, statuses: statuses)
             }
+            fetched += windowResult.bytes
+            onProgress?(fetched)
+            if windowResult.bytes == 0 {
+                if firstZeroStatuses.isEmpty {
+                    firstZeroStatuses = windowResult.statuses
+                }
+                consecutiveZeroWindows += 1
+                // 首窗全失败不再整轮放弃：死片/广告片
+                // 跳窗续扫（同连续预缓存留洞口径），
+                // 连续 8 窗（32 片）全零才判定上游
+                // 不可用放弃，防夸克极速类整表空扫。
+                if consecutiveZeroWindows >= 8 { break }
+
+                continue
+            }
+            consecutiveZeroWindows = 0
+        }
+        if fetched == 0, !firstZeroStatuses.isEmpty {
+            AppDiagnosticStore.shared.appendCacheNote(
+                "HLS片头预拉0KB 首窗分片全失败 清单\(segmentURLs.count)片 状态\(firstZeroStatuses) 扫到片\(index)")
         }
         evictIfNeeded()
         return fetched

@@ -1541,20 +1541,27 @@ class DetailViewModel: ObservableObject {
         // 预取随后补齐片头落盘。
         let isHLS = PrebufferCacheService.isHLSContent(finalURL)
         let prefetchTarget = isHLS ? finalURL : resolvedURL
+        // 片头点：正式起播/连续预缓存/预载预拉/备机
+        // 同起点。旧版 HLS 预拉+备机恒从 0，采集线
+        // 片头前广告/失效片首窗全失败、备机缓冲恒 0
+        // （2026-12-20 热播线路二，正式 147s 起播与
+        // 预缓存都正常）；片头点分片由预拉同窗落盘、
+        // /seg 单飞共享，不再是未预拉裸拉。
+        let introSeconds = [vodInfo?.name ?? "",
+                            TmdbService.cleanTitle(vodInfo?.name ?? ""),
+                            tmdbTitleForSkipMarks]
+            .map { AppSettings.skipMarks(show: $0).intro }
+            .max() ?? 0
         if isHLS, let url = URL(string: finalURL) {
             let rawName = vodInfo?.name ?? ""
-            // HLS 备机从 0 load：片头点（真机 104s）分片
-            // 未预拉、采集源单片 2-4 秒，备机 load 永远
-            // 超等备机窗口（2026-12-15 诊断两次超时转
-            // 正式 load 8.2 秒）；从头 load 吃预拉片头
-            // 快速就绪，接管后 seek 到片头点补齐。
             if source == "预载下一集" {
                 await SparseMediaCache.shared
                     .waitFormalHealthy(timeout: 30)
             }
             AetherPlayerSessionController.preloadStandby(
                 url: url, headers: headers, subtitles: subtitles,
-                source: source, startPosition: 0,
+                source: source,
+                startPosition: Double(introSeconds),
                 showKeys: [rawName, TmdbService.cleanTitle(rawName),
                            tmdbTitleForSkipMarks])
         }
@@ -1587,6 +1594,7 @@ class DetailViewModel: ObservableObject {
             fetched = await PrebufferCacheService.shared.prefetchHead(
                 urlString: prefetchTarget, headers: headers,
                 byteLimit: initialLimit, outroSeconds: outroSeconds,
+                introSeconds: introSeconds,
                 onProgress: { reportProgress($0, 0) })
         }
         guard !Task.isCancelled else { return false }
@@ -1615,9 +1623,7 @@ class DetailViewModel: ObservableObject {
                 await SparseMediaCache.shared
                     .waitFormalHealthy(timeout: 30)
             }
-            standbyStartPosition =
-                PrebufferCacheService.isHLSContent(resolvedURL)
-                ? 0 : Double(intro)
+            standbyStartPosition = Double(intro)
             // HLS 首轮备机已失败且预拉 0KB：不再同址
             // 立刻二起备机（每轮重备双倍 load 抢上游），
             // 交 watch 限次重试/调度限次重备 fresh 地址。
@@ -1719,6 +1725,7 @@ class DetailViewModel: ObservableObject {
                                   headers: headers,
                                   byteLimit: byteLimit,
                                   outroSeconds: outroSeconds,
+                                  introSeconds: introSeconds,
                                   onProgress: {
                                       reportProgress($0, 0)
                                   })

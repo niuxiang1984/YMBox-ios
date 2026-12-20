@@ -128,6 +128,17 @@ final class PlayerChromeStateTests: XCTestCase {
             ZeroKBPreloadRetryPolicy.shouldGiveUp(repreparesDone: 3))
     }
 
+    func testStandbyBufferPolicyKeepsEngineBuffering() {
+        // 备机不拆：6 秒首查无缓冲不判失败，
+        // 同引擎继续缓冲到 120 秒，watchdog 盖住
+        // load 耗时+缓冲窗，不提前拆机清零。
+        XCTAssertEqual(StandbyBufferPolicy.initialCheckSeconds, 6)
+        XCTAssertEqual(StandbyBufferPolicy.keepBufferingSeconds, 120)
+        XCTAssertGreaterThan(
+            StandbyBufferPolicy.watchdogSeconds,
+            StandbyBufferPolicy.keepBufferingSeconds)
+    }
+
     func testPreloadProgressModelKeyGuardAndMonotonic() {
         let model = PreloadProgressModel.shared
         model.clear()

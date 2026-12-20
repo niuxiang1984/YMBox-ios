@@ -371,20 +371,25 @@ final class AetherPlayerSessionController: ObservableObject {
         // 备机 load 期间缓存预拉让路（闸门租约，load 结束
         // 释放并恢复被挂起的预拉），防抢连接拖慢备机。
         let gate = SparseMediaCache.shared.beginPreloadPriority()
-        // 备机 load 封顶 20 秒：真机预载下一集曾 41 秒才
-        // 超时失败，期间闸门停连续预缓存、双路抢流量。
-        // 超时停引擎回退片头缓存路径，正式切集再 load。
+        // 备机不拆继续缓冲：watchdog 只兜 load 本身
+        // 挂死+继续缓冲窗（150 秒），不再 20 秒拆机
+        // 把已攒缓冲清零。优先闸门另有 20/180 秒
+        // 封顶强制释放，备机久等不堵预缓存恢复。
         standbyWatchdog = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(
+                StandbyBufferPolicy.watchdogSeconds * 1_000_000_000))
             guard !Task.isCancelled,
                   standbyGeneration == generation,
                   standbyInFlight, !standbyReady else { return }
-            cancelStandby(reason: "\(source)预load超20秒")
+            cancelStandby(reason: "\(source)预load超\(Int(StandbyBufferPolicy.watchdogSeconds))秒")
         }
         standbyTask = Task { @MainActor in
+            var gateReleased = false
             defer {
-                SparseMediaCache.shared.endPreloadPriority(
-                    generation: gate)
+                if !gateReleased {
+                    SparseMediaCache.shared.endPreloadPriority(
+                        generation: gate)
+                }
             }
             do {
                 let engine = try AetherEngine()
@@ -457,10 +462,19 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 到期无条件标就绪，预载 0KB 显示 100%、
                 // 切集消费死地址首帧永不到（2026-12-20
                 // 《心诉》第4集 nativeItemFailed）。
-                // 就绪须有真实缓冲（起播点+2 秒）或首帧；
-                // 等满 6 秒仍无缓冲判备机失败，消费门据此
-                // 重新解析，不挂假 100%。
-                let bufferDeadline = Date().addingTimeInterval(6)
+                // 就绪须有真实缓冲（起播点+2 秒）或首帧，
+                // 不挂假 100%。但 6 秒无缓冲不再判失败
+                // 拆机：同一引擎继续缓冲到 120 秒（备机
+                // 不拆，StandbyBufferPolicy），慢分片攒
+                // 够即就绪；期间在途标记保持，watch/
+                // 调度不重试不重备。首查点先释放优先
+                // 闸门，久等不堵预缓存/续拉恢复。
+                let loadReturnedAt = Date()
+                let initialCheckAt = loadReturnedAt.addingTimeInterval(
+                    StandbyBufferPolicy.initialCheckSeconds)
+                let bufferDeadline = loadReturnedAt.addingTimeInterval(
+                    StandbyBufferPolicy.keepBufferingSeconds)
+                var loggedKeepBuffering = false
                 while Date() < bufferDeadline,
                       !Task.isCancelled,
                       standbyGeneration == generation,
@@ -468,6 +482,16 @@ final class AetherPlayerSessionController: ObservableObject {
                       engine.clock.bufferedPosition
                           < standbyStartPosition + 2,
                       !engine.hasFirstFrameReadyForDisplay {
+                    if !loggedKeepBuffering, Date() >= initialCheckAt {
+                        loggedKeepBuffering = true
+                        if !gateReleased {
+                            gateReleased = true
+                            SparseMediaCache.shared
+                                .endPreloadPriority(generation: gate)
+                        }
+                        AppDiagnosticStore.shared.appendPreloadNote(
+                            "备机不拆继续缓冲 \(source) load返回\(Int(StandbyBufferPolicy.initialCheckSeconds))秒仍无缓冲 同引擎继续等到\(Int(StandbyBufferPolicy.keepBufferingSeconds))秒")
+                    }
                     try? await Task.sleep(nanoseconds: 200_000_000)
                 }
                 guard !Task.isCancelled,
@@ -488,7 +512,7 @@ final class AetherPlayerSessionController: ObservableObject {
                     standbyURLString = nil
                     engine.stop()
                     AppDiagnosticStore.shared.appendPreloadNote(
-                        "备机预load失败 \(source) load返回但缓冲0s无首帧 分片上游不可达 回退重新解析")
+                        "备机预load失败 \(source) 不拆继续缓冲\(Int(StandbyBufferPolicy.keepBufferingSeconds))秒仍缓冲0s无首帧 分片上游不可达 回退重新解析")
                     return
                 }
                 standbyReady = true

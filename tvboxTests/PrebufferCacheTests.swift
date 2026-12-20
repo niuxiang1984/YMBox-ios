@@ -104,6 +104,24 @@ final class PrebufferCacheTests: XCTestCase {
             rewritten.components(separatedBy: "/seg?u=").count - 1, 3)
     }
 
+    func testHeadSegmentStartIndexAlignsIntroPoint() {
+        let durations = [Double](repeating: 6, count: 432)
+        // 无片头从 0；片头 147s 落在第 24 片（144-150s）
+        XCTAssertEqual(
+            PrebufferCacheService.headSegmentStartIndex(
+                durations: durations, introSeconds: 0), 0)
+        XCTAssertEqual(
+            PrebufferCacheService.headSegmentStartIndex(
+                durations: durations, introSeconds: 147), 24)
+        // 片头越过总时长钳到末片；空清单回 0
+        XCTAssertEqual(
+            PrebufferCacheService.headSegmentStartIndex(
+                durations: durations, introSeconds: 99999), 431)
+        XCTAssertEqual(
+            PrebufferCacheService.headSegmentStartIndex(
+                durations: [], introSeconds: 147), 0)
+    }
+
     func testIsHLSDetection() {
         XCTAssertTrue(PrebufferCacheService.isHLS(
             "https://cdn.example.com/vod/index.m3u8?token=1"))
