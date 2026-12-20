@@ -36,7 +36,10 @@ export class CatVodResponseCache {
   }
 
   async load(key, action, operation, fresh = false) {
-    if (key === null) return operation();
+    // 搜索不进缓存：聚合站结果表大，structuredClone+stringify
+    // 算字节 ×8 路并发是自有内存放大器（2026-12-20 luyett
+    // 35 站搜索 SIGABRT）；15 秒内同词重搜收益不抵峰值。
+    if (key === null || action === 'search') return operation();
     const pending = this.pending.get(key);
     if (pending) return structuredClone(await pending);
     const cached = this.entries.get(key);

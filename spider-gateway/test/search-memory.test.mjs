@@ -1,0 +1,47 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { searchInvokeCapForHeap } from "../src/catvod-manager.mjs";
+import { truncateSearchResult, SEARCH_RESULT_LIMIT } from "../src/catvod-runner.mjs";
+import { CatVodResponseCache } from "../src/catvod-response-cache.mjs";
+
+const MB = 1048576;
+
+test("search concurrency shrinks only under heap pressure", () => {
+  assert.equal(searchInvokeCapForHeap(200 * MB, 8), 8);
+  assert.equal(searchInvokeCapForHeap(451 * MB, 8), 4);
+  assert.equal(searchInvokeCapForHeap(601 * MB, 8), 2);
+  assert.equal(searchInvokeCapForHeap(801 * MB, 8), 1);
+  assert.equal(searchInvokeCapForHeap(900 * MB, 3), 1);
+});
+
+test("search result lists are capped in every known shape", () => {
+  const items = Array.from({ length: SEARCH_RESULT_LIMIT + 50 },
+    (_, i) => ({ vod_id: String(i) }));
+  for (const shape of [
+    { list: [...items] },
+    { vod_list: [...items] },
+    { results: [...items] },
+    { data: [...items] },
+    { data: { list: [...items] } },
+    { data: { vod_list: [...items] } }
+  ]) {
+    const out = truncateSearchResult(shape);
+    const list = out.list || out.vod_list || out.results
+      || (Array.isArray(out.data) ? out.data : out.data.list || out.data.vod_list);
+    assert.equal(list.length, SEARCH_RESULT_LIMIT);
+    assert.equal(list[0].vod_id, "0");
+  }
+  assert.equal(truncateSearchResult(null), null);
+  assert.deepEqual(truncateSearchResult({ list: [{ vod_id: "1" }] }),
+    { list: [{ vod_id: "1" }] });
+});
+
+test("search responses bypass the response cache clone", async () => {
+  const cache = new CatVodResponseCache();
+  let calls = 0;
+  const operation = async () => { calls += 1; return { list: [{ vod_id: "x" }] }; };
+  await cache.load("k", "search", operation);
+  await cache.load("k", "search", operation);
+  assert.equal(calls, 2);
+  assert.equal(cache.entries.size, 0);
+});

@@ -119,6 +119,19 @@ export function catVodNodeArguments() {
   return ["--max-old-space-size=1024", "--expose-gc"];
 }
 
+// 搜索并发随堆压力收缩：config 喂全后聚合站真发上游并在
+// 内部扇出（玩偶一站搜 11 个二级站），8 路叠加 + 旧接口
+// 同 isolate 残留可把 1024MB 堆顶到 V8 abort（2026-12-20
+// luyett 35 站搜索 SIGABRT，崩在任一单站回包面包屑之前）。
+// 堆健康时不降速，只在逼近上限时逐档收窄到串行。
+export function searchInvokeCapForHeap(heapUsedBytes, baseCap) {
+  const heapMB = heapUsedBytes / 1048576;
+  if (heapMB > 800) return 1;
+  if (heapMB > 600) return Math.min(baseCap, 2);
+  if (heapMB > 450) return Math.min(baseCap, 4);
+  return baseCap;
+}
+
 export function isCatVodSessionIdle(session, now, idleMs) {
   return session.closed || (session.pending.size === 0 && now - session.lastUsedAt >= idleMs);
 }
@@ -453,6 +466,8 @@ export class CatVodManager {
     // 绝大部分时间等上游网络，10 路并发等待不压事件循环；详情/
     // 播放仍靠 priority 插队。队列上限与排队超时不变兜底。
     this.maxConcurrentInvokes = options.catVodMaxConcurrentInvokes ?? 10;
+    this.memoryUsage = options.memoryUsage || (() => process.memoryUsage());
+    this.lastMemoryStageAt = 0;
     this.activeInvokes = 0;
     this.activeSearchInvokes = 0;
     this.invokeSeq = 0;
@@ -625,6 +640,7 @@ export class CatVodManager {
       activeInvokes: this.activeInvokes,
       queuedInvokes: this.invokeWaiters.length,
       activeSearchInvokes: this.activeSearchInvokes,
+      searchInvokeCap: this.#searchInvokeCap(),
       // Starting sessions count too: lifecycle suspend waits on
       // pending==0, and a cold catalog creation not yet in the
       // sessions map used to look idle, so background suspend
@@ -669,12 +685,34 @@ export class CatVodManager {
     return 1;
   }
 
+  #searchInvokeCap() {
+    const baseCap = Math.max(1, this.maxConcurrentInvokes - 2);
+    let heapUsed = 0;
+    try { heapUsed = this.memoryUsage().heapUsed || 0; } catch {}
+    return searchInvokeCapForHeap(heapUsed, baseCap);
+  }
+
   #canRunInvoke(action) {
     if (this.activeInvokes >= this.maxConcurrentInvokes) return false;
     if (action === "search"
-        && this.activeSearchInvokes
-          >= Math.max(1, this.maxConcurrentInvokes - 2)) return false;
+        && this.activeSearchInvokes >= this.#searchInvokeCap()) {
+      this.#noteMemoryPressure();
+      return false;
+    }
     return true;
+  }
+
+  // 限流定性进诊断阶段日志（10 秒节流）：下次搜索崩/慢时
+  // 能区分堆压力限流与上游慢。堆 >800MB 顺手 gc 一次。
+  #noteMemoryPressure() {
+    const now = Date.now();
+    if (now - this.lastMemoryStageAt < 10_000) return;
+    let heapMB = 0;
+    try { heapMB = Math.round((this.memoryUsage().heapUsed || 0) / 1048576); } catch {}
+    if (heapMB <= 450) return;
+    this.lastMemoryStageAt = now;
+    recordStage(`搜索内存限流 heap${heapMB}MB 活跃搜索${this.activeSearchInvokes} 上限${this.#searchInvokeCap()}`);
+    if (heapMB > 800) { try { globalThis.gc?.(); } catch {} }
   }
 
   #grantInvoke(action) {

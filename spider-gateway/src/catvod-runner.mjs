@@ -316,6 +316,29 @@ export function actionRequest(site, action, args) {
 // 不依赖 ext 照常，2026-12-20 玩偶首页空+搜索少站）。
 // init 前把 JSON 对象/数组字符串还原成原类型；普通字符串
 // （URL/令牌）原样。其它壳把 /config 的 ext 原样喂 init。
+// 搜索结果列表封顶：config 喂全后聚合站（玩偶/聚影/TG搜）
+// 真发上游，一站可回上千条；Swift 单站只收 500 条
+// （searchPerSourceResultLimit），多余条目在网关内先截断，
+// 不再整表 structuredClone/序列化/过桥（2026-12-20 luyett
+// 35 站搜索 SIGABRT，崩在任一单站面包屑之前）。
+export const SEARCH_RESULT_LIMIT = 500;
+export function truncateSearchResult(result, limit = SEARCH_RESULT_LIMIT) {
+  if (!result || typeof result !== "object") return result;
+  const cap = (holder, key) => {
+    try {
+      if (Array.isArray(holder?.[key]) && holder[key].length > limit) {
+        holder[key] = holder[key].slice(0, limit);
+      }
+    } catch {}
+  };
+  for (const key of ["list", "vod_list", "results", "data"]) cap(result, key);
+  if (result.data && typeof result.data === "object" && !Array.isArray(result.data)) {
+    cap(result.data, "list");
+    cap(result.data, "vod_list");
+  }
+  return result;
+}
+
 export function parseInitExt(ext) {
   if (typeof ext !== "string") return ext ?? "";
   const trimmed = ext.trim();
@@ -868,6 +891,7 @@ export async function createCatVodEngine(bundlePath, options = {}) {
     }
     const request = actionRequest(site, message.action, message.arguments);
     const result = await inject("post", request.path, request.payload);
+    if (message.action === "search") return truncateSearchResult(result);
     if (message.action !== "player") return result;
     const resolved = await resolvePlayerResult(site, result, message.arguments.id);
     if (!hasLocalProxyURL(resolved)) return resolved;
