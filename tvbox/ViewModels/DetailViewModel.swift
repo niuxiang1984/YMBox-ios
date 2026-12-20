@@ -1017,38 +1017,41 @@ class DetailViewModel: ObservableObject {
             tmdbTitleForSkipMarks]).outro
     }
 
-    /// 预载下一集触发阈值（距集尾剩余秒数）：有片尾
-    /// 设置从片尾开始倒计时 5 分钟（300+片尾），没
-    /// 设置从集尾倒计时 5 分钟（300）。旧版不算片尾，
-    /// 片尾 120 秒时实际只剩 180 秒正片就切集，2 倍速
-    /// 仅约 90 秒墙钟准备（2026-12-19 用户定）。
+    /// 预缓存开关关时的预载触发阈值（距集尾剩余秒数）：
+    /// 无预缓存可排队，仍等到片尾前 5 分钟再预载，
+    /// 不在起播期与正式播放抢上游。有片尾设置从片尾
+    /// 开始倒计时 5 分钟（300+片尾），没设置从集尾
+    /// 倒计时 5 分钟（300）。
     static func nextPreloadTriggerRemaining(outroSeconds: Int) -> Double {
         300 + Double(max(outroSeconds, 0))
     }
 
-    /// 预载下一集：剩余时长进入阈值（见
-    /// nextPreloadTriggerRemaining）且本集已在播
-    /// 时后台预备下一集（地址解析+净化+片头落盘），切集/
-    /// 自动连播直接消费。预拉上限 50MB（2026-12-20 用户定：200MB/100MB 续拉
-    /// 抢上游致卡顿，50MB 真机验证不卡，改回 50MB）：
-    /// 首段 21MB 先行备机登记，续拉到 50MB 停。
+    /// 预载下一集（串行队列，2026-12-20 用户定）：
+    /// 与本集预缓存放一起排队——预缓存真拉到片尾
+    /// 完成后再接着预载，不并行抢上游；预缓存没
+    /// 完成（含不可用/达上限/未拉满）就不预载，到
+    /// 片尾走自动切集正式解析。进度不显示，只到
+    /// 100% 才露出（见 PreloadProgressModel）。
+    /// 预拉上限 50MB：首段 8MB 先行备机登记，续拉
+    /// 到 50MB 停。预缓存开关关时无队列可等，按
+    /// nextPreloadTriggerRemaining 阈值触发。
     private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
         let outroSeconds = skipOutroSecondsMax
-        // Rex 对齐（2026-12-20）：本集预缓存 frontier 拉到
-        // 片尾才预载下一集，不与本集冲刺抢带宽。兜底：
-        // 预缓存开关关（无 frontier 可等）、或已临近切集
-        // （剩余<=片尾+180s，慢源 frontier 等不到）仍触发
-        // 并停本集预缓存优先预载——旧+60s窗口2倍速仅
-        // 30秒墙钟且本集预缓存一直抢，预载来不及。
         let remaining = duration - seconds
-        let frontierDone = !AppSettings.prebufferToFile
-            || SparseMediaCache.shared
-                .currentPrefetchReachedOutro()
-        let imminent = remaining
-            <= Double(max(outroSeconds, 0)) + 180
+        // 已进片尾段不再新起预载：自动切集马上正式
+        // 解析，此时起预载只会与切集解析抢上游。
+        guard remaining > Double(max(outroSeconds, 0))
+        else { return }
+        let precacheFinished = AppSettings.prebufferToFile
+            && SparseMediaCache.shared
+                .currentPrefetchFinishedForPreload()
+        let queueReady = precacheFinished
+            || (!AppSettings.prebufferToFile
+                && remaining <= Self.nextPreloadTriggerRemaining(
+                    outroSeconds: outroSeconds))
         guard AppSettings.preloadNextEpisode, isPlaying,
               duration > 0, seconds > 0,
-              frontierDone || imminent,
+              queueReady,
               let info = vodInfo else { return }
         let episodes = info.playUrlMap[selectedFlag] ?? []
         let nextIndex = selectedEpisodeIndex + 1
@@ -1069,7 +1072,7 @@ class DetailViewModel: ObservableObject {
             // prepared 永久占位，百分比清掉后永不重备、
             // 永不显示（采集/夸克极速 2026-12-20）。
             // 节流到期后删死预备重新解析新鲜地址；
-            // 节流期内保留 0.00% 显示不消失。
+            // 节流期内保留内部进度跟踪（不显示）。
             if prepared.fetchedBytes == 0, !standbyReady,
                !standbyInFlight {
                 if !PreloadProgressModel.shared.isActive(key: key) {
@@ -1085,9 +1088,10 @@ class DetailViewModel: ObservableObject {
                 AppDiagnosticStore.shared.appendPreloadNote(
                     "预载下一集死预备重备 第\(nextIndex + 1)集 预拉0KB备机未就绪 重新解析")
             } else {
-                // 已预备但百分比模型被清（备机重试耗尽/
-                // 详情预载先备好）：恢复百分比显示并重起
-                // 100% 判定，不因 prepared 占位永久无百分比。
+                // 已预备但进度模型被清（备机重试耗尽/
+                // 详情预载先备好）：恢复内部进度跟踪并
+                // 重起 100% 判定，不因 prepared 占位
+                // 永久到不了 100% 露出。
                 if !PreloadProgressModel.shared.isActive(key: key) {
                     let target = 50 * 1024 * 1024
                     PreloadProgressModel.shared.begin(
@@ -1104,7 +1108,7 @@ class DetailViewModel: ObservableObject {
                         source: "预载下一集",
                         requirePlayingPrevious: true)
                     AppDiagnosticStore.shared.appendPreloadNote(
-                        "预载下一集百分比恢复显示 第\(nextIndex + 1)集 预拉\(prepared.fetchedBytes / 1024)KB 备机就绪\(standbyReady)")
+                        "预载下一集进度跟踪恢复 第\(nextIndex + 1)集 预拉\(prepared.fetchedBytes / 1024)KB 备机就绪\(standbyReady)")
                 }
                 return
             }
@@ -1112,29 +1116,31 @@ class DetailViewModel: ObservableObject {
         if !reprepareDeadPrepared,
            let failAt = nextPreloadLastFailAt,
            Date().timeIntervalSince(failAt) < 30 {
-            // 失败重试节流期内保留 0.00%：旧版失败即清
-            // 百分比，HLS 解析/分片失败时全程看不到。
+            // 失败重试节流期内保留内部进度跟踪，
+            // 重试成功到 100% 再露出。
             if !PreloadProgressModel.shared.isActive(key: key) {
                 PreloadProgressModel.shared.begin(
                     key: key, targetBytes: 50 * 1024 * 1024)
             }
             return
         }
-        // 健康门：frontier 到尾≠正式领先够。百分比同批
-        // 引入的续拉/备机 load 是新增竞争者，领先不足
-        // 时启动即卡 5 秒+（2026-12-20，用户：以前没
-        // 百分比提示时不卡）。领先<8s/卡顿/未知先不
-        // 启动，进度 tick 重试；临近切集兜底放行。
+        // 健康门：预缓存完成≠正式领先够（洞内 miss/
+        // seek 恢复仍在吃上游）。领先<8s/卡顿/未知
+        // 先不启动，进度 tick 重试，无临近兜底强起。
         // HLS 正式缓冲领先常未知（bufferedPosition=0）：
-        // 前沿已到片尾时未知领先不无限挡预载，否则
-        // 采集/极速 HLS 到临近窗口前永无百分比；已知
-        // 领先 <8s/卡顿仍延后，临近兜底不变。
+        // 串行队列已放行（预缓存真完成/开关关到阈值）
+        // 时未知领先不无限挡预载；已知领先 <8s/卡顿
+        // 仍延后。
         let currentIsHLS = playUrl.map {
             PrebufferCacheService.isHLSContent($0)
         } ?? false
-        let hlsUnknownAheadAllowed = frontierDone && currentIsHLS
+        let hlsUnknownAheadAllowed = queueReady && currentIsHLS
             && SparseMediaCache.shared.formalBufferAheadUnknown
-        if !imminent, !hlsUnknownAheadAllowed,
+        // 不健康就不预载（旧临近片尾强起：领先 2.1s
+        // 首段拉 93 秒、正式连续未命中，切集还要等
+        // 在途预载占位，2026-12-20 20:01 诊断）；
+        // 到片尾仍不健康走正式解析更快出画。
+        if !hlsUnknownAheadAllowed,
            !SparseMediaCache.shared.canStartNextPreload() {
             if nextPreloadDeferLogAt.map({
                 Date().timeIntervalSince($0) >= 30
@@ -1148,11 +1154,11 @@ class DetailViewModel: ObservableObject {
         }
         nextPreloadArmedKey = key
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限50MB frontier到片尾=\(frontierDone) 临近兜底=\(imminent) "
+            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限50MB 预缓存已完成=\(precacheFinished) 串行队列 "
             + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
         let byteLimit = 50 * 1024 * 1024
-        // 百分比从触发起显示 0.00%（解析期也可见）；
+        // 内部进度从触发起跟踪，UI 未到 100% 不显示；
         // preparePlayback 内 begin 同 key 重置仍为 0。
         if !PreloadProgressModel.shared.isActive(key: key) {
             PreloadProgressModel.shared.begin(
@@ -1168,8 +1174,10 @@ class DetailViewModel: ObservableObject {
                 key: key, flag: flag, index: nextIndex,
                 episodeID: episode.url, byteLimit: byteLimit,
                 source: "预载下一集",
-                initialLimit: 21 * 1024 * 1024,
-                prioritizeOverPrefetch: imminent && !frontierDone)
+                initialLimit: 8 * 1024 * 1024,
+                // 串行队列：预载期间新一轮预缓存挂起
+                // 排队，预载完再恢复，不并行抢上游。
+                prioritizeOverPrefetch: true)
                 ?? false
             // 失败清 armed 允许重试（30 秒节流）；旧版 armed
             // 永不清，一次失败整集不再预载且无日志。
@@ -1198,13 +1206,12 @@ class DetailViewModel: ObservableObject {
 
     /// 预载百分比 100% 判定：预拉满目标（下一集
     /// 50MB/详情 50MB，短集按总长）且备机已待命可
-    /// 接管才置 100% 变绿；只预拉满备机未就绪封顶
-    /// 99.99%（采集 HLS 2026-12-15 实证只预拉切集
-    /// 仍缓冲约 8 秒，报满是误报）。例外：预拉 0KB
-    /// 直连待命无落盘进度，备机就绪即 100%（线路二
-    /// 2026-12-19 备机缓冲到 149s 仍不显示百分比）；
-    /// 0KB 且备机失败：限次重试，下一集重试耗尽保留
-    /// 0.00% 并由调度节流重备，不再清掉永不显示。
+    /// 接管才置 100% 露出；未到 100% UI 不显示，
+    /// 内部进度封顶 99.99%（只预拉满备机未就绪
+    /// 切集仍缓冲，报满是误报）。例外：预拉 0KB
+    /// 直连待命无落盘进度，备机就绪即 100%；
+    /// 0KB 且备机失败：限次重试，下一集重试耗尽
+    /// 保留内部跟踪并由调度节流重备。
     /// 与预备并行轮询，
     /// 至多等 600 秒（慢线首段可数分钟）；切集
     /// 消费/取消清模型后 isActive 失效即退出，不串集。
@@ -1257,12 +1264,10 @@ class DetailViewModel: ObservableObject {
                 // 仍失败则缓存本身已满且可消费（>=16MB 消费
                 // 门放行），按缓存就绪置 100% 不再挂 99.99%。
                 let fraction = PreloadProgressModel.shared.fraction ?? 0
-                // HLS 预拉 0KB（分片上游拒绝）同理重试备机：
-                // 旧版备机一失败百分比立即清除，HLS 预载
-                // 全程看不到百分比（2026-12-20 用户报告）。
-                // 重试期间保留 0.00% 显示；备机被取消/
-                // 从未起（既非失败也非在途）同样重试，
-                // 旧版清百分比条件优先级还会误清。
+                // HLS 预拉 0KB（分片上游拒绝）同理重试
+                // 备机；重试期间内部跟踪保留、UI 不显示，
+                // 备机就绪才置 100% 露出。备机被取消/
+                // 从未起（既非失败也非在途）同样重试。
                 if (fraction >= 0.999 || prepared.fetchedBytes == 0),
                    !standbyReady,
                    !AetherPlayerSessionController.standbyInFlight(
@@ -1293,10 +1298,9 @@ class DetailViewModel: ObservableObject {
                         return
                     }
                 }
-                // 0KB 备机重试耗尽：下一集保留 0.00% 显示，
-                // 记失败时刻供调度 30 秒后删死预备重新
-                // 解析（旧版清百分比+prepared 占位，采集/
-                // 极速 HLS 全程无百分比）；详情预载清掉。
+                // 0KB 备机重试耗尽：下一集保留内部跟踪
+                // （UI 不显示），记失败时刻供调度 30 秒
+                // 后删死预备重新解析；详情预载清掉。
                 if prepared.fetchedBytes == 0, !standbyReady,
                    standbyRetries >= 2,
                    !AetherPlayerSessionController.standbyInFlight(
@@ -1304,12 +1308,12 @@ class DetailViewModel: ObservableObject {
                     if source == "预载下一集" {
                         nextPreloadLastFailAt = Date()
                         AppDiagnosticStore.shared.appendPreloadNote(
-                            "\(source)百分比保留0.00% 第\(index + 1)集 "
+                            "\(source)进度内部保留不显示 第\(index + 1)集 "
                             + "预拉0KB备机重试耗尽 待重备")
                     } else {
                         PreloadProgressModel.shared.clear(key: key)
                         AppDiagnosticStore.shared.appendPreloadNote(
-                            "\(source)百分比清除 第\(index + 1)集 "
+                            "\(source)进度跟踪清除 第\(index + 1)集 "
                             + "预拉0KB备机未就绪")
                     }
                     return
@@ -1365,16 +1369,15 @@ class DetailViewModel: ObservableObject {
         let startedAt = Date()
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
         guard preparedPlaybacks[key] == nil else { return true }
-        // 百分比从预载触发起显示（没到预载点不显示）；
-        // 解析失败/取消清除；预拉 0KB 直连待命保留，
-        // 等备机就绪置 100%（watchPreloadReady 判定，
-        // 备机失败/超时由其清除不挂 0.00%）。
+        // 内部进度从预载触发起跟踪，未到 100% UI
+        // 不显示；解析失败/取消清除；预拉 0KB 直连
+        // 待命保留，等备机就绪置 100% 露出
+        // （watchPreloadReady 判定）。
         PreloadProgressModel.shared.begin(key: key, targetBytes: byteLimit)
         var preloadSucceeded = false
         defer {
-            // 下一集预备失败保留 0.00%：调度 30 秒节流
-            // 重试期间百分比不消失（HLS 解析/分片失败
-            // 全程无百分比即旧版失败即清）；切集/退出
+            // 下一集预备失败保留内部跟踪：调度 30 秒
+            // 节流重试，成功到 100% 再露出；切集/退出
             // 由 cancelPreloads/消费统一清。详情预载失败清。
             if !preloadSucceeded, source != "预载下一集" {
                 PreloadProgressModel.shared.clear(key: key)
@@ -1395,9 +1398,9 @@ class DetailViewModel: ObservableObject {
                     totalBytes: totalBytes)
             }
         }
-        // 预载优先：解析+片头拉取期间暂停缓存预拉，
-        // 防抢上游连接致片头 0KB。备机 load 由其自身
-        // 继续持有闸门（见 preloadStandby）。
+        // 串行队列闸门：下一集预载期间新一轮预缓存
+        // 挂起排队（prioritizeOverPrefetch），不并行
+        // 抢上游；备机 load 由其自身继续持有闸门。
         let gate = SparseMediaCache.shared.beginPreloadPriority(
             pauseCurrentPrefetch: prioritizeOverPrefetch)
         defer {
@@ -1503,7 +1506,7 @@ class DetailViewModel: ObservableObject {
             // 超等备机窗口（2026-12-15 诊断两次超时转
             // 正式 load 8.2 秒）；从头 load 吃预拉片头
             // 快速就绪，接管后 seek 到片头点补齐。
-            if source == "预载下一集", !prioritizeOverPrefetch {
+            if source == "预载下一集" {
                 await SparseMediaCache.shared
                     .waitFormalHealthy(timeout: 30)
             }
@@ -1513,14 +1516,12 @@ class DetailViewModel: ObservableObject {
                 showKeys: [rawName, TmdbService.cleanTitle(rawName),
                            tmdbTitleForSkipMarks])
         }
-        // 首段先行：大预拉量（下一集首段 21MB 续拉至 50MB、
-        // 详情 50MB 首段 8MB 保点播等待不拉长）
-        // 先拉首段就备机+登记可消费，剩余后台续拉。
-        // 慢线整份串行拉完才登记，切集要等在途预载
-        // 数十秒到数分钟；首段口径与旧版 16MB+尾块
-        // 约 20MB 一致。直链稀疏块串行单路拉取本身
-        // 即并发上限，不与当前播放多路抢上游；预载
-        // 优先闸门/超 20 秒强制恢复/健康门口径不变。
+        // 首段先行：下一集/详情首段均 8MB 先备机+
+        // 登记可消费，剩余后台续拉到 50MB。旧版下一
+        // 集首段 21MB 不限速，慢上游一拉 60-93 秒，
+        // 正式播放同期连续未命中（2026-12-20 20:01
+        // 诊断）；8MB+自适应限速把突发压到备机所需
+        // 最小量，百分比靠续拉推进到 100%。
         let initialLimit = min(byteLimit, initialLimit)
         // 续拉终点不越片尾（HLS 按 EXTINF 精确截停；
         // 直链预载期无总时长，靠 100/50MB 上限，短集
@@ -1533,9 +1534,10 @@ class DetailViewModel: ObservableObject {
             fetched = await SparseMediaCache.shared.prefetchHeadBlocks(
                 identity: preparedIdentity, upstreamString: resolvedURL,
                 headers: headers, byteLimit: initialLimit,
-                // 首段也让路：旧版只续拉让路，首段 20MB
-                // 串行拉与正式播放抢上游照样卡几秒。
+                // 首段也让路+限速：旧版首段不限速串行
+                // 拉与正式播放抢上游照样卡几秒。
                 yieldToFormalPlayback: source == "预载下一集",
+                paceContinuation: source == "预载下一集",
                 onProgress: reportProgress)
             usedSparseHead = fetched > 0
         }
@@ -1567,7 +1569,7 @@ class DetailViewModel: ObservableObject {
                 .max() ?? 0
             // 备机 load+scrub 爬帧最重：正式领先不足
             // 推迟起备机（封顶 30 秒），续拉让路同口径。
-            if source == "预载下一集", !prioritizeOverPrefetch {
+            if source == "预载下一集" {
                 await SparseMediaCache.shared
                     .waitFormalHealthy(timeout: 30)
             }

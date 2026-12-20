@@ -118,6 +118,8 @@ final class PlayerChromeStateTests: XCTestCase {
         XCTAssertEqual(model.fraction, 0)
         model.update(key: "a", fraction: 0.5)
         XCTAssertEqual(model.fraction, 0.5)
+        // 未到 100% UI 不显示，只内部跟踪。
+        XCTAssertNil(model.visibleFraction)
         // 乱序回调不回退。
         model.update(key: "a", fraction: 0.3)
         XCTAssertEqual(model.fraction, 0.5)
@@ -125,6 +127,7 @@ final class PlayerChromeStateTests: XCTestCase {
         XCTAssertEqual(model.fraction, 0.5)
         model.finish(key: "a")
         XCTAssertEqual(model.fraction, 1)
+        XCTAssertEqual(model.visibleFraction, 1)
         // 切集消费清旧 key 后旧回调不复活。
         model.clear(key: "a")
         XCTAssertNil(model.fraction)

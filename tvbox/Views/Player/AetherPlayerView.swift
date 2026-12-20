@@ -415,11 +415,13 @@ final class AetherPlayerSessionController: ObservableObject {
                 }
                 options.progressiveSegmentDelivery = true
                 options.nativeRemoteHLS = false
-                // 备机降档省电（耗电优化）：前向缓冲 6→4
-                // 段，备机只为秒切、等缓冲 +4 秒即就绪，
-                // 4 段足够接管起播，少提前 remux 写段；
-                // 探针分档不动，解析/起播速度不牺牲。
-                options.forwardBufferSegments = 4
+                // 备机降档：下一集备机前向缓冲 2 段，
+                // 详情预载 4 段。下一集备机与正式播放
+                // 同期，4 段 load 后仍继续吃上游抢正式
+                // demand；2 段够接管起播，正式预缓存
+                // 接管后补齐。探针分档不动。
+                options.forwardBufferSegments =
+                    source == "预载下一集" ? 2 : 4
                 // 备机后台 scrub 预生成跟拖动预览开关：
                 // 备机接管即成主机，LoadOptions 随引擎保留，
                 // 恒关会让接管后整集无 AE 预生成帧、拖动

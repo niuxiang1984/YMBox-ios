@@ -36,6 +36,27 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
             2)
     }
 
+    func testPreloadPaceCapAdaptsToFormalLead() {
+        XCTAssertEqual(
+            SparseMediaCache.preloadPaceCapMBps(
+                aheadSeconds: nil), 0.75)
+        XCTAssertEqual(
+            SparseMediaCache.preloadPaceCapMBps(
+                aheadSeconds: 10), 0.75)
+        XCTAssertEqual(
+            SparseMediaCache.preloadPaceCapMBps(
+                aheadSeconds: 30), 1.5)
+        XCTAssertEqual(
+            SparseMediaCache.preloadPaceCapMBps(
+                aheadSeconds: 45), 2.5)
+        // 正式未命中独占窗口预缓存收 1 路。
+        XCTAssertEqual(
+            SparseMediaCache.desiredConcurrency(
+                cap: 4, limit: 4, playing: true,
+                mode: "正式未命中让路"),
+            1)
+    }
+
     func testDesiredConcurrencyYieldingDropsToOne() {
         // 让路档 2 路（聚合限速节拍兜底，单路受
         // CDN 单连接限速到不了档位速率）；卡顿/
@@ -355,5 +376,47 @@ extension SparseMediaCacheConcurrencyTests {
             SparseMediaCache.unavailableBackoffSeconds(attempt: 3), 120)
         XCTAssertEqual(
             SparseMediaCache.unavailableBackoffSeconds(attempt: 9), 240)
+    }
+}
+
+/// 预载串行队列（2026-12-20 用户定）：预缓存真
+/// 拉到片尾完成才接着预载；不可用/达上限/未拉满/
+/// 播放点进片尾的假 frontier 都不放行。
+extension SparseMediaCacheConcurrencyTests {
+    func testPrefetchFinishedForPreloadStrict() {
+        // 真完成（completed 标记）放行。
+        XCTAssertTrue(SparseMediaCache.prefetchFinishedForPreload(
+            completed: true, frontier: 0.95, upper: 0.95,
+            taskRunning: false, unavailable: false,
+            capStopped: false, playheadFraction: 0.5))
+        // frontier 到终点且任务收尾放行。
+        XCTAssertTrue(SparseMediaCache.prefetchFinishedForPreload(
+            completed: false, frontier: 0.95, upper: 0.95,
+            taskRunning: false, unavailable: false,
+            capStopped: false, playheadFraction: 0.5))
+        // 还在拉不放行。
+        XCTAssertFalse(SparseMediaCache.prefetchFinishedForPreload(
+            completed: false, frontier: 0.95, upper: 0.95,
+            taskRunning: true, unavailable: false,
+            capStopped: false, playheadFraction: 0.5))
+        // 未拉满不放行。
+        XCTAssertFalse(SparseMediaCache.prefetchFinishedForPreload(
+            completed: false, frontier: 0.88, upper: 0.95,
+            taskRunning: false, unavailable: false,
+            capStopped: false, playheadFraction: 0.5))
+        // 不可用退避/达上限停不冒充完成。
+        XCTAssertFalse(SparseMediaCache.prefetchFinishedForPreload(
+            completed: false, frontier: 0.95, upper: 0.95,
+            taskRunning: false, unavailable: true,
+            capStopped: false, playheadFraction: 0.5))
+        XCTAssertFalse(SparseMediaCache.prefetchFinishedForPreload(
+            completed: false, frontier: 0.95, upper: 0.95,
+            taskRunning: false, unavailable: false,
+            capStopped: true, playheadFraction: 0.5))
+        // 播放点已进片尾、frontier 被收至终点是假象。
+        XCTAssertFalse(SparseMediaCache.prefetchFinishedForPreload(
+            completed: false, frontier: 0.95, upper: 0.95,
+            taskRunning: false, unavailable: false,
+            capStopped: false, playheadFraction: 0.97))
     }
 }

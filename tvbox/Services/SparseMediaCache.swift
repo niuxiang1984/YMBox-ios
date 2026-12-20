@@ -94,9 +94,9 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 暂停缓存预拉，防抢上游连接致预拉片头 0KB、备机
     /// load 拖到十几秒。计数嵌套，归零恢复被挂起的预拉。
     private var preloadPriorityCount = 0
-    /// 临近片尾预载优先：本集 frontier 未到片尾时停
-    /// 本集连续预缓存给下一集预载让带宽（旧版闸门
-    /// 不停预缓存+20秒强制恢复，预载来不及）。
+    /// 预载串行队列：下一集预载只在本集预缓存真
+    /// 完成后再起；预载期间新一轮预缓存（seek/补洞）
+    /// 先挂起排队，不与预载并行抢同一上游。
     private var preloadPausesPrefetch = false
     private var preloadPriorityGeneration = 0
     private var preloadPriorityWatchdog: Task<Void, Never>?
@@ -271,20 +271,43 @@ final class SparseMediaCache: @unchecked Sendable {
         else { return 0 }
         return max(frontier - anchor, 0) * durationSeconds
     }
-    /// 本集预缓存是否已拉到片尾（下一集预载触发判据）：
-    /// frontier 达范围终点，或预缓存不可用/达上限停
-    /// （等下去也不会完成，放行预载防切集裸奔）。
-    func currentPrefetchReachedOutro() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        if prefetchCompletedKey != nil { return true }
-        if let key = prefetchKey ?? lastPrefetchRequest
-            .flatMap({ Self.cacheKey(fromProxyURL: $0.proxyURL) }) {
-            if prefetchUnavailableKey == key
-                || capStoppedKey == key { return true }
-            let upper = prefetchRanges[key]?.upperBound ?? 1
-            return continuousFrontier >= upper - 0.001
+    /// 预缓存完成判定纯函数（预载串行队列判据）：
+    /// 只有本集 frontier 真拉到范围终点（片尾开始）
+    /// 且任务已收尾才算完成。不可用退避/达上限停/
+    /// 未拉满都不冒充完成——旧版把这几种也放行预载，
+    /// 预缓存恢复后与预载并行抢上游、正式播放卡顿
+    /// （2026-12-20 用户定：预缓存好了再接着预载）。
+    /// 播放点已进片尾时 frontier 被收至终点是假象，
+    /// 除非此前已真完成（completed），否则不放行，
+    /// 到片尾走自动切集正式解析。
+    static func prefetchFinishedForPreload(
+        completed: Bool, frontier: Double, upper: Double,
+        taskRunning: Bool, unavailable: Bool,
+        capStopped: Bool, playheadFraction: Double?) -> Bool {
+        if completed { return true }
+        guard !taskRunning, !unavailable, !capStopped,
+              frontier >= upper - 0.001 else { return false }
+        if let playheadFraction,
+           playheadFraction >= upper - 0.001 {
+            return false
         }
-        return false
+        return true
+    }
+
+    /// 本集预缓存是否已真完成、可接着预载下一集。
+    func currentPrefetchFinishedForPreload() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let key = prefetchKey ?? lastPrefetchRequest
+            .flatMap({ Self.cacheKey(fromProxyURL: $0.proxyURL) })
+        else { return false }
+        return Self.prefetchFinishedForPreload(
+            completed: prefetchCompletedKey == key,
+            frontier: continuousFrontier,
+            upper: prefetchRanges[key]?.upperBound ?? 1,
+            taskRunning: prefetchTask != nil,
+            unavailable: prefetchUnavailableKey == key,
+            capStopped: capStoppedKey == key,
+            playheadFraction: lastPrefetchRequest?.fraction)
     }
     /// 恢复冷却判定纯函数：播放中非 seek 重启才延后；
     /// seek 换锚点不被冷却挡（拖动后缓存要跟上），
@@ -916,6 +939,11 @@ final class SparseMediaCache: @unchecked Sendable {
             && key != promotedPreloadKey
         if isFormal {
             demandMissHoldUntil = Date().addingTimeInterval(10)
+            lastDemandMissAt = Date()
+            // 预缓存派发节拍排到独占窗口后，防真停
+            // 远端块后调度器立刻补位 4 路抢正式块。
+            throttleVirtualFinish = max(
+                throttleVirtualFinish, demandMissHoldUntil)
             preloadYielding = true
         }
         let shouldLog = Date().timeIntervalSince(
@@ -924,11 +952,19 @@ final class SparseMediaCache: @unchecked Sendable {
         let isPrefetchKey = prefetchKey == key
         lock.unlock()
         if isFormal {
-            // 未命中即停预载：不等领先跌破阈值/卡顿上报，
-            // 在途预载块真停，续拉进让路保持期。
+            // 正式需求独占窗口：不等领先跌破阈值/卡顿
+            // 上报，真停预载、旧洞填与远端预缓存块，只
+            // 留正式块及紧邻 2 块。旧版只停预载，洞填
+            // 6 块与预缓存 4 路仍和当前正式块并行抢同一
+            // spider/网盘上游（2026-12-20 20:01 诊断
+            // 前沿 94-100% 仍连续未命中/花瓣）。
+            cancelHoleFill()
             let stopped = cancelPreloadOwnedFlights()
-            if stopped > 0 {
-                log("正式未命中 预载在途块真停 \(stopped)块 块\(index)")
+            let farStopped = cancelFarPrefetchFlights(
+                formalKey: key, missIndex: index)
+            if stopped > 0 || farStopped > 0 {
+                log("正式未命中 独占上游 预载真停\(stopped)块"
+                    + " 远端预缓存真停\(farStopped)块 块\(index)")
             }
             startHoleFillIfNeeded(key: key, missIndex: index,
                                   total: total, frontier: frontier)
@@ -941,12 +977,11 @@ final class SparseMediaCache: @unchecked Sendable {
             + "\(Int(frontier * 100))% 同集\(isPrefetchKey)")
     }
 
-    /// 洞填优先：正式未命中且前沿已越过未命中点
-    /// （区间有洞/淘汰散块）时，单路串行补未命中
-    /// 后方 6 块缺块，正式播到即命中/单飞共享；
-    /// 预载同期被 demandMissHold 压住，上游只做
-    /// 正式马上要用的活。前沿未追上时连续预缓存
-    /// 本就在往这里拉，不另起。已有洞填在跑不叠加。
+    /// 洞填排队：正式未命中且前沿已越过未命中点
+    /// （区间有洞/淘汰散块）时，等当前正式块落盘且
+    /// 2 秒无新未命中后，单路补紧邻 2 块。旧版未
+    /// 命中同刻并行补 6 块，洞填本身与当前正式块
+    /// 抢上游，越填越卡。新未命中取消旧洞填重排。
     private func startHoleFillIfNeeded(key: String,
                                        missIndex: Int64,
                                        total: Int64,
@@ -972,8 +1007,27 @@ final class SparseMediaCache: @unchecked Sendable {
         }
         let task = Task { [weak self] in
             guard let self else { return }
+            // 先等当前正式块落盘，再等 2 秒无新未命中；
+            // 期间新未命中会取消本任务。封顶 15 秒防
+            // 正式块失败时洞填永久挂起占位。
+            let missExpected = min(
+                Self.blockSize,
+                total - missIndex * Self.blockSize)
+            let deadline = Date().addingTimeInterval(15)
+            while !Task.isCancelled, Date() < deadline {
+                lock.lock()
+                let quiet = Date().timeIntervalSince(
+                    lastDemandMissAt) >= 2
+                lock.unlock()
+                if quiet,
+                   hasBlock(key: key, index: missIndex,
+                            expected: missExpected) {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
             var filled = 0
-            for offset in 1...6 {
+            for offset in 1...2 {
                 if Task.isCancelled { break }
                 let index = missIndex + Int64(offset)
                 let expected = min(Self.blockSize,
@@ -981,10 +1035,12 @@ final class SparseMediaCache: @unchecked Sendable {
                 guard expected > 0 else { break }
                 if hasBlock(key: key, index: index,
                             expected: expected) { continue }
+                // 标记 preloadOwned：新正式未命中/卡顿
+                // 真停时洞填同停，不与正式块并行抢上游。
                 let (outcome, _) = await fetchBlock(
                     key: key, index: index, expected: expected,
                     upstream: upstream, headers: ctx.headers,
-                    prefetchOwned: true)
+                    preloadOwned: true)
                 if Int64(outcome.data.count) == expected {
                     filled += 1
                 }
@@ -1023,6 +1079,7 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 立即真停预载在途块并保持让路 10 秒（每次
     /// 未命中刷新），未命中停了才恢复续拉。
     private var demandMissHoldUntil = Date.distantPast
+    private var lastDemandMissAt = Date.distantPast
     /// 洞填优先任务（正式未命中后方缺块单路串行填，
     /// 替代预载占用的上游做正式马上要用的活）。
     private var holeFillTask: Task<Void, Never>?
@@ -1269,17 +1326,19 @@ final class SparseMediaCache: @unchecked Sendable {
         let pauses = preloadPausesPrefetch
         lock.unlock()
         if pauses {
-            cancelPrefetch(reason: "临近片尾预载优先",
+            cancelPrefetch(reason: "预载串行队列",
                            keepSuspended: true)
         }
         if first {
             BackgroundKeepAlive.shared.begin(.preload)
             log(pauses
-                ? "预载开始 临近片尾暂停本集连续预缓存"
+                ? "预载开始 串行队列暂停本集连续预缓存"
                 : "预载开始 不暂停本集连续预缓存")
             preloadPriorityWatchdog?.cancel()
-            // 临近片尾优先封顶 180 秒（续拉200MB全速+
-            // 解析备机），普通闸门 20 秒防挂死。
+            // 串行队列封顶 180 秒（解析+首段+续拉50MB
+            // 自适应限速+备机），普通闸门 20 秒防挂死；
+            // 超时恢复预缓存，预载靠正式未命中独占/
+            // 自适应限速继续让路。
             let cap: UInt64 = pauses
                 ? 180_000_000_000 : 20_000_000_000
             preloadPriorityWatchdog = Task { [weak self] in
@@ -1432,6 +1491,46 @@ final class SparseMediaCache: @unchecked Sendable {
             } ?? false) {
             tasks.append(flight.task)
             inflightBlocks.removeValue(forKey: flightKey)
+        }
+        lock.unlock()
+        tasks.forEach { $0.cancel() }
+        return tasks.count
+    }
+
+    /// 取消旧洞填：新正式未命中到来时旧洞填目标已
+    /// 过时，继续拉只抢当前正式块上游。
+    private func cancelHoleFill() {
+        lock.lock()
+        let task = holeFillTask
+        holeFillTask = nil
+        holeFillKey = nil
+        holeFillToken = nil
+        lock.unlock()
+        task?.cancel()
+    }
+
+    /// 正式未命中独占上游：真停远端预缓存块（正式
+    /// 集未命中块 +2 以外、或非正式集），紧邻块保留
+    /// 供正式马上播到；有正式等待者的块不取消。
+    /// 预缓存调度任务不取消，独占窗口后自行补位。
+    @discardableResult
+    private func cancelFarPrefetchFlights(
+        formalKey: String, missIndex: Int64) -> Int {
+        lock.lock()
+        var tasks: [Task<BlockFetchOutcome, Never>] = []
+        for (flightKey, flight) in inflightBlocks
+        where flight.prefetchOwned
+            && flight.externalWaiters == 0 {
+            let parts = flightKey.split(separator: "|")
+            let key = parts.first.map(String.init) ?? ""
+            let index = parts.last.flatMap {
+                Int64($0)
+            } ?? Int64.max
+            if key != formalKey || index > missIndex + 2
+                || index < missIndex {
+                tasks.append(flight.task)
+                inflightBlocks.removeValue(forKey: flightKey)
+            }
         }
         lock.unlock()
         tasks.forEach { $0.cancel() }
@@ -1617,11 +1716,18 @@ final class SparseMediaCache: @unchecked Sendable {
         return suppressed
     }
 
-    /// 续拉限速延迟：领先 >=20 全速，18-20 封顶
-    /// 约 4MB/s，15-18 封顶约 2MB/s，<15 由让路
-    /// 暂停处理。13:53 诊断续拉 184MB/41s 突发
-    /// 4.5MB/s 占满夸克上游，正式洞内 miss 饿死
-    /// 约 10 秒；全速口径只在领先真够时成立。
+    /// 预载限速封顶（MB/s）：正式领先越低封顶越低。
+    /// 恒定 2.5MB/s 在慢上游仍占正式码率大半，
+    /// 2026-12-20 20:01 诊断预载期正式连续未命中。
+    static func preloadPaceCapMBps(aheadSeconds: Double?) -> Double {
+        guard let aheadSeconds else { return 0.75 }
+        if aheadSeconds < 25 { return 0.75 }
+        if aheadSeconds < 40 { return 1.5 }
+        return 2.5
+    }
+
+    /// 预载限速延迟：首段与续拉同口径自适应封顶，
+    /// <15 秒领先由让路暂停处理。
     private var preloadPaceLogAt = Date.distantPast
     private func preloadPaceDelay(bytes: Int64,
                                   elapsed: TimeInterval)
@@ -1633,19 +1739,16 @@ final class SparseMediaCache: @unchecked Sendable {
             preloadPaceLogAt) >= 30
         if shouldLog { preloadPaceLogAt = Date() }
         lock.unlock()
-        // 续拉恒定单路限速 2.5MB/s（不再领先够就
-        // 全速）：50MB 续拉约 20 秒拉完，仍远在切集
-        // 前就绪；全速突发正是洞内 miss 饿死源，
-        // 健康门看不见洞。首段不走此口径（备机要快）。
         guard !struggling else { return 0 }
         let aheadValue = ahead ?? 0
-        let capMBps = 2.5
+        let capMBps = Self.preloadPaceCapMBps(
+            aheadSeconds: ahead)
         let delay = max(0, Double(bytes) / 1048576 / capMBps
                         - elapsed)
         if delay > 0, shouldLog {
-            log("预载续拉限速 领先"
+            log("预载限速 领先"
                 + String(format: "%.1f", aheadValue)
-                + "s 封顶2.5MB/s")
+                + "s 封顶\(capMBps)MB/s")
         }
         return delay
     }
@@ -1792,12 +1895,25 @@ final class SparseMediaCache: @unchecked Sendable {
             if hasBlock(key: key, index: lastIndex, expected: expected) {
                 prepared += expected
             } else {
+                // 尾块同让路：旧版尾块绕过让路/限速
+                // 直接突发 4MB，首段刚让路尾块又抢。
+                if yieldToFormalPlayback {
+                    var waited: TimeInterval = 0
+                    while shouldYieldPreloadContinuation(key: key),
+                          waited < 30, !Task.isCancelled {
+                        try? await Task.sleep(
+                            nanoseconds: 500_000_000)
+                        waited += 0.5
+                    }
+                }
+                if !Task.isCancelled {
                 let (outcome, _) = await fetchBlock(
                     key: key, index: lastIndex, expected: expected,
                     upstream: upstream, headers: headers,
                     preloadOwned: yieldToFormalPlayback)
                 if Int64(outcome.data.count) == expected {
                     prepared += expected
+                }
                 }
             }
         }
@@ -2587,12 +2703,12 @@ final class SparseMediaCache: @unchecked Sendable {
         let rangeChangedRunning = rangeChanged
             && prefetchKey == key && prefetchTask != nil
         if preloadPausesPrefetch, preloadPriorityCount > 0 {
-            // 临近片尾预载优先：轮询只更新挂起点，
-            // 不重启本集预缓存抢下一集预载带宽；
-            // 闸门归零/超时后从最新点恢复（切集后
-            // 新集请求覆盖挂起点）。
+            // 预载串行队列：轮询只更新挂起点，不重启
+            // 本集预缓存与下一集预载并行抢上游；闸门
+            // 归零/超时后从最新点恢复（切集后新集请求
+            // 覆盖挂起点）。
             suspendedPrefetch = (proxyURL, fraction, playing, range)
-            prefetchState = "临近片尾预载优先暂停本集预缓存"
+            prefetchState = "预载串行队列暂停本集预缓存"
             lock.unlock()
             return
         }
@@ -3000,6 +3116,12 @@ final class SparseMediaCache: @unchecked Sendable {
         if ProcessInfo.processInfo.isLowPowerModeEnabled {
             return "低电量限速"
         }
+        // 正式未命中独占窗口优先于 seek 宽限/frontier
+        // 豁免：正式块正在上游排队，预缓存只留 1 路
+        // 256KB/s 口径且派发节拍排到窗口后。
+        if Date() < demandMissHoldUntil {
+            return "正式未命中让路"
+        }
         // 自适应全速：领先健康不限速多路并行，领先
         // <8 墙钟秒进让路 12MB/s 2 路、>12/14 回
         // 全速（yieldThresholds，阈值须在 AE 缓冲
@@ -3051,7 +3173,7 @@ final class SparseMediaCache: @unchecked Sendable {
 
     private func throttleRateLocked() -> Double? {
         switch throttleModeLocked() {
-        case "低电量限速", "卡顿让路降速":
+        case "低电量限速", "卡顿让路降速", "正式未命中让路":
             return 256.0 * 1024
         case "预载恢复爬坡限速":
             // 爬坡 6MB/s：旧 1MB/s 低于 2x 播放消耗
@@ -3210,6 +3332,7 @@ final class SparseMediaCache: @unchecked Sendable {
             lock.lock()
             let abort = (prefetchPlaying && playbackStruggling
                     && Date() >= seekGraceUntil)
+                || Date() < demandMissHoldUntil
             let fullSpeed = throttleRateLocked() == nil
             lock.unlock()
             if abort { return false }
