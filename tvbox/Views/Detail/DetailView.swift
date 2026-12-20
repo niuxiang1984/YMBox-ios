@@ -812,7 +812,16 @@ struct DetailView: View {
                                        heroProgress: (scrollProgress(size: containerSize) * 48).rounded() / 48,
                                        // 上滑后终点背景上加 YMMusic 两团雾随进度淡入（同首页，用户 2026-12-12）。
                                        scrollMists: true,
-                                       mistPaused: discRevealing || discEntering || showFullScreen)
+                                       // 出场收尾淡出完成后的保持期
+                                       // 内雾效不恢复：finish 时
+                                       // showFullScreen/discRevealing
+                                       // 已翻 false，雾团在快照交叉
+                                       // 淡出中途恢复漂移、相位跳变
+                                       // 透过半透快照成详情闪一下
+                                       // （用户 2026-12-19 回归报告；
+                                       // 手势层/状态栏退回均未动此
+                                       // 路径，收尾同帧叠加才是源）。
+                                       mistPaused: discRevealing || discEntering || showFullScreen || discExitBlackHold)
                     .ignoresSafeArea()
                     .opacity((discExiting || showFullScreen)
                              && !discRevealing ? 0 : 1)
@@ -3373,15 +3382,31 @@ struct DetailView: View {
             DiscTransitionWindowController.shared
                 .fadeOutAndDismissAfterRenderedFrames(
                     frames: 8, duration: 0.12) {
-                    discExitBlackHold = false
                     DiscTransitionWindowController.shared
                         .restoreMainWindowBackgrounds()
                     // 撤窗后界面若仍横屏（转屏被收尾撤层
                     // 打断），自愈重申竖屏，不卡横屏。
                     PlayerOrientation.reassertPortraitAfterExit()
-                    episodeScrollID =
-                        viewModel.selectedEpisodeIndex
-                    viewModel.restorePreparedAfterExit()
+                    // 黑垫撤除/雾效恢复/选集再钉位/恢复
+                    // 预备推迟到撤窗后 0.25 秒：旧版四件
+                    // 与撤窗同帧叠加，整页重渲染+雾团相位
+                    // 跳变+选集滚动在快照消失的同一帧发生，
+                    // 详情页闪一下（用户 2026-12-19 回归
+                    // 报告）。先让与快照终帧一致的真页静止
+                    // 露出，再做这些更新；黑垫在不透明取色
+                    // 底下不可见，保持期无观感差。期间已
+                    // 重新点播则不钉位/不恢复预备，防打断
+                    // 新播放；黑垫照常清（播放层黑底由
+                    // showFullScreen 条件另行承接）。
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.25) {
+                        discExitBlackHold = false
+                        guard !showFullScreen, !discExiting
+                        else { return }
+                        episodeScrollID =
+                            viewModel.selectedEpisodeIndex
+                        viewModel.restorePreparedAfterExit()
+                    }
                 }
         } else {
             DiscTransitionWindowController.shared

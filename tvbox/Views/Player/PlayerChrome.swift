@@ -750,28 +750,11 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             }()
             let portraitActions = isFullScreen && width < 560
             ZStack {
-                // 顶栏（内联无顶栏；竖屏动作行下移到底栏，对齐 Android portraitActions）
-                // 顶/底栏只占自身高度贴边（不用 VStack+Spacer
-                // 全屏容器）：空白区命中穿透到下层手势层，
-                // 控制栏可见时点空白仍能隐藏（2026-12-19
-                // 手势层改控制栏之下 overlay）。
-                if let context, isFullScreen {
-                    topBar(context: context, showActions: !portraitActions, width: width, insets: insets)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity,
-                               alignment: .top)
-                        .opacity(state.showControls && !state.locked && delayedErrorMessage == nil ? 1 : 0)
-                        .allowsHitTesting(controlsHitTesting)
-                }
-
-                // 底栏：隐形时禁用点击（修复旧版 opacity 0 仍可点）
-                bottomBar(width: width, portraitActions: portraitActions, insets: insets)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity,
-                           alignment: .bottom)
-                    .opacity(state.showControls && !state.locked && delayedErrorMessage == nil ? 1 : 0)
-                    .allowsHitTesting(controlsHitTesting)
-
+                // 全屏占位只撑开 ZStack 供 overlay 贴边定位，
+                // 关命中不挡下层手势层。
+                Color.clear
+                    .allowsHitTesting(false)
                 if delayedErrorMessage == nil {
-                    sideButtons(width: width, insets: insets)
                     osdLayer(topInset: insets.top)
                     bufferingLayer
                 } else {
@@ -801,6 +784,41 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     .allowsHitTesting(false)
                     .transition(.opacity)
                 }
+            }
+            // 顶/底/侧栏用 overlay 贴边、只占自身尺寸：
+            // 旧版 .frame(maxWidth:maxHeight:.infinity) 全屏
+            // frame 在控制栏可见（allowsHitTesting 开）时
+            // 把整屏空白命中吞掉，下层手势层收不到单击，
+            // iPad 呼出控制栏后点屏幕无法隐藏（隐藏时
+            // allowsHitTesting 关、点按能穿透呼出，故只
+            // 坏在隐藏方向）。overlay 内容尺寸即栏本身，
+            // 栏外空白直达手势层（2026-12-19）。
+            .overlay(alignment: .top) {
+                // 顶栏（内联无顶栏；竖屏动作行下移到底栏，
+                // 对齐 Android portraitActions）
+                if let context, isFullScreen {
+                    topBar(context: context, showActions: !portraitActions, width: width, insets: insets)
+                        .opacity(state.showControls && !state.locked && delayedErrorMessage == nil ? 1 : 0)
+                        .allowsHitTesting(controlsHitTesting)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                // 底栏：隐形时禁用点击（修复旧版 opacity 0 仍可点）
+                bottomBar(width: width, portraitActions: portraitActions, insets: insets)
+                    .opacity(state.showControls && !state.locked && delayedErrorMessage == nil ? 1 : 0)
+                    .allowsHitTesting(controlsHitTesting)
+            }
+            .overlay(alignment: .leading) {
+                if delayedErrorMessage == nil {
+                    rotateSideButton(width: width, insets: insets)
+                }
+            }
+            .overlay(alignment: .trailing) {
+                if delayedErrorMessage == nil {
+                    lockSideButton(width: width, insets: insets)
+                }
+            }
+            .overlay {
                 // 倍速/画面弹窗：覆盖层最上层，scrim 点按关闭
                 // （不切控制栏），选项整行按钮一遍选中。
                 if let activePopup, delayedErrorMessage == nil {
@@ -944,11 +962,13 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 }
                 .padding(.leading, 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .allowsHitTesting(false)
 
                 // 右上（对齐 YMBox PlayerTopBar）：第一行电量+电池+时间
                 // 右对齐；横屏第二行动作图标，竖屏动作行在底栏（现有布局）。
                 VStack(alignment: .trailing, spacing: 2) {
                     PlayerBatteryTimeView()
+                        .allowsHitTesting(false)
                     if showActions {
                         actionIconsRow
                     }
@@ -1128,6 +1148,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .bottom, spacing: 12) {
                         logoView(context: context, width: width)
+                            .allowsHitTesting(false)
                         Spacer(minLength: 0)
                         if let fraction = preloadProgress.fraction {
                             HStack(spacing: 3) {
@@ -1159,6 +1180,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                         }
                     }
                     BadgeRowView(sources: badgeSources(context: context))
+                        .allowsHitTesting(false)
                 }
                 .padding(.bottom, 6)
             }
@@ -1176,6 +1198,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .frame(width: timeWidth, alignment: .leading)
+                    .allowsHitTesting(false)
                 PlayerSeekBar(
                     currentTime: model.currentTime,
                     duration: model.duration,
@@ -1201,6 +1224,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .frame(width: timeWidth, alignment: .trailing)
+                    .allowsHitTesting(false)
             }
 
             if width >= 700 || !isFullScreen {
@@ -1767,17 +1791,27 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     // MARK: 侧边按钮（左旋转 / 右锁，对齐 Android PlayerSideButtons）
 
     @ViewBuilder
-    private func sideButtons(width: CGFloat, insets: EdgeInsets) -> some View {
+    // 侧钮拆左右 overlay 各占钮本身尺寸：旧版 HStack+Spacer
+    // +全高 frame 横贯整屏中带，空白命中被吞（同顶/底栏
+    // 全屏 frame 问题，2026-12-19 iPad 点空白不隐藏）。
+    @ViewBuilder
+    private func rotateSideButton(width: CGFloat, insets: EdgeInsets) -> some View {
+        if isFullScreen, let onRotate = actions.onRotate,
+           state.showControls, !state.locked {
+            let edge: CGFloat = width >= 600 ? 48 : 16
+            sideButton(icon: "rectangle.portrait.rotate", label: "旋转屏幕") {
+                actions.onInteract()
+                onRotate()
+            }
+            .padding(.leading, edge + insets.leading)
+        }
+    }
+
+    @ViewBuilder
+    private func lockSideButton(width: CGFloat, insets: EdgeInsets) -> some View {
         if isFullScreen {
             let edge: CGFloat = width >= 600 ? 48 : 16
-            HStack {
-                if let onRotate = actions.onRotate, state.showControls, !state.locked {
-                    sideButton(icon: "rectangle.portrait.rotate", label: "旋转屏幕") {
-                        actions.onInteract()
-                        onRotate()
-                    }
-                }
-                Spacer()
+            Group {
                 if state.locked {
                     if state.lockButtonVisible {
                         sideButton(icon: "lock.fill", label: "解锁") {
@@ -1790,9 +1824,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     }
                 }
             }
-            .padding(.leading, edge + insets.leading)
             .padding(.trailing, edge + insets.trailing)
-            .frame(maxHeight: .infinity, alignment: .center)
         }
     }
 

@@ -1549,15 +1549,19 @@ final class AetherPlayerSessionController: ObservableObject {
             // HLS 已落盘分片本地抽帧优先（无第二连接）：
             // 分片文件 + 片内偏移，TS/fMP4 分片 AVAsset
             // 可解；失败再走下方物化/引擎抽帧。
-            if cgImage == nil, cached,
-               let segment = SparseMediaCache.shared
-                   .cachedSegmentPreviewFile(
+            // 未落盘也按需拉目标分片一片再抽：采集源
+            // 预缓存不可用时远段永不落盘，只等落盘恒
+            // 无画面（AVAsset 直开 playlist 代理报
+            // resource unavailable）。
+            if cgImage == nil,
+               let segment = await SparseMediaCache.shared
+                   .segmentPreviewFile(
                        proxyURL: proxyURL, fraction: fraction),
                let local = await Self.localFileThumbnail(
                    fileURL: segment.file,
                    seconds: segment.offsetSeconds) {
                 cgImage = local
-                hitSource = "落盘分片本地抽帧"
+                hitSource = "分片本地抽帧"
             }
             let materialized: URL? = cached && cgImage == nil
                 ? await Task.detached(priority: .utility) {

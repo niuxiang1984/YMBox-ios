@@ -144,100 +144,51 @@ extension SparseMediaCacheConcurrencyTests {
     }
 }
 
-/// 前台优先健康门（2026-12-18 真机：提示不卡、
-/// 冷却恢复时卡死）：恢复须缓冲领先达阈值，卡顿/
-/// 保持期不恢复；seek/暂停口径不变。
+/// 健康门降级（2026-12-20 Rex 对齐）：仅真卡顿暂停，
+/// 恢复首帧即全速，不卡领先阈值/保持期；frontier
+/// 领先 >30 秒不让路判据纯函数。
 extension SparseMediaCacheConcurrencyTests {
-    func testForegroundHealthGateHoldsResumeUntilBufferHealthy() {
+    func testHealthGateOnlyHoldsWhileStruggling() {
         let now = Date()
         let past = now.addingTimeInterval(-1)
-        // 2x 领先 0.1 秒（真机卡死值）不恢复。
-        XCTAssertTrue(
-            SparseMediaCache.shouldHoldPrefetchResume(
-                now: now, holdUntil: past, gateArmed: true,
-                playing: true, forceRestart: false,
-                struggling: false, bufferAheadSeconds: 0.1,
-                rate: 2))
-        // 2x 领先达 10 秒放行爬坡恢复（AE 2x 缓冲
-        // 上限约 20 墙钟秒，旧 16 贴上限长期挡恢复）。
-        XCTAssertFalse(
-            SparseMediaCache.shouldHoldPrefetchResume(
-                now: now, holdUntil: past, gateArmed: true,
-                playing: true, forceRestart: false,
-                struggling: false, bufferAheadSeconds: 10,
-                rate: 2))
-        // 1x 阈值 8 秒。
-        XCTAssertTrue(
-            SparseMediaCache.shouldHoldPrefetchResume(
-                now: now, holdUntil: past, gateArmed: true,
-                playing: true, forceRestart: false,
-                struggling: false, bufferAheadSeconds: 7.9,
-                rate: 1))
-        XCTAssertFalse(
-            SparseMediaCache.shouldHoldPrefetchResume(
-                now: now, holdUntil: past, gateArmed: true,
-                playing: true, forceRestart: false,
-                struggling: false, bufferAheadSeconds: 8,
-                rate: 1))
-        // 卡顿中/保持期内领先再高也不恢复。
         XCTAssertTrue(
             SparseMediaCache.shouldHoldPrefetchResume(
                 now: now, holdUntil: past, gateArmed: true,
                 playing: true, forceRestart: false,
                 struggling: true, bufferAheadSeconds: 30,
                 rate: 2))
-        XCTAssertTrue(
+        // 恢复首帧（不卡顿）领先再低也放行全速。
+        XCTAssertFalse(
             SparseMediaCache.shouldHoldPrefetchResume(
                 now: now,
                 holdUntil: now.addingTimeInterval(10),
                 gateArmed: true,
                 playing: true, forceRestart: false,
-                struggling: false, bufferAheadSeconds: 30,
+                struggling: false, bufferAheadSeconds: 0.1,
                 rate: 2))
-        // 领先未知不恢复。
-        XCTAssertTrue(
+        XCTAssertFalse(
             SparseMediaCache.shouldHoldPrefetchResume(
                 now: now, holdUntil: past, gateArmed: true,
                 playing: true, forceRestart: false,
                 struggling: false, bufferAheadSeconds: nil,
-                rate: 2))
-        // 门未武装（首启）不拦，保起播缓存速度。
-        XCTAssertFalse(
-            SparseMediaCache.shouldHoldPrefetchResume(
-                now: now, holdUntil: past, gateArmed: false,
-                playing: true, forceRestart: false,
-                struggling: false, bufferAheadSeconds: 0.1,
-                rate: 2))
-        // seek 强制重启/暂停不被健康门挡。
+                rate: 1))
+        // seek/暂停不挡。
         XCTAssertFalse(
             SparseMediaCache.shouldHoldPrefetchResume(
                 now: now, holdUntil: past, gateArmed: true,
                 playing: true, forceRestart: true,
                 struggling: true, bufferAheadSeconds: 0.1,
                 rate: 2))
-        XCTAssertFalse(
-            SparseMediaCache.shouldHoldPrefetchResume(
-                now: now, holdUntil: past, gateArmed: true,
-                playing: false, forceRestart: false,
-                struggling: false, bufferAheadSeconds: 0.1,
-                rate: 2))
         XCTAssertEqual(
-            SparseMediaCache.foregroundHoldSeconds, 10)
+            SparseMediaCache.frontierLeadSeconds(
+                frontier: 0.5, anchor: 0.4,
+                durationSeconds: 2700), 270, accuracy: 0.001)
         XCTAssertEqual(
-            SparseMediaCache.resumeHealthThresholdSeconds(
-                rate: 2), 10)
+            SparseMediaCache.frontierLeadSeconds(
+                frontier: 0.4, anchor: 0.5,
+                durationSeconds: 2700), 0)
         XCTAssertEqual(
-            SparseMediaCache.resumeHealthThresholdSeconds(
-                rate: 1), 8)
-        // 让路滞回阈值须在 AE 缓冲可达区间内：
-        // 2x 上限约 20 墙钟秒，退出线 12 可达，
-        // 旧退出线 24 永不可达锁死让路档。
-        XCTAssertEqual(
-            SparseMediaCache.yieldThresholds(rate: 2).enter, 8)
-        XCTAssertEqual(
-            SparseMediaCache.yieldThresholds(rate: 2).exit, 12)
-        XCTAssertEqual(
-            SparseMediaCache.yieldThresholds(rate: 1).exit, 14)
+            SparseMediaCache.frontierYieldExemptSeconds, 30)
     }
 }
 

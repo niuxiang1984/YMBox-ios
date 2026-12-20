@@ -55,6 +55,34 @@ final class PrebufferCacheTests: XCTestCase {
         XCTAssertEqual(parsed.upstreams.count, 2)
     }
 
+    func testParsePlaylistLinesCRLFAndProxySegmentURL() {
+        // CRLF playlist：分片行尾 \r 不去掉会解析成坏
+        // URL、清单全空（连续预缓存 playlist为空退避）。
+        let base = URL(string:
+            "http://127.0.0.1:18080/playlist.m3u8?u=abc&t=tok")!
+        let content = "#EXTM3U\r\n#EXTINF:10,\r\n"
+            + "http://127.0.0.1:18080/seg?u=xyz&t=tok\r\n"
+            + "#EXTINF:9,\r\nseg2.ts\r\n#EXT-X-ENDLIST\r\n"
+        let parsed = SparseMediaCache.parsePlaylistLines(
+            content, base: base)
+        XCTAssertEqual(parsed.urls.count, 2)
+        XCTAssertEqual(parsed.durations, [10, 9])
+        XCTAssertFalse(parsed.urls[0].contains("\r"))
+        // 引擎登记清单拼回 /seg：沿用 token、带集键，
+        // u 可解回上游分片地址。
+        let seg = SparseMediaCache.proxySegmentURL(
+            playlistProxyURL: base.absoluteString,
+            upstream: "https://cdn.example.com/vod/seg1.ts",
+            key: "abc123")
+        XCTAssertTrue(seg?.contains("/seg?u=") == true)
+        XCTAssertTrue(seg?.contains("t=tok") == true)
+        XCTAssertTrue(seg?.contains("k=abc123") == true)
+        XCTAssertEqual(
+            seg.flatMap { SparseMediaCache
+                .upstreamFromProxySegment($0) },
+            "https://cdn.example.com/vod/seg1.ts")
+    }
+
     func testIsHLSDetection() {
         XCTAssertTrue(PrebufferCacheService.isHLS(
             "https://cdn.example.com/vod/index.m3u8?token=1"))

@@ -523,7 +523,18 @@ export class CatVodManager {
       if (result?.listen) session.listenStatus = result.listen;
       return result;
     } catch (error) {
-      if (error?.code !== "CATVOD_TIMEOUT") throw error;
+      // Connect errors to the bundle's own 9988 listener are
+      // the same post-background dead-socket family as a
+      // catalog timeout: generic-HTTP bundles answer /config
+      // via a real fetch to 127.0.0.1:9988, and a suspended/
+      // half-rebuilt listener surfaces as connect ETIMEDOUT
+      // instead of CATVOD_TIMEOUT, so interface load failed
+      // outright with no retry (2026-12-19 diagnostic).
+      const connectDead = /connect (ETIMEDOUT|ECONNREFUSED) 127\.0\.0\.1:9988|aborted due to timeout/
+        .test(String(error?.message || error || ""));
+      if (error?.code !== "CATVOD_TIMEOUT" && !connectDead) {
+        throw error;
+      }
       // One automatic retry on the preserved warm session: the
       // first /config usually spent its budget waiting out dead
       // post-background sockets; by the retry the bundle has
@@ -531,6 +542,11 @@ export class CatVodManager {
       // The retry inject queues behind the still-running first
       // one on the catalog queue, so it cannot stampede /config.
       console.error("CatVod catalog timed out, retrying once on warm session");
+      if (connectDead) {
+        // Listener itself is dead: repair it on the same
+        // session objects before re-injecting /config.
+        try { await this.repair(); } catch {}
+      }
       const session = await this.#session(artifact);
       const result = await session.request({ type: "catalog" },
         { timeoutMs: this.catalogTimeoutMs });

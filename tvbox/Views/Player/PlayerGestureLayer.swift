@@ -35,8 +35,9 @@ enum PlayerDoubleTapZone {
 /// 本层只吃空白区命中：控制栏按钮/进度条/弹窗在上层
 /// 天然优先，空白区点按/双击/滑动落到本层；按钮区另有
 /// isInChromeZone 守卫防底栏空白误切控制栏。控制栏
-/// 容器（VStack/Spacer/frame）不自带命中形状，空白穿透
-/// 到本层；渐变底已关命中。
+/// 顶/底/侧栏以 overlay 贴边只占自身尺寸（全屏 frame
+/// 会吞整屏空白、点按无法隐藏，2026-12-19 iPad 实证），
+/// 栏外空白穿透到本层；渐变底/非交互文字已关命中。
 struct PlayerGestureLayer: View {
     // MARK: - Callbacks
     /// 横滑预览目标秒数；nil 表示预览结束。

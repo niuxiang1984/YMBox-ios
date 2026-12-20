@@ -613,9 +613,14 @@ export async function createCatVodEngine(bundlePath, options = {}) {
           post: (r) => { method = "POST"; route = r; return chain; },
           payload: (p) => { payload = p; return chain; },
           then: (resolve, reject) => (async () => {
+            // Bound the self-fetch: a suspended/half-rebuilt
+            // 9988 listener otherwise hangs connect for the
+            // OS timeout (~18s ETIMEDOUT in diagnostics)
+            // before catalog retry/repair can engage.
             const response = await fetch(
               `http://127.0.0.1:${port}${route}`, {
                 method,
+                signal: AbortSignal.timeout(8_000),
                 headers: payload !== undefined
                   ? { "content-type": "application/json" } : undefined,
                 body: payload !== undefined

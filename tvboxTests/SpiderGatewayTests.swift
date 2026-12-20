@@ -113,6 +113,26 @@ final class SpiderGatewayTests: XCTestCase {
         XCTAssertLessThan(panIndex, 9)
     }
 
+    func testSearchAggregatorApiVariants() {
+        // 各接口 api 形态不一：nodejs_ 前缀、尾斜杠、
+        // 大小写都须识别为聚合站进优先队，精确匹配漏判
+        // 会让 TG搜又排到普通站后面。
+        for api in ["/spider/tgsou/3", "/spider/nodejs_tgsou/3",
+                    "/spider/TGSOU/3/", " /spider/tgsou/3 "] {
+            let source = SourceBean(
+                key: "x", name: "聚合", api: api, type: 3)
+            XCTAssertEqual(source.searchAggregatorKind, "tgsou", api)
+        }
+        let byName = SourceBean(
+            key: "nodejs_abc", name: "🔍 TG搜",
+            api: "/spider/abc/3", type: 3)
+        XCTAssertEqual(byName.searchAggregatorKind, "tgsou")
+        let regular = SourceBean(
+            key: "nodejs_muou", name: "木偶|4K",
+            api: "/spider/muou/3", type: 3)
+        XCTAssertNil(regular.searchAggregatorKind)
+    }
+
     func testCatVodShareCatalogsCannotCrowdStreamingSourcesOutOfSearch() {
         let shares = (0..<12).map {
             SourceBean(key: "share-\($0)", api: "/spider/kuaiying/3", quickSearch: 1,

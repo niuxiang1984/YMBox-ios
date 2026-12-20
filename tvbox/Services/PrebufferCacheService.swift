@@ -420,7 +420,7 @@ final class PrebufferCacheService {
         var segmentDurations: [Double] = []
         var pendingDuration = 0.0
         for line in text.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("#EXTINF:") {
                 pendingDuration = Double(
                     trimmed.dropFirst(8)
@@ -435,8 +435,13 @@ final class PrebufferCacheService {
             segmentDurations.append(pendingDuration)
             pendingDuration = 0
         }
-        if segmentURLs.count == 1,
-           Self.isHLSContent(segmentURLs[0].absoluteString) {
+        // 主 playlist 单/多变体都跟随第一个变体：多变体
+        // 旧版把变体 playlist 当分片拉，片头预拉字节与
+        // 时长全错位、续拉清单为空。
+        if !segmentURLs.isEmpty,
+           segmentURLs.allSatisfy({
+               Self.isHLSContent($0.absoluteString)
+           }) {
             return await prefetchSegments(
                 playlistURL: segmentURLs[0], byteLimit: byteLimit,
                 outroSeconds: outroSeconds,
@@ -789,7 +794,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
         for line in lines.dropFirst() {
             if line.lowercased().hasPrefix("range:") {
                 range = line.dropFirst(6)
-                    .trimmingCharacters(in: .whitespaces)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
         return Request(method: String(parts[0]),
@@ -999,7 +1004,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
         var pendingDuration = 0.0
         for rawLine in text.split(separator: "\n") {
             let line = String(rawLine)
-                .trimmingCharacters(in: .whitespaces)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             if line.hasPrefix("#EXTINF:") {
                 pendingDuration = Double(
                     line.dropFirst(8).split(separator: ",").first
@@ -1029,7 +1034,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
         // 绝不产出 http://127.0.0.1:0/... 之类坏地址。
         guard port != 0 else { return text }
         func proxied(_ uri: String) -> String {
-            let trimmed = uri.trimmingCharacters(in: .whitespaces)
+            let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
             let lower = trimmed.lowercased()
             // data:/blob:/file: 等非 http URI（如内嵌 key）
             // 原样保留，包进代理必然拉不到。
@@ -1058,7 +1063,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
         var out: [String] = []
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 out.append(line)
             } else if trimmed.hasPrefix("#") {

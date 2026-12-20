@@ -1032,11 +1032,20 @@ class DetailViewModel: ObservableObject {
     /// 备机登记可消费，其余后台续拉，切集不等整份拉完。
     private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
         let outroSeconds = skipOutroSecondsMax
+        // Rex 对齐（2026-12-20）：本集预缓存 frontier 拉到
+        // 片尾才预载下一集，不与本集冲刺抢带宽。兜底：
+        // 预缓存开关关（无 frontier 可等）、或已临近切集
+        // （剩余<=片尾+60s，慢源 frontier 等不到）仍触发，
+        // 防切集裸奔。旧片尾前5分钟触发口径退役。
+        let remaining = duration - seconds
+        let frontierDone = !AppSettings.prebufferToFile
+            || SparseMediaCache.shared
+                .currentPrefetchReachedOutro()
+        let imminent = remaining
+            <= Double(max(outroSeconds, 0)) + 60
         guard AppSettings.preloadNextEpisode, isPlaying,
               duration > 0, seconds > 0,
-              duration - seconds
-                <= Self.nextPreloadTriggerRemaining(
-                    outroSeconds: outroSeconds),
+              frontierDone || imminent,
               let info = vodInfo else { return }
         let episodes = info.playUrlMap[selectedFlag] ?? []
         let nextIndex = selectedEpisodeIndex + 1
@@ -1050,7 +1059,7 @@ class DetailViewModel: ObservableObject {
            Date().timeIntervalSince(failAt) < 30 { return }
         nextPreloadArmedKey = key
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限200MB")
+            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限200MB frontier到片尾=\(frontierDone) 临近兜底=\(imminent)")
         let flag = selectedFlag
         let byteLimit = 200 * 1024 * 1024
         // 百分比 100% 判定与预备并行等：预拉满 200MB

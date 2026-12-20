@@ -630,7 +630,13 @@ class SourceService {
         var outcome = SearchOutcome(searchedSourceCount: sources.count)
         guard !sources.isEmpty, !Task.isCancelled else { return outcome }
 
-        CrashLogStore.breadcrumb("搜索开始 站数\(sources.count)")
+        // 队首站名一并记：TG搜是否进优先队、排第几位
+        // 一眼可见（2026-12-19 诊断只有单站成功0条刷屏，
+        // TG搜成功有结果反而不记、无法定性是否开跑）。
+        CrashLogStore.breadcrumb(
+            "搜索开始 站数\(sources.count) 队首"
+                + sources.prefix(12).map(\.name)
+                    .joined(separator: ","))
 
         await withTaskGroup(of: (isSpider: Bool, result: SourceSearchResult).self) { group in
             // 双车道滑动窗口：Spider 10 路 + HTTP 10 路
@@ -715,6 +721,12 @@ class SourceService {
                 fillLanes()
             }
         }
+        CrashLogStore.breadcrumb(
+            "搜索结束 完成\(outcome.completedSourceCount)"
+                + "/\(sources.count) 结果\(outcome.videos.count)条"
+                + " 失败\(outcome.failedCount)"
+                + " 超时\(outcome.timedOutCount)"
+                + (Task.isCancelled ? " 已取消" : ""))
         return outcome
     }
 
@@ -831,8 +843,8 @@ class SourceService {
         if source.key == SourceBean.cloudPanKey { return 0 }
         if source.key == SourceBean.kkPanSearchKey { return 1 }
         // TG搜/盘搜在其他壳结果靠前且快，排在普通网盘分享目录之前。
-        if source.api == "/spider/tgsou/3" { return 2 }
-        if source.api == "/spider/pansou/3" { return 3 }
+        if source.searchAggregatorKind == "tgsou" { return 2 }
+        if source.searchAggregatorKind == "pansou" { return 3 }
         return 4
     }
 
@@ -875,7 +887,12 @@ class SourceService {
         // 上游报错还是真空结果（2026-12-19 Arcane 对比）。
         let elapsed = Int(Date().timeIntervalSince(startedAt))
         switch result {
-        case .success(let videos) where elapsed >= 10 || videos.isEmpty && source.type == 3:
+        // 聚合站（TG搜/盘搜）成功必记条数：旧口径快成功
+        // 有结果不记，诊断里 TG搜未见无法区分没开跑/
+        // 已成功/被取消；普通站仍只记慢成功与空结果。
+        case .success(let videos) where elapsed >= 10
+            || videos.isEmpty && source.type == 3
+            || source.isSearchAggregator || source.isSearchOnly:
             CrashLogStore.breadcrumb(
                 "搜索单站 \(source.name) 成功 \(videos.count)条 耗时\(elapsed)s")
         case .failure(let message) where message != "搜索已取消":
