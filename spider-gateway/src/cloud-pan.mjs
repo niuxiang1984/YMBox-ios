@@ -36,9 +36,13 @@ const UC_CFG = Object.freeze({
   referer: "https://drive.uc.cn", cookieKey: "ucCookie",
   cookieDomainSuffix: "uc.cn", playFrom: "UC网盘-普画"
 });
+// Provider table aligned with Swift CloudDriveProvider (8):
+// search cloud_types covers the first five; 115/tianyi/xunlei
+// names exist so detail/play labels never fall back to generic.
 const PROVIDER_NAMES = {
   quark: "夸克网盘", aliyun: "阿里云盘", 123: "123网盘",
-  baidu: "百度网盘", uc: "UC网盘"
+  baidu: "百度网盘", uc: "UC网盘", 115: "115网盘",
+  tianyi: "天翼网盘", xunlei: "迅雷网盘"
 };
 
 export const cloudPanSite = Object.freeze({
@@ -1022,6 +1026,7 @@ export async function handleCloudPanAction({
 }) {
   switch (action) {
     case "home": return { class: [], list: [] };
+    case "homeVod": return { list: [] };
     case "category": return { page: 1, pagecount: 1, limit: 0, total: 0, list: [] };
     case "search": return { list: await searchCloudResources(argumentsValue.keyword, fetchValue, searchEndpoint) };
     case "detail": {

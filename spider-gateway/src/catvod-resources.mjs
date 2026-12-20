@@ -9,15 +9,46 @@ import { AsyncLocalStorage } from "node:async_hooks";
 const storage = new AsyncLocalStorage();
 let installed = false;
 
-export function createResourceContext(name) {
+export function createResourceContext(name, parent = null) {
   return {
     name,
+    parent,
     timers: new Set(),
     servers: new Set(),
     sockets: new Set(),
     requests: new Set(),
     run(fn) { return storage.run(this, fn); }
   };
+}
+
+// Per-invoke child context: timers/sockets/requests a spider
+// creates while handling one invoke are attributed here (ALS),
+// so a timed-out/aborted invoke can be truly cancelled without
+// killing the whole bundle session or other in-flight invokes.
+export function createInvokeResourceContext(parent) {
+  return createResourceContext(`${parent?.name || "bundle"}#invoke`, parent);
+}
+
+export function forceCloseInvokeResources(ctx) {
+  if (!ctx) return { timers: 0, sockets: 0, requests: 0 };
+  const counts = { timers: ctx.timers.size,
+    sockets: ctx.sockets.size, requests: ctx.requests.size };
+  for (const timer of ctx.timers) {
+    try { timer.__catvodClear?.() ?? clearTimeout(timer); } catch {}
+    try { clearInterval(timer); } catch {}
+    try { clearImmediate(timer); } catch {}
+  }
+  ctx.timers.clear();
+  for (const request of ctx.requests) {
+    try { request.destroy?.(); } catch {}
+  }
+  ctx.requests.clear();
+  for (const socket of ctx.sockets) {
+    try { socket.destroy?.(); } catch {}
+  }
+  ctx.sockets.clear();
+  // Servers belong to the bundle, never to one invoke.
+  return counts;
 }
 
 function current() { return storage.getStore() || null; }
@@ -109,17 +140,17 @@ export function wrapTrackedModule(name, moduleValue, ctx) {
         return (...args) => trackServer(ctx, value(...args));
       }
       if (property === "connect" || property === "createConnection") {
-        return (...args) => trackSocket(ctx, value(...args));
+        return (...args) => trackSocket(current() || ctx, value(...args));
       }
       if (property === "request" || property === "get") {
-        return (...args) => trackRequest(ctx, value(...args));
+        return (...args) => trackRequest(current() || ctx, value(...args));
       }
       if (["setTimeout", "setInterval", "setImmediate"].includes(property)
           && bare.startsWith("timers")) {
         return (...args) => {
           const timer = value(...args);
           if (timer && typeof timer === "object") {
-            ctx.timers.add(timer);
+            (current() || ctx).timers.add(timer);
             timer.__catvodClear = () => { try { clearTimeout(timer); } catch {} };
           }
           return timer;

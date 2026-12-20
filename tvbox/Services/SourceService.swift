@@ -269,11 +269,34 @@ class SourceService {
     /// 获取分类下的视频列表
     func getList(sourceBean: SourceBean, sortData: MovieSort.SortData, page: Int = 1, filters: [String: String]? = nil) async throws -> [Movie.Video] {
         if sourceBean.type == 3 {
-            return try await SpiderGatewayService.shared.category(
+            let videos = try await SpiderGatewayService.shared.category(
                 source: sourceBean,
                 tid: sortData.id,
                 page: page,
                 filters: filters
+            )
+            // 网盘聚合蜘蛛的筛选组常无「全部」项（如网盘类型
+            // 首项即夸克），extend 缺键时蜘蛛不知道列哪种盘，
+            // 直接回空；其它壳进分类默认选中每组首项。我们
+            // 只在空结果时带声明默认值重试一次：{} 本就有效
+            // 的蜘蛛不付额外请求，用户已选的键不覆盖。
+            guard videos.isEmpty else { return videos }
+            var defaults = filters ?? [:]
+            var filled = false
+            for filter in sortData.filters where defaults[filter.key] == nil {
+                if let first = filter.values.first, !first.v.isEmpty {
+                    defaults[filter.key] = first.v
+                    filled = true
+                }
+            }
+            guard filled else { return videos }
+            CrashLogStore.breadcrumb(
+                "分类空带筛选默认值重试 站\(sourceBean.name) 分类\(sortData.name)")
+            return try await SpiderGatewayService.shared.category(
+                source: sourceBean,
+                tid: sortData.id,
+                page: page,
+                filters: defaults
             )
         }
         let api = sourceBean.api
@@ -481,7 +504,22 @@ class SourceService {
     /// 在指定源中搜索
     func search(sourceBean: SourceBean, keyword: String) async throws -> [Movie.Video] {
         if sourceBean.type == 3 {
-            return try await SpiderGatewayService.shared.search(source: sourceBean, keyword: keyword)
+            do {
+                return try await SpiderGatewayService.shared.search(source: sourceBean, keyword: keyword)
+            } catch {
+                // 瞬时失败（上游断连/网关队列满/5xx）单站重试一次：
+                // 全站搜 8 站失败里多为 socket hang up/队列类，Arcane
+                // 同站能出结果；404/403 等确定性失败不重试白占车道。
+                // 仍在单站 40 秒预算竞速内，超时由外层裁决。
+                let message = error.localizedDescription.lowercased()
+                let transient = ["socket hang up", "econnreset", "econnrefused",
+                                 "etimedout", "queue", "busy", "502", "503", "504",
+                                 "network connection was lost", "timed out"]
+                    .contains { message.contains($0) }
+                guard transient, !Task.isCancelled else { throw error }
+                try await Task.sleep(nanoseconds: 800_000_000)
+                return try await SpiderGatewayService.shared.search(source: sourceBean, keyword: keyword)
+            }
         }
         let api = sourceBean.api
         guard !api.isEmpty else { throw SourceError.emptyApi }
@@ -495,8 +533,9 @@ class SourceService {
                 queryItems: [URLQueryItem(name: "wd", value: keyword)]
             )
         } else if sourceBean.type == 4 {
-            // Type 4: 远程接口
-            let quickValue = sourceBean.isQuickSearchEnabled ? "true" : "false"
+            // Type 4: 远程接口。quick 同蜘蛛口径：完整搜索传 false，
+            // 站点 quickSearch 标记不是搜索模式（见 SpiderGatewayService.search）。
+            let quickValue = "false"
             var queryItems: [URLQueryItem] = [
                 URLQueryItem(name: "wd", value: keyword),
                 URLQueryItem(name: "ac", value: "detail"),
@@ -540,6 +579,8 @@ class SourceService {
         var firstError: String?
         var timedOutCount = 0
         var failedCount = 0
+        /// 有结果的站数（诊断区分搜了多少站 vs 多少站真出结果）。
+        var sourcesWithResults = 0
     }
 
     /// 单站结果上限：网盘聚合一站可回上千条分享，全量上屏会让
@@ -696,6 +737,7 @@ class SourceService {
                         outcome.videos.append(video)
                         appendedCount += 1
                     }
+                    if appendedCount > 0 { outcome.sourcesWithResults += 1 }
                     if appendedCount > 0 {
                         // 流式结果：先到先出，不等全站搜完。节流在
                         // 调用方（ViewModel 合并上屏），这里只保证
@@ -723,7 +765,8 @@ class SourceService {
         }
         CrashLogStore.breadcrumb(
             "搜索结束 完成\(outcome.completedSourceCount)"
-                + "/\(sources.count) 结果\(outcome.videos.count)条"
+                + "/\(sources.count) 有结果\(outcome.sourcesWithResults)站"
+                + " 结果\(outcome.videos.count)条"
                 + " 失败\(outcome.failedCount)"
                 + " 超时\(outcome.timedOutCount)"
                 + (Task.isCancelled ? " 已取消" : ""))

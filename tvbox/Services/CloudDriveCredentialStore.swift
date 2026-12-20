@@ -32,18 +32,19 @@ enum CloudDriveCredentialStore {
         }
     }
 
+    /// 已配置数以单一事实源（引擎 db.json，见 gatewayValues）为准，
+    /// 不再只数原生存储——配置中心登录后原生长度为 0 曾误报未配置。
     static var configuredCount: Int {
-        let values = fileStore.values()
-        return Credential.allCases.reduce(0) {
-            $0 + ((values[$1.rawValue] ?? "").isEmpty ? 0 : 1)
-        }
+        gatewayValues.count
     }
 
     /// 仅传给 App 内置信任的执行组件，不进入用户的影视接口配置。
-    /// 引擎站源配置页（/website）与原生网盘设置是两处存储：
-    /// 用户在配置页配好的凭据此前不进 cloudConfig，夸克/百度
-    /// 播放报未保存。合并口径：原生存储优先，缺项从引擎
-    /// 配置目录扫描补齐（夸克/百度/UC/115/天翼/迅雷/阿里）。
+    /// 单一事实源（对齐 Arcane/ReelFlow/UZN/MiraPlay）：引擎
+    /// /website 配置中心落盘的 db.json 是唯一权威凭据；原生存储
+    /// 只作只读展示与历史兜底——引擎有可用值时绝不被原生旧值
+    /// 按长度/评分顶替（双轨合并正是「登录了却没凭据/凭据
+    /// 过期复活」的来源）。仅当引擎缺项、占位或缺关键键而
+    /// 原生值完整时，才用原生兜底（旧版本原生填的凭据不丢）。
     static var gatewayValues: [String: String] {
         let storedValues = fileStore.values()
         let scanned = engineConfigValues()
@@ -52,15 +53,19 @@ enum CloudDriveCredentialStore {
             let native = provider.credential
                 .flatMap { storedValues[$0.rawValue] }
             let engine = scanned[provider.gatewayKey]
-            // 原生优先，但原生值缺关键键（占位/截断/错键）而引擎
-            // 扫描值完整时用扫描值，避免坏值顶替好值判登录失效。
-            let candidates = [native, engine].compactMap { $0 }
-                .filter { !$0.isEmpty && !isPlaceholderCredential($0) }
-            if let best = candidates.max(by: {
-                credentialScore($0, for: provider.gatewayKey)
-                    < credentialScore($1, for: provider.gatewayKey)
-            }) {
-                values[provider.gatewayKey] = best
+            if let engine, !engine.isEmpty,
+               !isPlaceholderCredential(engine),
+               missingEssentialKeys(in: engine,
+                                    for: provider.gatewayKey).isEmpty {
+                values[provider.gatewayKey] = engine
+            } else if let native, !native.isEmpty,
+                      !isPlaceholderCredential(native) {
+                values[provider.gatewayKey] = native
+            } else if let engine, !engine.isEmpty,
+                      !isPlaceholderCredential(engine) {
+                // 引擎值缺关键键且无原生兜底：仍以引擎为准透传，
+                // 诊断会报缺关键键，引导去配置中心重新登录。
+                values[provider.gatewayKey] = engine
             }
         }
         for (key, value) in scanned where values[key] == nil
@@ -68,6 +73,16 @@ enum CloudDriveCredentialStore {
             values[key] = value
         }
         return values
+    }
+
+    /// 只读展示用：某网盘当前生效凭据来源（不含值）。
+    static func presence(for provider: CloudDriveProvider)
+        -> (configured: Bool, source: String) {
+        let engine = engineConfigValues()[provider.gatewayKey]
+        let value = gatewayValues[provider.gatewayKey]
+        guard let value, !value.isEmpty else { return (false, "未配置") }
+        if value == engine { return (true, "配置中心") }
+        return (true, "本机兜底")
     }
 
     /// 各网盘 Cookie 的关键键：缺了必判未登录。扫描/原生值
@@ -135,8 +150,8 @@ enum CloudDriveCredentialStore {
             // 报实际选用来源（按完整度评分选出的那个），不是
             // 「原生有值就报原生」；两候选长度一并报，便于与
             // gateway 报错里的凭据长/键数对位。
-            let source = value == native ? "原生"
-                : (value == scanned ? "引擎扫描" : "合并")
+            let source = value == scanned ? "引擎db"
+                : (value == native ? "原生兜底" : "合并")
             let missing = missingEssentialKeys(
                 in: value, for: provider.gatewayKey)
             let keys = cookieKeys(in: value)
@@ -552,9 +567,9 @@ enum CloudDriveProvider: String, CaseIterable, Identifiable {
     static func detected(from sources: [SourceBean]) -> [CloudDriveProvider] {
         var found: Set<CloudDriveProvider> = []
         for source in sources {
-            // 内置网盘聚合搜索覆盖夸克/阿里/123（cloud-pan.mjs cloud_types）。
+            // 内置网盘聚合搜索覆盖夸克/阿里/123/百度/UC（cloud-pan.mjs cloud_types，与 JS provider 表一致）。
             if source.key == SourceBean.cloudPanKey || source.isCloudShareCatalog {
-                found.formUnion([.quark, .ali, .pan123])
+                found.formUnion([.quark, .ali, .pan123, .baidu, .uc])
             }
             let haystack = "\(source.key) \(source.name) \(source.api) \(source.ext ?? "")"
                 .lowercased()

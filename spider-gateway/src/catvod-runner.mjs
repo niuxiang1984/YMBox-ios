@@ -5,7 +5,7 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 import { createConnection } from "node:net";
 import { readBoundedText } from "./bounded-response.mjs";
-import { createResourceContext, forceCloseResources, installResourceTracking, wrapTrackedModule } from "./catvod-resources.mjs";
+import { createInvokeResourceContext, createResourceContext, forceCloseInvokeResources, forceCloseResources, installResourceTracking, wrapTrackedModule } from "./catvod-resources.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { startParentWatchdog } from "./process-lifecycle.mjs";
@@ -292,9 +292,18 @@ export function actionRequest(site, action, args) {
   const base = site.api.replace(/\/$/, "");
   switch (action) {
     case "home": return { path: `${base}/home`, payload: { filter: args.filter } };
-    case "category": return { path: `${base}/category`, payload: { id: args.tid, page: args.page, filter: args.filter, filters: args.extend } };
+    // homeVideoContent：homeContent 只回 class/filters 的蜘蛛
+    // 靠这条回首页列表，其它壳 home 后必调，我们此前从不调，
+    // 首页列表恒空（2026-12-20 网盘聚合站分类空排查）。
+    case "homeVod": return { path: `${base}/homeVod`, payload: {} };
+    // page 数值型：与 search 同病，categoryContent(tid, pg, ...)
+    // 部分蜘蛛 pg===1 严格比较，字符串 "1" 落分页分支回空；
+    // 其它壳传数字。tid 保持字符串（class type_id 原生形态）。
+    case "category": return { path: `${base}/category`, payload: { id: args.tid, page: Number(args.page) || 1, filter: args.filter, filters: args.extend } };
     case "detail": return { path: `${base}/detail`, payload: { id: args.ids } };
-    case "search": return { path: `${base}/search`, payload: { wd: args.keyword, quick: args.quick, page: args.page } };
+    // page 数值型：部分蜘蛛 pg===1 严格比较，字符串 "1" 会落进
+    // 分页分支回空；其它壳传数字。
+    case "search": return { path: `${base}/search`, payload: { wd: args.keyword, quick: args.quick, page: Number(args.page) || 1 } };
     case "player": return { path: `${base}/play`, payload: { flag: args.flag, id: args.id, flags: args.vipFlags } };
     default: throw new Error(`Unsupported action: ${action}`);
   }
@@ -355,17 +364,57 @@ export async function resolvePlayerResult(site, result, episodeID, fetchValue = 
 
 // A route can hold mutable parser state shared by its category/detail handlers.
 // Keep requests to that route ordered while allowing different sites to overlap.
+// Per-site serial queue with priority + abort slimming: a queued
+// detail/player jumps queued searches for the same route, and an
+// aborted/timed-out waiter is dropped instead of later running
+// stale work behind (or ahead of) live requests.
+export function invokePriority(action) {
+  if (action === "player" || action === "detail") return 3;
+  if (action === "search") return 0;
+  return 1;
+}
 export function createSiteRequestQueue() {
-  const tails = new Map();
-  return function enqueue(siteAPI, operation) {
-    const previous = tails.get(siteAPI) || Promise.resolve();
-    const result = previous.then(operation);
-    const tail = result.then(() => {}, () => {});
-    tails.set(siteAPI, tail);
-    tail.then(() => {
-      if (tails.get(siteAPI) === tail) tails.delete(siteAPI);
+  const lanes = new Map();
+  let seq = 0;
+  return function enqueue(siteAPI, operation, options = {}) {
+    const signal = options.signal;
+    if (signal?.aborted) {
+      return Promise.reject(Object.assign(
+        new Error("Client disconnected"), { code: "CLIENT_ABORTED" }));
+    }
+    let lane = lanes.get(siteAPI);
+    if (!lane) { lane = { running: false, waiters: [] }; lanes.set(siteAPI, lane); }
+    return new Promise((resolve, reject) => {
+      const waiter = { operation, resolve, reject,
+        priority: options.priority ?? 1, seq: seq++, signal, onAbort: null };
+      waiter.drop = () => {
+        const i = lane.waiters.indexOf(waiter);
+        if (i >= 0) lane.waiters.splice(i, 1);
+        reject(Object.assign(new Error("Client disconnected"),
+          { code: "CLIENT_ABORTED" }));
+      };
+      if (signal) {
+        waiter.onAbort = () => waiter.drop();
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      lane.waiters.push(waiter);
+      lane.waiters.sort((a, b) =>
+        b.priority - a.priority || a.seq - b.seq);
+      const pump = () => {
+        if (lane.running) return;
+        const next = lane.waiters.shift();
+        if (!next) { lanes.delete(siteAPI); return; }
+        if (next.signal?.aborted) { next.drop(); pump(); return; }
+        lane.running = true;
+        if (next.onAbort) {
+          next.signal?.removeEventListener("abort", next.onAbort);
+        }
+        Promise.resolve().then(next.operation).then(
+          value => { lane.running = false; next.resolve(value); pump(); },
+          error => { lane.running = false; next.reject(error); pump(); });
+      };
+      pump();
     });
-    return result;
   };
 }
 
@@ -923,9 +972,20 @@ export async function createCatVodEngine(bundlePath, options = {}) {
     suspendListen,
     resumeListen,
     repairListen,
-    handle(message) {
-      return resourceContext.run(() => enqueueSiteRequest(
-        message.site?.api || "__catalog__", () => handle(message)));
+    handle(message, options = {}) {
+      const signal = options.signal;
+      const invokeCtx = createInvokeResourceContext(resourceContext);
+      const onAbort = () => forceCloseInvokeResources(invokeCtx);
+      if (signal && !signal.aborted) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      const work = invokeCtx.run(() => enqueueSiteRequest(
+        message.site?.api || "__catalog__",
+        () => invokeCtx.run(() => handle(message)),
+        { signal, priority: invokePriority(message.action) }));
+      return work.finally(() => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+      });
     },
     // Switch path: force-close owned sockets/timers first, then give
     // bundle stop() a 1s race, then clear require cache entries the

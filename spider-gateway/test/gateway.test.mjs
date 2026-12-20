@@ -899,13 +899,18 @@ test("123 web API signing is deterministic and includes its dynamic signature", 
 
 test("CatVod actions use the qist request field names", () => {
   const site = { api: "/spider/demo/3" };
+  // page 数值型：蜘蛛 pg===1 严格比较，字符串页码回空。
   assert.deepEqual(
     actionRequest(site, "category", { tid: "movie", page: "2", filter: true, extend: { area: "CN" } }),
-    { path: "/spider/demo/3/category", payload: { id: "movie", page: "2", filter: true, filters: { area: "CN" } } }
+    { path: "/spider/demo/3/category", payload: { id: "movie", page: 2, filter: true, filters: { area: "CN" } } }
   );
   assert.deepEqual(
     actionRequest(site, "search", { keyword: "demo", quick: false, page: "3" }),
-    { path: "/spider/demo/3/search", payload: { wd: "demo", quick: false, page: "3" } }
+    { path: "/spider/demo/3/search", payload: { wd: "demo", quick: false, page: 3 } }
+  );
+  assert.deepEqual(
+    actionRequest(site, "homeVod", {}),
+    { path: "/spider/demo/3/homeVod", payload: {} }
   );
 });
 
@@ -1097,6 +1102,28 @@ test("CatVod site queue keeps other sources responsive and recovers after failur
   const recovered = enqueue("/spider/slow/3", async () => "recovered");
   await assert.rejects(failed, /fixture failure/);
   assert.equal(await recovered, "recovered");
+});
+
+test("CatVod site queue prioritizes detail over queued search and drops aborted", async () => {
+  const enqueue = createSiteRequestQueue();
+  let release;
+  const blocked = enqueue("/spider/slow/3",
+    () => new Promise((resolve) => { release = resolve; }));
+  const order = [];
+  const search = enqueue("/spider/slow/3",
+    async () => { order.push("search"); }, { priority: 0 });
+  const controller = new AbortController();
+  const stale = enqueue("/spider/slow/3",
+    async () => { order.push("stale"); },
+    { priority: 0, signal: controller.signal });
+  const detail = enqueue("/spider/slow/3",
+    async () => { order.push("detail"); }, { priority: 3 });
+  controller.abort();
+  await assert.rejects(stale, /Client disconnected/);
+  release("slow");
+  assert.equal(await blocked, "slow");
+  await Promise.all([search, detail]);
+  assert.deepEqual(order, ["detail", "search"]);
 });
 
 test("engine local proxy URL port follows actual listen port", () => {

@@ -414,8 +414,8 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 播放也在等同一块，取消会断正式播放，不取消。
     private var inflightBlocks: [String: (token: UUID,
         task: Task<BlockFetchOutcome, Never>,
-        prefetchOwned: Bool, externalWaiters: Int,
-        hub: BlockChunkHub)] = [:]
+        prefetchOwned: Bool, preloadOwned: Bool,
+        externalWaiters: Int, hub: BlockChunkHub)] = [:]
     private var blockFailureCount = 0
     private var blockCancelCount = 0
     private var blockRetryCount = 0
@@ -921,22 +921,43 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 改 frontier 到片尾触发后仍与正式 demand miss
     /// 抢同一 spider/网盘上游（ep5 备机起后 1 秒卡顿
     /// 领先 0.2s），续拉 180MB 不让路会把领先压死。
+    /// 预载让路迟滞状态：领先跌破 12 墙钟秒进入让路，
+    /// 回到 15 秒才恢复全速，防阈值附近反复启停突发。
+    private var preloadYielding = false
+
     func shouldYieldPreloadContinuation(key: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard prefetchPlaying else { return false }
+        guard prefetchPlaying else {
+            preloadYielding = false
+            return false
+        }
         let formalKey = prefetchKey ?? lastPrefetchRequest.flatMap {
             Self.cacheKey(fromProxyURL: $0.proxyURL)
         }
-        guard let formalKey, formalKey != key else { return false }
-        if playbackStruggling { return true }
+        guard let formalKey, formalKey != key else {
+            preloadYielding = false
+            return false
+        }
         // 领先未知（seek 后 buffered 清零/首帧未报）按
         // 不健康让路：旧版未知放行，预载正好在 seek
         // 恢复期与正式 demand 抢上游（百分比一走就
         // 卡 5 秒，2026-12-20）。
-        guard let ahead = playbackBufferAheadSeconds else {
+        guard let ahead = playbackBufferAheadSeconds,
+              !playbackStruggling else {
+            preloadYielding = true
             return true
         }
-        return ahead < 8
+        // 让路阈值 8→12 墙钟秒（2026-12-20 f066a1b
+        // 真机：领先 29.9s 触发、首段后备机 load+续拉
+        // 全速同起，正式 demand 洞内 miss 被同一夸克
+        // 上游饿死卡约 10 秒；8 秒才让路时领先已见底，
+        // 在途块又停不掉）。全速口径不变，只提前让路。
+        if preloadYielding {
+            if ahead >= 15 { preloadYielding = false }
+        } else if ahead < 12 {
+            preloadYielding = true
+        }
+        return preloadYielding
     }
 
     /// 下一集预载启动健康门（Rex 口径补全）：frontier
@@ -1242,6 +1263,28 @@ final class SparseMediaCache: @unchecked Sendable {
         return tasks.count
     }
 
+    /// 真停在途预载块：正式卡顿/领先见底时取消下一集
+    /// 预载首拉且无正式等待者的单飞块。旧版预载块未
+    /// 标记 owned，让路只在块间检查，单块拉取+重试
+    /// 最长占上游数十秒，健康门形同虚设（f066a1b
+    /// 预载 10% 全速起卡约 10 秒）。被取消的续拉在
+    /// prefetchHeadBlocks 内识别为让路暂停、恢复后
+    /// 重拉同块，不当失败断续拉。
+    @discardableResult
+    private func cancelPreloadOwnedFlights() -> Int {
+        lock.lock()
+        var tasks: [Task<BlockFetchOutcome, Never>] = []
+        for (flightKey, flight) in inflightBlocks
+        where flight.preloadOwned
+            && flight.externalWaiters == 0 {
+            tasks.append(flight.task)
+            inflightBlocks.removeValue(forKey: flightKey)
+        }
+        lock.unlock()
+        tasks.forEach { $0.cancel() }
+        return tasks.count
+    }
+
     var isPreloadPriorityActive: Bool {
         lock.lock(); defer { lock.unlock() }
         return preloadPriorityCount > 0
@@ -1258,6 +1301,7 @@ final class SparseMediaCache: @unchecked Sendable {
     func fetchBlock(key: String, index: Int64, expected: Int64,
                     upstream: URL, headers: [String: String],
                     prefetchOwned: Bool = false,
+                    preloadOwned: Bool = false,
                     onChunk: ((Data, Int64) -> Void)? = nil) async
         -> (outcome: BlockFetchOutcome, streamed: Bool) {
         if hasBlock(key: key, index: index, expected: expected),
@@ -1272,7 +1316,7 @@ final class SparseMediaCache: @unchecked Sendable {
         if var existing = inflightBlocks[flightKey] {
             // 正式播放/预拉等同一块：记外部等待者，
             // 卡顿真停时不取消这块断正式播放。
-            if !prefetchOwned {
+            if !prefetchOwned, !preloadOwned {
                 existing.externalWaiters += 1
                 inflightBlocks[flightKey] = existing
             }
@@ -1284,7 +1328,7 @@ final class SparseMediaCache: @unchecked Sendable {
             // 等整块拉完（正式播放等预缓存首拉块的卡顿源）。
             if let onChunk { existingHub.subscribe(onChunk) }
             let outcome = await existingTask.value
-            if !prefetchOwned {
+            if !prefetchOwned, !preloadOwned {
                 lock.lock()
                 if var current = inflightBlocks[flightKey],
                    current.token == existingToken {
@@ -1310,7 +1354,8 @@ final class SparseMediaCache: @unchecked Sendable {
                 hub.publish(chunk, start: start)
             }
         }
-        inflightBlocks[flightKey] = (token, task, prefetchOwned, 0, hub)
+        inflightBlocks[flightKey] = (token, task, prefetchOwned,
+            preloadOwned, 0, hub)
         lock.unlock()
         let outcome = await task.value
         lock.lock()
@@ -1458,40 +1503,79 @@ final class SparseMediaCache: @unchecked Sendable {
             if hasBlock(key: key, index: index, expected: expected) {
                 prepared += expected
             } else {
-                // 下一集续拉让路：正式卡顿/领先见底时
-                // 暂停续拉（单块封顶等 30 秒防健康状态
-                //  stale 永久挂起），恢复后继续；切集后
-                // 本集变正式集自动不再让路。
-                if yieldToFormalPlayback {
-                    var waited: TimeInterval = 0
-                    while shouldYieldPreloadContinuation(key: key),
-                          waited < 30, !Task.isCancelled {
-                        if waited == 0 {
-                            log("预载续拉让路正式播放 暂停续拉")
+                // 单块拉取：让路暂停/卡顿真停取消/断块
+                // 退避补拉都在块内循环，不再一断整份续拉
+                // 停在 85%（f066a1b 块42 超时 -1001 后
+                // 百分比永久停住，fetchBlock 内 2 次重试
+                // 用完即 break、无外层补拉）。
+                var blockRounds = 0
+                while true {
+                    // 下一集续拉让路：正式卡顿/领先不足时
+                    // 暂停续拉（单轮封顶等 30 秒防健康状态
+                    // stale 永久挂起），恢复后继续；切集后
+                    // 本集变正式集自动不再让路。
+                    if yieldToFormalPlayback {
+                        var waited: TimeInterval = 0
+                        while shouldYieldPreloadContinuation(
+                                key: key),
+                              waited < 30, !Task.isCancelled {
+                            if waited == 0 {
+                                log("预载续拉让路正式播放 暂停续拉")
+                            }
+                            try? await Task.sleep(
+                                nanoseconds: 500_000_000)
+                            waited += 0.5
                         }
+                    }
+                    if Task.isCancelled {
+                        noteHeadPrefetch(
+                            key: key, target: byteLimit,
+                            prepared: Int(prepared), total: total,
+                            state: "取消 块\(index)")
+                        return Int(prepared)
+                    }
+                    // 预载全速+健康门：不限速，领先不足/
+                    // 卡顿已在上方暂停让路，恢复后直接
+                    // 全速续拉。preloadOwned 使卡顿真停
+                    // 能取消在途块，不等整块拉完。
+                    let (outcome, _) = await fetchBlock(
+                        key: key, index: index, expected: expected,
+                        upstream: upstream, headers: headers,
+                        preloadOwned: yieldToFormalPlayback)
+                    if outcome.cancelled {
+                        if Task.isCancelled || !yieldToFormalPlayback {
+                            noteHeadPrefetch(
+                                key: key, target: byteLimit,
+                                prepared: Int(prepared),
+                                total: total,
+                                state: "取消 块\(index)")
+                            return Int(prepared)
+                        }
+                        // 卡顿真停取消的在途块：回让路等待
+                        // 重拉同块，不算断块、不停续拉。
+                        log("预载在途块被卡顿让路取消 块\(index) 恢复后重拉")
+                        continue
+                    }
+                    if Int64(outcome.data.count) == expected {
+                        prepared += expected
+                        break
+                    }
+                    blockRounds += 1
+                    breakState = "断块\(index) status=\(outcome.http?.statusCode ?? 0) error=\(outcome.errorCode.map(String.init) ?? "无") 已收\(outcome.data.count)/\(expected)"
+                    guard blockRounds <= 3 else { break }
+                    // 断块退避补拉 2/5/10 秒（熔断 5 秒
+                    // 同期过期），期间让路检查在轮首。
+                    let backoff = [2.0, 5.0, 10.0][blockRounds - 1]
+                    log("预载断块补拉 块\(index) 第\(blockRounds)轮 退避\(Int(backoff))s")
+                    var slept: TimeInterval = 0
+                    while slept < backoff, !Task.isCancelled {
                         try? await Task.sleep(
                             nanoseconds: 500_000_000)
-                        waited += 0.5
+                        slept += 0.5
                     }
+                    breakState = nil
                 }
-                // 预载全速+健康门：不限速，领先<8/卡顿
-                // 已在上方暂停让路，恢复后直接全速续拉。
-                let (outcome, _) = await fetchBlock(
-                    key: key, index: index, expected: expected,
-                    upstream: upstream, headers: headers)
-                if outcome.cancelled {
-                    noteHeadPrefetch(
-                        key: key, target: byteLimit,
-                        prepared: Int(prepared), total: total,
-                        state: "取消 块\(index)")
-                    return Int(prepared)
-                }
-                if Int64(outcome.data.count) == expected {
-                    prepared += expected
-                } else {
-                    breakState = "断块\(index) status=\(outcome.http?.statusCode ?? 0) error=\(outcome.errorCode.map(String.init) ?? "无") 已收\(outcome.data.count)/\(expected)"
-                    break
-                }
+                if breakState != nil { break }
             }
             index += 1
             noteHeadPrefetch(key: key, target: byteLimit,
@@ -1509,7 +1593,8 @@ final class SparseMediaCache: @unchecked Sendable {
             } else {
                 let (outcome, _) = await fetchBlock(
                     key: key, index: lastIndex, expected: expected,
-                    upstream: upstream, headers: headers)
+                    upstream: upstream, headers: headers,
+                    preloadOwned: yieldToFormalPlayback)
                 if Int64(outcome.data.count) == expected {
                     prepared += expected
                 }
@@ -2633,8 +2718,24 @@ final class SparseMediaCache: @unchecked Sendable {
             log("正式播放卡顿 预缓存暂停至恢复首帧 缓冲领先\(ahead)s")
             cancelPrefetch(reason: "正式播放卡顿让路",
                            keepSuspended: true)
+            // 预载在途块同真停：只停本集预缓存时下一集
+            // 全速续拉仍占同一上游，正式恢复被拖住。
+            let stopped = cancelPreloadOwnedFlights()
+            if stopped > 0 {
+                log("正式播放卡顿 预载在途块真停 \(stopped)块")
+            }
             schedulePrefetchResumeRetry()
             return
+        }
+        // 领先见底（<4 墙钟秒）未等 phase 报卡顿先真停
+        // 预载在途块：phase 卡顿上报滞后于领先耗尽，
+        // 等上报时正式已饿死数秒（f066a1b 卡约 10 秒）。
+        if prefetchPlaying, Date() >= seekGraceUntil,
+           let ahead = bufferAheadSeconds, ahead < 4 {
+            let stopped = cancelPreloadOwnedFlights()
+            if stopped > 0 {
+                log("正式领先见底 预载在途块真停 \(stopped)块 领先\(String(format: "%.1f", ahead))s")
+            }
         }
         if changed, running {
             let ahead = bufferAheadSeconds.map {

@@ -291,30 +291,46 @@ class InProcessCatVodSession {
     if (this.closed) {
       throw new GatewayError("CATVOD_EXITED", "CatVod is unavailable", 502);
     }
+    if (options.signal?.aborted) {
+      throw new GatewayError("CLIENT_ABORTED", "Client disconnected", 499);
+    }
     this.lastUsedAt = Date.now();
     const id = randomUUID();
+    // True cancellation: timeout / client abort aborts the
+    // per-invoke resource context in the runner (its sockets,
+    // requests and timers are force-closed), instead of merely
+    // abandoning the promise while hung spider work keeps
+    // occupying the isolate and upstream (搜索 1/93 假死).
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    options.signal?.addEventListener("abort", onExternalAbort,
+      { once: true });
     let rejectPending;
     this.pending.set(id, {
-      reject: error => rejectPending?.(error)
+      reject: error => { controller.abort(); rejectPending?.(error); }
     });
     let timer;
     try {
       const result = await Promise.race([
-        this.engine.handle(payload),
+        this.engine.handle(payload, { signal: controller.signal }),
         new Promise((_, reject) => { rejectPending = reject; }),
         new Promise((_, reject) => {
+          const onAbort = () => reject(new GatewayError(
+            "CLIENT_ABORTED", "Client disconnected", 499));
+          if (options.signal) {
+            options.signal.addEventListener("abort", onAbort,
+              { once: true });
+          }
           timer = setTimeout(() => {
+            controller.abort();
             reject(new GatewayError("CATVOD_TIMEOUT",
               "CatVod execution timed out", 504));
-            // Catalog timeouts never kill the session (see
-            // CatVodSession.request): the bundle stays warm and a
-            // catalog retry succeeds once its dead post-background
-            // sockets time out inside /config.
             if (payload.type === "catalog") return;
             this.consecutiveTimeouts += 1;
-            if (this.pending.size <= 1 || this.consecutiveTimeouts >= 3) {
-              void this.close();
-            }
+            // Invoke resources are truly cancelled above, so a
+            // sole hung search no longer forces a session close;
+            // only repeated timeouts (engine itself wedged) do.
+            if (this.consecutiveTimeouts >= 3) void this.close();
           }, options.timeoutMs ?? this.options.timeoutMs);
           timer.unref?.();
         })
@@ -325,6 +341,7 @@ class InProcessCatVodSession {
       return result;
     } finally {
       clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onExternalAbort);
       this.pending.delete(id);
     }
   }
@@ -437,6 +454,8 @@ export class CatVodManager {
     // 播放仍靠 priority 插队。队列上限与排队超时不变兜底。
     this.maxConcurrentInvokes = options.catVodMaxConcurrentInvokes ?? 10;
     this.activeInvokes = 0;
+    this.activeSearchInvokes = 0;
+    this.invokeSeq = 0;
     this.invokeWaiters = [];
     this.persistentRuntime = options.catVodPersistentRuntime === true;
     // idleMs <= 0: resident session (engine /website config center must
@@ -605,6 +624,7 @@ export class CatVodManager {
       sessions: this.sessions.size,
       activeInvokes: this.activeInvokes,
       queuedInvokes: this.invokeWaiters.length,
+      activeSearchInvokes: this.activeSearchInvokes,
       // Starting sessions count too: lifecycle suspend waits on
       // pending==0, and a cold catalog creation not yet in the
       // sessions map used to look idle, so background suspend
@@ -638,27 +658,79 @@ export class CatVodManager {
     return { restarted: true, degraded: session.degraded === true };
   }
 
+  // Priority tiers: player/detail > home/category > search.
+  // Search is capped at max-2 active so detail/player always
+  // have reserved lanes even mid 93-site search; queued
+  // searches are slimmed (evicted) before a live detail/player
+  // is ever rejected for a full queue.
+  #invokePriority(action) {
+    if (action === "player" || action === "detail") return 3;
+    if (action === "search") return 0;
+    return 1;
+  }
+
+  #canRunInvoke(action) {
+    if (this.activeInvokes >= this.maxConcurrentInvokes) return false;
+    if (action === "search"
+        && this.activeSearchInvokes
+          >= Math.max(1, this.maxConcurrentInvokes - 2)) return false;
+    return true;
+  }
+
+  #grantInvoke(action) {
+    this.activeInvokes += 1;
+    if (action === "search") this.activeSearchInvokes += 1;
+  }
+
+  #pumpInvokeWaiters() {
+    this.invokeWaiters.sort((a, b) =>
+      b.priority - a.priority || a.seq - b.seq);
+    for (let i = 0; i < this.invokeWaiters.length;) {
+      const waiter = this.invokeWaiters[i];
+      if (waiter.signal?.aborted) {
+        this.invokeWaiters.splice(i, 1);
+        waiter.reject(new GatewayError(
+          "CLIENT_ABORTED", "Client disconnected", 499));
+        continue;
+      }
+      if (!this.#canRunInvoke(waiter.action)) { i += 1; continue; }
+      this.invokeWaiters.splice(i, 1);
+      this.#grantInvoke(waiter.action);
+      waiter.settle();
+    }
+  }
+
   async #acquireInvoke(action, signal, digest) {
     if (signal?.aborted) {
       throw new GatewayError("CLIENT_ABORTED", "Client disconnected", 499);
     }
-    if (this.activeInvokes < this.maxConcurrentInvokes) {
-      this.activeInvokes += 1;
+    if (this.#canRunInvoke(action)
+        && !this.invokeWaiters.some(w => w.priority
+          > this.#invokePriority(action))) {
+      this.#grantInvoke(action);
       return;
     }
-    // Bounded queue: unbounded waiters were the slow-death mode —
-    // Swift-side search/detail timeouts abandon the HTTP request,
-    // but the queued invoke stayed and later ran stale work on the
-    // single worker, so after a while every new search/detail
-    // queued behind dozens of dead invokes and timed out (heal
-    // never fired: the error was timedOut, not cannotConnect).
     if (this.invokeWaiters.length >= 32) {
-      throw new GatewayError("CATVOD_BUSY", "CatVod queue is full", 503);
+      // Queue slimming: evict oldest queued searches to make
+      // room for detail/player; search itself fails fast.
+      if (action === "search") {
+        throw new GatewayError("CATVOD_BUSY", "CatVod queue is full", 503);
+      }
+      const searches = this.invokeWaiters
+        .filter(w => w.action === "search")
+        .sort((a, b) => a.seq - b.seq);
+      for (const stale of searches.slice(0, 8)) {
+        stale.reject(new GatewayError(
+          "CATVOD_BUSY", "CatVod queue slimmed for detail/player", 503));
+      }
+      if (this.invokeWaiters.length >= 32) {
+        throw new GatewayError("CATVOD_BUSY", "CatVod queue is full", 503);
+      }
     }
-    const priority = action === "search" ? 0 : 1;
-    // Slot is handed over by #releaseInvoke (active count unchanged).
     await new Promise((resolve, reject) => {
-      const waiter = { priority, digest, resolve, reject, timer: null, onAbort: null };
+      const waiter = { action, priority: this.#invokePriority(action),
+        seq: this.invokeSeq++, digest, signal,
+        resolve, reject, timer: null, onAbort: null };
       const remove = () => {
         const index = this.invokeWaiters.indexOf(waiter);
         if (index >= 0) this.invokeWaiters.splice(index, 1);
@@ -667,8 +739,6 @@ export class CatVodManager {
       };
       waiter.settle = () => { remove(); resolve(); };
       waiter.reject = (error) => { remove(); reject(error); };
-      // Queue wait cap: a waiter older than one worker timeout is
-      // stale by construction; fail it instead of running it late.
       waiter.timer = setTimeout(() => waiter.reject(
         new GatewayError("CATVOD_QUEUE_TIMEOUT", "CatVod queue wait timed out", 504)
       ), action === "search" ? Math.max(this.timeoutMs, 40_000) : this.timeoutMs);
@@ -679,14 +749,16 @@ export class CatVodManager {
         signal.addEventListener("abort", waiter.onAbort, { once: true });
       }
       this.invokeWaiters.push(waiter);
-      this.invokeWaiters.sort((a, b) => b.priority - a.priority);
+      this.#pumpInvokeWaiters();
     });
   }
 
-  #releaseInvoke() {
-    const next = this.invokeWaiters.shift();
-    if (next) { next.settle(); return; }
+  #releaseInvoke(action) {
     this.activeInvokes = Math.max(0, this.activeInvokes - 1);
+    if (action === "search") {
+      this.activeSearchInvokes = Math.max(0, this.activeSearchInvokes - 1);
+    }
+    this.#pumpInvokeWaiters();
   }
 
   async invoke(artifact, site, action, argumentsValue, options = {}) {
@@ -710,16 +782,16 @@ export class CatVodManager {
     this.activeInvokeDigests.set(artifact.digest,
       (this.activeInvokeDigests.get(artifact.digest) || 0) + 1);
     try {
-      return await this.#invokeInner(artifact, site, action, argumentsValue);
+      return await this.#invokeInner(artifact, site, action, argumentsValue, options.signal);
     } finally {
       const remaining = (this.activeInvokeDigests.get(artifact.digest) || 1) - 1;
       if (remaining > 0) this.activeInvokeDigests.set(artifact.digest, remaining);
       else this.activeInvokeDigests.delete(artifact.digest);
-      this.#releaseInvoke();
+      this.#releaseInvoke(action);
     }
   }
 
-  async #invokeInner(artifact, site, action, argumentsValue) {
+  async #invokeInner(artifact, site, action, argumentsValue, signal) {
     // The parent resolves site.jar; it may contain private bundle credentials.
     // Remote code needs only the provider route and its initialization value.
     const runnerSite = { key: site.key, api: site.api, ext: site.ext || "" };
@@ -763,7 +835,9 @@ export class CatVodManager {
       // 单站预算掐断慢上游（TG搜/网盘聚合单请求常十几到几十秒）。
       const result = await session.request(
         { type: "invoke", site: runnerSite, action, arguments: argumentsValue },
-        action === "search" ? { timeoutMs: Math.max(this.timeoutMs, 40_000) } : {});
+        action === "search"
+          ? { timeoutMs: Math.max(this.timeoutMs, 40_000), signal }
+          : { signal });
       if (!result || typeof result !== "object" || Array.isArray(result)) {
         throw new GatewayError("INVALID_CATVOD_RESPONSE", "CatVod result must be a JSON object", 502);
       }

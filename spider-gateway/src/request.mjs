@@ -1,6 +1,6 @@
 import { GatewayError } from "./errors.mjs";
 
-const ACTIONS = new Set(["home", "category", "detail", "search", "player"]);
+const ACTIONS = new Set(["home", "homeVod", "category", "detail", "search", "player"]);
 // Require one Unicode provider segment and the actual end of the string.
 const CATVOD_API = /^\/spider\/[\p{L}\p{N}_-]+\/\d{1,2}(?![\s\S])/u;
 
@@ -60,6 +60,8 @@ function validateArguments(action, args) {
   switch (action) {
     case "home":
       if (typeof args.filter !== "boolean") invalid("arguments.filter must be a boolean");
+      break;
+    case "homeVod":
       break;
     case "category":
       requiredString(args.tid, "arguments.tid");

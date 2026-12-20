@@ -318,7 +318,34 @@ final class SpiderGatewayService {
         let object = try await invoke(source: source, action: "home", arguments: [
             "filter": .bool(true)
         ])
-        return (parseSorts(object), parseVideos(object, sourceKey: source.key))
+        let sorts = parseSorts(object)
+        var videos = parseVideos(object, sourceKey: source.key)
+        CrashLogStore.breadcrumb(
+            "蜘蛛home 站\(source.name) 分类\(sorts.count) 列表\(videos.count)")
+        // CatVod 协议 homeContent 只回 class/filters、列表走
+        // homeVideoContent 的蜘蛛不少（网盘聚合站即此类），
+        // 其它壳 home 后必调 homeVod，我们此前从不调，首页
+        // 列表恒空。列表为空时补调一次；无此路由的蜘蛛回
+        // 404/空，静默忽略不拖垮 home 本身。
+        if videos.isEmpty {
+            // 8 秒上限：homeVod 慢/挂不能拖垮已有分类的 home。
+            let vodObject = await withTaskGroup(of: [String: Any]?.self) { group in
+                group.addTask { try? await self.invoke(source: source, action: "homeVod", arguments: [:]) }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 8_000_000_000)
+                    return nil
+                }
+                let first = await group.next() ?? nil
+                group.cancelAll()
+                return first
+            }
+            if let vodObject {
+                videos = parseVideos(vodObject, sourceKey: source.key)
+                CrashLogStore.breadcrumb(
+                    "蜘蛛homeVod 站\(source.name) 列表\(videos.count)")
+            }
+        }
+        return (sorts, videos)
     }
 
     func category(
@@ -328,13 +355,24 @@ final class SpiderGatewayService {
         filters: [String: String]?
     ) async throws -> [Movie.Video] {
         let extend = (filters ?? [:]).mapValues(AnyCodableValue.string)
+        // filter 恒 true（与 home 同口径）：它是「回不回筛选
+        // 声明」，不是站点 filterable 属性。旧版传站点标记，
+        // filterable=0 的网盘聚合站收到 filter=false，部分
+        // 蜘蛛模板据此直接回空列表（2026-12-20 玩偶/木偶/
+        // 二小/至臻分区暂无内容、Arcane 同站有内容）。
+        // 多回一份 filters 声明无害，parseVideos 不读它。
         let object = try await invoke(source: source, action: "category", arguments: [
             "tid": .string(tid),
             "page": .string(String(page)),
-            "filter": .bool(source.isFilterable),
+            "filter": .bool(true),
             "extend": .dict(extend)
         ])
-        return parseVideos(object, sourceKey: source.key)
+        let videos = parseVideos(object, sourceKey: source.key)
+        CrashLogStore.breadcrumb(
+            "蜘蛛category 站\(source.name) tid=\(tid) 页\(page) "
+            + "extend键\((filters ?? [:]).keys.sorted().joined(separator: ",")) "
+            + "列表\(videos.count)")
+        return videos
     }
 
     func detail(source: SourceBean, id: String, verifyResource: Bool = false) async throws -> VodInfo? {
@@ -354,9 +392,16 @@ final class SpiderGatewayService {
     }
 
     func search(source: SourceBean, keyword: String, page: Int = 1) async throws -> [Movie.Video] {
+        // quick 是搜索模式不是站点属性：全站搜/换源搜都是完整搜索
+        // 必须传 false。旧版传站点 quickSearch 标记，quickSearch=1
+        // 的站收到 quick=true 按快搜口径直接回空/只回少量（CatVod
+        // 蜘蛛 search(wd, quick, pg) 常见 if(quick) return 空），
+        // 同接口 Arcane 全站搜几百条多站有结果，我们只剩少数站
+        // 有结果（2026-12-20 云初令 173 条/11 站 vs Arcane 689）。
+        // quickSearch 标记只用于调度排序与快搜资格，不进 payload。
         let object = try await invoke(source: source, action: "search", arguments: [
             "keyword": .string(keyword),
-            "quick": .bool(source.isQuickSearchEnabled),
+            "quick": .bool(false),
             "page": .string(String(page))
         ])
         return parseVideos(object, sourceKey: source.key)
