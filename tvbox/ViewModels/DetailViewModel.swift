@@ -1351,7 +1351,7 @@ class DetailViewModel: ObservableObject {
                     if source == "预载下一集" {
                         nextPreloadLastFailAt = Date()
                         AppDiagnosticStore.shared.appendPreloadNote(
-                            \(source)进度保留 第\(index + 1)集 "
+                            "\(source)进度保留 第\(index + 1)集 "
                             + "预拉0KB备机重试耗尽 待限次重备")
                     } else {
                         PreloadProgressModel.shared.clear(key: key)
