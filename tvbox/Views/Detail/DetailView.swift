@@ -249,6 +249,9 @@ struct DetailView: View {
     /// 进度真推进确认的上一采样（地址+秒数），音频/系统核兜底。
     @State private var confirmationSampleURL: String?
     @State private var confirmationSampleSeconds: Double = 0
+    /// 解析期收到的片尾/播完自动切集请求（地址身份）：
+    /// 解析结束立即执行，不被 isResolvingPlayback 吞掉。
+    @State private var pendingAutoNextURL: String?
     @State private var isCollected = false
     @State private var showDownloadSelection = false
     @State private var showEpisodeSheet = false
@@ -1233,6 +1236,17 @@ struct DetailView: View {
         .onChange(of: viewModel.selectedEpisodeIndex) { _, _ in
             if !showFullScreen { viewModel.scheduleDetailPreload() }
         }
+        .onChange(of: viewModel.isResolvingPlayback) { _, resolving in
+            guard !resolving, let pending = pendingAutoNextURL
+            else { return }
+            pendingAutoNextURL = nil
+            if pending == viewModel.playUrl,
+               AppSettings.autoPlayNext {
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "片尾自动切集排队执行 解析已结束")
+                playNextEpisodeIfNeeded()
+            }
+        }
         .onChange(of: sharedAetherController.isAudioOnly) { _, audioOnly in
             if audioOnly {
                 maybeAutoOpenAudioMode(url: viewModel.playUrl)
@@ -1280,7 +1294,7 @@ struct DetailView: View {
                     },
                     onPlaybackEnded: { handlePlaybackEnded(url: url) },
                     canPlayNext: canPlayNextEpisode,
-                    onPlayNext: playNextEpisodeIfNeeded,
+                    onPlayNext: { _ = playNextEpisodeIfNeeded() },
                     systemController: sharedSystemController,
                     aetherController: sharedAetherController,
                     onCloseRequested: closeMacFullScreenOverlay,
@@ -1493,7 +1507,7 @@ struct DetailView: View {
                     },
                     onPlaybackEnded: { handlePlaybackEnded(url: url) },
                     canPlayNext: canPlayNextEpisode,
-                    onPlayNext: playNextEpisodeIfNeeded,
+                    onPlayNext: { _ = playNextEpisodeIfNeeded() },
                     systemController: sharedSystemController,
                     aetherController: sharedAetherController,
                     onCloseRequested: { startDiscExit() },
@@ -3789,6 +3803,7 @@ struct DetailView: View {
             lastPersistedProgress = 0
             saveHistoryForCurrentEpisode()
         }
+        return moved
     }
 
     /// TMDB 集元数据按集号索引（选集弹窗切线路对齐用；
@@ -4102,17 +4117,26 @@ struct DetailView: View {
 
     /// 播完/跳过片尾的自动切集入口：自动连播关闭时停住（手动下一集走
     /// playNextEpisodeIfNeeded，不受此开关影响）。
-    private func handlePlaybackEnded(url: String) {
-        // 旧集迟到的 ended/片尾触发（手动切集解析中）不许
-        // 再切一集；身份不符丢弃。
-        guard viewModel.playUrl == url,
-              !viewModel.isResolvingPlayback else { return }
-        guard AppSettings.autoPlayNext else { return }
-        playNextEpisodeIfNeeded()
+    @discardableResult
+    private func handlePlaybackEnded(url: String) -> Bool {
+        // 旧集迟到的 ended/片尾触发身份不符丢弃；
+        // 解析中收到的同集触发排队，解析结束执行
+        // （旧版直接丢弃且触发方已消费，到片尾不切）。
+        guard viewModel.playUrl == url else { return false }
+        guard AppSettings.autoPlayNext, canPlayNextEpisode
+        else { return false }
+        if viewModel.isResolvingPlayback {
+            pendingAutoNextURL = url
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "片尾自动切集排队 解析中待执行")
+            return true
+        }
+        return playNextEpisodeIfNeeded()
     }
 
-    private func playNextEpisodeIfNeeded() {
-        guard canPlayNextEpisode else { return }
+    @discardableResult
+    private func playNextEpisodeIfNeeded() -> Bool {
+        guard canPlayNextEpisode else { return false }
         // 切集只暂停保帧不 stop：stop 毁尾帧+卸载播放器
         // 挂黑屏解析占位（片尾触发自动切集约 3 秒）。
         // 新地址发布后 play() 接管备机时 stop 旧机/正式
@@ -4483,7 +4507,7 @@ struct FullScreenPlayerView: View {
     var reloadToken: Int = 0
     var startPosition: Double = 0
     var onProgressChanged: ((Double, Double?) -> Void)? = nil
-    var onPlaybackEnded: (() -> Void)? = nil
+    var onPlaybackEnded: (() -> Bool)? = nil
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
     /// 无宿主（下载连播）上一集；有宿主时以宿主为准。

@@ -158,6 +158,8 @@ final class AetherPlayerSessionController: ObservableObject {
     private var isTransientRateActive = false
     private var didReportFailure = false
     private var didReportEnded = false
+    /// ended 上报被宿主拒绝时的重试节流时刻。
+    private var lastEndedReportAt = Date.distantPast
     private var loadGeneration = 0
     private var loadTask: Task<Void, Never>?
     /// 切集计时诊断：play 入口时刻与走的路径（备机接管/
@@ -203,7 +205,7 @@ final class AetherPlayerSessionController: ObservableObject {
     private var currentStartPosition: Double = 0
     private var liveResetCount = 0
     private var onProgressChanged: ((Double, Double?) -> Void)?
-    private var onPlaybackEnded: (() -> Void)?
+    private var onPlaybackEnded: (() -> Bool)?
     private var onPlaybackFailed: (() -> Void)?
 
     static let browserUserAgent =
@@ -558,7 +560,7 @@ final class AetherPlayerSessionController: ObservableObject {
         sourceSubtitles: [SourceSubtitle] = [],
         isLive: Bool = false,
         onProgressChanged: ((Double, Double?) -> Void)?,
-        onPlaybackEnded: (() -> Void)?,
+        onPlaybackEnded: (() -> Bool)?,
         onPlaybackFailed: (() -> Void)?
     ) {
         PlayerAudioSession.activate()
@@ -690,6 +692,7 @@ final class AetherPlayerSessionController: ObservableObject {
         loadGeneration += 1
         didReportFailure = false
         didReportEnded = false
+        lastEndedReportAt = .distantPast
         playbackError = nil
         isPreparing = false
         bufferedSeconds = nil
@@ -765,6 +768,7 @@ final class AetherPlayerSessionController: ObservableObject {
         firstFrameURLString = nil
         didReportFailure = false
         didReportEnded = false
+        lastEndedReportAt = .distantPast
         playbackError = nil
         isPreparing = true
         isPlaying = false
@@ -1941,6 +1945,19 @@ final class AetherPlayerSessionController: ObservableObject {
         #endif
     }
 
+    /// ended 上报：宿主接受（已切集/已排队）才标记
+    /// 已报；被拒（解析中身份/自动连播关等）2 秒
+    /// 节流重试，旧版先标记后回调被拒即永不切集。
+    private func reportEndedIfNeeded() {
+        guard !didReportEnded,
+              Date().timeIntervalSince(lastEndedReportAt) >= 2
+        else { return }
+        lastEndedReportAt = Date()
+        if onPlaybackEnded?() == true {
+            didReportEnded = true
+        }
+    }
+
     private func subscribe(_ engine: AetherEngine) {
         engine.$state
             .sink { [weak self] state in
@@ -1966,10 +1983,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 case .ended:
                     self.isPlaying = false
                     self.isPreparing = false
-                    if !self.didReportEnded {
-                        self.didReportEnded = true
-                        self.onPlaybackEnded?()
-                    }
+                    self.reportEndedIfNeeded()
                 case .error(let message):
                     self.isPlaying = false
                     self.isPreparing = false
@@ -2001,10 +2015,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 case .ended:
                     self.isPlaying = false
                     self.isPreparing = false
-                    if !self.didReportEnded {
-                        self.didReportEnded = true
-                        self.onPlaybackEnded?()
-                    }
+                    self.reportEndedIfNeeded()
                 case .paused, .error:
                     self.cachePlaybackStruggling = false
                     self.reportCachePlaybackHealth()
@@ -2043,10 +2054,8 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 播完兜底：AE 有时不发 ended 只停在尾帧，
                 // 距尾 0.5s 内且曾播放即报结束切下一集。
                 if self.durationSeconds > 10, self.wantsPlay,
-                   time >= self.durationSeconds - 0.5,
-                   !self.didReportEnded {
-                    self.didReportEnded = true
-                    self.onPlaybackEnded?()
+                   time >= self.durationSeconds - 0.5 {
+                    self.reportEndedIfNeeded()
                 }
             }
             .store(in: &cancellables)
@@ -2564,7 +2573,7 @@ final class AetherPlayerSessionController: ObservableObject {
     func play(url: URL, startPosition: Double, headers: [String: String] = [:],
               sourceSubtitles: [SourceSubtitle] = [], isLive: Bool = false,
               onProgressChanged: ((Double, Double?) -> Void)?,
-              onPlaybackEnded: (() -> Void)?,
+              onPlaybackEnded: (() -> Bool)?,
               onPlaybackFailed: (() -> Void)?) {
         onPlaybackFailed?()
     }
@@ -2747,7 +2756,7 @@ struct AetherPlayerContentView: View {
     var startPosition: Double = 0
     var isLive: Bool = false
     var onProgressChanged: ((Double, Double?) -> Void)? = nil
-    var onPlaybackEnded: (() -> Void)? = nil
+    var onPlaybackEnded: (() -> Bool)? = nil
     var onToggleFullScreen: (() -> Void)? = nil
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil

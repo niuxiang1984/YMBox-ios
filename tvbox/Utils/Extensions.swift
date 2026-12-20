@@ -205,6 +205,16 @@ enum AppSettings {
         }
         return (0, 0)
     }
+    /// 多候选剧名片头片尾取最大（资源名/清洗名/TMDB 名）：
+    /// 预载触发、片尾自动切集、备机起播点统一口径，
+    /// 标记存任一候选名都生效，不因键不一致到片尾不切。
+    static func skipMarks(anyOf shows: [String])
+        -> (intro: Int, outro: Int) {
+        let marks = shows.filter { !$0.isEmpty }
+            .map { skipMarks(show: $0) }
+        return (marks.map { $0.intro }.max() ?? 0,
+                marks.map { $0.outro }.max() ?? 0)
+    }
     // 倍速：设置页 PLAY_SPEED 为全局默认，播放页按剧覆盖。
     private static let rateByShowKey = "play_rate_by_show"
     static func playbackRate(show: String) -> Double {

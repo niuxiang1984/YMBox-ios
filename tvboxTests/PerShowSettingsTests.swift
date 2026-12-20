@@ -50,6 +50,18 @@ final class PerShowSettingsTests: XCTestCase {
         XCTAssertEqual(marks.outro, 45)
     }
 
+    func testSkipMarksAnyOfTakesMaxAcrossCandidates() {
+        // 标记存在 TMDB 名下，资源名/清洗名查不到时
+        // 多候选仍生效（片尾自动切集与预载同口径）。
+        AppSettings.setSkipMarks(show: "某剧TMDB名", intro: 80, outro: 60)
+        let marks = AppSettings.skipMarks(anyOf: [
+            "某剧资源名（臻彩）", "某剧资源名", "某剧TMDB名"])
+        XCTAssertEqual(marks.intro, 80)
+        XCTAssertEqual(marks.outro, 60)
+        XCTAssertEqual(
+            AppSettings.skipMarks(anyOf: ["", "没设过的剧"]).outro, 0)
+    }
+
     func testPlaybackRateSurvivesNameVariants() {
         AppSettings.setPlaybackRate(show: "新聊斋（臻彩）", rate: 1.5)
         XCTAssertEqual(AppSettings.playbackRate(show: "新聊斋"), 1.5)

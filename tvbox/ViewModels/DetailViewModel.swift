@@ -198,6 +198,9 @@ class DetailViewModel: ObservableObject {
     private var nextPreloadArmedKey: String?
     private var nextPreloadLastFailAt: Date?
     private var nextPreloadDeferLogAt: Date?
+    /// 百分比 100% 判定在途 key：已预备但百分比模型被清
+    /// 时可重起 watch 恢复显示，不重复起多个轮询。
+    private var preloadWatchKeys: Set<String> = []
     /// 在途预备任务（key 与 preparedPlaybacks 同口径）：
     /// 点播撞上在途预载时等待复用同一解析，不取消重解析。
     private var prepareTasks: [String: Task<Bool, Never>] = [:]
@@ -990,11 +993,9 @@ class DetailViewModel: ObservableObject {
                   self.selectedEpisodeIndex == index else { return }
             AppDiagnosticStore.shared.appendPreloadNote(
                 "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 片头上限50MB")
-            Task { [weak self] in
-                await self?.watchPreloadReady(
-                    key: key, index: index, source: "详情预载",
-                    requirePlayingPrevious: false)
-            }
+            self.startWatchPreloadReady(
+                key: key, index: index, source: "详情预载",
+                requirePlayingPrevious: false)
             _ = await self.trackedPrepare(
                 key: key, flag: flag, index: index,
                 episodeID: episode.url,
@@ -1010,11 +1011,10 @@ class DetailViewModel: ObservableObject {
     /// 取最大值，换站后仍读得到片尾标记（与续拉终点、
     /// 备机起播点同口径）。
     private var skipOutroSecondsMax: Int {
-        [vodInfo?.name ?? "",
-         TmdbService.cleanTitle(vodInfo?.name ?? ""),
-         tmdbTitleForSkipMarks]
-            .map { AppSettings.skipMarks(show: $0).outro }
-            .max() ?? 0
+        AppSettings.skipMarks(anyOf: [
+            vodInfo?.name ?? "",
+            TmdbService.cleanTitle(vodInfo?.name ?? ""),
+            tmdbTitleForSkipMarks]).outro
     }
 
     /// 预载下一集触发阈值（距集尾剩余秒数）：有片尾
@@ -1056,16 +1056,85 @@ class DetailViewModel: ObservableObject {
         let episode = episodes[nextIndex]
         let key = preparedKey(flag: selectedFlag, index: nextIndex,
                               episodeID: episode.url)
-        guard preparedPlaybacks[key] == nil, nextPreloadArmedKey != key
-        else { return }
-        if let failAt = nextPreloadLastFailAt,
-           Date().timeIntervalSince(failAt) < 30 { return }
+        guard nextPreloadArmedKey != key else { return }
+        var reprepareDeadPrepared = false
+        if let prepared = preparedPlaybacks[key] {
+            let standbyReady =
+                AetherPlayerSessionController.standbyReady(
+                    for: prepared.playURL)
+            let standbyInFlight =
+                AetherPlayerSessionController.standbyInFlight(
+                    for: prepared.playURL)
+            // HLS 预拉 0KB 且备机已失败/被取消：旧版
+            // prepared 永久占位，百分比清掉后永不重备、
+            // 永不显示（采集/夸克极速 2026-12-20）。
+            // 节流到期后删死预备重新解析新鲜地址；
+            // 节流期内保留 0.00% 显示不消失。
+            if prepared.fetchedBytes == 0, !standbyReady,
+               !standbyInFlight {
+                if !PreloadProgressModel.shared.isActive(key: key) {
+                    PreloadProgressModel.shared.begin(
+                        key: key, targetBytes: 50 * 1024 * 1024)
+                }
+                if let failAt = nextPreloadLastFailAt,
+                   Date().timeIntervalSince(failAt) < 30 {
+                    return
+                }
+                preparedPlaybacks.removeValue(forKey: key)
+                reprepareDeadPrepared = true
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "预载下一集死预备重备 第\(nextIndex + 1)集 预拉0KB备机未就绪 重新解析")
+            } else {
+                // 已预备但百分比模型被清（备机重试耗尽/
+                // 详情预载先备好）：恢复百分比显示并重起
+                // 100% 判定，不因 prepared 占位永久无百分比。
+                if !PreloadProgressModel.shared.isActive(key: key) {
+                    let target = 50 * 1024 * 1024
+                    PreloadProgressModel.shared.begin(
+                        key: key, targetBytes: target)
+                    PreloadProgressModel.shared.update(
+                        key: key,
+                        fraction: PreloadProgressMath.fraction(
+                            fetchedBytes: prepared.fetchedBytes,
+                            targetBytes: target, totalBytes: 0),
+                        fetchedBytes: prepared.fetchedBytes,
+                        targetBytes: target)
+                    startWatchPreloadReady(
+                        key: key, index: nextIndex,
+                        source: "预载下一集",
+                        requirePlayingPrevious: true)
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "预载下一集百分比恢复显示 第\(nextIndex + 1)集 预拉\(prepared.fetchedBytes / 1024)KB 备机就绪\(standbyReady)")
+                }
+                return
+            }
+        }
+        if !reprepareDeadPrepared,
+           let failAt = nextPreloadLastFailAt,
+           Date().timeIntervalSince(failAt) < 30 {
+            // 失败重试节流期内保留 0.00%：旧版失败即清
+            // 百分比，HLS 解析/分片失败时全程看不到。
+            if !PreloadProgressModel.shared.isActive(key: key) {
+                PreloadProgressModel.shared.begin(
+                    key: key, targetBytes: 50 * 1024 * 1024)
+            }
+            return
+        }
         // 健康门：frontier 到尾≠正式领先够。百分比同批
         // 引入的续拉/备机 load 是新增竞争者，领先不足
         // 时启动即卡 5 秒+（2026-12-20，用户：以前没
         // 百分比提示时不卡）。领先<8s/卡顿/未知先不
         // 启动，进度 tick 重试；临近切集兜底放行。
-        if !imminent,
+        // HLS 正式缓冲领先常未知（bufferedPosition=0）：
+        // 前沿已到片尾时未知领先不无限挡预载，否则
+        // 采集/极速 HLS 到临近窗口前永无百分比；已知
+        // 领先 <8s/卡顿仍延后，临近兜底不变。
+        let currentIsHLS = playUrl.map {
+            PrebufferCacheService.isHLSContent($0)
+        } ?? false
+        let hlsUnknownAheadAllowed = frontierDone && currentIsHLS
+            && SparseMediaCache.shared.formalBufferAheadUnknown
+        if !imminent, !hlsUnknownAheadAllowed,
            !SparseMediaCache.shared.canStartNextPreload() {
             if nextPreloadDeferLogAt.map({
                 Date().timeIntervalSince($0) >= 30
@@ -1083,13 +1152,17 @@ class DetailViewModel: ObservableObject {
             + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
         let byteLimit = 50 * 1024 * 1024
+        // 百分比从触发起显示 0.00%（解析期也可见）；
+        // preparePlayback 内 begin 同 key 重置仍为 0。
+        if !PreloadProgressModel.shared.isActive(key: key) {
+            PreloadProgressModel.shared.begin(
+                key: key, targetBytes: byteLimit)
+        }
         // 百分比 100% 判定与预备并行等：预拉 50MB 拉满
         // 且备机就绪才置 100% 变绿。
-        Task { [weak self] in
-            await self?.watchPreloadReady(
-                key: key, index: nextIndex, source: "预载下一集",
-                requirePlayingPrevious: true)
-        }
+        startWatchPreloadReady(
+            key: key, index: nextIndex, source: "预载下一集",
+            requirePlayingPrevious: true)
         nextPreloadTask = Task { [weak self] in
             let ok = await self?.trackedPrepare(
                 key: key, flag: flag, index: nextIndex,
@@ -1110,6 +1183,19 @@ class DetailViewModel: ObservableObject {
         }
     }
 
+    private func startWatchPreloadReady(
+        key: String, index: Int, source: String,
+        requirePlayingPrevious: Bool) {
+        guard !preloadWatchKeys.contains(key) else { return }
+        preloadWatchKeys.insert(key)
+        Task { [weak self] in
+            await self?.watchPreloadReady(
+                key: key, index: index, source: source,
+                requirePlayingPrevious: requirePlayingPrevious)
+            self?.preloadWatchKeys.remove(key)
+        }
+    }
+
     /// 预载百分比 100% 判定：预拉满目标（下一集
     /// 50MB/详情 50MB，短集按总长）且备机已待命可
     /// 接管才置 100% 变绿；只预拉满备机未就绪封顶
@@ -1117,7 +1203,8 @@ class DetailViewModel: ObservableObject {
     /// 仍缓冲约 8 秒，报满是误报）。例外：预拉 0KB
     /// 直连待命无落盘进度，备机就绪即 100%（线路二
     /// 2026-12-19 备机缓冲到 149s 仍不显示百分比）；
-    /// 0KB 且备机失败/超时取消则清百分比不挂 0.00%。
+    /// 0KB 且备机失败：限次重试，下一集重试耗尽保留
+    /// 0.00% 并由调度节流重备，不再清掉永不显示。
     /// 与预备并行轮询，
     /// 至多等 600 秒（慢线首段可数分钟）；切集
     /// 消费/取消清模型后 isActive 失效即退出，不串集。
@@ -1170,10 +1257,14 @@ class DetailViewModel: ObservableObject {
                 // 仍失败则缓存本身已满且可消费（>=16MB 消费
                 // 门放行），按缓存就绪置 100% 不再挂 99.99%。
                 let fraction = PreloadProgressModel.shared.fraction ?? 0
-                if fraction >= 0.999, prepared.fetchedBytes > 0,
+                // HLS 预拉 0KB（分片上游拒绝）同理重试备机：
+                // 旧版备机一失败百分比立即清除，HLS 预载
+                // 全程看不到百分比（2026-12-20 用户报告）。
+                // 重试期间保留 0.00% 显示；备机被取消/
+                // 从未起（既非失败也非在途）同样重试，
+                // 旧版清百分比条件优先级还会误清。
+                if (fraction >= 0.999 || prepared.fetchedBytes == 0),
                    !standbyReady,
-                   AetherPlayerSessionController.standbyFailed(
-                       for: prepared.playURL),
                    !AetherPlayerSessionController.standbyInFlight(
                        for: prepared.playURL) {
                     if standbyRetries < 2,
@@ -1192,7 +1283,8 @@ class DetailViewModel: ObservableObject {
                             showKeys: [rawName,
                                        TmdbService.cleanTitle(rawName),
                                        tmdbTitleForSkipMarks])
-                    } else if standbyRetries >= 2 {
+                    } else if standbyRetries >= 2,
+                              prepared.fetchedBytes > 0 {
                         PreloadProgressModel.shared.finish(key: key)
                         AppDiagnosticStore.shared.appendPreloadNote(
                             "\(source)就绪100% 第\(index + 1)集 "
@@ -1201,15 +1293,25 @@ class DetailViewModel: ObservableObject {
                         return
                     }
                 }
-                // 0KB 直连待命备机已失败/超时取消：无进度
-                // 可等，清百分比（备机在途时继续等就绪）。
+                // 0KB 备机重试耗尽：下一集保留 0.00% 显示，
+                // 记失败时刻供调度 30 秒后删死预备重新
+                // 解析（旧版清百分比+prepared 占位，采集/
+                // 极速 HLS 全程无百分比）；详情预载清掉。
                 if prepared.fetchedBytes == 0, !standbyReady,
+                   standbyRetries >= 2,
                    !AetherPlayerSessionController.standbyInFlight(
                        for: prepared.playURL) {
-                    PreloadProgressModel.shared.clear(key: key)
-                    AppDiagnosticStore.shared.appendPreloadNote(
-                        "\(source)百分比清除 第\(index + 1)集 "
-                        + "预拉0KB备机未就绪")
+                    if source == "预载下一集" {
+                        nextPreloadLastFailAt = Date()
+                        AppDiagnosticStore.shared.appendPreloadNote(
+                            "\(source)百分比保留0.00% 第\(index + 1)集 "
+                            + "预拉0KB备机重试耗尽 待重备")
+                    } else {
+                        PreloadProgressModel.shared.clear(key: key)
+                        AppDiagnosticStore.shared.appendPreloadNote(
+                            "\(source)百分比清除 第\(index + 1)集 "
+                            + "预拉0KB备机未就绪")
+                    }
                     return
                 }
             }
@@ -1270,7 +1372,11 @@ class DetailViewModel: ObservableObject {
         PreloadProgressModel.shared.begin(key: key, targetBytes: byteLimit)
         var preloadSucceeded = false
         defer {
-            if !preloadSucceeded {
+            // 下一集预备失败保留 0.00%：调度 30 秒节流
+            // 重试期间百分比不消失（HLS 解析/分片失败
+            // 全程无百分比即旧版失败即清）；切集/退出
+            // 由 cancelPreloads/消费统一清。详情预载失败清。
+            if !preloadSucceeded, source != "预载下一集" {
                 PreloadProgressModel.shared.clear(key: key)
             }
         }

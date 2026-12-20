@@ -1111,6 +1111,15 @@ final class SparseMediaCache: @unchecked Sendable {
         return ahead >= 8
     }
 
+    /// 正式缓冲领先是否未知（HLS 引擎 bufferedPosition
+    /// 常为 0/nil）：与已知领先不足区分，HLS 前沿已到
+    /// 片尾时未知领先不再无限挡预载/百分比。
+    var formalBufferAheadUnknown: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return playbackBufferAheadSeconds == nil
+            && !playbackStruggling
+    }
+
     /// 正式健康快照（预载触发面包屑对账）。
     var formalHealthNote: String {
         lock.lock(); defer { lock.unlock() }

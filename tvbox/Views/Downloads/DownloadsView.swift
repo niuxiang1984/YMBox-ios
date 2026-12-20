@@ -244,9 +244,11 @@ private struct OfflinePlaybackView: View {
 
     /// 播完/片尾自动下一集已下载；闭包捕获当集序号，
     /// 旧集迟到的 ended 回调不连跳两集。
-    private func advance(from captured: Int) {
-        guard index == captured, canNext else { return }
+    @discardableResult
+    private func advance(from captured: Int) -> Bool {
+        guard index == captured, canNext else { return false }
         index += 1
+        return true
     }
     @StateObject private var system = SystemPlayerSessionController()
     @StateObject private var ks = AetherPlayerSessionController()

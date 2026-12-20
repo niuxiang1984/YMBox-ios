@@ -135,7 +135,7 @@ struct PlayerView: View {
     var hostReloadToken: Int = 0
     var startPosition: Double = 0
     var onProgressChanged: ((Double, Double?) -> Void)? = nil
-    var onPlaybackEnded: (() -> Void)? = nil
+    var onPlaybackEnded: (() -> Bool)? = nil
     var onToggleFullScreen: (() -> Void)? = nil
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
@@ -174,6 +174,8 @@ struct PlayerView: View {
     @State private var lastKnownPosition: Double = 0
     /// 已触发跳过片尾的地址（每集只触发一次；换集后由 urlString 变化重置）。
     @State private var outroTriggeredURL: String?
+    /// 片尾触发被宿主拒绝（解析中等）时的重试节流时刻。
+    @State private var outroRetryAt = Date.distantPast
     /// 已请求自动换线的地址（播放中断每地址只请求一次）。
     @State private var autoLineRequestedURL: String?
 
@@ -201,6 +203,13 @@ struct PlayerView: View {
     private var showName: String {
         danmakuTitle.isEmpty ? (chromeContext?.showName ?? "") : danmakuTitle
     }
+    /// 片头片尾多候选键取最大（资源名/清洗名/TMDB 名，
+    /// 与预载触发同口径）：标记存任一候选都生效。
+    private var skipMarks: (intro: Int, outro: Int) {
+        AppSettings.skipMarks(anyOf: [
+            showName, TmdbService.cleanTitle(showName),
+            danmakuCorrectedTitle])
+    }
     private var childStartPosition: Double {
         if overrideEngine != nil || reloadToken > 0 {
             // 切内核/重试：已起播过续播当前位置；从未起播（起播失败
@@ -208,11 +217,11 @@ struct PlayerView: View {
             if playbackStarted {
                 return max(lastKnownPosition, 0)
             }
-            return max(lastKnownPosition, startPosition, Double(AppSettings.skipMarks(show: showName).intro))
+            return max(lastKnownPosition, startPosition, Double(skipMarks.intro))
         }
         // 跳过片头（播放设置）：起播点取续播进度与片头点较大者，
         // 续播进度已过片头点时不回跳。各内核共用此分发层。
-        return max(startPosition, Double(AppSettings.skipMarks(show: showName).intro))
+        return max(startPosition, Double(skipMarks.intro))
     }
 
     private func handleProgress(_ seconds: Double, _ duration: Double?) {
@@ -230,13 +239,23 @@ struct PlayerView: View {
     /// 通道切集（自动连播关闭时详情页忽略，播到自然结束）。每集只触发一次；
     /// 片尾点距片头不足 10 秒（短视频）不触发，避免起播即切集。
     private func checkSkipOutro(seconds: Double, duration: Double?) {
-        let outro = Double(AppSettings.skipMarks(show: showName).outro)
+        let outro = Double(skipMarks.outro)
+        // 不要求 seconds<duration：2 倍速/卡顿后时钟
+        // 可从片尾点前直接跳到集尾，旧版越过即永不触发；
+        // 宿主拒绝（解析中/身份不符）不消费触发，2 秒
+        // 节流重试（旧版先标记后回调，被拒即到片尾不切）。
         guard outro > 0,
               let duration, duration.isFinite, duration - outro > 10,
-              seconds >= duration - outro, seconds < duration,
-              outroTriggeredURL != urlString else { return }
-        outroTriggeredURL = urlString
-        onPlaybackEnded?()
+              seconds >= duration - outro,
+              outroTriggeredURL != urlString,
+              Date().timeIntervalSince(outroRetryAt) >= 2
+        else { return }
+        outroRetryAt = Date()
+        if onPlaybackEnded?() == true {
+            outroTriggeredURL = urlString
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "片尾自动切集触发 距尾\(max(Int(duration - seconds), 0))s 片尾标记\(Int(outro))s")
+        }
     }
 
     /// 下一个可试内核：回退链里第一个没试过的（手动切换不看已试集）。
@@ -368,6 +387,7 @@ struct PlayerView: View {
             reloadToken = 0
             lastKnownPosition = 0
             outroTriggeredURL = nil
+            outroRetryAt = .distantPast
             autoLineRequestedURL = nil
         }
         .onChange(of: hostReloadToken) { _, token in
@@ -404,7 +424,7 @@ struct AVPlayerContentView: View {
     var headers: [String: String] = [:]
     var startPosition: Double = 0
     var onProgressChanged: ((Double, Double?) -> Void)? = nil
-    var onPlaybackEnded: (() -> Void)? = nil
+    var onPlaybackEnded: (() -> Bool)? = nil
     var onToggleFullScreen: (() -> Void)? = nil
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
@@ -1193,7 +1213,7 @@ struct AVPlayerContentView: View {
             object: item,
             queue: .main
         ) { _ in
-            onPlaybackEnded?()
+            _ = onPlaybackEnded?()
         }
         playbackFailedObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime,
