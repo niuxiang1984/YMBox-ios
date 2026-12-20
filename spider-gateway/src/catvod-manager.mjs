@@ -957,7 +957,8 @@ export class CatVodManager {
     if (this.createEngine) {
       recordStage("目录建引擎求值bundle");
       const engine = await this.createEngine({
-        bundlePath: artifact.path, runtimeDir,
+        bundlePath: artifact.path, configPath: artifact.configPath,
+        runtimeDir,
         maxLineBytes: this.maxLineBytes, disableListen });
       const session = this.#trackSession(new InProcessCatVodSession(engine,
         { timeoutMs: this.timeoutMs, maxLineBytes: this.maxLineBytes }));
@@ -993,12 +994,14 @@ export class CatVodManager {
       }
     }
     const child = this.createProcess
-      ? this.createProcess({ bundlePath: artifact.path, runtimeDir, runnerPath,
+      ? this.createProcess({ bundlePath: artifact.path,
+          configPath: artifact.configPath, runtimeDir, runnerPath,
           maxLineBytes: this.maxLineBytes, disableListen })
       : spawn(process.execPath, [
       ...catVodNodeArguments(),
       runnerPath,
-      artifact.path
+      artifact.path,
+      ...(artifact.configPath ? [artifact.configPath] : [])
     ], {
       cwd: runtimeDir,
       stdio: ["pipe", "ignore", "ignore", "pipe"],

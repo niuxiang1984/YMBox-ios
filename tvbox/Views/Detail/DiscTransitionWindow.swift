@@ -83,6 +83,11 @@ final class DiscTransitionWindowController {
     /// 封顶 2x（旧版默认 3x 整屏约 1206×2622，捕获与
     /// reveal 合成双份重）；终帧交叉淡出吞掉清晰度差。
     func captureDetailSnapshot() {
+        // 盖层淡出在途不拍：drawHierarchy 按 model 值
+        // 渲染，盖层 alpha 动画 model 已 0，拍到的是
+        // 黑垫未撤/雾未恢复的暗真页（亮度 53），覆盖
+        // 掉亮快照后下次 reveal 全程偏暗。
+        guard mainWindowSnapshotCover == nil else { return }
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first,
               let main = scene.windows.first(where: {
@@ -363,6 +368,11 @@ final class DiscTransitionWindowController {
             isDismissHeld = false
             isFadingOut = false
             dismiss()
+            // 主窗黑底在淡出前恢复：盖层不透明盖满，
+            // 恢复不露白；旧版拖到淡出完成回调，淡出
+            // 期间真页半透层（玻璃/羽化）透的是主窗
+            // 黑底，真页比快照暗（亮度 82→53）。
+            restoreMainWindowBackgrounds()
         }
         if cover == nil {
             CrashLogStore.breadcrumb(

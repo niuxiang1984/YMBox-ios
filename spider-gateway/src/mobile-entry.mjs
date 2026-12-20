@@ -40,8 +40,8 @@ export async function startMobileGateway(bridge, dependencies = {}) {
         error?.message || error));
   }
   const catVod = new CatVodManager({ ...config,
-    createEngine: ({ bundlePath, runtimeDir, disableListen }) =>
-      createCatVodEngine(bundlePath, { runtimeDir, disableListen }) });
+    createEngine: ({ bundlePath, configPath, runtimeDir, disableListen }) =>
+      createCatVodEngine(bundlePath, { configPath, runtimeDir, disableListen }) });
   const gateway = createGateway(config, {
     nodeBundleCache, catVod, ...dependencies,
     beforeRequest() {

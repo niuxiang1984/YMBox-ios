@@ -696,7 +696,14 @@ final class SpiderGatewayService {
             // 再压死，剩余站全 Could not connect）。播放不重试
             // 防重复消费一次性地址；搜索超时不自愈（单站慢常态，
             // 批间心跳兜底）。
-            guard action != "player" else { throw error }
+            // player 解析连不上网关（回前台监听死）同样自愈
+            // 重试一次：地址尚未发出，无一次性地址重复消费；
+            // 旧版排除 player 导致解析连环失败触发自动换线
+            // （2026-12-20 后台133s回前台，夸克→极速→百度
+            // 连环换线，心跳5秒后才修复）。超时仍不重试。
+            if action == "player", error.code == .timedOut {
+                throw error
+            }
             if error.code == .timedOut {
                 guard isHighPriority else { throw error }
                 let health = await engineHealth()

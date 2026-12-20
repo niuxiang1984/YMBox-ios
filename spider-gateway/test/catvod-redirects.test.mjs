@@ -53,10 +53,14 @@ test("verified manifest allows a CDN script with opaque path and non-script MIME
   const artifact = await cache.resolve("http://demo:secret@source.example/index.js.md5");
   assert.equal(await readFile(artifact.path, "utf8"), bundle);
   assert.equal(artifact.sourceURL, entry.slice(0, -4));
+  // 后两枪是同目录 index.config.js + 其 md5（同源带凭据，
+  // CDN 脚本那枪仍不转发）。
   assert.deepEqual(calls.map(call => call.authorization), [
     `Basic ${Buffer.from("demo:secret").toString("base64")}`,
     `Basic ${Buffer.from("demo:secret").toString("base64")}`,
-    ""
+    "",
+    `Basic ${Buffer.from("demo:secret").toString("base64")}`,
+    `Basic ${Buffer.from("demo:secret").toString("base64")}`
   ]);
 });
 

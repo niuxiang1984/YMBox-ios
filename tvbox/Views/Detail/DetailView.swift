@@ -3434,11 +3434,29 @@ struct DetailView: View {
         // 过的闪）。淡出等真页渲染帧数见控制器
         // fadeOutAndDismissAfterRenderedFrames。
         var deferExitWorkToFadeCompletion = false
+        // 黑垫/雾效在淡出前恢复（2026-12-20 诊断：快照
+        // 亮度 82 交棒成功，退出后捕获真页仅 53）：旧版
+        // discExitBlackHold 拖到淡出完成 +0.25 秒才清，
+        // 盖层交叉淡出期间真页垫黑底、雾效暂停、玻璃
+        // 卡片透黑，整页比快照暗一截，淡出即淡黑、黑垫
+        // 撤除后才亮回。改淡出前清黑垫，16 帧等待期
+        // 在不透明盖层下恢复雾效/主题底，落定再淡。
+        discExitBlackHold = false
         if DiscTransitionWindowController.shared
             .snapshotRevealActive {
             deferExitWorkToFadeCompletion = true
             // 不提前 clearSnapshotReveal：淡出要把快照
             // 交棒到主窗盖层再淡（见控制器），淡完自清。
+            // 视频逐帧（2026-12-20 15:31）：reveal 铺满
+            // 后整屏纯黑约 0.33 秒再回详情，不是真页显暗
+            // （亮度 81.5→0.5→81.3）。showFullScreen 翻
+            // false 启动 fullScreenCover 退场，其黑色播放层
+            // 在主窗之上、转场窗之下；立即交棒撤转场窗就
+            // 露出退场黑层。转场窗快照多盖 0.4 秒等退场
+            // 结束，再交棒淡出。黑垫提前恢复只治显暗，
+            // 盖不住这段纯黑。
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.4) {
             DiscTransitionWindowController.shared
                 .fadeOutAndDismissAfterRenderedFrames(
                     frames: 16, duration: 0.12) {
@@ -3477,11 +3495,22 @@ struct DetailView: View {
                         viewModel.restorePreparedAfterExit()
                     }
                 }
+            }
         } else {
             // 无快照路径（音频返回详情等）：同样等真页
             // 帧提交后淡出撤窗，再跑推迟清理，不同步
             // 删缓存堵主线程露黑垫淡黑。
             deferExitWorkToFadeCompletion = true
+            // 视频逐帧（2026-12-20 15:31）：reveal 铺满
+            // 后整屏纯黑约 0.33 秒再回详情，不是真页显暗
+            // （亮度 81.5→0.5→81.3）。showFullScreen 翻
+            // false 启动 fullScreenCover 退场，其黑色播放层
+            // 在主窗之上、转场窗之下；立即交棒撤转场窗就
+            // 露出退场黑层。转场窗快照多盖 0.4 秒等退场
+            // 结束，再交棒淡出。黑垫提前恢复只治显暗，
+            // 盖不住这段纯黑。
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.4) {
             DiscTransitionWindowController.shared
                 .fadeOutAndDismissAfterRenderedFrames(
                     frames: 16, duration: 0.12) {
@@ -3505,6 +3534,7 @@ struct DetailView: View {
                         viewModel.restorePreparedAfterExit()
                     }
                 }
+            }
         }
         #else
         discExiting = false

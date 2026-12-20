@@ -349,6 +349,44 @@ export function compatStartConfig(sections) {
   return config;
 }
 
+// bundle 同目录 index.config.js 是 start(config) 的正式入参：
+// 各站上游 urls（wogg/muou/...）、tgsou/pansou 参数都在里面，
+// 凭据段只是空占位（真值走配置中心 db，bundle 自行合并）。
+// 此前只喂空段兼容配置，玩偶聚合 category/search 秒回空、
+// 搜索少站（2026-12-20 luyett 真机：ext 本就是 null，
+// ext 还原/Proxy 两轮都没碰到根因；本地实测 category
+// 1-14ms 回空、根本没发网络）。其它壳添加接口时把
+// index.js 与 index.config.js 成对拉取喂 start。
+export function siblingConfigPath(bundlePath) {
+  return bundlePath.endsWith(".js")
+    ? `${bundlePath.slice(0, -3)}.config.js` : null;
+}
+
+export async function loadBundleStartConfig(configPath) {
+  if (!configPath) return null;
+  let source;
+  try {
+    source = await readFile(configPath, "utf8");
+  } catch {
+    return null;
+  }
+  if (!source.trim() || source.length > 4 * 1024 * 1024) return null;
+  try {
+    const moduleObject = { exports: {} };
+    const localRequire = createRequire(pathToFileURL(configPath));
+    new Function("require", "module", "exports", "__filename", "__dirname",
+      source)(localRequire, moduleObject, moduleObject.exports,
+        configPath, path.dirname(configPath));
+    const exported = moduleObject.exports?.default ?? moduleObject.exports;
+    if (!exported || typeof exported !== "object"
+        || Array.isArray(exported)) return null;
+    // 必须可克隆：bundle 内部 structuredClone(config)。
+    return structuredClone(exported);
+  } catch {
+    return null;
+  }
+}
+
 export function normalizePlayerResult(result, episodeID) {
   const currentURL = Array.isArray(result?.url) ? result.url.find(Boolean) : result?.url;
   if (currentURL) return result;
@@ -623,15 +661,15 @@ export async function createCatVodEngine(bundlePath, options = {}) {
     globalThis.__catvodGenericHTTP = true;
   }
   if (!globalThis.__catvodExports?.start) throw new Error("CatVod start export is unavailable");
-  // Account credentials remain in the trusted Gateway parent process. Remote
-  // CatVod bundles receive only an empty compatibility configuration.
-  // Section keys must exist even when empty: some spiders read
-  // config.<section>[field] without optional chaining (luyett TG搜:
-  // config.tgsou[t]), so a missing section throws on every search and
-  // the site silently counts as failed while other shells (which pass
-  // a full index.config.js) return results immediately. Empty objects
-  // let each spider fall back to its own defaults / config-center db.
-  recordStage("bundle start调用");
+  // start 入参 = bundle 同目录 index.config.js（各站 urls/
+  // tgsou/pansou 参数，凭据段为空占位、真值走 db 合并）；
+  // 无 config 文件时退回空段兼容。段名必须存在：蜘蛛读
+  // config.<段>.<字段> 无可选链即抛错（luyett TG搜）。
+  const bundleConfig = await loadBundleStartConfig(
+    options.configPath || siblingConfigPath(bundlePath));
+  recordStage(bundleConfig
+    ? `bundle start调用 带同目录config ${Object.keys(bundleConfig).length}段`
+    : "bundle start调用 无同目录config空段兼容");
   const emptySection = () => ({});
   const startPromise = globalThis.__catvodExports.start(compatStartConfig({
     biliCookie: "",
@@ -666,7 +704,8 @@ export async function createCatVodEngine(bundlePath, options = {}) {
     sharemount: emptySection(),
     mycloud: emptySection(),
     dudb: emptySection(),
-    live: emptySection()
+    live: emptySection(),
+    ...(bundleConfig || {})
   }));
   // 有些 bundle start() 里等网络自检永不 resolve，但服务
   // 已监听（smdl 接口本地实测）。监听就绪即继续，不等
@@ -1109,6 +1148,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
     await globalThis.__catvodExports?.stop?.();
   });
   runCatVod(process.argv[2], {
+    configPath: process.argv[3] || undefined,
     disableListen: process.env.CATVOD_DISABLE_LISTEN === "1"
   }).catch((error) => {
     process.stderr.write(`${error.stack || error}\n`);

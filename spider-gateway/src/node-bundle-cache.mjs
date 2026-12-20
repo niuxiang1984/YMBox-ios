@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import dns from "node:dns/promises";
 import { createReadStream } from "node:fs";
-import { copyFile, mkdir, open, rename, stat, unlink } from "node:fs/promises";
+import { copyFile, mkdir, open, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { GatewayError } from "./errors.mjs";
 import { isPrivateAddress } from "./jar-reference.mjs";
@@ -140,6 +140,9 @@ export class NodeBundleCache {
         : null);
     this.artifactCacheTTLms = options.artifactCacheTTLms || 30_000;
     this.artifactCacheEntries = options.artifactCacheEntries || 32;
+    // 同目录 index.config.js 拉取失败的负缓存，避免无 config
+    // 的接口每次 resolve 都多打一枪 404。
+    this.configNegativeUntil = new Map();
   }
 
   // Runtime allowlist updates (iOS interface switch) must go
@@ -252,10 +255,87 @@ export class NodeBundleCache {
       "本地接口文件不存在，请重新导入该文件", 400);
   }
 
+  // bundle 同目录 index.config.js 是 start(config) 正式入参
+  // （各站 urls/tgsou/pansou 参数）；缺了玩偶聚合等站
+  // category/search 秒回空（2026-12-20 luyett）。远程成对
+  // 拉取落盘缓存，本地认同目录文件；config 摘要并入
+  // artifact digest，config 更新即换会话（db 由 manager
+  // 跨 digest 迁移）。拉不到不阻塞接口，退回空段兼容。
+  async #attachSiblingConfig(artifact, configPath) {
+    if (!configPath || artifact.configPath) return artifact;
+    try {
+      const info = await stat(configPath);
+      if (!info.isFile() || info.size === 0
+          || info.size > 4 * 1024 * 1024) return artifact;
+      const digests = await fileDigests(configPath);
+      const digest = createHash("sha256")
+        .update(artifact.digest).update("\0").update(digests.sha256)
+        .digest("hex");
+      return { ...artifact, configPath, digest };
+    } catch {
+      return artifact;
+    }
+  }
+
+  async #attachLocalSiblingConfig(artifact) {
+    if (!artifact.path.endsWith(".js")) return artifact;
+    return this.#attachSiblingConfig(artifact,
+      `${artifact.path.slice(0, -3)}.config.js`);
+  }
+
+  async #attachRemoteSiblingConfig(parsed, artifact, cacheKey) {
+    let configURL;
+    try {
+      configURL = new URL(artifact.sourceURL);
+    } catch {
+      return artifact;
+    }
+    if (!configURL.pathname.endsWith(".js")
+        || configURL.pathname.endsWith(".config.js")) return artifact;
+    configURL.pathname = `${configURL.pathname.slice(0, -3)}.config.js`;
+    configURL.search = "";
+    const configPath = path.join(this.cacheDir, `${cacheKey}.config.js`);
+    const info = await stat(configPath).catch(() => null);
+    const fresh = info && Date.now() - info.mtimeMs < 6 * 60 * 60 * 1000;
+    if (!fresh
+        && (this.configNegativeUntil.get(cacheKey) || 0) <= Date.now()) {
+      try {
+        assertAllowedProtocol(configURL, this.allowHTTP);
+        const text = await this.#fetchText(
+          configURL, 2 * 1024 * 1024, parsed.authorization);
+        if (!text.trim()) throw new Error("empty sibling config");
+        // 同目录 index.config.js.md5 存在则校验（对齐 Arcane
+        // 成对 MD5）；清单拉不到不阻塞，校验不一致丢弃新
+        // config、保留旧落盘副本。
+        const manifestURL = new URL(configURL);
+        manifestURL.pathname = `${manifestURL.pathname}.md5`;
+        const manifest = await this.#fetchText(
+          manifestURL, 1024, parsed.authorization).catch(() => "");
+        const expected = manifest.trim().match(/^[a-fA-F0-9]{32}$/)?.[0]
+          .toLowerCase();
+        if (expected
+            && createHash("md5").update(text).digest("hex") !== expected) {
+          throw new Error("sibling config checksum mismatch");
+        }
+        await mkdir(this.cacheDir, { recursive: true, mode: 0o700 });
+        const temporary = path.join(
+          this.cacheDir, `.${cacheKey}.config-${randomUUID()}.part`);
+        await writeFile(temporary, text, { mode: 0o600 });
+        await rename(temporary, configPath);
+      } catch {
+        this.configNegativeUntil.set(cacheKey, Date.now() + 10 * 60 * 1000);
+      }
+    }
+    return this.#attachSiblingConfig(artifact, configPath);
+  }
+
   async resolve(reference) {
     const trimmed = reference.trim();
     const local = parseLocalBundleReference(trimmed);
-    if (local) return this.#resolveLocal(local, trimmed);
+    if (local) {
+      return this.#attachLocalSiblingConfig(
+        await this.#resolveLocal(local, trimmed));
+    }
     // 本地猫源包旧形态 file:// 绝对路径（用户 2026-12-15）：
     // 路径还在直接读；容器已换导致 ENOENT 时按文件名到
     // 当前容器 LocalBundles 找（旧 jar/旧记录未迁移兜底）。
@@ -278,16 +358,17 @@ export class NodeBundleCache {
             digest: artifact.digest,
             localBundleDir: this.localBundleDir
           });
-          return { path: entryPath, digest: artifact.digest,
-            sourceURL: trimmed };
+          return this.#attachLocalSiblingConfig(
+            { path: entryPath, digest: artifact.digest,
+              sourceURL: trimmed });
         }
-        return artifact;
+        return this.#attachLocalSiblingConfig(artifact);
       }
       const segments = filePath.split("/");
       if (segments[segments.length - 2] === "LocalBundles") {
-        return this.#resolveLocal(
+        return this.#attachLocalSiblingConfig(await this.#resolveLocal(
           { fileName: segments[segments.length - 1], sha256: null },
-          trimmed);
+          trimmed));
       }
       throw new GatewayError("LOCAL_BUNDLE_MISSING",
         "本地接口文件不存在，请重新导入该文件", 400);
@@ -309,6 +390,7 @@ export class NodeBundleCache {
     const current = this.inflight.get(key);
     if (current) return current;
     const operation = this.#resolve(parsed, key)
+      .then((artifact) => this.#attachRemoteSiblingConfig(parsed, artifact, key))
       .then((artifact) => {
         this.#remember(key, artifact);
         return artifact;

@@ -400,6 +400,20 @@ test("allowlisted CatVod bundles use Basic Auth only on their credential origin"
     {
       url: "https://cdn.example/payload.js",
       authorization: ""
+    },
+    // 同目录 index.config.js 成对拉取（重定向到已 allowlist
+    // 的 CDN、不转发凭据）+ 其 md5 清单。
+    {
+      url: "http://source.example/index.config.js",
+      authorization: expectedAuthorization
+    },
+    {
+      url: "https://cdn.example/payload.js",
+      authorization: ""
+    },
+    {
+      url: "http://source.example/index.config.js.md5",
+      authorization: expectedAuthorization
     }
   ]);
   assert.doesNotMatch(artifact.path, /demo|secret/);

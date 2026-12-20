@@ -1028,9 +1028,9 @@ class DetailViewModel: ObservableObject {
     /// 预载下一集：剩余时长进入阈值（见
     /// nextPreloadTriggerRemaining）且本集已在播
     /// 时后台预备下一集（地址解析+净化+片头落盘），切集/
-    /// 自动连播直接消费。预拉上限 200MB（2026-12-18
-    /// 用户定，5GB/集 2 倍速约撑 53 秒）：先拉约 20MB
-    /// 备机登记可消费，其余后台续拉，切集不等整份拉完。
+    /// 自动连播直接消费。预拉上限 50MB（2026-12-20 用户定试：200MB 续拉
+    /// 抢上游致卡顿，先降到 50MB 验证，没问题再加）：
+    /// 首段 21MB 先行备机登记，续拉到 50MB 停。
     private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
         let outroSeconds = skipOutroSecondsMax
         // Rex 对齐（2026-12-20）：本集预缓存 frontier 拉到
@@ -1078,11 +1078,11 @@ class DetailViewModel: ObservableObject {
         }
         nextPreloadArmedKey = key
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限200MB frontier到片尾=\(frontierDone) 临近兜底=\(imminent) "
+            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限50MB frontier到片尾=\(frontierDone) 临近兜底=\(imminent) "
             + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
-        let byteLimit = 200 * 1024 * 1024
-        // 百分比 100% 判定与预备并行等：预拉满 200MB
+        let byteLimit = 50 * 1024 * 1024
+        // 百分比 100% 判定与预备并行等：预拉 50MB 拉满
         // 且备机就绪才置 100% 变绿。
         Task { [weak self] in
             await self?.watchPreloadReady(
@@ -1094,6 +1094,7 @@ class DetailViewModel: ObservableObject {
                 key: key, flag: flag, index: nextIndex,
                 episodeID: episode.url, byteLimit: byteLimit,
                 source: "预载下一集",
+                initialLimit: 21 * 1024 * 1024,
                 prioritizeOverPrefetch: imminent && !frontierDone)
                 ?? false
             // 失败清 armed 允许重试（30 秒节流）；旧版 armed
@@ -1109,7 +1110,7 @@ class DetailViewModel: ObservableObject {
     }
 
     /// 预载百分比 100% 判定：预拉满目标（下一集
-    /// 200MB/详情 50MB，短集按总长）且备机已待命可
+    /// 50MB/详情 50MB，短集按总长）且备机已待命可
     /// 接管才置 100% 变绿；只预拉满备机未就绪封顶
     /// 99.99%（采集 HLS 2026-12-15 实证只预拉切集
     /// 仍缓冲约 8 秒，报满是误报）。例外：预拉 0KB
@@ -1117,7 +1118,7 @@ class DetailViewModel: ObservableObject {
     /// 2026-12-19 备机缓冲到 149s 仍不显示百分比）；
     /// 0KB 且备机失败/超时取消则清百分比不挂 0.00%。
     /// 与预备并行轮询，
-    /// 至多等 600 秒（慢线续拉 200MB 可数分钟）；切集
+    /// 至多等 600 秒（慢线首段可数分钟）；切集
     /// 消费/取消清模型后 isActive 失效即退出，不串集。
     /// 下一集额外要求仍在播上一集，详情要求仍停在
     /// 该集未点播（点播消费清模型同样退出）。
@@ -1365,8 +1366,8 @@ class DetailViewModel: ObservableObject {
                 showKeys: [rawName, TmdbService.cleanTitle(rawName),
                            tmdbTitleForSkipMarks])
         }
-        // 首段先行：大预拉量（下一集 200MB 首段约
-        // 20MB、详情 50MB 首段 8MB 保点播等待不拉长）
+        // 首段先行：大预拉量（下一集首段 21MB 续拉至 50MB、
+        // 详情 50MB 首段 8MB 保点播等待不拉长）
         // 先拉首段就备机+登记可消费，剩余后台续拉。
         // 慢线整份串行拉完才登记，切集要等在途预载
         // 数十秒到数分钟；首段口径与旧版 16MB+尾块
@@ -1454,7 +1455,7 @@ class DetailViewModel: ObservableObject {
             preparedPlaybacks.removeValue(
                 forKey: preparedPlaybacks.keys.sorted().first ?? key)
         }
-        // 续拉剩余预拉量到 byteLimit（下一集 200MB/详情 50MB）：
+        // 续拉剩余预拉量到 byteLimit（详情 50MB；下一集续拉至 50MB 停）：
         // 已登记可消费、备机已起，续拉只补落盘块/分片。
         // 切集消费后继续拉即当前集片头预缓存；退出/
         // 换目标 cancelPreloads 取消本任务即停。直链
@@ -1496,7 +1497,7 @@ class DetailViewModel: ObservableObject {
                !PrebufferCacheService.isHLSContent(resolvedURL) {
                 // heads 兜底也尝试稀疏续拉：片头总长已落
                 // headmeta，validate 免探活种子切块后可
-                // 继续拉到 200MB（旧版 heads 兜底直接跳过
+                // 继续拉到 byteLimit（旧版 heads 兜底直接跳过
                 // 续拉且无记录，百分比停 11%）。
                 continuationPath = usedSparseHead
                     ? "稀疏续拉" : "heads转稀疏续拉"
@@ -1714,11 +1715,17 @@ class DetailViewModel: ObservableObject {
         // 预拉 0KB 且备机未就绪：命中地址多半已死/被消费，
         // 消费必 load 失败 fail-open 黑屏缓冲。判未命中
         // 重新解析新鲜地址，尾帧保留不挂黑屏占位。
-        if prepared.fetchedBytes == 0,
-           !AetherPlayerSessionController.standbyReady(
-               for: prepared.playURL) {
+        // 备机已失败且预拉不足16MB（百度线首段仅4MB/
+        // 20秒、续拉113秒只到16MB）：消费必 load 失败
+        // （2026-12-20 第9集 sourceOpenFailed 52ms）。
+        if (prepared.fetchedBytes == 0
+            && !AetherPlayerSessionController.standbyReady(
+                for: prepared.playURL))
+            || (AetherPlayerSessionController.standbyFailed(
+                    for: prepared.playURL)
+                && prepared.fetchedBytes < 16 * 1024 * 1024) {
             AppDiagnosticStore.shared.appendPreloadNote(
-                "预载未备成不消费 第\(selectedEpisodeIndex + 1)集 预拉0KB备机未就绪 来源\(reason) 重新解析")
+                "预载未备成不消费 第\(selectedEpisodeIndex + 1)集 预拉\(prepared.fetchedBytes / 1024)KB备机未就绪 来源\(reason) 重新解析")
             preparedPlaybacks.removeValue(forKey: key)
             return false
         }
