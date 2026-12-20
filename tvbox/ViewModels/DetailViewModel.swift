@@ -187,6 +187,7 @@ class DetailViewModel: ObservableObject {
         var diagnostic: String?
         var artworkURL: URL? = nil
         var fetchedBytes: Int = 0
+        var standbyStartPosition: Double = 0
         var localProxy = false
         var preparedAt = Date()
     }
@@ -1127,6 +1128,8 @@ class DetailViewModel: ObservableObject {
         requirePlayingPrevious: Bool) async {
         let deadline = Date().addingTimeInterval(600)
         var sawActive = false
+        var standbyRetries = 0
+        var lastStandbyRetryAt = Date.distantPast
         while Date() < deadline, !Task.isCancelled {
             if requirePlayingPrevious {
                 // 暂停不退出：恢复播放后备机已就绪仍要
@@ -1159,6 +1162,44 @@ class DetailViewModel: ObservableObject {
                         + "预拉\(prepared.fetchedBytes / 1024)KB "
                         + "备机就绪true")
                     return
+                }
+                // 预拉已满但备机瞬时失败（2026-12-20 第4集
+                // 预拉56MB、备机 No response，百分比永卡
+                // 99.99%）：续拉结束落盘块齐后限次重试备机，
+                // 经代理命中已落盘块多半就绪置 100%；两次
+                // 仍失败则缓存本身已满且可消费（>=16MB 消费
+                // 门放行），按缓存就绪置 100% 不再挂 99.99%。
+                let fraction = PreloadProgressModel.shared.fraction ?? 0
+                if fraction >= 0.999, prepared.fetchedBytes > 0,
+                   !standbyReady,
+                   AetherPlayerSessionController.standbyFailed(
+                       for: prepared.playURL),
+                   !AetherPlayerSessionController.standbyInFlight(
+                       for: prepared.playURL) {
+                    if standbyRetries < 2,
+                       Date().timeIntervalSince(lastStandbyRetryAt) >= 8,
+                       let url = URL(string: prepared.playURL) {
+                        standbyRetries += 1
+                        lastStandbyRetryAt = Date()
+                        let rawName = vodInfo?.name ?? ""
+                        AppDiagnosticStore.shared.appendPreloadNote(
+                            "\(source)备机失败重试\(standbyRetries) 第\(index + 1)集 预拉\(prepared.fetchedBytes / 1024)KB")
+                        AetherPlayerSessionController.preloadStandby(
+                            url: url, headers: prepared.headers,
+                            subtitles: prepared.subtitles,
+                            source: source,
+                            startPosition: prepared.standbyStartPosition,
+                            showKeys: [rawName,
+                                       TmdbService.cleanTitle(rawName),
+                                       tmdbTitleForSkipMarks])
+                    } else if standbyRetries >= 2 {
+                        PreloadProgressModel.shared.finish(key: key)
+                        AppDiagnosticStore.shared.appendPreloadNote(
+                            "\(source)就绪100% 第\(index + 1)集 "
+                            + "预拉\(prepared.fetchedBytes / 1024)KB "
+                            + "备机重试失败缓存就绪")
+                        return
+                    }
                 }
                 // 0KB 直连待命备机已失败/超时取消：无进度
                 // 可等，清百分比（备机在途时继续等就绪）。
@@ -1410,6 +1451,7 @@ class DetailViewModel: ObservableObject {
                 "\(source)预拉0KB回退直连备机 第\(index + 1)集 不经落盘代理")
             finalURL = resolvedURL
         }
+        var standbyStartPosition: Double = 0
         if let url = URL(string: finalURL) {
             let rawName = vodInfo?.name ?? ""
             let intro = [rawName,
@@ -1423,11 +1465,13 @@ class DetailViewModel: ObservableObject {
                 await SparseMediaCache.shared
                     .waitFormalHealthy(timeout: 30)
             }
+            standbyStartPosition =
+                PrebufferCacheService.isHLSContent(resolvedURL)
+                ? 0 : Double(intro)
             AetherPlayerSessionController.preloadStandby(
                 url: url, headers: headers, subtitles: subtitles,
                 source: source,
-                startPosition: PrebufferCacheService.isHLSContent(resolvedURL)
-                    ? 0 : Double(intro),
+                startPosition: standbyStartPosition,
                 showKeys: [rawName, TmdbService.cleanTitle(rawName),
                            tmdbTitleForSkipMarks])
         }
@@ -1450,6 +1494,7 @@ class DetailViewModel: ObservableObject {
             notice: notice, spiderQualityOptions: spiderQuality,
             qualityBaseURL: resolvedURL, diagnostic: diagnostic,
             artworkURL: artworkURL, fetchedBytes: fetched,
+            standbyStartPosition: standbyStartPosition,
             localProxy: localProxy)
         if preparedPlaybacks.count > 4 {
             preparedPlaybacks.removeValue(
