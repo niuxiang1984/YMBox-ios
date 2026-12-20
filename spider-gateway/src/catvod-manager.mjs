@@ -126,11 +126,16 @@ export function catVodNodeArguments() {
 // 堆健康时不降速，只在逼近上限时逐档收窄到串行。
 export function searchInvokeCapForHeap(heapUsedBytes, baseCap) {
   const heapMB = heapUsedBytes / 1048576;
-  if (heapMB > 800) return 1;
-  if (heapMB > 600) return Math.min(baseCap, 2);
-  if (heapMB > 450) return Math.min(baseCap, 4);
+  if (heapMB > 500) return 1;
+  if (heapMB > 350) return Math.min(baseCap, 2);
   return baseCap;
 }
+
+// config 成对拉取后聚合站真扇出（玩偶一站 11 二级），
+// 8 路搜索在任一单站回包前就把堆顶爆（58c6e87 防御
+// 只在放行时查堆，首波 8 路已全放行）。搜索基线收
+// 到 3 路，聚合扇出叠加后仍有界；详情/播放车道不变。
+export const SEARCH_INVOKE_BASE_CAP = 3;
 
 export function isCatVodSessionIdle(session, now, idleMs) {
   return session.closed || (session.pending.size === 0 && now - session.lastUsedAt >= idleMs);
@@ -686,7 +691,7 @@ export class CatVodManager {
   }
 
   #searchInvokeCap() {
-    const baseCap = Math.max(1, this.maxConcurrentInvokes - 2);
+    const baseCap = Math.min(SEARCH_INVOKE_BASE_CAP, Math.max(1, this.maxConcurrentInvokes - 2));
     let heapUsed = 0;
     try { heapUsed = this.memoryUsage().heapUsed || 0; } catch {}
     return searchInvokeCapForHeap(heapUsed, baseCap);
@@ -709,15 +714,43 @@ export class CatVodManager {
     if (now - this.lastMemoryStageAt < 10_000) return;
     let heapMB = 0;
     try { heapMB = Math.round((this.memoryUsage().heapUsed || 0) / 1048576); } catch {}
-    if (heapMB <= 450) return;
+    if (heapMB <= 350) return;
     this.lastMemoryStageAt = now;
     recordStage(`搜索内存限流 heap${heapMB}MB 活跃搜索${this.activeSearchInvokes} 上限${this.#searchInvokeCap()}`);
-    if (heapMB > 800) { try { globalThis.gc?.(); } catch {} }
+    if (heapMB > 500) { try { globalThis.gc?.(); } catch {} }
   }
 
   #grantInvoke(action) {
     this.activeInvokes += 1;
-    if (action === "search") this.activeSearchInvokes += 1;
+    if (action === "search") {
+      if (this.activeSearchInvokes === 0) {
+        // 首波放行前清旧接口残留，堆高先 gc 再扇出。
+        let heapMB = 0;
+        try { heapMB = (this.memoryUsage().heapUsed || 0) / 1048576; } catch {}
+        if (heapMB > 300) { try { globalThis.gc?.(); } catch {} }
+        recordStage(`搜索开始 heap${Math.round(heapMB)}MB 上限${this.#searchInvokeCap()}`);
+        this.#startSearchHeapWatchdog();
+      }
+      this.activeSearchInvokes += 1;
+    }
+  }
+
+  // 搜索期堆看护：2 秒采样落阶段日志（同步落盘，崩后
+  // 可读峰值定性），>500MB 主动 gc。搜索结束自停。
+  #startSearchHeapWatchdog() {
+    if (this.searchHeapTimer) return;
+    this.searchHeapTimer = setInterval(() => {
+      if (this.activeSearchInvokes === 0) {
+        clearInterval(this.searchHeapTimer);
+        this.searchHeapTimer = null;
+        return;
+      }
+      let heapMB = 0;
+      try { heapMB = Math.round((this.memoryUsage().heapUsed || 0) / 1048576); } catch {}
+      recordStage(`搜索堆 heap${heapMB}MB 活跃搜索${this.activeSearchInvokes}`);
+      if (heapMB > 500) { try { globalThis.gc?.(); } catch {} }
+    }, 2000);
+    this.searchHeapTimer.unref?.();
   }
 
   #pumpInvokeWaiters() {

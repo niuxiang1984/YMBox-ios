@@ -1028,9 +1028,9 @@ class DetailViewModel: ObservableObject {
     /// 预载下一集：剩余时长进入阈值（见
     /// nextPreloadTriggerRemaining）且本集已在播
     /// 时后台预备下一集（地址解析+净化+片头落盘），切集/
-    /// 自动连播直接消费。预拉上限 100MB（2026-12-20 用户定试：200MB 续拉
-    /// 抢上游致卡顿，50MB 真机验证不卡，再加到 100MB 试）：
-    /// 首段 21MB 先行备机登记，续拉到 100MB 停。
+    /// 自动连播直接消费。预拉上限 50MB（2026-12-20 用户定：200MB/100MB 续拉
+    /// 抢上游致卡顿，50MB 真机验证不卡，改回 50MB）：
+    /// 首段 21MB 先行备机登记，续拉到 50MB 停。
     private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
         let outroSeconds = skipOutroSecondsMax
         // Rex 对齐（2026-12-20）：本集预缓存 frontier 拉到
@@ -1078,11 +1078,11 @@ class DetailViewModel: ObservableObject {
         }
         nextPreloadArmedKey = key
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限100MB frontier到片尾=\(frontierDone) 临近兜底=\(imminent) "
+            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限50MB frontier到片尾=\(frontierDone) 临近兜底=\(imminent) "
             + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
-        let byteLimit = 100 * 1024 * 1024
-        // 百分比 100% 判定与预备并行等：预拉 100MB 拉满
+        let byteLimit = 50 * 1024 * 1024
+        // 百分比 100% 判定与预备并行等：预拉 50MB 拉满
         // 且备机就绪才置 100% 变绿。
         Task { [weak self] in
             await self?.watchPreloadReady(
@@ -1110,7 +1110,7 @@ class DetailViewModel: ObservableObject {
     }
 
     /// 预载百分比 100% 判定：预拉满目标（下一集
-    /// 100MB/详情 50MB，短集按总长）且备机已待命可
+    /// 50MB/详情 50MB，短集按总长）且备机已待命可
     /// 接管才置 100% 变绿；只预拉满备机未就绪封顶
     /// 99.99%（采集 HLS 2026-12-15 实证只预拉切集
     /// 仍缓冲约 8 秒，报满是误报）。例外：预拉 0KB
@@ -1366,7 +1366,7 @@ class DetailViewModel: ObservableObject {
                 showKeys: [rawName, TmdbService.cleanTitle(rawName),
                            tmdbTitleForSkipMarks])
         }
-        // 首段先行：大预拉量（下一集首段 21MB 续拉至 100MB、
+        // 首段先行：大预拉量（下一集首段 21MB 续拉至 50MB、
         // 详情 50MB 首段 8MB 保点播等待不拉长）
         // 先拉首段就备机+登记可消费，剩余后台续拉。
         // 慢线整份串行拉完才登记，切集要等在途预载
@@ -1455,7 +1455,7 @@ class DetailViewModel: ObservableObject {
             preparedPlaybacks.removeValue(
                 forKey: preparedPlaybacks.keys.sorted().first ?? key)
         }
-        // 续拉剩余预拉量到 byteLimit（详情 50MB；下一集续拉至 100MB 停）：
+        // 续拉剩余预拉量到 byteLimit（详情 50MB；下一集续拉至 50MB 停）：
         // 已登记可消费、备机已起，续拉只补落盘块/分片。
         // 切集消费后继续拉即当前集片头预缓存；退出/
         // 换目标 cancelPreloads 取消本任务即停。直链

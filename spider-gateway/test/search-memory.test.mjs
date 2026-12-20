@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { searchInvokeCapForHeap } from "../src/catvod-manager.mjs";
+import { searchInvokeCapForHeap, SEARCH_INVOKE_BASE_CAP } from "../src/catvod-manager.mjs";
 import { truncateSearchResult, SEARCH_RESULT_LIMIT } from "../src/catvod-runner.mjs";
 import { CatVodResponseCache } from "../src/catvod-response-cache.mjs";
 
 const MB = 1048576;
 
 test("search concurrency shrinks only under heap pressure", () => {
-  assert.equal(searchInvokeCapForHeap(200 * MB, 8), 8);
-  assert.equal(searchInvokeCapForHeap(451 * MB, 8), 4);
-  assert.equal(searchInvokeCapForHeap(601 * MB, 8), 2);
-  assert.equal(searchInvokeCapForHeap(801 * MB, 8), 1);
+  assert.equal(SEARCH_INVOKE_BASE_CAP, 3);
+  assert.equal(searchInvokeCapForHeap(200 * MB, 3), 3);
+  assert.equal(searchInvokeCapForHeap(351 * MB, 3), 2);
+  assert.equal(searchInvokeCapForHeap(501 * MB, 3), 1);
   assert.equal(searchInvokeCapForHeap(900 * MB, 3), 1);
 });
 
