@@ -1394,9 +1394,25 @@ final class SparseMediaCache: @unchecked Sendable {
                         waited += 0.5
                     }
                 }
+                // 预载慢速拉：下一集预载限速约 6MB/s，
+                // 不与正式播放/落盘预缓存抢上游；领先
+                // 见底已在上方暂停，恢复后仍慢速续拉。
+                // 200MB 约 35 秒拉满，片尾窗口足够。
+                let fetchStarted = Date()
                 let (outcome, _) = await fetchBlock(
                     key: key, index: index, expected: expected,
                     upstream: upstream, headers: headers)
+                if yieldToFormalPlayback, !outcome.cancelled {
+                    let minInterval = Double(expected)
+                        / (6 * 1024 * 1024)
+                    let elapsed = Date()
+                        .timeIntervalSince(fetchStarted)
+                    if elapsed < minInterval {
+                        try? await Task.sleep(nanoseconds:
+                            UInt64((minInterval - elapsed)
+                                * 1_000_000_000))
+                    }
+                }
                 if outcome.cancelled {
                     noteHeadPrefetch(
                         key: key, target: byteLimit,
