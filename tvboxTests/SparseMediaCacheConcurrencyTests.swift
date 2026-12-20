@@ -57,6 +57,30 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
             1)
     }
 
+    func testDemandMissExclusiveHoldOnlyInsideFrontier() {
+        // 100 块文件，前沿 14%：前沿内洞未命中武装
+        // 独占让路；前沿前方未命中（预缓存没追上/
+        // 引擎探索引远读）不武装，防独占窗自锁把
+        // 预缓存整轮停掉（2026-12-20 23:24 诊断）。
+        let total: Int64 = 100 * SparseMediaCache.blockSize
+        XCTAssertTrue(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 10, total: total, frontier: 0.14))
+        // 前沿后紧邻 2 块容差内仍武装。
+        XCTAssertTrue(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 15, total: total, frontier: 0.14))
+        XCTAssertFalse(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 20, total: total, frontier: 0.14))
+        XCTAssertFalse(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 99, total: total, frontier: 0.14))
+        XCTAssertFalse(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 0, total: 0, frontier: 0.14))
+    }
+
     func testPreloadYieldWaitCapInitialSegmentShort() {
         // 首段短让路防短集整集被拖完，续拉长让路。
         XCTAssertEqual(

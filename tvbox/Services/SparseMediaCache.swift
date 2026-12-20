@@ -924,11 +924,26 @@ final class SparseMediaCache: @unchecked Sendable {
 
     private var demandMissLogAt = Date.distantPast
 
-    /// 正式播放 demand 未命中位置诊断（10 秒节流）：
-    /// 块字节位置 vs 预缓存前沿，区分「前沿在播放点
-    /// 前方却仍未命中」（字节/时间错位、区间有洞）与
-    /// 「前沿未追上」。2026-12-20 ep5 前沿 95% 仍卡、
-    /// 命中 55%，旧诊断无 demand 位置无从定性。
+    /// 未命中是否武装独占窗口：只有未命中点在连续
+    /// 前沿内（区间有洞、正式在已缓存区饿死）才独占
+    /// 让路。未命中在前沿前方是预缓存还没追上（拖动
+    /// 一次后大文件 2 倍速播放点跑在前沿前、引擎探
+    /// 索引远读同理），此时停预缓存只会让前沿永远追
+    /// 不上、未命中不断刷新独占窗自锁（2026-12-20
+    /// 23:24 诊断：前沿 3%→14% 全程正式未命中让路、
+    /// 每轮拉取 0MB）。容差 2 块与紧邻保留口径一致。
+    static func demandMissArmsExclusiveHold(
+        missIndex: Int64, total: Int64, frontier: Double
+    ) -> Bool {
+        guard total > 0 else { return false }
+        let missEnd = Double((missIndex + 1) * blockSize)
+        return missEnd <= frontier * Double(total)
+            + Double(2 * blockSize)
+    }
+
+    /// 正式播放 demand 未命中（诊断 10 秒节流）：
+    /// 块字节位置 vs 预缓存前沿，区分区间有洞与
+    /// 前沿未追上；独占让路只对前者武装（见上）。
     func noteDemandMiss(key: String, index: Int64, total: Int64) {
         lock.lock()
         let frontier = continuousFrontier
@@ -937,6 +952,9 @@ final class SparseMediaCache: @unchecked Sendable {
         }
         let isFormal = prefetchPlaying && formalKey == key
             && key != promotedPreloadKey
+            && Self.demandMissArmsExclusiveHold(
+                missIndex: index, total: total,
+                frontier: frontier)
         if isFormal {
             demandMissHoldUntil = Date().addingTimeInterval(10)
             lastDemandMissAt = Date()
@@ -3370,9 +3388,13 @@ final class SparseMediaCache: @unchecked Sendable {
             try? await Task.sleep(nanoseconds: UInt64(
                 min(remaining, 0.25) * 1_000_000_000))
             lock.lock()
-            let abort = (prefetchPlaying && playbackStruggling
-                    && Date() >= seekGraceUntil)
-                || Date() < demandMissHoldUntil
+            // 独占窗口不中止派发：派发时刻已被节拍排到
+            // 窗口后，等满再按让路档派发。旧版窗口内直
+            // 接 abort，调度器把整轮停掉（stopped），
+            // 轮询重启再 abort，前沿冻结、未命中刷新窗
+            // 口自锁（2026-12-20 23:24 诊断每轮 0MB）。
+            let abort = prefetchPlaying && playbackStruggling
+                && Date() >= seekGraceUntil
             let fullSpeed = throttleRateLocked() == nil
             lock.unlock()
             if abort { return false }
