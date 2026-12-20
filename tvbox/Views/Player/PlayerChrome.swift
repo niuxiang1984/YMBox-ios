@@ -1790,7 +1790,6 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
 
     // MARK: 侧边按钮（左旋转 / 右锁，对齐 Android PlayerSideButtons）
 
-    @ViewBuilder
     // 侧钮拆左右 overlay 各占钮本身尺寸：旧版 HStack+Spacer
     // +全高 frame 横贯整屏中带，空白命中被吞（同顶/底栏
     // 全屏 frame 问题，2026-12-19 iPad 点空白不隐藏）。
