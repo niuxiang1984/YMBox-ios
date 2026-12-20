@@ -309,6 +309,39 @@ export function actionRequest(site, action, args) {
   }
 }
 
+// 站点 ext 原样透传：/config 里 ext 可能是对象/数组（如网盘
+// 聚合站的盘类型配置），Swift 侧 SourceBean.ext 只存字符串，
+// 对象被 JSON 序列化成字符串后 init 收到字符串，蜘蛛读
+// ext.xxx 全 undefined，category/search 直接回空（detail/play
+// 不依赖 ext 照常，2026-12-20 玩偶首页空+搜索少站）。
+// init 前把 JSON 对象/数组字符串还原成原类型；普通字符串
+// （URL/令牌）原样。其它壳把 /config 的 ext 原样喂 init。
+export function parseInitExt(ext) {
+  if (typeof ext !== "string") return ext ?? "";
+  const trimmed = ext.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return ext;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" ? parsed : ext;
+  } catch { return ext; }
+}
+
+// start 配置空段兜底：写死的段名表漏了 wogg/muou 等站的段，
+// 蜘蛛读 config.<段>.<字段> 无可选链即抛错回空/失败。Proxy
+// 对未知段回空对象（与已列空段同口径，蜘蛛走自身默认/配置
+// 中心 db），已知段与枚举/序列化行为不变。
+export function compatStartConfig(sections) {
+  return new Proxy(sections, {
+    get(target, property, receiver) {
+      if (typeof property === "string" && !(property in target)) return {};
+      return Reflect.get(target, property, receiver);
+    },
+    has(target, property) {
+      return typeof property === "string" ? true : Reflect.has(target, property);
+    }
+  });
+}
+
 export function normalizePlayerResult(result, episodeID) {
   const currentURL = Array.isArray(result?.url) ? result.url.find(Boolean) : result?.url;
   if (currentURL) return result;
@@ -593,7 +626,7 @@ export async function createCatVodEngine(bundlePath, options = {}) {
   // let each spider fall back to its own defaults / config-center db.
   recordStage("bundle start调用");
   const emptySection = () => ({});
-  const startPromise = globalThis.__catvodExports.start({
+  const startPromise = globalThis.__catvodExports.start(compatStartConfig({
     biliCookie: "",
     pans: { list: [] },
     cms: { list: [] },
@@ -627,7 +660,7 @@ export async function createCatVodEngine(bundlePath, options = {}) {
     mycloud: emptySection(),
     dudb: emptySection(),
     live: emptySection()
-  });
+  }));
   // 有些 bundle start() 里等网络自检永不 resolve，但服务
   // 已监听（smdl 接口本地实测）。监听就绪即继续，不等
   // start 返回（参考 ReelFlow 不阻塞目录加载）。
@@ -784,7 +817,7 @@ export async function createCatVodEngine(bundlePath, options = {}) {
     if (initialized.get(site.api) !== initKey) {
       // A failed init may already have changed provider state.
       initialized.delete(site.api);
-      await inject("post", `${site.api.replace(/\/$/, "")}/init`, { ext: site.ext || "" });
+      await inject("post", `${site.api.replace(/\/$/, "")}/init`, { ext: parseInitExt(site.ext || "") });
       initialized.set(site.api, initKey);
     }
     const request = actionRequest(site, message.action, message.arguments);

@@ -952,9 +952,12 @@ final class SparseMediaCache: @unchecked Sendable {
         // 全速同起，正式 demand 洞内 miss 被同一夸克
         // 上游饿死卡约 10 秒；8 秒才让路时领先已见底，
         // 在途块又停不掉）。全速口径不变，只提前让路。
+        // 3ae0b36 真机仍卡：12 秒才让路时备机 demand
+        // （非 preloadOwned、停不掉）+续拉已把上游占满。
+        // 提前到领先 <15 进入、>=18 恢复。
         if preloadYielding {
-            if ahead >= 15 { preloadYielding = false }
-        } else if ahead < 12 {
+            if ahead >= 18 { preloadYielding = false }
+        } else if ahead < 15 {
             preloadYielding = true
         }
         return preloadYielding
@@ -1464,6 +1467,35 @@ final class SparseMediaCache: @unchecked Sendable {
         return suppressed
     }
 
+    /// 续拉限速延迟：领先 >=20 全速，18-20 封顶
+    /// 约 4MB/s，15-18 封顶约 2MB/s，<15 由让路
+    /// 暂停处理。13:53 诊断续拉 184MB/41s 突发
+    /// 4.5MB/s 占满夸克上游，正式洞内 miss 饿死
+    /// 约 10 秒；全速口径只在领先真够时成立。
+    private var preloadPaceLogAt = Date.distantPast
+    private func preloadPaceDelay(bytes: Int64,
+                                  elapsed: TimeInterval)
+        -> TimeInterval {
+        lock.lock()
+        let ahead = playbackBufferAheadSeconds
+        let struggling = playbackStruggling
+        let shouldLog = Date().timeIntervalSince(
+            preloadPaceLogAt) >= 30
+        if shouldLog { preloadPaceLogAt = Date() }
+        lock.unlock()
+        guard !struggling, let ahead, ahead >= 15,
+              ahead < 20 else { return 0 }
+        let capMBps = ahead >= 18 ? 4.0 : 2.0
+        let delay = max(0, Double(bytes) / 1048576 / capMBps
+                        - elapsed)
+        if delay > 0, shouldLog {
+            log("预载续拉限速 领先"
+                + String(format: "%.1f", ahead)
+                + "s 封顶\(Int(capMBps))MB/s")
+        }
+        return delay
+    }
+
     /// 预载片头走稀疏缓存块：已落盘块直接复用计数，
     /// 缺块经单飞拉取落盘（含尾块供 MKV 索引探测），
     /// 不再与正式播放/缓存预拉重复拉同一片头。
@@ -1472,6 +1504,7 @@ final class SparseMediaCache: @unchecked Sendable {
         identity: String, upstreamString: String,
         headers: [String: String], byteLimit: Int,
         yieldToFormalPlayback: Bool = false,
+        paceContinuation: Bool = false,
         onProgress: (@Sendable (Int, Int64) -> Void)? = nil
     ) async -> Int {
         guard let upstream = URL(string: upstreamString) else { return 0 }
@@ -1538,6 +1571,7 @@ final class SparseMediaCache: @unchecked Sendable {
                     // 卡顿已在上方暂停让路，恢复后直接
                     // 全速续拉。preloadOwned 使卡顿真停
                     // 能取消在途块，不等整块拉完。
+                    let blockStartedAt = Date()
                     let (outcome, _) = await fetchBlock(
                         key: key, index: index, expected: expected,
                         upstream: upstream, headers: headers,
@@ -1558,6 +1592,19 @@ final class SparseMediaCache: @unchecked Sendable {
                     }
                     if Int64(outcome.data.count) == expected {
                         prepared += expected
+                        if paceContinuation,
+                           yieldToFormalPlayback {
+                            let delay = preloadPaceDelay(
+                                bytes: expected,
+                                elapsed: Date()
+                                    .timeIntervalSince(
+                                        blockStartedAt))
+                            if delay > 0 {
+                                try? await Task.sleep(
+                                    nanoseconds: UInt64(
+                                        delay * 1_000_000_000))
+                            }
+                        }
                         break
                     }
                     blockRounds += 1

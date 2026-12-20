@@ -424,8 +424,15 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 预览只剩 on-demand 兜底链（真机无画面）。
                 // 开关开时待命期就开始爬关键帧，接管后
                 // 已缓存段直接有帧；关时不生成也不显小窗。
+                // 下一集备机待命期不爬 scrub：爬帧 demand
+                // 非 preloadOwned、卡顿真停取消不到，与
+                // 续拉+正式 miss 三路抢上游（10% 起卡约
+                // 10 秒）。接管后拖动预览走 on-demand
+                // FrameExtractor（MKV 已真机出图）；详情
+                // 预载无正式播放竞争，保持开关口径。
                 options.generatesBackgroundScrubPreviews =
                     AppSettings.seekPreviewThumbnail
+                    && source != "预载下一集"
                 options.skipsContainerAttachments = true
                 let startedAt = Date()
                 _ = try await engine.load(

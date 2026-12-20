@@ -12,7 +12,7 @@ import { JarCache } from "../src/jar-cache.mjs";
 import { isPrivateAddress, parseJarReference } from "../src/jar-reference.mjs";
 import { NodeBundleCache } from "../src/node-bundle-cache.mjs";
 import { createGateway } from "../src/server.mjs";
-import { actionRequest, createSiteRequestQueue, hasLocalProxyURL, listenCatVodServer, normalizeLocalProxyURL, normalizePlayerLocalProxy, normalizePlayerResult, patchBundle, resolvePlayerResult } from "../src/catvod-runner.mjs";
+import { actionRequest, compatStartConfig, createSiteRequestQueue, parseInitExt, hasLocalProxyURL, listenCatVodServer, normalizeLocalProxyURL, normalizePlayerLocalProxy, normalizePlayerResult, patchBundle, resolvePlayerResult } from "../src/catvod-runner.mjs";
 import {
   CatVodManager,
   catVodNodeArguments,
@@ -912,6 +912,18 @@ test("CatVod actions use the qist request field names", () => {
     actionRequest(site, "homeVod", {}),
     { path: "/spider/demo/3/homeVod", payload: {} }
   );
+});
+
+test("init ext restores object/array type, plain strings untouched", () => {
+  assert.deepEqual(parseInitExt('{"pan":"quark"}'), { pan: "quark" });
+  assert.deepEqual(parseInitExt('["a"]'), ["a"]);
+  assert.equal(parseInitExt("https://example.com/"), "https://example.com/");
+  assert.equal(parseInitExt("{broken"), "{broken");
+  assert.equal(parseInitExt(""), "");
+  const config = compatStartConfig({ tgsou: {}, pans: { list: [] } });
+  assert.deepEqual(config.wogg, {});
+  assert.deepEqual(config.pans, { list: [] });
+  assert.equal("anything" in config, true);
 });
 
 test("CatVod runner only inherits non-credentialed proxy URLs", () => {

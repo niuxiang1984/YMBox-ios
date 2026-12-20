@@ -321,7 +321,8 @@ final class SpiderGatewayService {
         let sorts = parseSorts(object)
         var videos = parseVideos(object, sourceKey: source.key)
         CrashLogStore.breadcrumb(
-            "蜘蛛home 站\(source.name) 分类\(sorts.count) 列表\(videos.count)")
+            "蜘蛛home 站\(source.name) 分类\(sorts.count) 列表\(videos.count)"
+            + (videos.isEmpty ? " 原始[\(Self.rawShape(object))]" : ""))
         // CatVod 协议 homeContent 只回 class/filters、列表走
         // homeVideoContent 的蜘蛛不少（网盘聚合站即此类），
         // 其它壳 home 后必调 homeVod，我们此前从不调，首页
@@ -371,7 +372,8 @@ final class SpiderGatewayService {
         CrashLogStore.breadcrumb(
             "蜘蛛category 站\(source.name) tid=\(tid) 页\(page) "
             + "extend键\((filters ?? [:]).keys.sorted().joined(separator: ",")) "
-            + "列表\(videos.count)")
+            + "列表\(videos.count)"
+            + (videos.isEmpty ? " 原始[\(Self.rawShape(object))]" : ""))
         return videos
     }
 
@@ -404,7 +406,12 @@ final class SpiderGatewayService {
             "quick": .bool(false),
             "page": .string(String(page))
         ])
-        return parseVideos(object, sourceKey: source.key)
+        let videos = parseVideos(object, sourceKey: source.key)
+        if videos.isEmpty {
+            CrashLogStore.breadcrumb(
+                "蜘蛛search空 站\(source.name) 原始[\(Self.rawShape(object))]")
+        }
+        return videos
     }
 
     func player(source: SourceBean, flag: String, id: String, verifyResource: Bool = false) async throws -> SpiderPlaybackResult {
@@ -875,8 +882,37 @@ final class SpiderGatewayService {
 #endif
     }
 
+    /// 回包原始形态（诊断）：区分蜘蛛真回空 vs 字段形态没认出
+    /// 被解析丢弃。只记键名与各候选数组条数、code/msg 前缀，
+    /// 不记内容本身。
+    static func rawShape(_ object: [String: Any]) -> String {
+        func count(_ value: Any?) -> Int? {
+            if let array = value as? [Any] { return array.count }
+            if let dict = value as? [String: Any] {
+                if let nested = dict["list"] as? [Any] { return nested.count }
+                if let nested = dict["vod_list"] as? [Any] { return nested.count }
+                return dict.count
+            }
+            return nil
+        }
+        var parts = ["键\(object.keys.sorted().joined(separator: ","))"]
+        for key in ["list", "vod_list", "data", "results", "class", "categories"] {
+            if let n = count(object[key]) { parts.append("\(key)\(n)") }
+        }
+        if let code = object["code"] { parts.append("code=\(code)") }
+        let message = (object["msg"] as? String) ?? (object["message"] as? String) ?? ""
+        if !message.isEmpty { parts.append("msg=\(String(message.prefix(60)))") }
+        return parts.joined(separator: " ")
+    }
+
     private func parseSorts(_ object: [String: Any]) -> [MovieSort.SortData] {
-        guard let values = object["class"] as? [[String: Any]] else { return [] }
+        // class 是协议字段；个别蜘蛛回 categories/type 数组，
+        // 只认 class 时分类整表丢弃、首页只剩推荐分区。
+        let values = (object["class"] as? [[String: Any]])
+            ?? (object["categories"] as? [[String: Any]])
+            ?? (object["type"] as? [[String: Any]])
+            ?? []
+        guard !values.isEmpty else { return [] }
         return SourceService.categoriesWithFilters(
             SourceService.leafCategories(from: values),
             object: object,
@@ -885,7 +921,23 @@ final class SpiderGatewayService {
     }
 
     private func parseVideos(_ object: [String: Any], sourceKey: String) -> [Movie.Video] {
-        guard let values = object["list"] as? [[String: Any]] else { return [] }
+        // 协议字段 list；vod_list/data/results 与 data.list
+        // 嵌套形态在部分蜘蛛/聚合站出现，只认 list 时整站
+        // 结果被丢弃表现为回空（2026-12-20 搜索少站排查）。
+        func dicts(_ value: Any?) -> [[String: Any]]? {
+            if let array = value as? [[String: Any]] { return array }
+            if let dict = value as? [String: Any] {
+                if let nested = dict["list"] as? [[String: Any]] { return nested }
+                if let nested = dict["vod_list"] as? [[String: Any]] { return nested }
+                let values = dict.values.compactMap { $0 as? [String: Any] }
+                return values.isEmpty ? nil : values
+            }
+            return nil
+        }
+        guard let values = dicts(object["list"])
+            ?? dicts(object["vod_list"])
+            ?? dicts(object["data"])
+            ?? dicts(object["results"]) else { return [] }
         // 先截断再逐条重序列化解码：单站异常返回上万条时，
         // 5 路 spider 并发全量解析是内存/CPU 峰值（HTTP 路径
         // 已有同口径 1000 截断，spider 路径此前漏了）。

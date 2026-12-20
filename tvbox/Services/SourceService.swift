@@ -191,12 +191,17 @@ class SourceService {
     /// 保留叶子分类，以及没有任何子分类的独立根分类。
     static func leafCategories(from classList: [[String: Any]]) -> [MovieSort.SortData] {
         let categories = classList.compactMap { item -> (id: String, parentID: String, name: String)? in
-            let id = flexibleString(item["type_id"])
+            // type_id/type_name 是协议键；个别蜘蛛回 id/tid/name，
+            // 只认协议键时分类整表被丢（tid 真实值排查）。
+            let id = [item["type_id"], item["id"], item["tid"]]
+                .map(flexibleString).first { !$0.isEmpty } ?? ""
             guard !id.isEmpty else { return nil }
             return (
                 id: id,
-                parentID: flexibleString(item["type_pid"]),
-                name: item["type_name"] as? String ?? ""
+                parentID: [item["type_pid"], item["pid"], item["parent_id"]]
+                    .map(flexibleString).first { !$0.isEmpty } ?? "",
+                name: [item["type_name"], item["name"]]
+                    .map(flexibleString).first { !$0.isEmpty } ?? ""
             )
         }
         let parentIDs = Set(categories.compactMap { category in
@@ -219,8 +224,10 @@ class SourceService {
     static func parentIDs(from classList: [[String: Any]]) -> [String: String] {
         var parents: [String: String] = [:]
         for item in classList {
-            let id = flexibleString(item["type_id"])
-            let pid = flexibleString(item["type_pid"])
+            let id = [item["type_id"], item["id"], item["tid"]]
+                .map(flexibleString).first { !$0.isEmpty } ?? ""
+            let pid = [item["type_pid"], item["pid"], item["parent_id"]]
+                .map(flexibleString).first { !$0.isEmpty } ?? ""
             guard !id.isEmpty, !pid.isEmpty, pid != "0" else { continue }
             parents[id] = pid
         }
@@ -284,12 +291,19 @@ class SourceService {
             var defaults = filters ?? [:]
             var filled = false
             for filter in sortData.filters where defaults[filter.key] == nil {
-                if let first = filter.values.first, !first.v.isEmpty {
+                // 首项常是「全部」v=""，要跳过它取首个非空值，
+                // 旧版只看首项、为空即整组放弃重试。
+                if let first = filter.values.first(where: { !$0.v.isEmpty }) {
                     defaults[filter.key] = first.v
                     filled = true
                 }
             }
-            guard filled else { return videos }
+            guard filled else {
+                CrashLogStore.breadcrumb(
+                    "分类空无筛选默认值 站\(sourceBean.name) 分类\(sortData.name) "
+                    + "tid=\(sortData.id) 声明筛选\(sortData.filters.count)组")
+                return videos
+            }
             CrashLogStore.breadcrumb(
                 "分类空带筛选默认值重试 站\(sourceBean.name) 分类\(sortData.name)")
             return try await SpiderGatewayService.shared.category(
@@ -581,6 +595,9 @@ class SourceService {
         var failedCount = 0
         /// 有结果的站数（诊断区分搜了多少站 vs 多少站真出结果）。
         var sourcesWithResults = 0
+        /// 成功但回空的站名（全量单站结果数日志的聚合形态：
+        /// 93 站逐条面包屑会冲掉 96 条环，空站名单分段记）。
+        var emptySourceNames: [String] = []
     }
 
     /// 单站结果上限：网盘聚合一站可回上千条分享，全量上屏会让
@@ -592,7 +609,7 @@ class SourceService {
     static let searchTotalResultLimit = 3000
 
     private enum SourceSearchResult {
-        case success([Movie.Video])
+        case success([Movie.Video], String)
         case failure(String)
         case timedOut
     }
@@ -724,7 +741,7 @@ class SourceService {
                     break
                 }
                 switch result {
-                case .success(let videos):
+                case .success(let videos, let sourceName):
                     var appendedCount = 0
                     if videos.count > 2000 { outcome.truncated = true }
                     for video in videos.prefix(2000) {
@@ -738,6 +755,7 @@ class SourceService {
                         appendedCount += 1
                     }
                     if appendedCount > 0 { outcome.sourcesWithResults += 1 }
+                    else { outcome.emptySourceNames.append(sourceName) }
                     if appendedCount > 0 {
                         // 流式结果：先到先出，不等全站搜完。节流在
                         // 调用方（ViewModel 合并上屏），这里只保证
@@ -770,6 +788,10 @@ class SourceService {
                 + " 失败\(outcome.failedCount)"
                 + " 超时\(outcome.timedOutCount)"
                 + (Task.isCancelled ? " 已取消" : ""))
+        for chunkStart in stride(from: 0, to: outcome.emptySourceNames.count, by: 20) {
+            let chunk = outcome.emptySourceNames[chunkStart..<min(chunkStart + 20, outcome.emptySourceNames.count)]
+            CrashLogStore.breadcrumb("搜索空站 \(chunk.joined(separator: ","))")
+        }
         return outcome
     }
 
@@ -905,7 +927,7 @@ class SourceService {
                 race.setContinuation(continuation)
                 let searchTask = Task { [self] in
                     do {
-                        race.finish(.success(try await search(sourceBean: source, keyword: keyword)))
+                        race.finish(.success(try await search(sourceBean: source, keyword: keyword), source.name))
                     } catch is CancellationError {
                         race.finish(.failure("搜索已取消"))
                     } catch {
@@ -933,7 +955,7 @@ class SourceService {
         // 聚合站（TG搜/盘搜）成功必记条数：旧口径快成功
         // 有结果不记，诊断里 TG搜未见无法区分没开跑/
         // 已成功/被取消；普通站仍只记慢成功与空结果。
-        case .success(let videos) where elapsed >= 10
+        case .success(let videos, _) where elapsed >= 10
             || videos.isEmpty && source.type == 3
             || source.isSearchAggregator || source.isSearchOnly:
             CrashLogStore.breadcrumb(

@@ -1463,6 +1463,33 @@ class DetailViewModel: ObservableObject {
         // 代理缓存命中已拉段，只补新段。
         if byteLimit > initialLimit, fetched > 0,
            !Task.isCancelled {
+            // 10% 节点串行：首段完成同刻备机 load 与
+            // 续拉全速同起（13:53 备机 05:52:06 起、
+            // 续拉同刻突发），加正式 demand 三路抢同一
+            // 上游卡约 10 秒。等备机 load 结束（封顶
+            // 20 秒与备机 watchdog 同口径）再续拉，
+            // 百分比停 10% 数秒换正式不卡；切集就绪
+            // 由备机保证，不等续拉。
+            if source == "预载下一集" {
+                let standbyDeadline = Date()
+                    .addingTimeInterval(20)
+                var waitedStandby = false
+                while AetherPlayerSessionController
+                    .standbyInFlight(for: finalURL),
+                    Date() < standbyDeadline,
+                    !Task.isCancelled {
+                    waitedStandby = true
+                    try? await Task.sleep(
+                        nanoseconds: 500_000_000)
+                }
+                if waitedStandby {
+                    AppDiagnosticStore.shared
+                        .appendPreloadNote(
+                            "预载续拉等备机load结束再起 "
+                            + SparseMediaCache.shared
+                                .formalHealthNote)
+                }
+            }
             var full = fetched
             var continuationPath = "未续拉"
             if let preparedIdentity,
@@ -1479,6 +1506,7 @@ class DetailViewModel: ObservableObject {
                         upstreamString: resolvedURL,
                         headers: headers, byteLimit: byteLimit,
                         yieldToFormalPlayback: source == "预载下一集",
+                        paceContinuation: source == "预载下一集",
                         onProgress: reportProgress)
             } else if isHLS {
                 continuationPath = "HLS续拉"

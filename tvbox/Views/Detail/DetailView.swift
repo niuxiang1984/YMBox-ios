@@ -3408,8 +3408,8 @@ struct DetailView: View {
         if DiscTransitionWindowController.shared
             .snapshotRevealActive {
             deferExitWorkToFadeCompletion = true
-            DiscTransitionWindowController.shared
-                .clearSnapshotReveal()
+            // 不提前 clearSnapshotReveal：淡出要把快照
+            // 交棒到主窗盖层再淡（见控制器），淡完自清。
             DiscTransitionWindowController.shared
                 .fadeOutAndDismissAfterRenderedFrames(
                     frames: 16, duration: 0.12) {

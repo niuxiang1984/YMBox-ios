@@ -142,6 +142,9 @@ final class DiscTransitionWindowController {
         // reveal 全程，出场变成封面放大→黑屏→详情页
         // （用户 2026-12-15 录屏逐帧）。
         guard !isFadingOut else { return }
+        // 淡出盖层在途又进场：盖层先撤，转场窗接管。
+        mainWindowSnapshotCover?.removeFromSuperview()
+        mainWindowSnapshotCover = nil
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive })
@@ -279,6 +282,8 @@ final class DiscTransitionWindowController {
     /// 异常时快照窗卡死盖住详情。
     private var fadeWaitLink: DiscRevealDisplayLink?
     private var fadeWaitGeneration = 0
+    /// 交棒到主窗的快照盖层（见下）。
+    private var mainWindowSnapshotCover: UIImageView?
 
     func fadeOutAndDismissAfterRenderedFrames(
         frames: Int = 4,
@@ -287,16 +292,67 @@ final class DiscTransitionWindowController {
     ) {
         fadeWaitGeneration += 1
         let generation = fadeWaitGeneration
+        // 快照路径先把快照交棒到主窗再撤转场窗：
+        // 主窗被不透明转场窗盖住期间真页帧不提交到
+        // 合成器（layoutIfNeeded 只落布局），等多少帧
+        // 淡出露的都是主窗最后提交的黑帧，整页淡黑
+        // 0.12 秒、撤窗瞬间真页才回来（用户
+        // 2026-12-20 录屏 8.70–8.80s 亮度 83→1.5、
+        // 8.83s 回 83）。同图盖层移到主窗顶层后撤
+        // 转场窗，画面零变化，真页在盖层下正常渲染
+        // 提交，再淡盖层交叉。
+        var cover: UIImageView?
+        if snapshotRevealActive, let image = detailSnapshot,
+           let scene = window?.windowScene,
+           let main = scene.windows.first(where: {
+               $0 !== window && $0.windowLevel == .normal
+               && !$0.isHidden
+           }) {
+            let iv = UIImageView(image: image)
+            iv.contentMode = .scaleToFill
+            iv.clipsToBounds = true
+            iv.backgroundColor = .black
+            iv.isOpaque = true
+            iv.isUserInteractionEnabled = false
+            iv.frame = main.bounds
+            iv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            main.addSubview(iv)
+            mainWindowSnapshotCover?.removeFromSuperview()
+            mainWindowSnapshotCover = iv
+            cover = iv
+            isDismissHeld = false
+            isFadingOut = false
+            dismiss()
+        }
         var ticks = 0
         let link = DiscRevealDisplayLink()
         fadeWaitLink = link
+        let finishFade = { [weak self] in
+            guard let self else { return }
+            if let cover {
+                UIView.animate(withDuration: duration,
+                               animations: { cover.alpha = 0 },
+                               completion: { [weak self] _ in
+                    cover.removeFromSuperview()
+                    if self?.mainWindowSnapshotCover === cover {
+                        self?.mainWindowSnapshotCover = nil
+                    }
+                    self?.clearSnapshotReveal()
+                    completion?()
+                })
+            } else {
+                self.fadeOutAndDismiss(
+                    duration: duration, completion: completion)
+            }
+        }
         link.start(duration: 1.0) { [weak self] _ in
             guard let self, generation == self.fadeWaitGeneration
             else { return false }
             ticks += 1
             // 每帧强制主窗布局落定，真页终帧几何提交
             // 到合成器后再淡出交叉。
-            if let scene = self.window?.windowScene {
+            if let scene = (cover?.window ?? self.window)?
+                .windowScene {
                 for other in scene.windows
                 where other !== self.window {
                     other.layoutIfNeeded()
@@ -304,8 +360,7 @@ final class DiscTransitionWindowController {
             }
             guard ticks >= frames else { return true }
             self.fadeWaitLink = nil
-            self.fadeOutAndDismiss(
-                duration: duration, completion: completion)
+            finishFade()
             return false
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
@@ -314,8 +369,7 @@ final class DiscTransitionWindowController {
                   self.fadeWaitLink != nil else { return }
             self.fadeWaitLink?.stop()
             self.fadeWaitLink = nil
-            self.fadeOutAndDismiss(
-                duration: duration, completion: completion)
+            finishFade()
         }
     }
 
