@@ -925,8 +925,30 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 回到 15 秒才恢复全速，防阈值附近反复启停突发。
     private var preloadYielding = false
 
+    /// 已切集提升为正式目标的预载集键：用户切到该集
+    /// 后它就是正式播放，不再让路/被卡顿真停。旧版
+    /// 切集等待在途复用时预载仍按下一集口径让路
+    /// （正式集还是上一集、卡顿即暂停+取消在途块），
+    /// 首段被断块/让路拖住时等待无上限，切第6集
+    /// 解析占位 20 秒未出画（2026-12-20 14:17 诊断：
+    /// 预载 06:14:36 触发、断块补拉、卡顿真停块2，
+    /// 06:17:07 切集等复用到退出取消）。
+    private var promotedPreloadKey: String?
+
+    func promotePreloadToFormal(identity: String) {
+        lock.lock()
+        promotedPreloadKey =
+            PrebufferCacheService.cacheKey(for: identity)
+        preloadYielding = false
+        lock.unlock()
+    }
+
     func shouldYieldPreloadContinuation(key: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        if key == promotedPreloadKey {
+            preloadYielding = false
+            return false
+        }
         guard prefetchPlaying else {
             preloadYielding = false
             return false
@@ -992,6 +1014,12 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 爬帧是预载期最重的竞争者，领先不足时推迟起
     /// 备机，封顶 timeout 秒防切集无备机。
     func waitFormalHealthy(timeout: TimeInterval) async {
+        // 已切集提升：备机就是正式目标，不再等上一集
+        // 健康（旧版封顶 30 秒，切集等待复用被它拖住）。
+        lock.lock()
+        let promoted = promotedPreloadKey != nil
+        lock.unlock()
+        if promoted { return }
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline, !Task.isCancelled {
             if canStartNextPreload() { return }
@@ -1279,7 +1307,10 @@ final class SparseMediaCache: @unchecked Sendable {
         var tasks: [Task<BlockFetchOutcome, Never>] = []
         for (flightKey, flight) in inflightBlocks
         where flight.preloadOwned
-            && flight.externalWaiters == 0 {
+            && flight.externalWaiters == 0
+            && !(promotedPreloadKey.map {
+                flightKey.hasPrefix($0 + "|")
+            } ?? false) {
             tasks.append(flight.task)
             inflightBlocks.removeValue(forKey: flightKey)
         }

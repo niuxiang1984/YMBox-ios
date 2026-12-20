@@ -97,6 +97,31 @@ final class DiscTransitionWindowController {
             main.drawHierarchy(in: main.bounds,
                                afterScreenUpdates: false)
         }
+        // 快照本身是否黑的定性面包屑（2026-12-20
+        // 交棒盖层后淡黑仍有）：亮度近 0 = 拍到黑页，
+        // 盖层再对也淡黑；正常亮度则查盖层/真页提交。
+        if let detailSnapshot {
+            CrashLogStore.breadcrumb(
+                "详情快照捕获 亮度\(Self.meanLuminance(detailSnapshot)) 尺寸\(Int(detailSnapshot.size.width))x\(Int(detailSnapshot.size.height))")
+        }
+    }
+
+    private static func meanLuminance(_ image: UIImage) -> Int {
+        var pixels = [UInt8](repeating: 0, count: 8 * 8 * 4)
+        guard let ctx = CGContext(
+            data: &pixels, width: 8, height: 8,
+            bitsPerComponent: 8, bytesPerRow: 8 * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let cg = image.cgImage else { return -1 }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+        var sum = 0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            sum += Int(pixels[i]) * 299 / 1000
+                + Int(pixels[i + 1]) * 587 / 1000
+                + Int(pixels[i + 2]) * 114 / 1000
+        }
+        return sum / 64
     }
 
     /// 快照从光碟交棒点放大铺满。返回 false = 无
@@ -302,8 +327,19 @@ final class DiscTransitionWindowController {
         // 转场窗，画面零变化，真页在盖层下正常渲染
         // 提交，再淡盖层交叉。
         var cover: UIImageView?
-        if snapshotRevealActive, let image = detailSnapshot,
-           let scene = window?.windowScene,
+        // 不再要求 snapshotRevealActive：音频返回常无
+        // reveal（快照在但未展开）或转场窗已被 onChange
+        // 先撤，旧条件直接落回整窗 alpha 淡出露黑垫，
+        // 是交棒未覆盖路径（2026-12-20 真机仍淡黑）。
+        // 有快照就交棒，scene 无转场窗时取前台 scene。
+        let coverScene = window?.windowScene
+            ?? UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: {
+                    $0.activationState == .foregroundActive
+                })
+        if let image = detailSnapshot,
+           let scene = coverScene,
            let main = scene.windows.first(where: {
                $0 !== window && $0.windowLevel == .normal
                && !$0.isHidden
@@ -316,13 +352,21 @@ final class DiscTransitionWindowController {
             iv.isUserInteractionEnabled = false
             iv.frame = main.bounds
             iv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            iv.layer.zPosition = 9999
             main.addSubview(iv)
+            main.bringSubviewToFront(iv)
+            CrashLogStore.breadcrumb(
+                "快照盖层交棒 reveal活跃\(snapshotRevealActive) 亮度\(Self.meanLuminance(image))")
             mainWindowSnapshotCover?.removeFromSuperview()
             mainWindowSnapshotCover = iv
             cover = iv
             isDismissHeld = false
             isFadingOut = false
             dismiss()
+        }
+        if cover == nil {
+            CrashLogStore.breadcrumb(
+                "快照盖层未交棒 reveal活跃\(snapshotRevealActive) 有快照\(detailSnapshot != nil) 有转场窗\(window != nil)")
         }
         var ticks = 0
         let link = DiscRevealDisplayLink()
@@ -351,6 +395,11 @@ final class DiscTransitionWindowController {
             ticks += 1
             // 每帧强制主窗布局落定，真页终帧几何提交
             // 到合成器后再淡出交叉。
+            if let cover, let main = cover.superview {
+                // SwiftUI 更新/播放层卸载可能往主窗插视图
+                // 压过盖层，每帧把盖层顶回最上层。
+                main.bringSubviewToFront(cover)
+            }
             if let scene = (cover?.window ?? self.window)?
                 .windowScene {
                 for other in scene.windows
@@ -358,19 +407,34 @@ final class DiscTransitionWindowController {
                     other.layoutIfNeeded()
                 }
             }
+            CATransaction.flush()
             guard ticks >= frames else { return true }
             self.fadeWaitLink = nil
             finishFade()
             return false
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            [weak self] in
-            guard let self, generation == self.fadeWaitGeneration,
-                  self.fadeWaitLink != nil else { return }
-            self.fadeWaitLink?.stop()
-            self.fadeWaitLink = nil
-            finishFade()
+        // 兜底不许抢先淡出：主线程被卸载/删缓存堵住
+        // 超 0.6 秒时旧兜底在真页帧未提交就淡盖层，
+        // 正是淡黑。帧数未满只重排检查，封顶约 3 秒
+        // 才强制淡（防盖层卡死盖住详情）。
+        func fallbackCheck(remaining: Int) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                [weak self] in
+                guard let self,
+                      generation == self.fadeWaitGeneration,
+                      self.fadeWaitLink != nil else { return }
+                if ticks < frames, remaining > 0 {
+                    fallbackCheck(remaining: remaining - 1)
+                    return
+                }
+                CrashLogStore.breadcrumb(
+                    "快照盖层兜底淡出 已等帧\(ticks)/\(frames)")
+                self.fadeWaitLink?.stop()
+                self.fadeWaitLink = nil
+                finishFade()
+            }
         }
+        fallbackCheck(remaining: 4)
     }
 
     /// reveal 期间主窗口保持黑底：淡出撤窗时恢复原

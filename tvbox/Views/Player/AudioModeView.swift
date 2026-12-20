@@ -136,11 +136,15 @@ struct AudioModeView: View {
                 background
                     .contentShape(Rectangle())
                     .onTapGesture { showControls() }
-                if size.height >= size.width {
-                    portraitLayout(size: size, insets: insets)
-                } else {
-                    landscapeLayout(size: size, insets: insets)
+                Group {
+                    if size.height >= size.width {
+                        portraitLayout(size: size, insets: insets)
+                    } else {
+                        landscapeLayout(size: size, insets: insets)
+                    }
                 }
+                .environment(\.pageIsActive,
+                             !showLyricSearch && !showMarkPopup)
                 backButton(insets: insets, size: size)
                 if showMarkPopup {
                     markPopup(insets: insets)
@@ -202,10 +206,10 @@ struct AudioModeView: View {
                             .blur(radius: 40)
                     }
                     .overlay { Color.black.opacity(0.32) }
-                    .overlay { AudioWhiteFlowingLight() }
+                    .overlay { AudioWhiteFlowingLight(paused: showLyricSearch || showMarkPopup) }
                     .clipped()
             } else {
-                AudioWhiteFlowingLight()
+                AudioWhiteFlowingLight(paused: showLyricSearch || showMarkPopup)
             }
         }
         .ignoresSafeArea()
@@ -902,6 +906,9 @@ struct AudioModeView: View {
 
 struct VinylArtworkView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pageIsActive) private var pageIsActive
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var appeared = false
 
     let image: PlatformImage?
     let isPlaying: Bool
@@ -941,6 +948,8 @@ struct VinylArtworkView: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
+        .onAppear { appeared = true }
+        .onDisappear { appeared = false }
     }
 
     @ViewBuilder
@@ -950,7 +959,7 @@ struct VinylArtworkView: View {
             Circle().fill(Color.white.opacity(0.08))
             if let image {
                 SpinningCoverView(image: image,
-                                  spinning: isPlaying && !reduceMotion)
+                                  spinning: isPlaying && !reduceMotion && pageIsActive && appeared && scenePhase == .active)
             } else {
                 Image(systemName: "music.note")
                     .font(.system(size: size * 0.12, weight: .light))
@@ -1136,10 +1145,14 @@ private final class SpinningCoverUIView: UIView {
 
 /// 模糊背景上的白色流光（Yimi Music WhiteFlowingLight 照搬）。
 private struct AudioWhiteFlowingLight: View {
+    var paused: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pageIsActive) private var pageIsActive
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var appeared = false
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || paused || !pageIsActive || !appeared || scenePhase != .active)) { context in
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
             GeometryReader { geo in
                 ZStack {
@@ -1149,6 +1162,8 @@ private struct AudioWhiteFlowingLight: View {
             }
         }
         .allowsHitTesting(false)
+        .onAppear { appeared = true }
+        .onDisappear { appeared = false }
     }
 
     private func mist(t: Double, size: CGSize, speed: Double,

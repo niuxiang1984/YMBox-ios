@@ -74,6 +74,16 @@ struct AnimatedMistBackground: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.pageIsActive) private var pageIsActive
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var appeared = false
+
+    /// 页面动画仅显示时运行（用户 2026-12-20）：被 push
+    /// 盖住/切 Tab/onDisappear、进后台、页面未激活时
+    /// 雾效全停；回显示页才恢复。
+    private var animationPaused: Bool {
+        mistPaused || !pageIsActive || !appeared
+            || scenePhase != .active
+    }
 
     /// 红雾游走周期（秒，Android GradientCycleMs）。
     private static let mistPeriod: Double = 18
@@ -110,13 +120,15 @@ struct AnimatedMistBackground: View, Equatable {
                 // 机制下随上滑进度淡入（进度已是 smoothstep），
                 // 停顶进度为 0 时不渲染，海报区不出现。
                 if scrollMists, heroColor != nil, heroProgress > 0.01 {
-                    FlowingLightMists(paused: mistPaused || !pageIsActive)
+                    FlowingLightMists(paused: animationPaused)
                         .opacity(heroProgress)
                 }
             }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        .onAppear { appeared = true }
+        .onDisappear { appeared = false }
     }
 
     // MARK: Android 配色（ThemeGradientBackground 原值）
@@ -213,11 +225,11 @@ struct AnimatedMistBackground: View, Equatable {
                             dark: colorScheme == .dark),
                 alphaScale: (colorScheme == .dark ? 1.0 : 0.55)
                     * (1 - heroProgress),
-                paused: mistPaused || !pageIsActive, reduceMotion: reduceMotion)
+                paused: animationPaused, reduceMotion: reduceMotion)
                 .frame(width: size.width, height: size.height)
         } else {
             NativeMistView(kind: .theme(dark: colorScheme == .dark),
-                           alphaScale: 1, paused: mistPaused || !pageIsActive,
+                           alphaScale: 1, paused: animationPaused,
                            reduceMotion: reduceMotion)
                 .frame(width: size.width, height: size.height)
         }
@@ -227,7 +239,7 @@ struct AnimatedMistBackground: View, Equatable {
             mistContent(size: size, phase: 0.18)
         } else {
             TimelineView(.animation(minimumInterval: 1.0 / 20.0,
-                                    paused: mistPaused || !pageIsActive)) { timeline in
+                                    paused: animationPaused)) { timeline in
                 let elapsed = timeline.date.timeIntervalSinceReferenceDate
                 let phase = elapsed.truncatingRemainder(dividingBy: period) / period
                 mistContent(size: size, phase: phase)
@@ -363,8 +375,16 @@ struct FlowingLightMists: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.pageIsActive) private var pageIsActive
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var appeared = false
+
+    private var animationPaused: Bool {
+        paused || !pageIsActive || !appeared
+            || scenePhase != .active
+    }
 
     var body: some View {
+        Group {
         #if os(iOS)
         // 原生图层（2026-12-17）：两团雾预渲染羽化纹理，
         // 含互斥推开的轨迹采样成 CAKeyframeAnimation 交
@@ -372,7 +392,7 @@ struct FlowingLightMists: View {
         // rasterized 不再需要（纹理本身即离屏栅格）。
         GeometryReader { geo in
             NativeMistView(kind: .flowing(dark: (scheme ?? colorScheme) == .dark),
-                           alphaScale: 1, paused: paused || !pageIsActive,
+                           alphaScale: 1, paused: animationPaused,
                            reduceMotion: reduceMotion)
                 .frame(width: geo.size.width, height: geo.size.height)
         }
@@ -380,7 +400,7 @@ struct FlowingLightMists: View {
         .accessibilityHidden(true)
         #else
         TimelineView(.animation(minimumInterval: 1.0 / 30.0,
-                                paused: reduceMotion || paused || !pageIsActive)) { context in
+                                paused: reduceMotion || animationPaused)) { context in
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
             GeometryReader { geo in
                 ForEach(Array(glows.enumerated()), id: \.offset) { _, glow in
@@ -408,6 +428,9 @@ struct FlowingLightMists: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         #endif
+        }
+        .onAppear { appeared = true }
+        .onDisappear { appeared = false }
     }
 
     private struct Glow {
@@ -470,8 +493,8 @@ struct FlowingLightMists: View {
 extension View {
     /// 整页背景（其它页）：YMMusic 流光背景——深/浅底色 + 红绿
     /// 两团雾。设置/记录/追剧/收藏/历史/下载/搜索等页面统一用它。
-    func themedPageBackground() -> some View {
-        background { FlowingLightBackground() }
+    func themedPageBackground(paused: Bool = false) -> some View {
+        background { FlowingLightBackground(paused: paused) }
     }
 }
 
@@ -515,6 +538,7 @@ struct DetailSheetStyleModifier: ViewModifier {
                     // 现算，淡入首帧不卡。
                     FlowingLightBackground(paused: !settledLarge,
                                            scheme: colorScheme)
+                        .environment(\.pageIsActive, true)
                         .opacity(isLarge ? 1 : 0.001)
                     // 玻璃层常驻只淡出不卸载：卸载与雾启动同帧
                     // 曾间歇卡一下；opacity 0 不参与合成成本。
@@ -809,6 +833,13 @@ struct HomeHeroTintPreferenceKey: PreferenceKey {
 /// 宽度由外部布局决定（货架 110 / 网格列宽），与 `VodCardView` 规格一致。
 struct VodCardSkeleton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pageIsActive) private var pageIsActive
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var appeared = false
+
+    private var animationPaused: Bool {
+        !pageIsActive || !appeared || scenePhase != .active
+    }
 
     var body: some View {
         VStack(spacing: 6) {
@@ -827,6 +858,8 @@ struct VodCardSkeleton: View {
                 .padding(.horizontal, 14)
         }
         .accessibilityHidden(true)
+        .onAppear { appeared = true }
+        .onDisappear { appeared = false }
     }
 
     /// 扫光层：高光带横向扫过；减弱动态效果时不渲染。
@@ -838,10 +871,10 @@ struct VodCardSkeleton: View {
             // 的 position 关键帧，合成器逐帧；一屏 18 张骨架
             // 不再是 18 个 30fps TimelineView。周期 1.4s、
             // 带宽 0.6×宽、行程与旧公式一致，全屏同相位。
-            NativeShimmerView()
+            NativeShimmerView(paused: animationPaused)
                 .allowsHitTesting(false)
             #else
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: animationPaused)) { timeline in
                 GeometryReader { geometry in
                     let period: Double = 1.4
                     let elapsed = timeline.date.timeIntervalSinceReferenceDate
@@ -894,7 +927,14 @@ struct YimiPetalLoadingView: View {
     var progress: Double? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pageIsActive) private var pageIsActive
+    @Environment(\.scenePhase) private var scenePhase
     @State private var appeared = false
+    @State private var visible = false
+
+    private var animationPaused: Bool {
+        !pageIsActive || !visible || scenePhase != .active
+    }
 
     private static let gradientColors: [Color] = [
         Color(red: 0x2F / 255, green: 0x6B / 255, blue: 1),
@@ -917,10 +957,11 @@ struct YimiPetalLoadingView: View {
             // 合成器逐帧，主线程不再 60fps Canvas 画 360 点。
             // 形变/呼吸/旋转/色相周期与旧公式逐项一致。
             NativePetalView(size: size, progress: progress,
-                            reduceMotion: reduceMotion)
+                            reduceMotion: reduceMotion,
+                            paused: animationPaused)
                 .frame(width: size, height: size)
             #else
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion || animationPaused)) { timeline in
                 // 四叶峰值半径 = 0.5·size·0.80·(1+0.34+0.05)
                 // ≈ 0.556·size，超出 size 画布半宽，SwiftUI
                 // Canvas 按 frame 裁剪会切掉四角（Android
@@ -944,10 +985,12 @@ struct YimiPetalLoadingView: View {
         }
         .scaleEffect(appeared ? 1 : 0.55)
         .onAppear {
+            visible = true
             withAnimation(.spring(response: 0.55, dampingFraction: 0.55)) {
                 appeared = true
             }
         }
+        .onDisappear { visible = false }
         .accessibilityLabel(label ?? "正在加载")
     }
 
@@ -1377,11 +1420,14 @@ final class NativeMistUIView: UIView {
 // MARK: 骨架扫光原生层
 
 struct NativeShimmerView: UIViewRepresentable {
+    var paused: Bool = false
+
     func makeUIView(context: Context) -> NativeShimmerUIView {
         NativeShimmerUIView()
     }
 
     func updateUIView(_ view: NativeShimmerUIView, context: Context) {
+        view.setPaused(paused)
         view.rebuildIfNeeded()
     }
 }
@@ -1389,6 +1435,23 @@ struct NativeShimmerView: UIViewRepresentable {
 final class NativeShimmerUIView: UIView {
     private let band = CAGradientLayer()
     private var builtSize = CGSize.zero
+    private var isPaused = false
+
+    func setPaused(_ paused: Bool) {
+        guard paused != isPaused else { return }
+        isPaused = paused
+        if paused {
+            layer.speed = 0
+            layer.timeOffset = layer.convertTime(
+                CACurrentMediaTime(), from: nil)
+        } else {
+            layer.speed = 1
+            layer.timeOffset = 0
+            layer.beginTime = 0
+            builtSize = .zero
+            rebuildIfNeeded()
+        }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1442,6 +1505,7 @@ struct NativePetalView: UIViewRepresentable {
     let size: CGFloat
     var progress: Double?
     var reduceMotion: Bool
+    var paused: Bool = false
 
     func makeUIView(context: Context) -> NativePetalUIView {
         NativePetalUIView()
@@ -1449,15 +1513,16 @@ struct NativePetalView: UIViewRepresentable {
 
     func updateUIView(_ view: NativePetalUIView, context: Context) {
         view.configure(size: size, progress: progress,
-                       reduceMotion: reduceMotion)
+                       reduceMotion: reduceMotion, paused: paused)
     }
 }
 
 final class NativePetalUIView: UIView {
     private var configKey = ""
     private var pending: (size: CGFloat, progress: Double?,
-                          reduceMotion: Bool)?
+                          reduceMotion: Bool, paused: Bool)?
     private var outerLayer: CALayer?
+    private var isPaused = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1468,8 +1533,22 @@ final class NativePetalUIView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:)") }
 
-    func configure(size: CGFloat, progress: Double?, reduceMotion: Bool) {
-        pending = (size, progress, reduceMotion)
+    func configure(size: CGFloat, progress: Double?,
+                   reduceMotion: Bool, paused: Bool = false) {
+        pending = (size, progress, reduceMotion, paused)
+        if paused != isPaused {
+            isPaused = paused
+            if paused {
+                layer.speed = 0
+                layer.timeOffset = layer.convertTime(
+                    CACurrentMediaTime(), from: nil)
+            } else {
+                layer.speed = 1
+                layer.timeOffset = 0
+                layer.beginTime = 0
+                configKey = ""
+            }
+        }
         let key = "\(size)-\(reduceMotion)-\(bounds.width)x\(bounds.height)"
         if key != configKey, bounds.width > 0 {
             configKey = key
@@ -1494,7 +1573,8 @@ final class NativePetalUIView: UIView {
         super.layoutSubviews()
         if let pending {
             configure(size: pending.size, progress: pending.progress,
-                      reduceMotion: pending.reduceMotion)
+                      reduceMotion: pending.reduceMotion,
+                      paused: pending.paused)
         }
     }
 

@@ -255,6 +255,8 @@ struct ContentView: View {
                 configurationContent {
                     LiveView(onExit: { selectedTab = 0 })
                 }
+                .environment(\.pageIsActive,
+                             settingsVM.pendingMultiRepoSelection == nil)
             }
             padTabPage(4) {
                 SettingsView()
@@ -264,6 +266,8 @@ struct ContentView: View {
             }
             if selectedTab == 5 {
                 configurationContent { SearchView(onClose: { selectedTab = 0 }) }
+                    .environment(\.pageIsActive,
+                                 settingsVM.pendingMultiRepoSelection == nil)
             }
         }
         .background {
@@ -325,7 +329,7 @@ struct ContentView: View {
     ) -> some View {
         if padVisitedTabs.contains(tab) {
             content()
-                .environment(\.pageIsActive, selectedTab == tab)
+                .environment(\.pageIsActive, selectedTab == tab && settingsVM.pendingMultiRepoSelection == nil)
                 .opacity(selectedTab == tab ? 1 : 0)
                 .allowsHitTesting(selectedTab == tab)
                 .accessibilityHidden(selectedTab != tab)
@@ -383,19 +387,23 @@ struct ContentView: View {
         TabView(selection: $selectedTab) {
             Tab("首页", systemImage: "house", value: 0) {
                 configurationContent { HomeView() }
+                    .environment(\.pageIsActive, selectedTab == 0 && settingsVM.pendingMultiRepoSelection == nil)
             }
             Tab("记录", systemImage: "clock.arrow.circlepath", value: 1) {
                 RecordsView()
+                    .environment(\.pageIsActive, selectedTab == 1 && settingsVM.pendingMultiRepoSelection == nil)
             }
             if !hideLiveTab {
                 Tab("直播", systemImage: "tv", value: 2) {
                     configurationContent {
                         LiveView(onExit: { selectedTab = 0 })
                     }
+                    .environment(\.pageIsActive, selectedTab == 2 && settingsVM.pendingMultiRepoSelection == nil)
                 }
             }
             Tab("我的", systemImage: "person", value: 4) {
                 SettingsView()
+                    .environment(\.pageIsActive, selectedTab == 4 && settingsVM.pendingMultiRepoSelection == nil)
                     .safeAreaInset(edge: .bottom) {
                         Color.clear.frame(height: DockLayout.bottomInset(legacy: 96))
                     }
@@ -405,6 +413,7 @@ struct ContentView: View {
             // 右上只留三点按钮。
             Tab("搜索", systemImage: "magnifyingglass", value: 5, role: .search) {
                 configurationContent { SearchView(onClose: { selectedTab = 0 }) }
+                    .environment(\.pageIsActive, selectedTab == 5 && settingsVM.pendingMultiRepoSelection == nil)
             }
         }
         // 上滑收缩：滚动时 dock 缩到左边成一个圆钮（系统
@@ -441,9 +450,11 @@ struct ContentView: View {
     private var legacyTabView: some View {
         TabView(selection: $selectedTab) {
             configurationContent { HomeView() }
+                .environment(\.pageIsActive, selectedTab == 0 && settingsVM.pendingMultiRepoSelection == nil)
                 .tag(0)
                 .toolbar(.hidden, for: .tabBar)
             RecordsView()
+                .environment(\.pageIsActive, selectedTab == 1 && settingsVM.pendingMultiRepoSelection == nil)
                 .tag(1)
                 .toolbar(.hidden, for: .tabBar)
             if !hideLiveTab {
@@ -451,17 +462,20 @@ struct ContentView: View {
                 configurationContent {
                     LiveView(onExit: { selectedTab = 0 })
                 }
+                .environment(\.pageIsActive, selectedTab == 2 && settingsVM.pendingMultiRepoSelection == nil)
                 .tag(2)
                 .toolbar(.hidden, for: .tabBar)
             }
             // 我的直达设置；底部留白避开悬浮底栏。
             SettingsView()
+                .environment(\.pageIsActive, selectedTab == 4 && settingsVM.pendingMultiRepoSelection == nil)
                 .safeAreaInset(edge: .bottom) {
                     Color.clear.frame(height: DockLayout.bottomInset(legacy: 96))
                 }
                 .tag(4)
                 .toolbar(.hidden, for: .tabBar)
             configurationContent { SearchView(onClose: { selectedTab = 0 }) }
+                .environment(\.pageIsActive, selectedTab == 5 && settingsVM.pendingMultiRepoSelection == nil)
                 .tag(5)
                 .toolbar(.hidden, for: .tabBar)
         }

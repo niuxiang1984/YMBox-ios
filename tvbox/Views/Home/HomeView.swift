@@ -106,14 +106,25 @@ struct HomeView: View {
                         // 雾气漂移，不与逐帧重绘抢帧（90 秒
                         // 周期无感）：三团大半径径向渐变 20fps
                         // 重栅格是横滑偶发掉帧的背景开销。
-                        mistPaused: isImmersive
+                        // 详情已 push（播放/光碟动画都在详情
+                        // 层）时首页雾效 CA 仍在合成器跑，
+                        // pageIsActive 手机端恒 true 挡不住，
+                        // 按导航栈非空暂停（审计 2026-12-20）。
+                        mistPaused: !navigationPath.isEmpty
+                            || activeSheet != nil
+                            || (isImmersive
                             && (pullDistance > 0.5 || isPullRefreshing
-                                || holdOffset > 0.5 || heroSliding),
+                                || holdOffset > 0.5 || heroSliding)),
                         dark: colorScheme == .dark
                     )
                         .ignoresSafeArea()
                         .id(seedColorHex)
                     content(containerSize: containerSize)
+                        // 进详情/分类/历史或弹窗/搜索覆盖时，
+                        // 首页轮播/骨架/花瓣全停，只显示页运行。
+                        .environment(\.pageIsActive,
+                                     navigationPath.isEmpty
+                                        && activeSheet == nil)
                         // 无 Hero 时底色是浅色主题底，分区文字不能再用白色，
                         // 否则浅色模式下标题白底白字看不见。
                         .environment(\.homeHeroTextColor,
@@ -130,6 +141,9 @@ struct HomeView: View {
                         // 期间不出现（用户 2026-12-12 纠正口径）。
                         if isImmersive, isPullRefreshing {
                             YimiPetalLoadingView(size: 40, progress: nil)
+                                .environment(\.pageIsActive,
+                                             navigationPath.isEmpty
+                                                && activeSheet == nil)
                                 .allowsHitTesting(false)
                         }
                     }

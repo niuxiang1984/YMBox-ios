@@ -52,10 +52,11 @@ struct CategoryListView: View {
                     }
                 }
                 content
+                    .environment(\.pageIsActive, !showFilterSheet)
             }
             .padding(.vertical, 12)
         }
-        .background(FlowingLightBackground())
+        .background(FlowingLightBackground(paused: showFilterSheet))
         .navigationTitle(ConfigCenterLink.displayName(forCategory: sort.name))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

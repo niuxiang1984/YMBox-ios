@@ -1642,16 +1642,49 @@ class DetailViewModel: ObservableObject {
            let inflight = prepareTasks[key] {
             AppDiagnosticStore.shared.appendPreloadNote(
                 "等待在途预载复用 第\(selectedEpisodeIndex + 1)集 来源\(reason)")
+            // 切集即提升：该集已是正式目标，预载不再
+            // 按下一集口径让路/被卡顿真停（14:17 切
+            // 第6集时首段正被让路+断块拖住）。
+            SparseMediaCache.shared.promotePreloadToFormal(
+                identity: cacheIdentity(
+                    flag: flag, index: selectedEpisodeIndex,
+                    episodeID: episodeID))
             // 等待在途期间保留上一集尾帧，不卸载播放器挂占位。
+            // 等待封顶 8 秒：旧版无上限等整份首段拉完，
+            // 慢源/断块时解析占位 20 秒+不出画；正式
+            // 解析本身约 0.4 秒，超时取消在途预载转
+            // 正式解析，已落盘块经代理命中不浪费。
             playbackResolveTask = Task { [weak self] in
-                _ = await inflight.value
+                let finished = await withTaskGroup(
+                    of: Bool.self) { group in
+                    group.addTask {
+                        _ = await inflight.value
+                        return true
+                    }
+                    group.addTask {
+                        try? await Task.sleep(
+                            nanoseconds: 8_000_000_000)
+                        return false
+                    }
+                    let first = await group.next() ?? false
+                    group.cancelAll()
+                    return first
+                }
                 guard let self, !Task.isCancelled,
                       self.playbackResolveToken == token else { return }
-                if self.consumePreparedIfFresh(key: key, reason: reason) {
+                if finished,
+                   self.consumePreparedIfFresh(key: key, reason: reason) {
                     return
                 }
-                AppDiagnosticStore.shared.appendPreloadNote(
-                    "在途预载未备成 第\(self.selectedEpisodeIndex + 1)集 来源\(reason) 转正式解析")
+                if !finished {
+                    self.prepareTasks[key]?.cancel()
+                    self.prepareTasks.removeValue(forKey: key)
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "等待在途预载超时8s 第\(self.selectedEpisodeIndex + 1)集 来源\(reason) 转正式解析")
+                } else {
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "在途预载未备成 第\(self.selectedEpisodeIndex + 1)集 来源\(reason) 转正式解析")
+                }
                 self.formalResolve(episodeID: episodeID, flag: flag,
                                    token: token)
             }

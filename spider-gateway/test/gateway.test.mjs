@@ -922,8 +922,11 @@ test("init ext restores object/array type, plain strings untouched", () => {
   assert.equal(parseInitExt(""), "");
   const config = compatStartConfig({ tgsou: {}, pans: { list: [] } });
   assert.deepEqual(config.wogg, {});
+  assert.deepEqual(config.muou, {});
   assert.deepEqual(config.pans, { list: [] });
-  assert.equal("anything" in config, true);
+  // bundle 内部会 structuredClone(config)，Proxy 会抛
+  // "Object could not be cloned"（luyett 添加失败真机）。
+  assert.deepEqual(structuredClone(config).wogg, {});
 });
 
 test("CatVod runner only inherits non-credentialed proxy URLs", () => {

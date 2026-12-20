@@ -55,7 +55,7 @@ struct RecordsView: View {
                     DownloadsView(manager: .shared)
                 }
             }
-            .themedPageBackground()
+            .themedPageBackground(paused: true)
             .enableSwipeBack()
             .navigationTitle(segment == .downloads ? "下载管理" : "记录")
             #if os(iOS)

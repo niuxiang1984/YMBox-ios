@@ -52,6 +52,9 @@ struct HeroCarouselView: View {
     var onSlideStateChange: (Bool) -> Void = { _ in }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pageIsActive) private var pageIsActive
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var appeared = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
     /// 当前展示下标（分页滑动无限循环，取模回绕，前后页并排渲染）。
@@ -536,10 +539,18 @@ struct HeroCarouselView: View {
         .task { loadTmdb() }
         // 16s 自动轮播（滑动过渡同手动）；切张/松手都重启计时。
         // Reduce Motion 不自动播。
-        .task(id: currentIndex * 100_000 + dragEndCount) {
-            guard videos.count > 1, !reduceMotion else { return }
+        .onAppear { appeared = true }
+        .onDisappear { appeared = false }
+        // 轮播仅首页显示时运行：进详情/弹窗/切 Tab/后台
+        // 计时任务随门控取消，回首页重新计 16 秒。
+        .task(id: "\(currentIndex)-\(dragEndCount)-\(pageIsActive)-\(appeared)-\(scenePhase == .active)") {
+            guard videos.count > 1, !reduceMotion,
+                  pageIsActive, appeared,
+                  scenePhase == .active else { return }
             try? await Task.sleep(nanoseconds: 16_000_000_000)
-            guard !Task.isCancelled, !isDragging else { return }
+            guard !Task.isCancelled, !isDragging,
+                  pageIsActive, appeared,
+                  scenePhase == .active else { return }
             slide(by: 1, duration: 0.65)
         }
     }

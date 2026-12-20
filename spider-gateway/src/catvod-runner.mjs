@@ -327,19 +327,26 @@ export function parseInitExt(ext) {
 }
 
 // start 配置空段兜底：写死的段名表漏了 wogg/muou 等站的段，
-// 蜘蛛读 config.<段>.<字段> 无可选链即抛错回空/失败。Proxy
-// 对未知段回空对象（与已列空段同口径，蜘蛛走自身默认/配置
-// 中心 db），已知段与枚举/序列化行为不变。
+// 蜘蛛读 config.<段>.<字段> 无可选链即抛错回空/失败。不能用
+// Proxy 兜未知段：bundle 内部 structuredClone(config) 直接抛
+// "Object could not be cloned"，luyett 添加即失败（2026-12-20
+// 真机）。改为普通对象预填已知段名（含网盘聚合各站段），
+// 可克隆、可序列化，蜘蛛走自身默认/配置中心 db。
+const COMPAT_SECTION_NAMES = [
+  "wogg", "muou", "erxiao", "zhizhen", "ouge", "labi", "huban",
+  "duoduo", "kuaiying", "huajuan", "shandian", "wanou", "juying",
+  "pansou", "tgchannel", "tgsou", "panlian", "filejin", "wouniu",
+  "wanoujuhe", "jying", "dongpian", "duse", "gyweb", "lxyy",
+  "bilibili_all", "danmu", "quark", "uc", "baidu", "ali", "pan123",
+  "tianyi", "y115", "xunlei", "pikpak", "sharemount", "mycloud",
+  "dudb", "live", "cms", "sites", "pans", "t4", "catpaw"
+];
 export function compatStartConfig(sections) {
-  return new Proxy(sections, {
-    get(target, property, receiver) {
-      if (typeof property === "string" && !(property in target)) return {};
-      return Reflect.get(target, property, receiver);
-    },
-    has(target, property) {
-      return typeof property === "string" ? true : Reflect.has(target, property);
-    }
-  });
+  const config = { ...sections };
+  for (const name of COMPAT_SECTION_NAMES) {
+    if (!(name in config)) config[name] = {};
+  }
+  return config;
 }
 
 export function normalizePlayerResult(result, episodeID) {

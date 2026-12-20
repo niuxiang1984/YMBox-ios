@@ -104,7 +104,7 @@ struct FollowView: View {
                 calendarList
             }
         }
-        .themedPageBackground()
+        .themedPageBackground(paused: manageOpen || selectedItem != nil)
         .enableSwipeBack()
         .navigationTitle(embeddedInRecords ? "记录" : "追剧日历")
         #if os(iOS)

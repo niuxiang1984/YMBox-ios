@@ -61,6 +61,8 @@ struct LiveView: View {
     @State private var livePageResetting = false
     private let clockTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
     @State private var playerTimeControlObserver: NSKeyValueObservation?
+    @Environment(\.pageIsActive) private var pageIsActive
+    @Environment(\.scenePhase) private var scenePhase
     #if os(macOS)
     @State private var sleepPreventionOwner = UUID()
     #endif
@@ -86,9 +88,11 @@ struct LiveView: View {
             if isFullScreen {
                 Color.black.ignoresSafeArea()
             } else {
-                FlowingLightBackground()
+                FlowingLightBackground(
+                    paused: showEpgSheet || showSettingsSheet)
             }
 
+            Group {
             if viewModel.channelGroups.isEmpty {
                 if ApiConfig.shared.isLoaded {
                     emptyState
@@ -99,6 +103,9 @@ struct LiveView: View {
             } else {
                 readyContent
             }
+            }
+            .environment(\.pageIsActive,
+                         !showEpgSheet && !showSettingsSheet)
         }
         #if os(iOS)
         .navigationBarHidden(true)
@@ -110,8 +117,8 @@ struct LiveView: View {
             viewModel.loadChannels()
             updateClock()
         }
-        .onReceive(clockTimer) { _ in updateClock() }
-        .onReceive(speedTimer) { _ in updateLiveSpeed(); updateDvrState() }
+        .onReceive(clockTimer) { _ in if pageIsActive, scenePhase == .active { updateClock() } }
+        .onReceive(speedTimer) { _ in if pageIsActive, scenePhase == .active { updateLiveSpeed(); updateDvrState() } }
         .onChange(of: viewModel.currentChannel?.currentUrl) { _, newValue in
             playbackStarted = false
             resetDvrState()

@@ -259,7 +259,7 @@ struct SettingsView: View {
                 .padding(.bottom, DockLayout.settingsContentBottomPadding)
                 .settingsDockScroll()
             }
-            .themedPageBackground()
+            .themedPageBackground(paused: showDiagnostic || showAbout || showingPicker != .none)
             .settingsDockAutoHide()
             .enableSwipeBack()
             .navigationTitle(settingsHomeTitle)
@@ -371,7 +371,7 @@ struct SettingsView: View {
             .padding(.bottom, DockLayout.settingsContentBottomPadding)
             .settingsDockScroll()
         }
-        .themedPageBackground()
+        .themedPageBackground(paused: showApiInput || showLocalBundleImporter || settingsVM.pendingMultiRepoSelection != nil || showingPicker != .none)
         .settingsDockAutoHide()
         .navigationTitle("配置管理")
         #if os(iOS)
@@ -1053,7 +1053,7 @@ struct SettingsView: View {
             .padding(.bottom, DockLayout.settingsContentBottomPadding)
             .settingsDockScroll()
         }
-        .themedPageBackground()
+        .themedPageBackground(paused: showingPicker != .none)
         .settingsDockAutoHide()
         .navigationTitle("主题设置")
         #if os(iOS)
@@ -1185,7 +1185,7 @@ struct SettingsView: View {
             .padding(.bottom, DockLayout.settingsContentBottomPadding)
             .settingsDockScroll()
         }
-        .themedPageBackground()
+        .themedPageBackground(paused: showingPicker != .none)
         .settingsDockAutoHide()
         .navigationTitle("播放设置")
         .onAppear {
@@ -1333,7 +1333,7 @@ struct SettingsView: View {
             .padding(.bottom, DockLayout.settingsContentBottomPadding)
             .settingsDockScroll()
         }
-        .themedPageBackground()
+        .themedPageBackground(paused: showingPicker != .none)
         .settingsDockAutoHide()
         .navigationTitle("偏好设置")
         #if os(iOS)

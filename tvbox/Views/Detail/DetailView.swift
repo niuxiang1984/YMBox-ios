@@ -377,6 +377,26 @@ struct DetailView: View {
     /// 播出日历全部单集（按播出日期排序）。
     @State private var calendarEpisodes: [TmdbEpisodeInfo] = []
     @State private var showCalendar = false
+    @State private var detailAppeared = false
+    @Environment(\.pageIsActive) private var pageIsActive
+    @Environment(\.scenePhase) private var scenePhase
+
+    /// 任一详情弹窗/抽屉盖住详情时，详情雾效/轮播/
+    /// 骨架/花瓣全停，只显示的弹窗页运行。
+    private var detailSheetPresented: Bool {
+        showDownloadSelection || showEpisodeSheet
+            || showSourceSwitch || showCalendar
+            || selectedCast != nil || showSynopsisSheet
+            || showTrailer || similarKeyword != nil
+            || stillViewerIndex != nil
+    }
+    private var detailAnimationsActive: Bool {
+        pageIsActive && detailAppeared
+            && scenePhase == .active
+            && !showFullScreen && !discEntering
+            && !discExiting && !discRevealing
+            && !discExitBlackHold && !detailSheetPresented
+    }
     @State private var selectedCast: CastMember?
     @State private var trailerKey: String?
     @State private var showTrailer = false
@@ -832,7 +852,7 @@ struct DetailView: View {
                                        // （用户 2026-12-19 回归报告；
                                        // 手势层/状态栏退回均未动此
                                        // 路径，收尾同帧叠加才是源）。
-                                       mistPaused: discRevealing || discEntering || showFullScreen || discExitBlackHold)
+                                       mistPaused: !detailAnimationsActive)
                     .ignoresSafeArea()
                     .opacity((discExiting || showFullScreen)
                              && !discRevealing ? 0 : 1)
@@ -844,6 +864,7 @@ struct DetailView: View {
                 // 露一帧横屏海报图（用户 2026-12-15），隐藏后
                 // 只剩黑底+缓冲花瓣。
                 content(size: containerSize, topInset: geometry.safeAreaInsets.top)
+                    .environment(\.pageIsActive, detailAnimationsActive)
                     .opacity((discExiting || showFullScreen)
                              && !discRevealing ? 0 : 1)
 
@@ -1125,11 +1146,12 @@ struct DetailView: View {
         }
         // 海报样式=轮播：仅详情头图 10 秒交叉淡入轮换 TMDB 海报组（交叉淡入淡出）；
         // 固定/随机档不启动。Reduce Motion 不自动轮换。
-        .task(id: "posterRoll|\(tmdbMatch?.id ?? 0)|\(TmdbSettings.posterStyle)|\(detailHeroUsesVerticalPoster(size: detailContainerSize))") {
-            detailPosterRollIndex = 0
+        .task(id: "posterRoll|\(tmdbMatch?.id ?? 0)|\(TmdbSettings.posterStyle)|\(detailHeroUsesVerticalPoster(size: detailContainerSize))|\(detailAnimationsActive)") {
+            // 门控开关重启任务不重置下标：回详情保留当前张。
             // 只在头图实际显示竖海报时轮播（iPad 横屏 backdrop
             // 不轮、旋转切回竖屏时 task 重启从首张起）。
-            guard TmdbSettings.posterStyle == 2, !reduceMotion,
+            guard detailAnimationsActive,
+                  TmdbSettings.posterStyle == 2, !reduceMotion,
                   detailHeroUsesVerticalPoster(size: detailContainerSize),
                   let match = tmdbMatch,
                   match.preferredPosterPaths.count > 1 else { return }
@@ -1143,6 +1165,11 @@ struct DetailView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
                 guard !Task.isCancelled else { return }
+                // 播放/光碟进出场期不轮播：详情在播放层下
+                // 每 10 秒改状态重绘整页+海报交叉淡入，
+                // 与播放解码/转场抢主线程与合成器
+                // （审计 2026-12-20）。
+                guard detailAnimationsActive else { continue }
                 withAnimation(.easeInOut(duration: 0.8)) {
                     detailPosterRollIndex = (detailPosterRollIndex + 1) % count
                 }
@@ -1158,9 +1185,11 @@ struct DetailView: View {
             await preloadDanmaku()
         }
         .onAppear {
+            detailAppeared = true
             CrashLogStore.breadcrumb("进详情页")
             DockVisibilityStore.shared.hide(dockToken)
         }
+        .onDisappear { detailAppeared = false }
         .onChange(of: viewModel.errorMessage) { _, message in
             // 有详情时的播放类错误走 Toast；无详情时由空状态文案承载。
             if let message, !message.isEmpty, viewModel.vodInfo != nil {

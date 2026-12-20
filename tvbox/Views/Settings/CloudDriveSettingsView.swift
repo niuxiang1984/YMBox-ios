@@ -42,7 +42,7 @@ struct CloudDriveSettingsView: View {
             .padding(.bottom, DockLayout.settingsContentBottomPadding)
             .settingsDockScroll()
         }
-        .themedPageBackground()
+        .themedPageBackground(paused: showConfigCenter)
         .settingsDockAutoHide()
         .navigationTitle("网盘设置")
         .onAppear { refreshToken += 1 }
