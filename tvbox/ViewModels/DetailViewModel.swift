@@ -196,6 +196,7 @@ class DetailViewModel: ObservableObject {
     private var nextPreloadTask: Task<Void, Never>?
     private var nextPreloadArmedKey: String?
     private var nextPreloadLastFailAt: Date?
+    private var nextPreloadDeferLogAt: Date?
     /// 在途预备任务（key 与 preparedPlaybacks 同口径）：
     /// 点播撞上在途预载时等待复用同一解析，不取消重解析。
     private var prepareTasks: [String: Task<Bool, Never>] = [:]
@@ -1057,9 +1058,27 @@ class DetailViewModel: ObservableObject {
         else { return }
         if let failAt = nextPreloadLastFailAt,
            Date().timeIntervalSince(failAt) < 30 { return }
+        // 健康门：frontier 到尾≠正式领先够。百分比同批
+        // 引入的续拉/备机 load 是新增竞争者，领先不足
+        // 时启动即卡 5 秒+（2026-12-20，用户：以前没
+        // 百分比提示时不卡）。领先<8s/卡顿/未知先不
+        // 启动，进度 tick 重试；临近切集兜底放行。
+        if !imminent,
+           !SparseMediaCache.shared.canStartNextPreload() {
+            if nextPreloadDeferLogAt.map({
+                Date().timeIntervalSince($0) >= 30
+            }) ?? true {
+                nextPreloadDeferLogAt = Date()
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "预载下一集延后 正式未健康 "
+                    + SparseMediaCache.shared.formalHealthNote)
+            }
+            return
+        }
         nextPreloadArmedKey = key
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限200MB frontier到片尾=\(frontierDone) 临近兜底=\(imminent)")
+            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限200MB frontier到片尾=\(frontierDone) 临近兜底=\(imminent) "
+            + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
         let byteLimit = 200 * 1024 * 1024
         // 百分比 100% 判定与预备并行等：预拉满 200MB
@@ -1328,6 +1347,10 @@ class DetailViewModel: ObservableObject {
             // 超等备机窗口（2026-12-15 诊断两次超时转
             // 正式 load 8.2 秒）；从头 load 吃预拉片头
             // 快速就绪，接管后 seek 到片头点补齐。
+            if source == "预载下一集" {
+                await SparseMediaCache.shared
+                    .waitFormalHealthy(timeout: 30)
+            }
             AetherPlayerSessionController.preloadStandby(
                 url: url, headers: headers, subtitles: subtitles,
                 source: source, startPosition: 0,
@@ -1385,6 +1408,12 @@ class DetailViewModel: ObservableObject {
                          tmdbTitleForSkipMarks]
                 .map { AppSettings.skipMarks(show: $0).intro }
                 .max() ?? 0
+            // 备机 load+scrub 爬帧最重：正式领先不足
+            // 推迟起备机（封顶 30 秒），续拉让路同口径。
+            if source == "预载下一集" {
+                await SparseMediaCache.shared
+                    .waitFormalHealthy(timeout: 30)
+            }
             AetherPlayerSessionController.preloadStandby(
                 url: url, headers: headers, subtitles: subtitles,
                 source: source,

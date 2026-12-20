@@ -908,10 +908,50 @@ final class SparseMediaCache: @unchecked Sendable {
         }
         guard let formalKey, formalKey != key else { return false }
         if playbackStruggling { return true }
-        if let ahead = playbackBufferAheadSeconds, ahead < 8 {
+        // 领先未知（seek 后 buffered 清零/首帧未报）按
+        // 不健康让路：旧版未知放行，预载正好在 seek
+        // 恢复期与正式 demand 抢上游（百分比一走就
+        // 卡 5 秒，2026-12-20）。
+        guard let ahead = playbackBufferAheadSeconds else {
             return true
         }
-        return false
+        return ahead < 8
+    }
+
+    /// 下一集预载启动健康门（Rex 口径补全）：frontier
+    /// 到片尾只证明落盘拉完，不证明正式播放领先够
+    /// （洞内 miss/scrub 爬帧仍在吃上游）。Rex 单读
+    /// 者本集缓冲完才预载、无第二消费者；我们解析+
+    /// 首段+续拉+备机 load 全是新增竞争者，启动前
+    /// 须正式领先 >=8 墙钟秒且不卡顿。临近切集由
+    /// 调用方兜底放行防裸奔。
+    func canStartNextPreload() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if playbackStruggling { return false }
+        guard let ahead = playbackBufferAheadSeconds else {
+            return false
+        }
+        return ahead >= 8
+    }
+
+    /// 正式健康快照（预载触发面包屑对账）。
+    var formalHealthNote: String {
+        lock.lock(); defer { lock.unlock() }
+        let ahead = playbackBufferAheadSeconds.map {
+            String(format: "%.1f", $0)
+        } ?? "未知"
+        return "领先\(ahead)s 卡顿\(playbackStruggling)"
+    }
+
+    /// 等正式播放健康（备机 load 前）：备机 load+scrub
+    /// 爬帧是预载期最重的竞争者，领先不足时推迟起
+    /// 备机，封顶 timeout 秒防切集无备机。
+    func waitFormalHealthy(timeout: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline, !Task.isCancelled {
+            if canStartNextPreload() { return }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
     }
 
     /// 上游实际到达字节累计（网速平滑口径）：正式
