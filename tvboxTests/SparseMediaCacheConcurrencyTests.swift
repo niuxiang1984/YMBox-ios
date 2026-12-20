@@ -57,6 +57,16 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
             1)
     }
 
+    func testPreloadYieldWaitCapInitialSegmentShort() {
+        // 首段短让路防短集整集被拖完，续拉长让路。
+        XCTAssertEqual(
+            SparseMediaCache.preloadYieldWaitCap(
+                initialSegment: true), 5)
+        XCTAssertEqual(
+            SparseMediaCache.preloadYieldWaitCap(
+                initialSegment: false), 30)
+    }
+
     func testDesiredConcurrencyYieldingDropsToOne() {
         // 让路档 2 路（聚合限速节拍兜底，单路受
         // CDN 单连接限速到不了档位速率）；卡顿/

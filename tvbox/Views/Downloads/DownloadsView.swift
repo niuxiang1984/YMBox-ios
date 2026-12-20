@@ -8,6 +8,10 @@ struct DownloadsView: View {
     @State private var selecting = false
     @State private var selection: Set<UUID> = []
     @State private var confirmBatchRemoval = false
+    /// 点行/点播放按钮要播的那集（程序化导航，不用行内
+    /// NavigationLink：行 onTapGesture 会吞掉 link 的点击，
+    /// 只剩长按能触发——用户 2026-12-20 真机报）。
+    @State private var playingItem: OfflineDownload?
 
     var body: some View {
         Group {
@@ -22,9 +26,13 @@ struct DownloadsView: View {
                             .listRowBackground(Color.clear)
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                guard selecting else { return }
-                                if selection.contains(item.id) { selection.remove(item.id) }
-                                else { selection.insert(item.id) }
+                                if selecting {
+                                    if selection.contains(item.id) { selection.remove(item.id) }
+                                    else { selection.insert(item.id) }
+                                } else if item.status == .completed,
+                                          manager.localURL(for: item) != nil {
+                                    playingItem = item
+                                }
                             }
                     }
                 }
@@ -66,6 +74,16 @@ struct DownloadsView: View {
             }
         }
         .themedPageBackground()
+        .navigationDestination(isPresented: Binding(
+            get: { playingItem != nil },
+            set: { if !$0 { playingItem = nil } }
+        )) {
+            if let item = playingItem {
+                OfflinePlaybackView(queue: OfflinePlaybackQueue.make(
+                    from: manager.downloads, startingAt: item,
+                    localURL: { manager.localURL(for: $0) }))
+            }
+        }
         .confirmationDialog("删除这份下载及其本地文件？", isPresented: Binding(
             get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
         ), titleVisibility: .visible) {
@@ -145,11 +163,9 @@ struct DownloadsView: View {
             switch item.status {
             case .completed:
                 if manager.localURL(for: item) != nil {
-                    NavigationLink {
-                        OfflinePlaybackView(queue: OfflinePlaybackQueue.make(
-                            from: manager.downloads, startingAt: item,
-                            localURL: { manager.localURL(for: $0) }))
-                    } label: { Label("播放", systemImage: "play.fill") }
+                    Button { playingItem = item } label: {
+                        Label("播放", systemImage: "play.fill")
+                    }
                     .buttonStyle(.borderedProminent).tint(AppTheme.primary)
                 } else {
                     Button("重新下载") { perform { try manager.resume(item.id) } }

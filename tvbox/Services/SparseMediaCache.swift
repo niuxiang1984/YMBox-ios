@@ -1191,14 +1191,17 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 备机，封顶 timeout 秒防切集无备机。
     func waitFormalHealthy(timeout: TimeInterval) async {
         // 已切集提升：备机就是正式目标，不再等上一集
-        // 健康（旧版封顶 30 秒，切集等待复用被它拖住）。
-        lock.lock()
-        let promoted = promotedPreloadKey != nil
-        lock.unlock()
-        if promoted { return }
+        // 健康。提升可能发生在等待中途（短集预载
+        // 未备完就切集），须每轮复查：旧版只在入口
+        // 查一次，等待中切集仍等满 30 秒，预备登记
+        // 被拖住、切集等待复用超时转正式解析
+        // （2026-12-20 22:44 归墟环第14集）。
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline, !Task.isCancelled {
-            if canStartNextPreload() { return }
+            lock.lock()
+            let promoted = promotedPreloadKey != nil
+            lock.unlock()
+            if promoted || canStartNextPreload() { return }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
     }
@@ -1726,6 +1729,21 @@ final class SparseMediaCache: @unchecked Sendable {
         return 2.5
     }
 
+    /// 预载让路单轮等待上限：触发门领先>=8 秒，
+    /// 让路门领先<15 秒进入——领先 8-15 秒触发后
+    /// 首段立刻让路，旧版单块等满 30 秒，短集
+    /// （约60秒/2倍速整集30墙钟秒）预载这集完成
+    /// 下集整集没动静（2026-12-20 22:44 第14集
+    /// 触发领先10.2秒、30秒后切集仍未备完）。
+    /// 首段只短等 5 秒就按 0.75MB/s 限速推进
+    /// （串行队列下本集预缓存已完成、正式读缓存，
+    /// 正式未命中仍真停在途块兜底）；续拉保持
+    /// 30 秒长让路不抢正式播放。
+    static func preloadYieldWaitCap(
+        initialSegment: Bool) -> TimeInterval {
+        initialSegment ? 5 : 30
+    }
+
     /// 预载限速延迟：首段与续拉同口径自适应封顶，
     /// <15 秒领先由让路暂停处理。
     private var preloadPaceLogAt = Date.distantPast
@@ -1762,6 +1780,7 @@ final class SparseMediaCache: @unchecked Sendable {
         headers: [String: String], byteLimit: Int,
         yieldToFormalPlayback: Bool = false,
         paceContinuation: Bool = false,
+        initialSegment: Bool = false,
         onProgress: (@Sendable (Int, Int64) -> Void)? = nil
     ) async -> Int {
         guard let upstream = URL(string: upstreamString) else { return 0 }
@@ -1808,7 +1827,9 @@ final class SparseMediaCache: @unchecked Sendable {
                         var waited: TimeInterval = 0
                         while shouldYieldPreloadContinuation(
                                 key: key),
-                              waited < 30, !Task.isCancelled {
+                              waited < Self.preloadYieldWaitCap(
+                                  initialSegment: initialSegment),
+                              !Task.isCancelled {
                             if waited == 0 {
                                 log("预载续拉让路正式播放 暂停续拉")
                             }
@@ -1857,9 +1878,26 @@ final class SparseMediaCache: @unchecked Sendable {
                                     .timeIntervalSince(
                                         blockStartedAt))
                             if delay > 0 {
-                                try? await Task.sleep(
-                                    nanoseconds: UInt64(
-                                        delay * 1_000_000_000))
+                                // 限速延迟分片睡：切集提升后
+                                // 本集已是正式目标，不再按
+                                // 下一集口径等满限速延迟
+                                // （4MB 块 0.75MB/s 延迟约
+                                // 5 秒，短集切集等待复用
+                                // 被它拖过 8 秒封顶）。
+                                var remaining = delay
+                                while remaining > 0,
+                                      !Task.isCancelled {
+                                    lock.lock()
+                                    let promoted =
+                                        promotedPreloadKey == key
+                                    lock.unlock()
+                                    if promoted { break }
+                                    let step = min(remaining, 0.5)
+                                    try? await Task.sleep(
+                                        nanoseconds: UInt64(
+                                            step * 1_000_000_000))
+                                    remaining -= step
+                                }
                             }
                         }
                         break
@@ -1900,7 +1938,9 @@ final class SparseMediaCache: @unchecked Sendable {
                 if yieldToFormalPlayback {
                     var waited: TimeInterval = 0
                     while shouldYieldPreloadContinuation(key: key),
-                          waited < 30, !Task.isCancelled {
+                          waited < Self.preloadYieldWaitCap(
+                              initialSegment: initialSegment),
+                          !Task.isCancelled {
                         try? await Task.sleep(
                             nanoseconds: 500_000_000)
                         waited += 0.5

@@ -183,6 +183,36 @@ final class PrebufferCacheService {
         isHLSContent(urlString) && !isOwnProxyURL(urlString)
     }
 
+    /// 夸克极速类转码 HLS 直连判定（对齐 Rex，2026-12-20）：
+    /// Rex 单连接 IO + 猫源 headers 原样透传秒播；我们套
+    /// 自家代理改写 playlist、分片经 URLSession 转发，
+    /// 分片上游回 400、代理转 502，正式/预缓存/备机/
+    /// 片头预拉多路全堵。此类线首播绕自家代理、原地址
+    /// + headers 直交引擎（AE httpHeaders），不净化
+    /// （净化另拉一次 playlist 消费一次性签名）、不预拉
+    /// 分片落盘；失败链再回退代理档试一次。代价：本线
+    /// 无落盘预缓存/缓存条（代理本就拉不到分片，无损失）。
+    /// 判定以线路名「极速」为主（上游常藏 spider 回环
+    /// 后看不见真 host），host 明示 quark 的 HLS 同口径。
+    nonisolated static func shouldDirectPlayHLS(
+        flag: String, urlString: String
+    ) -> Bool {
+        guard isHLS(urlString) else { return false }
+        if flag.contains("极速") { return true }
+        let host = URL(string: urlString)?.host?.lowercased() ?? ""
+        return host.contains("quark")
+    }
+
+    /// 诊断用请求头名清单（只记名不记值）：分片 400 时
+    /// 对照猫源给了哪些头、代理/引擎带了哪些头。
+    nonisolated static func headerNamesNote(
+        _ headers: [String: String]
+    ) -> String {
+        let names = effectiveHeaders(headers).keys
+            .map { $0.lowercased() }.sorted()
+        return names.isEmpty ? "无" : names.joined(separator: ",")
+    }
+
     /// 采集站防盗链默认头：站点/猫源没给 UA 时补浏览器
     /// UA（引擎直连已有同口径，代理拉 playlist/分片旧版
     /// 用 CFNetwork 默认 UA，许多采集 CDN 直接 403/502）。
@@ -1227,7 +1257,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 logFetchFailure(route: route, url: url,
-                                detail: "非HTTP响应")
+                                detail: "非HTTP响应", headers: headers)
                 return nil
             }
             // 远程重定向落到本机不跟随消费；上游本身是
@@ -1242,7 +1272,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
                   !finalIsOwnProxy, !redirectedToLoopback
             else {
                 logFetchFailure(route: route, url: url,
-                                detail: "HTTP \(http.statusCode)")
+                                detail: "HTTP \(http.statusCode)",
+                                headers: headers)
                 return nil
             }
             SparseMediaCache.shared
@@ -1250,7 +1281,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
             return (data, http)
         } catch {
             logFetchFailure(route: route, url: url,
-                            detail: "错误码\((error as NSError).code)")
+                            detail: "错误码\((error as NSError).code)",
+                            headers: headers)
             return nil
         }
     }
@@ -1259,7 +1291,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
     /// 不带地址参数）：502 定性到 playlist 还是分片、
     /// 403 防盗链还是 404 分片错位。
     private static func logFetchFailure(route: String, url: URL,
-                                        detail: String) {
+                                        detail: String,
+                                        headers: [String: String]) {
         fetchLogLock.lock()
         let now = Date()
         let shouldLog = now.timeIntervalSince(lastFetchFailureLog) > 10
@@ -1272,7 +1305,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
         }.joined(separator: ".")
         Task { @MainActor in
             AppDiagnosticStore.shared.appendCacheNote(
-                "采集代理上游失败 \(route) \(detail) host=\(masked)")
+                "采集代理上游失败 \(route) \(detail) host=\(masked) 头名=\(PrebufferCacheService.headerNamesNote(headers))")
         }
     }
 
