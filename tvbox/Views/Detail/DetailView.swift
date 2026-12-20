@@ -3803,7 +3803,6 @@ struct DetailView: View {
             lastPersistedProgress = 0
             saveHistoryForCurrentEpisode()
         }
-        return moved
     }
 
     /// TMDB 集元数据按集号索引（选集弹窗切线路对齐用；
@@ -4153,6 +4152,7 @@ struct DetailView: View {
             lastPersistedProgress = 0
             saveHistoryForCurrentEpisode()
         }
+        return moved
     }
 
     /// 光碟进场结束（或 Reduce Motion）后无动画呈现全屏播放器，
