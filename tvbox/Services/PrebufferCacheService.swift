@@ -413,28 +413,16 @@ final class PrebufferCacheService {
         config.timeoutIntervalForResource = 30
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
-        guard let (data, _) = try? await session.data(from: playlistURL),
+        guard let (data, playlistResponse) = try? await session.data(from: playlistURL),
+              (playlistResponse as? HTTPURLResponse).map({
+                  (200..<300).contains($0.statusCode)
+              }) ?? false,
               let text = String(data: data, encoding: .utf8) else { return 0 }
         // 主 playlist：先跟随第一个变体（同样经代理改写）。
-        var segmentURLs: [URL] = []
-        var segmentDurations: [Double] = []
-        var pendingDuration = 0.0
-        for line in text.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("#EXTINF:") {
-                pendingDuration = Double(
-                    trimmed.dropFirst(8)
-                        .split(separator: ",").first ?? "") ?? 0
-                continue
-            }
-            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
-                  let url = URL(string: PrebufferProxyServer.encodedSegmentURI(trimmed),
-                                relativeTo: playlistURL)?
-                      .absoluteURL else { continue }
-            segmentURLs.append(url)
-            segmentDurations.append(pendingDuration)
-            pendingDuration = 0
-        }
+        let parsed = SparseMediaCache.parsePlaylistLines(
+            text, base: playlistURL)
+        let segmentURLs = parsed.urls.compactMap { URL(string: $0) }
+        let segmentDurations = parsed.durations
         // 主 playlist 单/多变体都跟随第一个变体：多变体
         // 旧版把变体 playlist 当分片拉，片头预拉字节与
         // 时长全错位、续拉清单为空。
@@ -476,7 +464,14 @@ final class PrebufferCacheService {
             let bytes = await withTaskGroup(of: Int.self) { group in
                 for url in window {
                     group.addTask {
-                        (try? await session.data(from: url))?.0.count ?? 0
+                        // 只计 2xx 非空分片：代理转上游拒绝
+                        // 回 502 空体旧版计 0 尚可，带错误体
+                        // 时会把错误页字节算成预拉进度。
+                        guard let (data, response) = try? await session.data(from: url),
+                              (response as? HTTPURLResponse).map({
+                                  (200..<300).contains($0.statusCode)
+                              }) ?? false else { return 0 }
+                        return data.count
                     }
                 }
                 var sum = 0
@@ -964,7 +959,17 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 return Self.httpResponse(status: 502, body: Data(),
                                          contentType: "text/plain")
             }
+            let segKey = queue.sync(execute: {
+                sessionCacheKeys[request.query["t"] ?? ""]
+            })
             Task.detached(priority: .utility) {
+                // 落盘受设置上限守卫：超上限淘汰后仍装
+                // 不下只转发不写（播放不受影响），防片尾
+                // 引擎缓冲分片顶爆上限堵死连续预缓存。
+                guard SparseMediaCache.shared
+                    .shouldCacheExternalWrite(
+                        bytes: Int64(data.count), key: segKey)
+                else { return }
                 try? FileManager.default.createDirectory(
                     at: PrebufferCacheService.segmentsDirectory,
                     withIntermediateDirectories: true)
@@ -1002,13 +1007,31 @@ final class PrebufferProxyServer: @unchecked Sendable {
         var upstreams: [String] = []
         var durations: [Double] = []
         var pendingDuration = 0.0
-        for rawLine in text.split(separator: "\n") {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        for rawLine in normalized.split(separator: "\n") {
             let line = String(rawLine)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if line.hasPrefix("#EXTINF:") {
                 pendingDuration = Double(
                     line.dropFirst(8).split(separator: ",").first
                         ?? "") ?? 0
+            } else if line.hasPrefix("#EXT-X-PART:")
+                || line.hasPrefix("#EXT-X-MAP:"),
+                      let uri = SparseMediaCache
+                        .playlistURIAttribute(line),
+                      let absolute = URL(
+                        string: encodedSegmentURI(uri),
+                        relativeTo: base)?
+                        .absoluteURL.absoluteString,
+                      PrebufferCacheService.validatedHTTPURL(absolute)
+                        != nil,
+                      !PrebufferCacheService.isOwnProxyURL(absolute),
+                      !PrebufferCacheService.isHLSContent(absolute) {
+                upstreams.append(absolute)
+                durations.append(SparseMediaCache
+                    .playlistDurationAttribute(line))
             } else if !line.isEmpty, !line.hasPrefix("#"),
                       let absolute = URL(
                         string: encodedSegmentURI(line),
@@ -1033,6 +1056,9 @@ final class PrebufferProxyServer: @unchecked Sendable {
         // 端口非法时整表不改写，分片按原地址直连，
         // 绝不产出 http://127.0.0.1:0/... 之类坏地址。
         guard port != 0 else { return text }
+        let text = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
         func proxied(_ uri: String) -> String {
             let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
             let lower = trimmed.lowercased()

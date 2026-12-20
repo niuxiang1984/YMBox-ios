@@ -447,24 +447,44 @@ final class AetherPlayerSessionController: ObservableObject {
                     return
                 }
                 engine.pause()
-                // load 返回只代表可播。旧版等缓冲涨到起播
-                // 点+8 秒封顶 4 秒才标就绪，用户点播等备机
-                // 2.5 秒超时转正式 load 后备机才完成，双
-                // load 浪费。改等 +4 秒封顶 1.5 秒即就绪
-                // 接管，暂停待命期间生产者继续涨缓冲。
-                let bufferDeadline = Date().addingTimeInterval(1.5)
+                // load 返回只代表 playlist/容器探通，不代表
+                // 分片拉得到：夸克极速 HLS 分片上游 400 时
+                // load 照样返回、缓冲恒 0，旧版等 1.5 秒
+                // 到期无条件标就绪，预载 0KB 显示 100%、
+                // 切集消费死地址首帧永不到（2026-12-20
+                // 《心诉》第4集 nativeItemFailed）。
+                // 就绪须有真实缓冲（起播点+2 秒）或首帧；
+                // 等满 6 秒仍无缓冲判备机失败，消费门据此
+                // 重新解析，不挂假 100%。
+                let bufferDeadline = Date().addingTimeInterval(6)
                 while Date() < bufferDeadline,
                       !Task.isCancelled,
                       standbyGeneration == generation,
                       standbyURLString == url.absoluteString,
                       engine.clock.bufferedPosition
-                          < standbyStartPosition + 4 {
+                          < standbyStartPosition + 2,
+                      !engine.hasFirstFrameReadyForDisplay {
                     try? await Task.sleep(nanoseconds: 200_000_000)
                 }
                 guard !Task.isCancelled,
                       standbyGeneration == generation,
                       standbyURLString == url.absoluteString else {
                     engine.stop()
+                    return
+                }
+                guard engine.clock.bufferedPosition
+                        >= standbyStartPosition + 2
+                        || engine.hasFirstFrameReadyForDisplay else {
+                    standbyReady = false
+                    standbyInFlight = false
+                    standbyFailedURLString = url.absoluteString
+                    standbyWatchdog?.cancel()
+                    standbyWatchdog = nil
+                    standbyEngine = nil
+                    standbyURLString = nil
+                    engine.stop()
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "备机预load失败 \(source) load返回但缓冲0s无首帧 分片上游不可达 回退重新解析")
                     return
                 }
                 standbyReady = true

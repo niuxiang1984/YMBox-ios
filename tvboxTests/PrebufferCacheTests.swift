@@ -83,6 +83,27 @@ final class PrebufferCacheTests: XCTestCase {
             "https://cdn.example.com/vod/seg1.ts")
     }
 
+    func testParsePlaylistURIPartsAndCRLineEndings() {
+        // LL-HLS/fMP4 分片只在 URI 属性里、\r 换行：
+        // 旧版清单为空整轮 playlist为空退避、0MB。
+        let base = URL(string: "https://cdn.example.com/vod/index.m3u8")!
+        let content = "#EXTM3U\r#EXT-X-MAP:URI=\"init.mp4\"\r"
+            + "#EXT-X-PART:DURATION=1.5,URI=\"part1.m4s\"\r"
+            + "#EXT-X-PART:DURATION=1.5,URI=\"part2.m4s\"\r"
+        let parsed = SparseMediaCache.parsePlaylistLines(
+            content, base: base)
+        XCTAssertEqual(parsed.urls.count, 3)
+        XCTAssertTrue(parsed.urls[0].hasSuffix("/vod/init.mp4"))
+        XCTAssertEqual(parsed.durations, [0, 1.5, 1.5])
+        let segments = PrebufferProxyServer.playlistSegments(
+            content, base: base)
+        XCTAssertEqual(segments.upstreams.count, 3)
+        let rewritten = PrebufferProxyServer.rewritePlaylist(
+            content, base: base, port: 18080, token: "tok")
+        XCTAssertEqual(
+            rewritten.components(separatedBy: "/seg?u=").count - 1, 3)
+    }
+
     func testIsHLSDetection() {
         XCTAssertTrue(PrebufferCacheService.isHLS(
             "https://cdn.example.com/vod/index.m3u8?token=1"))

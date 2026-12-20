@@ -76,6 +76,11 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 抢连接），恢复播放或播放点明显推进才重启。
     private var capStoppedKey: String?
     private var capStoppedFraction: Double = 0
+    /// 本轮未拉满（单片洞/上游失败）结束记录：轮询
+    /// 60 秒内不反复重启扫已缓存分片重试坏片，播放点
+    /// 越过前沿或冷却过后才续拉到上限/片尾。
+    private var incompletePrefetchKey: String?
+    private var incompletePrefetchAt = Date.distantPast
     /// 滚动淘汰保留播放点后方余量：直链 16 块=64MB、
     /// HLS 20 个分片，小回拖/引擎回读不至于立刻重拉。
     private static let rollingKeepBehindBlocks: Int64 = 16
@@ -1821,6 +1826,16 @@ final class SparseMediaCache: @unchecked Sendable {
         return true
     }
 
+    /// 代理 /seg 落盘守卫：引擎按需分片旧版无上限
+    /// 直写，片尾缓冲/预载分片把总量顶过设置上限，
+    /// 连续预缓存再被预留挡住只拉一部分。超上限先
+    /// 滚动淘汰，仍装不下只转发不落盘。
+    func shouldCacheExternalWrite(bytes: Int64,
+                                  key: String?) -> Bool {
+        guard let key else { return true }
+        return canWrite(bytes: bytes, key: key)
+    }
+
     func totalCachedBytes() -> Int64 {
         lock.lock()
         let cached = approxTotalBytes
@@ -2557,6 +2572,11 @@ final class SparseMediaCache: @unchecked Sendable {
         // 新范围进来即生效，不等切集。
         let forceRestart = forceRestart || rangeChanged
         lastPrefetchRequest = (proxyURL, fraction, playing, range)
+        // 范围变化（中途设片尾/时长后到）：旧任务终点
+        // 是旧范围，锚点距离小旧版不重启、继续拉过
+        // 片尾。先真停旧任务，后面按新范围重启/挂起。
+        let rangeChangedRunning = rangeChanged
+            && prefetchKey == key && prefetchTask != nil
         if preloadPausesPrefetch, preloadPriorityCount > 0 {
             // 临近片尾预载优先：轮询只更新挂起点，
             // 不重启本集预缓存抢下一集预载带宽；
@@ -2688,7 +2708,8 @@ final class SparseMediaCache: @unchecked Sendable {
             // 2 倍速播放点）也重启到播放点重新向前拉，
             // 不然一直在播放点后面补、缓存条看着不动。
             prefetchPlaying = playing
-            if !Self.shouldRestartPrefetchForPosition(
+            if !rangeChangedRunning,
+               !Self.shouldRestartPrefetchForPosition(
                 fraction: fraction, anchor: previousAnchor,
                 frontier: continuousFrontier,
                 forceRestart: forceRestart) {
@@ -2705,6 +2726,13 @@ final class SparseMediaCache: @unchecked Sendable {
                 lock.unlock()
                 return
             }
+        }
+        if prefetchTask == nil, incompletePrefetchKey == key,
+           !forceRestart,
+           Date().timeIntervalSince(incompletePrefetchAt) < 60,
+           fraction <= continuousFrontier + 0.01 {
+            lock.unlock()
+            return
         }
         if prefetchTask == nil, prefetchCompletedKey == key,
            !forceRestart,
@@ -2833,13 +2861,21 @@ final class SparseMediaCache: @unchecked Sendable {
             prefetchTask = nil
             prefetchKey = nil
             if prefetchState == "连续预缓存中" {
-                // 循环自然跑完=拉到集尾。达上限不再走这
-                // 里：播放中滚动淘汰等待、暂停达上限有
-                // 专门状态，旧版把达上限也标完成，播放
-                // 点没越过前沿前永不续拉/或反复空转。
-                prefetchState = "连续预缓存完成"
-            }
-            if prefetchState.contains("完成") {
+                // 只有前沿真到范围终点（片尾开始）才算
+                // 完成。单片失败留洞/窗口停住时前沿未到
+                // 终点，旧版一律标完成，轮询守卫挡住续
+                // 拉，HLS 只缓存一部分、不按上限拉满。
+                let upper = prefetchRanges[key]?.upperBound ?? 1
+                if continuousFrontier >= upper - 0.001 {
+                    prefetchState = "连续预缓存完成"
+                    prefetchCompletedKey = key
+                    incompletePrefetchKey = nil
+                } else {
+                    prefetchState = "连续预缓存未拉满（待续拉）"
+                    incompletePrefetchKey = key
+                    incompletePrefetchAt = Date()
+                }
+            } else if prefetchState.contains("完成") {
                 prefetchCompletedKey = key
             }
         }
@@ -3238,6 +3274,15 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 任务内复查最新范围终点：中途设片尾/时长后到
+    /// 时旧任务派发不得越过新片尾（轮询重启前的窗口
+    /// 也截停）。播放点已进片尾同样停派发。
+    private func prefetchDispatchUpper(key: String,
+                                       fallback: Double) -> Double {
+        lock.lock(); defer { lock.unlock() }
+        return prefetchRanges[key]?.upperBound ?? fallback
+    }
+
     private func noteContinuousFrontier(_ frontier: Double) {
         lock.lock()
         continuousFrontier = max(continuousFrontier, frontier)
@@ -3402,7 +3447,15 @@ final class SparseMediaCache: @unchecked Sendable {
                         // 派发窗口只领先连续前沿 64 块：
                         // 前沿块慢时不无限扫已缓存区/派远块，
                         // 保证播放点前方连续性优先。
-                        while nextIndex < blockCount,
+                        let liveUpper = self.prefetchDispatchUpper(
+                            key: ctx.key,
+                            fallback: range.upperBound)
+                        let liveBlockCount = min(
+                            blockCount,
+                            Self.prefetchEndBlock(
+                                total: total,
+                                upperFraction: liveUpper))
+                        while nextIndex < liveBlockCount,
                               nextIndex < frontierIndex + 64 {
                             let index = nextIndex
                             nextIndex += 1
@@ -3630,6 +3683,8 @@ final class SparseMediaCache: @unchecked Sendable {
         var attempts: [Int: Int] = [:]
         var consecutiveFailures = 0
         var stopped = false
+        var holeIndices: Set<Int> = []
+        var holeRetryPassDone = false
 
         func markCompleted(_ index: Int) {
             completed.insert(index)
@@ -3666,8 +3721,21 @@ final class SparseMediaCache: @unchecked Sendable {
                     if !retryQueue.isEmpty {
                         candidate = retryQueue.removeFirst()
                     } else {
-                        while nextIndex < endIndex,
-                              nextIndex < frontierIndex + 64 {
+                        // 单片失败留洞时窗口不再被前沿+64
+                        // 堵死：顺序派发继续向后拉到上限/
+                        // 片尾，洞片最后补一轮。旧版一洞
+                        // 停在约 64 片处只缓存一部分。
+                        let liveUpper = self.prefetchDispatchUpper(
+                            key: ctx.key,
+                            fallback: range.upperBound)
+                        let liveEnd = liveUpper >= 1
+                            ? segmentURLs.count
+                            : min(endIndex,
+                                  segmentIndex(at: liveUpper) + 1)
+                        while nextIndex < liveEnd,
+                              nextIndex < frontierIndex + 64
+                                || holeIndices.contains(
+                                    frontierIndex) {
                             let index = nextIndex
                             nextIndex += 1
                             if alreadyCached(index) {
@@ -3730,6 +3798,18 @@ final class SparseMediaCache: @unchecked Sendable {
                                 success, attempt)
                     }
                 }
+                if inFlight == 0, !stopped, !Task.isCancelled,
+                   !holeRetryPassDone, !holeIndices.isEmpty,
+                   nextIndex >= endIndex {
+                    // 补洞一轮：坏片可能是瞬时拒绝，拉满
+                    // 其余分片后重试一次再判定未拉满。
+                    holeRetryPassDone = true
+                    retryQueue.append(contentsOf: holeIndices.sorted())
+                    holeIndices.removeAll()
+                    for index in retryQueue { attempts[index] = 0 }
+                    consecutiveFailures = 0
+                    continue
+                }
                 guard inFlight > 0,
                       let result = await group.next() else { break }
                 inFlight -= 1
@@ -3738,6 +3818,7 @@ final class SparseMediaCache: @unchecked Sendable {
                     continue
                 }
                 if result.success {
+                    holeIndices.remove(result.index)
                     attempts.removeValue(forKey: result.index)
                     consecutiveFailures = 0
                     // 占用记账由代理 /seg 写盘时
@@ -3765,15 +3846,19 @@ final class SparseMediaCache: @unchecked Sendable {
                     continue
                 }
                 attempts.removeValue(forKey: result.index)
+                holeIndices.insert(result.index)
                 consecutiveFailures += 1
-                // 最终失败片按旧口径跳过保前沿推进，
-                // 播放到该片时引擎经代理现拉；连续
-                // 3 片失败判定源不可用停本轮。
-                markCompleted(result.index)
+                // 失败片不标完成：旧版跳过保前沿推进，
+                // 分片全 400 时前沿假涨到 94%、缓存条
+                // 假连续（2026-12-20 夸克极速 HLS）。
+                // 单片失败留洞，播放到该片引擎现拉；
+                // 连续 3 片失败判定源不可用并起退避，
+                // 旧版只改状态不退避，播放器 5 秒轮询
+                // 每轮重启、并发重置 4 路空转撞 502。
                 if consecutiveFailures >= 3 {
-                    lock.lock()
-                    prefetchState = "连续预缓存不可用（分片拉取失败）"
-                    lock.unlock()
+                    markPrefetchUnavailable(
+                        key: ctx.key,
+                        state: "连续预缓存不可用（分片拉取失败）")
                     stopped = true
                 }
             }
@@ -3822,13 +3907,33 @@ final class SparseMediaCache: @unchecked Sendable {
         var urls: [String] = []
         var durations: [Double] = []
         var pendingDuration = 0.0
-        for line in text.split(separator: "\n") {
+        // \r 单独换行同样切行；分片只在 URI 属性里
+        // （LL-HLS EXT-X-PART / fMP4 EXT-X-MAP / I-frame
+        // 变体）时旧版清单为空、整轮 playlist为空退避
+        // （2026-12-20 HTTP200 59271B无分片行）。
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        for line in normalized.split(separator: "\n") {
             let trimmed = line.trimmingCharacters(
                 in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("#EXTINF:") {
                 pendingDuration = Double(
                     trimmed.dropFirst(8)
                         .split(separator: ",").first ?? "") ?? 0
+                continue
+            }
+            if trimmed.hasPrefix("#EXT-X-PART:")
+                || trimmed.hasPrefix("#EXT-X-MAP:")
+                || trimmed.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") {
+                if let uri = Self.playlistURIAttribute(trimmed) {
+                    urls.append(URL(
+                        string: PrebufferProxyServer
+                            .encodedSegmentURI(uri),
+                        relativeTo: base)?.absoluteString ?? uri)
+                    durations.append(
+                        Self.playlistDurationAttribute(trimmed))
+                }
                 continue
             }
             guard !trimmed.isEmpty, !trimmed.hasPrefix("#")
@@ -3841,6 +3946,23 @@ final class SparseMediaCache: @unchecked Sendable {
             pendingDuration = 0
         }
         return (urls, durations)
+    }
+
+    static func playlistURIAttribute(_ line: String) -> String? {
+        guard let range = line.range(of: "URI=\""),
+              let end = line[range.upperBound...]
+                .firstIndex(of: "\"") else { return nil }
+        let uri = String(line[range.upperBound..<end])
+        return uri.isEmpty ? nil : uri
+    }
+
+    static func playlistDurationAttribute(_ line: String) -> Double {
+        guard let range = line.range(of: "DURATION=") else {
+            return 0
+        }
+        let rest = line[range.upperBound...]
+        let value = rest.split(separator: ",").first ?? ""
+        return Double(value) ?? 0
     }
 
     /// 由 playlist 代理地址拼分片 /seg 代理地址（沿用
