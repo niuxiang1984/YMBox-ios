@@ -187,6 +187,9 @@ class DetailViewModel: ObservableObject {
         var diagnostic: String?
         var artworkURL: URL? = nil
         var fetchedBytes: Int = 0
+        /// AE prewarm 已暖（播放中下一集）：0KB
+        /// 落盘也可消费，正式 load 吃暖字节。
+        var prewarmed = false
         var standbyStartPosition: Double = 0
         var localProxy = false
         var preparedAt = Date()
@@ -1001,7 +1004,7 @@ class DetailViewModel: ObservableObject {
                   self.selectedFlag == flag,
                   self.selectedEpisodeIndex == index else { return }
             AppDiagnosticStore.shared.appendPreloadNote(
-                "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 只预热不预载落盘")
+                "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 详情备机预热")
             self.startWatchPreloadReady(
                 key: key, index: index, source: "详情预载",
                 requirePlayingPrevious: false)
@@ -1090,11 +1093,11 @@ class DetailViewModel: ObservableObject {
     /// 上游；普通集预缓存没完成（含不可用/达
     /// 上限/未拉满）就不预载，到片尾走自动切集
     /// 正式解析。触发即显示百分比，100% 变绿。
-    /// 现行口径（2026-12-21 晚用户定照 Arcane）：
-    /// 预缓存真完成即提前触发，只起备机引擎预热、
-    /// 不预载拉块落盘（150MB 落盘切集后百度仍
-    /// 几秒后缓冲已弃），百分比晚显示、备机完成
-    /// 置 100%，切集备机接管秒切。
+    /// 现行口径（2026-12-22 用户定）：预缓存真
+    /// 完成即提前触发，播放中不开备机（接入卡
+    /// 画面），AE prewarm+单路限速预拉 128MB，
+    /// 百分比晚显示、拉满置 100%，切集同机
+    /// 正式 load 命中暖字节+落盘块。
     private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
         let outroSeconds = skipOutroSecondsMax
         let remaining = duration - seconds
@@ -1149,14 +1152,17 @@ class DetailViewModel: ObservableObject {
         guard nextPreloadZeroKBGaveUpKey != key else { return }
         var reprepareDeadPrepared = false
         if let prepared = preparedPlaybacks[key] {
-            // 只预热不预载落盘后 fetchedBytes 恒 0，
-            // 死预备判定只认备机：备机就绪/在途即
-            // 预备有效（走下方已预备分支）；0KB 且
-            // 备机未就绪未在途（预热失败/地址已死）
+            // 播放中下一集 prewarm+限速预拉：死预备
+            // 判定认落盘字节/AE prewarm/备机任一；
+            // 0KB 且未暖无备机（预拉失败/地址已死）
             // 才删死预备重新解析，限次+退避
             // （ZeroKBPreloadRetryPolicy），预算耗尽
             // 放弃本集预载，到片尾正式解析。
             if prepared.fetchedBytes == 0,
+               !prepared.prewarmed,
+               !AetherPlayerSessionController
+                   .isPrewarmedNextEpisode(
+                       urlString: prepared.playURL),
                !AetherPlayerSessionController.standbyReady(
                    for: prepared.playURL),
                !AetherPlayerSessionController.standbyInFlight(
@@ -1174,7 +1180,7 @@ class DetailViewModel: ObservableObject {
                     PreloadProgressModel.shared.begin(
                         key: key,
                         targetBytes: PreloadProgressMath
-                            .targetBytes,
+                            .nextEpisodeTargetBytes,
                         visible: !StandbyDeferPolicy.shouldDefer(
                             remaining: remaining,
                             outroSeconds: outroSeconds))
@@ -1201,7 +1207,7 @@ class DetailViewModel: ObservableObject {
                 // 重起 100% 判定，不因 prepared 占位
                 // 永久到不了 100% 露出。
                 if !PreloadProgressModel.shared.isActive(key: key) {
-                    let target = PreloadProgressMath.targetBytes
+                    let target = PreloadProgressMath.nextEpisodeTargetBytes
                     PreloadProgressModel.shared.begin(
                         key: key, targetBytes: target,
                         visible: !StandbyDeferPolicy.shouldDefer(
@@ -1219,7 +1225,7 @@ class DetailViewModel: ObservableObject {
                         source: "预载下一集",
                         requirePlayingPrevious: true)
                     AppDiagnosticStore.shared.appendPreloadNote(
-                        "预载下一集进度跟踪恢复 第\(nextIndex + 1)集 只预热")
+                        "预载下一集进度跟踪恢复 第\(nextIndex + 1)集 prewarm+限速预拉")
                 }
                 return
             }
@@ -1233,7 +1239,7 @@ class DetailViewModel: ObservableObject {
                 PreloadProgressModel.shared.begin(
                     key: key,
                     targetBytes: PreloadProgressMath
-                        .targetBytes,
+                        .nextEpisodeTargetBytes,
                     visible: !StandbyDeferPolicy.shouldDefer(
                         remaining: remaining,
                         outroSeconds: outroSeconds))
@@ -1257,7 +1263,8 @@ class DetailViewModel: ObservableObject {
         // 在途预载占位，2026-12-20 20:01 诊断）；
         // 到片尾仍不健康走正式解析更快出画。
         if !hlsUnknownAheadAllowed,
-           !SparseMediaCache.shared.canStartNextPreload() {
+           !SparseMediaCache.shared.canStartNextPreload(
+               precacheFinished: precacheFinished) {
             if nextPreloadDeferLogAt.map({
                 Date().timeIntervalSince($0) >= 30
             }) ?? true {
@@ -1272,10 +1279,10 @@ class DetailViewModel: ObservableObject {
         let inDisplayWindow = !StandbyDeferPolicy.shouldDefer(
             remaining: remaining, outroSeconds: outroSeconds)
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集提前预热触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 只引擎预热不预载落盘 预缓存已完成=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集同档一并预载" : "") 串行队列 "
+            "预载下一集提前预热触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) AEprewarm+单路限速预拉128MB不开备机 预缓存已完成=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集同档一并预载" : "") 串行队列 "
             + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
-        let byteLimit = PreloadProgressMath.targetBytes
+        let byteLimit = PreloadProgressMath.nextEpisodeTargetBytes
         // 晚触发即显示百分比（触发已在显示窗内）；
         // prepare 内 begin 同 key 保留显隐。
         if !PreloadProgressModel.shared.isActive(key: key) {
@@ -1328,10 +1335,10 @@ class DetailViewModel: ObservableObject {
         }
     }
 
-    /// 预载百分比 100% 判定（只预热，用户
-    /// 2026-12-21 定照 Arcane）：备机预load
-    /// 完成即置 100% 变绿，切集备机接管秒切。
-    /// 备机失败（0KB 且未就绪未在途）不报满：
+    /// 预载百分比 100% 判定：详情备机预load
+    /// 完成置 100%；播放中下一集限速预拉满
+    /// 128MB（或总长取小）置 100%，AE prewarm
+    /// 只暖文件头不单独报满。失败不报满：
     /// 下一集保留内部跟踪并由调度限次重备，
     /// 详情清掉。与预备并行轮询，至多等
     /// 600 秒；切集消费/
@@ -1374,15 +1381,19 @@ class DetailViewModel: ObservableObject {
                     AppDiagnosticStore.shared.appendPreloadNote(
                         "\(source)就绪100% 第\(index + 1)集 "
                         + "预拉\(prepared.fetchedBytes / 1024)KB "
-                        + "预热就绪")
+                        + (source == "预载下一集"
+                            ? "prewarm=\(prepared.prewarmed) 限速预拉满"
+                            : "备机预热就绪"))
                     return
                 }
-                // 备机未就绪未在途：预热失败，不报满。
-                // 下一集记失败时刻供调度退避后限次删
-                // 死预备重新解析（预算耗尽则放弃）；
-                // 详情清掉。登记满 8 秒才判，避免抢在
-                // 备机启动前。
+                // 0KB 且未暖无备机且预备任务已结束：
+                // 失败不报满。下一集记失败时刻供调度
+                // 退避后限次删死预备重新解析；详情清
+                // 掉。限速预拉在途时不判死（慢线首块
+                // 可能 >8 秒才落盘），登记满 8 秒才判。
                 if prepared.fetchedBytes == 0,
+                   !prepared.prewarmed,
+                   prepareTasks[key] == nil,
                    !AetherPlayerSessionController.standbyReady(
                        for: prepared.playURL),
                    !AetherPlayerSessionController.standbyInFlight(
@@ -1393,12 +1404,12 @@ class DetailViewModel: ObservableObject {
                         nextPreloadLastFailAt = Date()
                         AppDiagnosticStore.shared.appendPreloadNote(
                             "\(source)进度保留 第\(index + 1)集 "
-                            + "预拉0KB无备机 待限次重备")
+                            + "预拉0KB未暖无备机 待限次重备")
                     } else {
                         PreloadProgressModel.shared.clear(key: key)
                         AppDiagnosticStore.shared.appendPreloadNote(
                             "\(source)进度跟踪清除 第\(index + 1)集 "
-                            + "预拉0KB无备机")
+                            + "预拉0KB未暖无备机")
                     }
                     return
                 }
@@ -1441,13 +1452,13 @@ class DetailViewModel: ObservableObject {
         return ok
     }
 
-    /// 预备一集：与正式起播同一解析/净化/代理口径，
-    /// 只起备机引擎预热、不预载拉块落盘（2026-12-21
-    /// 用户定照 Arcane：Arcane 只有预热没有预载；
-    /// 150MB 落盘切集后百度仍几秒后缓冲，预热接管
-    /// 才秒切）。备机经自家代理读块，读到的块经代理
-    /// 顺带落盘属引擎缓冲副产物，不再主动预拉首段/
-    /// 续拉。失败静默（正式起播时重新解析报错）。
+    /// 预备一集：与正式起播同一解析/净化/代理口径。
+    /// 详情预载起备机引擎预热秒切（无正式播放竞争）；
+    /// 播放中下一集不开备机（第二套 loopback 管线
+    /// 接入卡画面，2026-12-22 用户定），改 AE
+    /// prewarm 暖文件头 + 自家代理单路限速预拉
+    /// 128MB 盖片头落点，切集同机正式 load 命中
+    /// 暖字节+落盘块。失败静默（正式起播重新解析）。
     @discardableResult
     private func preparePlayback(flag: String, index: Int,
                                  episodeID: String, byteLimit: Int,
@@ -1458,9 +1469,9 @@ class DetailViewModel: ObservableObject {
         let startedAt = Date()
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
         guard preparedPlaybacks[key] == nil else { return true }
-        // 百分比模型保留：只预热无落盘字节推进，
-        // 备机预load完成由 watchPreloadReady 置
-        // 100% 变绿；解析失败/取消清除。
+        // 百分比模型：详情备机完成置 100%；下一集
+        // 限速预拉字节推进、拉满置 100% 变绿；
+        // 解析失败/取消清除。
         PreloadProgressModel.shared.begin(key: key, targetBytes: byteLimit)
         var preloadSucceeded = false
         defer {
@@ -1473,18 +1484,24 @@ class DetailViewModel: ObservableObject {
             // 提前登记的 0KB 预备失败/取消要清掉，
             // 否则下轮 prepare 被同键登记挡住不重试。
             if !preloadSucceeded,
-               preparedPlaybacks[key]?.fetchedBytes == 0 {
+               preparedPlaybacks[key]?.fetchedBytes == 0,
+               preparedPlaybacks[key]?.prewarmed != true {
                 preparedPlaybacks.removeValue(forKey: key)
             }
         }
         // 串行队列闸门：解析期间新一轮预缓存挂起
-        // 排队（prioritizeOverPrefetch）；只预热后
-        // 本函数地址备好即返回，闸门随即释放，
-        // 备机缓冲与预缓存靠正式健康/让路口径共存。
+        // 排队（prioritizeOverPrefetch）。下一集
+        // 限速预拉约 64 秒，地址登记后即释放闸门
+        // 不长期停本集预缓存（短集防 frontier 被
+        //  playhead 追上），预拉靠限速+让路共存。
         let gate = SparseMediaCache.shared.beginPreloadPriority(
             pauseCurrentPrefetch: prioritizeOverPrefetch)
+        var gateReleased = false
         defer {
-            SparseMediaCache.shared.endPreloadPriority(generation: gate)
+            if !gateReleased {
+                SparseMediaCache.shared
+                    .endPreloadPriority(generation: gate)
+            }
         }
         var resolvedURL = episodeID
         var headers: [String: String] = [:]
@@ -1569,20 +1586,11 @@ class DetailViewModel: ObservableObject {
             }
         }
         guard !Task.isCancelled else { return false }
-        // 只预热不预载落盘（2026-12-21 用户定照
-        // Arcane）：不再预拉首段 16MB/续拉 150MB，
-        // 地址备好登记后立即喂备机引擎提前 load
-        // 缓冲，切集备机接管秒切；备机失败/未就绪
-        // 回退正式 load 同址（代理读块顺带落盘的
-        // 部分仍可命中）。fetchedBytes 恒 0 表示无
-        // 主动落盘预拉，就绪判定只认备机
-        // ready/inFlight（watch/消费/调度三处同口径）。
         let introSeconds = [vodInfo?.name ?? "",
                             TmdbService.cleanTitle(vodInfo?.name ?? ""),
                             tmdbTitleForSkipMarks]
             .map { AppSettings.skipMarks(show: $0).intro }
             .max() ?? 0
-        _ = byteLimit
         _ = initialLimit
         preparedPlaybacks[key] = PreparedPlayback(
             flag: flag, index: index, episodeID: episodeID,
@@ -1601,18 +1609,151 @@ class DetailViewModel: ObservableObject {
                 "\(source)预热失败 第\(index + 1)集 地址无效")
             return false
         }
+        let kind = PrebufferCacheService.isHLSContent(resolvedURL)
+            ? "HLS" : "直链"
+        if source == "预载下一集" {
+            // 播放中下一集：不开备机。先单路限速
+            // 预拉首段 16MB 落盘，再 AE prewarm
+            // 同址（文件头多命中自家缓存，不再全速
+            // 抢上游），最后限速续拉到 128MB 盖
+            // 片头落点。切集同机正式 load：解析
+            // 0ms、探针吃暖字节、落点块命中落盘。
+            gateReleased = true
+            SparseMediaCache.shared
+                .endPreloadPriority(generation: gate)
+            let isHLS = PrebufferCacheService
+                .isHLSContent(resolvedURL)
+                || PrebufferCacheService.isHLSContent(finalURL)
+            let sparseIdentity = (!isHLS
+                && SparseMediaCache.cacheKey(
+                    fromProxyURL: finalURL) != nil)
+                ? preparedIdentity : nil
+            // 无稀疏落盘口径的直链走 heads 兜底，
+            // 封顶 32MB，百分比母同步取小不挂假进度。
+            let effectiveTarget = (!isHLS
+                && sparseIdentity == nil)
+                ? min(byteLimit, 32 * 1024 * 1024)
+                : byteLimit
+            let outroSeconds = skipOutroSecondsMax
+            let reportProgress: @Sendable (Int, Int64) -> Void = {
+                [weak self] bytes, total in
+                Task { @MainActor in
+                    guard let self,
+                          self.preparedPlaybacks[key] != nil
+                    else { return }
+                    if bytes > (self.preparedPlaybacks[key]?
+                        .fetchedBytes ?? 0) {
+                        self.preparedPlaybacks[key]?
+                            .fetchedBytes = bytes
+                    }
+                    PreloadProgressModel.shared.update(
+                        key: key,
+                        fraction: PreloadProgressMath.fraction(
+                            fetchedBytes: bytes,
+                            targetBytes: effectiveTarget,
+                            totalBytes: total),
+                        fetchedBytes: bytes,
+                        targetBytes: effectiveTarget,
+                        totalBytes: total)
+                }
+            }
+            func limitedPull(limit: Int) async -> Int {
+                if isHLS {
+                    return await PrebufferCacheService.shared
+                        .prefetchHead(
+                            urlString: finalURL,
+                            headers: headers,
+                            byteLimit: limit,
+                            outroSeconds: outroSeconds,
+                            introSeconds: introSeconds,
+                            yieldToFormalPlayback: true,
+                            onProgress: { bytes in
+                                reportProgress(bytes, 0)
+                            })
+                }
+                if let sparseIdentity {
+                    return await SparseMediaCache.shared
+                        .prefetchHeadBlocks(
+                            identity: sparseIdentity,
+                            upstreamString: resolvedURL,
+                            headers: headers,
+                            byteLimit: limit,
+                            yieldToFormalPlayback: true,
+                            paceContinuation: true,
+                            onProgress: reportProgress)
+                }
+                return await PrebufferCacheService.shared
+                    .prefetchHead(
+                        urlString: resolvedURL,
+                        headers: headers,
+                        byteLimit: limit,
+                        outroSeconds: outroSeconds,
+                        introSeconds: introSeconds,
+                        yieldToFormalPlayback: true,
+                        onProgress: { bytes in
+                            reportProgress(bytes, 0)
+                        })
+            }
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "\(source)AEprewarm+限速预拉启动 第\(index + 1)集 \(kind) 起播点\(introSeconds)s 目标\(effectiveTarget / 1024 / 1024)MB 单路2MB/s 不开备机 解析耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
+            let headLimit = min(
+                effectiveTarget,
+                PreloadProgressMath.headTargetBytes)
+            var fetched = await limitedPull(limit: headLimit)
+            guard !Task.isCancelled else { return false }
+            let warmed = await AetherPlayerSessionController
+                .prewarmNextEpisode(
+                    url: standbyURL, headers: headers,
+                    source: source)
+            if preparedPlaybacks[key] != nil {
+                preparedPlaybacks[key]?.prewarmed = warmed
+                preparedPlaybacks[key]?.fetchedBytes =
+                    max(preparedPlaybacks[key]?.fetchedBytes ?? 0,
+                        fetched)
+            }
+            guard !Task.isCancelled else { return false }
+            if effectiveTarget > headLimit {
+                fetched = max(
+                    fetched,
+                    await limitedPull(limit: effectiveTarget))
+            }
+            guard !Task.isCancelled else { return false }
+            if preparedPlaybacks[key] != nil {
+                preparedPlaybacks[key]?.fetchedBytes =
+                    max(preparedPlaybacks[key]?.fetchedBytes ?? 0,
+                        fetched)
+            }
+            reportProgress(fetched, 0)
+            AppDiagnosticStore.shared.preloadRealDataSection =
+                "\(source) 第\(index + 1)集 \(kind)"
+                + " AEprewarm=\(warmed) 限速预拉\(fetched / 1024)KB/目标\(effectiveTarget / 1024 / 1024)MB 单路2MB/s 不开备机"
+                + " 地址形态\(PrebufferCacheService.isOwnProxyURL(finalURL) ? (SparseMediaCache.cacheKey(fromProxyURL: finalURL) != nil ? "自家缓存代理" : "自家纯转发代理无k") : "直连")"
+                + " @\(ISO8601DateFormatter().string(from: Date()))"
+            preloadSucceeded = fetched > 0 || warmed
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "\(source)AEprewarm+限速预拉\(preloadSucceeded ? "完成" : "失败") 第\(index + 1)集 预拉\(fetched / 1024)KB prewarm=\(warmed) 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
+            return preloadSucceeded
+        }
         AetherPlayerSessionController.preloadStandby(
             url: standbyURL, headers: headers,
             subtitles: subtitles, source: source,
             startPosition: Double(introSeconds),
-            showKeys: showNameCandidates)
-        let kind = PrebufferCacheService.isHLSContent(resolvedURL)
-            ? "HLS" : "直链"
+            showKeys: showNameCandidates,
+            // 经代理预热失败回退原始直连预热
+            // （采集直链代理 load No response、
+            // 直连可播）；HLS 代理失败直连会丢
+            // 净化/分片代理口径，不回退。
+            fallbackURLString: PrebufferCacheService
+                .isOwnProxyURL(finalURL)
+                && !PrebufferCacheService.isHLS(resolvedURL)
+                && PrebufferCacheService
+                    .validatedHTTPURL(resolvedURL) != nil
+                ? resolvedURL : nil)
         AppDiagnosticStore.shared.appendPreloadNote(
-            "\(source)引擎预热启动 第\(index + 1)集 \(kind) 起播点\(introSeconds)s 只预热不预载落盘 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
+            "\(source)备机引擎预热启动 第\(index + 1)集 \(kind) 起播点\(introSeconds)s 详情无正式播放备机秒切 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
         AppDiagnosticStore.shared.preloadRealDataSection =
             "\(source) 第\(index + 1)集 \(kind)"
-            + " 只预热不预载落盘"
+            + " 详情备机预热"
             + " 地址形态\(PrebufferCacheService.isOwnProxyURL(finalURL) ? (SparseMediaCache.cacheKey(fromProxyURL: finalURL) != nil ? "自家缓存代理" : "自家纯转发代理无k") : "直连")"
             + " @\(ISO8601DateFormatter().string(from: Date()))"
         // 预热已启动即预备成功：百分比等备机完成
@@ -1835,11 +1976,14 @@ class DetailViewModel: ObservableObject {
     private func preparedIsConsumable(key: String) -> Bool {
         guard let prepared = preparedPlaybacks[key]
         else { return false }
-        // 备机就绪或在途都可消费：play() 见在途备机
-        // 等至多5秒接管，等不到取消备机转正式load
-        // 同址。旧版只认就绪，0KB+备机在途时点播
-        // 等满8秒取消预载转正式解析，预热白做。
-        if (AetherPlayerSessionController.standbyReady(
+        // 备机就绪/在途（详情）或 AE prewarm 已暖
+        // （播放中下一集）都可消费；限速预拉落盘
+        // >0 同样可消费正式 load 命中缓存。
+        if (prepared.prewarmed
+            || AetherPlayerSessionController
+                .isPrewarmedNextEpisode(
+                    urlString: prepared.playURL)
+            || AetherPlayerSessionController.standbyReady(
                 for: prepared.playURL)
             || AetherPlayerSessionController.standbyInFlight(
                 for: prepared.playURL)),
@@ -1869,18 +2013,27 @@ class DetailViewModel: ObservableObject {
         // 黑屏缓冲。判未命中重新解析新鲜地址，
         // 尾帧保留不挂黑屏占位。
         if prepared.fetchedBytes == 0,
+           !prepared.prewarmed,
+           !AetherPlayerSessionController
+               .isPrewarmedNextEpisode(
+                   urlString: prepared.playURL),
            !AetherPlayerSessionController.standbyReady(
                for: prepared.playURL),
            !AetherPlayerSessionController.standbyInFlight(
                for: prepared.playURL) {
             AppDiagnosticStore.shared.appendPreloadNote(
-                "预载未备成不消费 第\(selectedEpisodeIndex + 1)集 预拉0KB无备机 来源\(reason) 重新解析")
+                "预载未备成不消费 第\(selectedEpisodeIndex + 1)集 预拉0KB未暖无备机 来源\(reason) 重新解析")
             preparedPlaybacks.removeValue(forKey: key)
             return false
         }
         AppDiagnosticStore.shared.appendPreloadNote(
             "预载命中消费 第\(selectedEpisodeIndex + 1)集 备好\(Int(Date().timeIntervalSince(prepared.preparedAt)))s前 解析0ms 来源\(reason)")
         cancelResidualPreloads(exceptKey: key, reason: reason)
+        // 限速预拉在途即停：本集已正式起播，落盘
+        // 块保留、正式预缓存接管，不再后台续拉
+        // 与正式 load/预缓存抢上游。
+        prepareTasks[key]?.cancel()
+        prepareTasks.removeValue(forKey: key)
         preparedPlaybacks.removeValue(forKey: key)
         PreloadProgressModel.shared.clear(key: key)
         lastConsumedPrepared = (key, prepared)

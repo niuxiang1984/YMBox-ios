@@ -479,6 +479,13 @@ enum PreloadProgressMath {
     /// （短集按总长取小，无备机）。
     static let targetBytes = 150 * 1024 * 1024
 
+    /// 播放中下一集限速预拉目标（2026-12-22
+    /// 用户定 prewarm+限速预拉）：不开第二台
+    /// 备机引擎（接入卡画面），AE prewarm 暖
+    /// 文件头 + 自家代理单路限速连头拉 128MB
+    /// 盖片头落点，百分比母即此目标。
+    static let nextEpisodeTargetBytes = 128 * 1024 * 1024
+
     static func fraction(fetchedBytes: Int, targetBytes: Int,
                          totalBytes: Int64) -> Double {
         let denominator = totalBytes > 0

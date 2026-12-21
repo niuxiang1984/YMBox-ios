@@ -1665,11 +1665,39 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 调用方兜底放行防裸奔。
     func canStartNextPreload() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        if playbackStruggling { return false }
-        guard let ahead = playbackBufferAheadSeconds else {
-            return false
-        }
+        return Self.canStartNextPreload(
+            struggling: playbackStruggling,
+            aheadSeconds: playbackBufferAheadSeconds,
+            precacheFinished: false)
+    }
+
+    /// 健康门纯函数：真卡顿永不放行；领先 >=8
+    /// 墙钟秒放行；本集预缓存已真完成且不卡顿
+    /// 也放行——采集直连正式绕代理、引擎前向
+    /// 缓冲段数封顶，2 倍速领先墙钟秒常 <8，
+    /// 旧版只认领先数值，预缓存拉满整集也永不
+    /// 触发下一集预热（2026-12-21 23:22 诊断
+    /// 云初令：预缓存 100% 多轮完成、无一次
+    /// 预载下一集触发）。预缓存真完成即上游
+    /// 已空闲，领先小是引擎缓冲上限不是竞争，
+    /// 与 HLS 未知领先豁免同理。
+    static func canStartNextPreload(
+        struggling: Bool, aheadSeconds: Double?,
+        precacheFinished: Bool) -> Bool {
+        if struggling { return false }
+        if precacheFinished { return true }
+        guard let ahead = aheadSeconds else { return false }
         return ahead >= 8
+    }
+
+    /// 带预缓存完成口径的健康门（下一集预热
+    /// 触发用）。
+    func canStartNextPreload(precacheFinished: Bool) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return Self.canStartNextPreload(
+            struggling: playbackStruggling,
+            aheadSeconds: playbackBufferAheadSeconds,
+            precacheFinished: precacheFinished)
     }
 
     /// 正式缓冲领先是否未知（HLS 引擎 bufferedPosition
@@ -2358,21 +2386,28 @@ final class SparseMediaCache: @unchecked Sendable {
     }
 
 
-    /// 预载速率（字节/秒，nil=不限速）：用户
-    /// 2026-12-21 拍板无备机后不限速只让路——
-    /// 卡顿源是备机 load 接入已去掉，限速封顶
-    /// 反被 scrub 探索未命中反复刷新压到
-    /// 0.75MB/s，首段 16MB 拉 45 秒。正式健康
-    /// 时全速拉完 150MB 就安静；正式未命中/领先
-    /// 见底/真卡顿仍由让路门暂停+真停在途块
-    /// 兜底（shouldYieldPreloadContinuation 与
-    /// preloadOwned 取消不变）。档位纯函数
-    /// preloadPaceCapMBps 保留 dormant，真机若
-    /// 全速拉取顿画面再恢复封顶。
+    /// 播放中下一集限速预拉速率（2026-12-22
+    /// 用户定 prewarm+限速预拉）：单路封顶
+    /// 2MB/s，128MB 约 64 秒平缓拉满，不再
+    /// 四路全速冲抢上游（百分比飞涨即卡顿）。
+    /// 正式未命中/领先见底/真卡顿仍由让路门
+    /// 暂停+真停在途块兜底；已切集提升为正式
+    /// 目标的块解除限速，正式读块不等限速块。
+    static let nextEpisodePreloadPaceBytesPerSecond:
+        Double = 2 * 1024 * 1024
+
     func preloadPaceRateBytesPerSecond(
         initialSegment: Bool = false,
         flightKey: String? = nil) -> Double? {
-        nil
+        if let flightKey {
+            lock.lock()
+            let promoted = promotedPreloadKey.map {
+                flightKey.hasPrefix($0 + "|")
+            } ?? false
+            lock.unlock()
+            if promoted { return nil }
+        }
+        return Self.nextEpisodePreloadPaceBytesPerSecond
     }
 
     /// 块内真限速挂起时长纯函数：已收字节按速率
@@ -2481,8 +2516,14 @@ final class SparseMediaCache: @unchecked Sendable {
         // 最早凑满可消费；部分块存盘续拉+百分比
         // 计部分字节，涓流也不再恒 0%。续拉仍 4
         // 路冲 150MB 总量（带宽够时并行更快）。
-        let lanes = Self.preloadLanes(
-            initialSegment: initialSegment)
+        // 播放中限速预拉恒单路：限速是按连接挂起，
+        // 多路并行等于速率翻倍（4 路×2MB/s 又成
+        // 全速冲），单路才真封顶 2MB/s。
+        let lanes = (paceContinuation
+            && yieldToFormalPlayback)
+            ? 1
+            : Self.preloadLanes(
+                initialSegment: initialSegment)
         log("预载并行拉块 路数\(lanes) 计划块\(work.count) 目标\(byteLimit / 1024 / 1024)MB 首段\(initialSegment)")
         // 已备字节含部分块：完成块+在途块已收前缀，
         // 百分比随涓流推进不再等整块落盘才动。

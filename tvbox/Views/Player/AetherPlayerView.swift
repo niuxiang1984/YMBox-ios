@@ -330,6 +330,39 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyInFlight && standbyURLString == urlString
     }
 
+    /// AE 官方 prewarm（播放中下一集，2026-12-22
+    /// 用户定）：只拉开头字节进内存，无引擎实例/
+    /// 无音频会话/无 layer、不碰解码器，正式
+    /// load 同 URL+同 headers 时吃暖字节。播放中
+    /// 不再开第二台备机引擎（loopback 管线接入
+    /// 卡画面）；详情页无正式播放仍走备机秒切。
+    /// headers 须与正式 load 的 effectiveHeaders
+    /// 完全一致，否则暖字节不被采纳。
+    @discardableResult
+    static func prewarmNextEpisode(
+        url: URL, headers: [String: String],
+        source: String
+    ) async -> Bool {
+        let startedAt = Date()
+        let report = await AetherEngine.prewarm(
+            url: url,
+            httpHeaders: effectiveHeaders(headers))
+        let warm = report.isWarm
+            && AetherEngine.isPrewarmed(url: url)
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "AEprewarm \(source) "
+            + (warm
+                ? "已暖 retained=\(report.retainedBytes / 1024)KB"
+                : "未暖 declined=\(report.declined) retained=\(report.retainedBytes / 1024)KB")
+            + " 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
+        return warm
+    }
+
+    static func isPrewarmedNextEpisode(urlString: String) -> Bool {
+        guard let url = URL(string: urlString) else { return false }
+        return AetherEngine.isPrewarmed(url: url)
+    }
+
     /// 预载命中一次性标记：详情消费预备结果时登记地址，
     /// 正式 load 同地址时降探测（文件头+落点已落盘，
     /// 探针读本地缓存，8MiB/5s 纯等量；降 2MiB/2s
@@ -2987,7 +3020,20 @@ final class AetherPlayerSessionController: ObservableObject {
                                subtitles: [SourceSubtitle],
                                source: String,
                                startPosition: Double = 0,
-                               showKeys: [String] = []) {}
+                               showKeys: [String] = [],
+                               identityURLString: String? = nil,
+                               fallbackURLString: String? = nil) {}
+    static func standbyReady(for urlString: String) -> Bool { false }
+    static func standbyInFlight(for urlString: String) -> Bool { false }
+    static func standbyFailed(for urlString: String) -> Bool { false }
+    static func cancelStandby(reason: String) {}
+    static func releaseStandby() {}
+    @discardableResult
+    static func prewarmNextEpisode(
+        url: URL, headers: [String: String],
+        source: String) async -> Bool { false }
+    static func isPrewarmedNextEpisode(
+        urlString: String) -> Bool { false }
     static func notePreloadHit(urlString: String) {}
     static var standbyDiagnosticLine: String { "备机 无AetherEngine" }
     func applyPlayScale(_ mode: PlayScaleMode) {}
