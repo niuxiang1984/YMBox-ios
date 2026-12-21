@@ -45,6 +45,40 @@ final class SparseMediaCache: @unchecked Sendable {
     private var contextOrder: [String] = []
     private var validatedUpstream: [String: String] = [:]
     private var uncacheableUpstream: [String: String] = [:]
+    /// 代理喂数内存索引（2026-12-21 优化代理）：旧版
+    /// 每条引擎连接 validate 都读 meta.json 解 JSON、
+    /// 每块 hasBlock 都 stat 一次，seek 探索多条小
+    /// Range 连接时全压在喂数链上。meta 与块大小索引
+    /// 进内存，写块/删块/整集删同步维护；索引未加载
+    /// 的集首次 hasBlock 扫一次目录建索引（扫+存持
+    /// feedCacheLock，写块删块的索引更新同锁排队，
+    /// 不漏记扫描期间落盘/删除的块）。索引与磁盘不
+    /// 一致时读块失败会摘掉该条目回落未命中现拉，
+    /// 不喂假数据。LRU 封顶防长会话无界增长。
+    private let feedCacheLock = NSLock()
+    private var metaCache: [String: Meta] = [:]
+    private var metaCacheOrder: [String] = []
+    private var blockIndex: [String: [Int64: Int64]] = [:]
+    private var blockIndexOrder: [String] = []
+    private static let metaCacheCap = 64
+    private static let blockIndexCap = 8
+    /// 命中块分片喂数粒度：整块 4MB 读进内存再整
+    /// 发，引擎要等整块读完才见首字节；256KB 分片
+    /// pread 直发，首字节早、内存拷贝小（回环吞吐
+    /// 仍远高于播放码率）。
+    static let feedChunkBytes: Int64 = 256 * 1024
+
+    static func feedChunkLength(remaining: Int64) -> Int64 {
+        min(max(remaining, 0), feedChunkBytes)
+    }
+
+    /// 块文件名→块号（建索引扫描用）；.tmp 等非块
+    /// 文件返回 nil。
+    static func blockIndex(fromFileName name: String) -> Int64? {
+        guard name.hasPrefix("block-"),
+              name.hasSuffix(".bin") else { return nil }
+        return Int64(name.dropFirst(6).dropLast(4))
+    }
     private var hlsSegments: [String: [String]] = [:]
     private var hlsDurations: [String: [Double]] = [:]
     private var materializedBlocks: [String: Set<Int64>] = [:]
@@ -663,9 +697,21 @@ final class SparseMediaCache: @unchecked Sendable {
     // MARK: - meta
 
     private func loadMeta(_ key: String) -> Meta? {
+        // 持 feedCacheLock 读盘+入缓存：整集删除的
+        // 索引摘除同锁排队，删后不会把旧 meta 重新
+        // 缓存回来。meta 文件小，持锁读盘可忽略。
+        feedCacheLock.lock()
+        defer { feedCacheLock.unlock() }
+        if let cached = metaCache[key] {
+            touchFeedCacheOrder(&metaCacheOrder, key: key)
+            return cached
+        }
         let url = episodeDirectory(key).appendingPathComponent("meta.json")
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(Meta.self, from: data)
+        guard let data = try? Data(contentsOf: url),
+              let meta = try? JSONDecoder().decode(Meta.self, from: data)
+        else { return nil }
+        storeMetaLocked(key, meta)
+        return meta
     }
 
     private func saveMeta(_ key: String, _ meta: Meta) {
@@ -676,6 +722,46 @@ final class SparseMediaCache: @unchecked Sendable {
             try? data.write(to: dir.appendingPathComponent("meta.json"),
                             options: .atomic)
         }
+        feedCacheLock.lock()
+        storeMetaLocked(key, meta)
+        feedCacheLock.unlock()
+    }
+
+    /// 调用方须持 feedCacheLock。
+    private func storeMetaLocked(_ key: String, _ meta: Meta) {
+        metaCache[key] = meta
+        touchFeedCacheOrder(&metaCacheOrder, key: key)
+        while metaCacheOrder.count > Self.metaCacheCap {
+            metaCache.removeValue(
+                forKey: metaCacheOrder.removeFirst())
+        }
+    }
+
+    /// 调用方须持 feedCacheLock。
+    private func touchFeedCacheOrder(_ order: inout [String],
+                                     key: String) {
+        order.removeAll { $0 == key }
+        order.append(key)
+    }
+
+    /// 整集删除/淘汰后摘内存索引（meta+块），防删后
+    /// hasBlock/validate 还按旧索引喂数。
+    private func dropFeedCache(key: String) {
+        feedCacheLock.lock()
+        metaCache.removeValue(forKey: key)
+        metaCacheOrder.removeAll { $0 == key }
+        blockIndex.removeValue(forKey: key)
+        blockIndexOrder.removeAll { $0 == key }
+        feedCacheLock.unlock()
+    }
+
+    private func dropAllFeedCache() {
+        feedCacheLock.lock()
+        metaCache.removeAll()
+        metaCacheOrder.removeAll()
+        blockIndex.removeAll()
+        blockIndexOrder.removeAll()
+        feedCacheLock.unlock()
     }
 
     private func touchMeta(_ key: String) {
@@ -877,11 +963,54 @@ final class SparseMediaCache: @unchecked Sendable {
         }
     }
 
+    /// 打开已落盘块供分片 pread 喂数：句柄打开后
+    /// 滚动淘汰 unlink 不影响已打开文件，整块喂完
+    /// 再关，不会喂到一半被删断流。调用方负责关。
+    func openBlock(key: String, index: Int64) -> FileHandle? {
+        try? FileHandle(forReadingFrom: blockURL(key, index))
+    }
+
+    /// 读块失败（索引与磁盘不一致）：摘掉该块索引，
+    /// 后续 hasBlock 按未命中现拉，不反复撞坏条目。
+    func noteBlockMissing(key: String, index: Int64) {
+        feedCacheLock.lock()
+        blockIndex[key]?.removeValue(forKey: index)
+        feedCacheLock.unlock()
+    }
+
     func hasBlock(key: String, index: Int64, expected: Int64) -> Bool {
-        let url = blockURL(key, index)
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?
-            .fileSize ?? -1
-        return Int64(size) == expected
+        feedCacheLock.lock()
+        if blockIndex[key] == nil {
+            // 首次扫目录建索引：持锁扫+存，扫描期间
+            // 写块/删块的索引更新排队在锁后补记，
+            // 不漏不重。目录不存在=空索引（新集）。
+            var scanned: [Int64: Int64] = [:]
+            let dir = episodeDirectory(key)
+            let items = (try? FileManager.default
+                .contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.fileSizeKey]))
+                ?? []
+            for item in items {
+                guard let block = Self.blockIndex(
+                    fromFileName: item.lastPathComponent)
+                else { continue }
+                let size = Int64((try? item.resourceValues(
+                    forKeys: [.fileSizeKey]))?.fileSize ?? -1)
+                if size >= 0 { scanned[block] = size }
+            }
+            blockIndex[key] = scanned
+            touchFeedCacheOrder(&blockIndexOrder, key: key)
+            while blockIndexOrder.count > Self.blockIndexCap {
+                blockIndex.removeValue(
+                    forKey: blockIndexOrder.removeFirst())
+            }
+        } else {
+            touchFeedCacheOrder(&blockIndexOrder, key: key)
+        }
+        let size = blockIndex[key]?[index] ?? -1
+        feedCacheLock.unlock()
+        return size == expected
     }
 
     @discardableResult
@@ -913,6 +1042,13 @@ final class SparseMediaCache: @unchecked Sendable {
             try? FileManager.default.removeItem(at: tmp)
             return false
         }
+        // 索引已加载才补记：未加载时只记这一块会
+        // 造出残缺索引、把已落盘块误判未命中。
+        feedCacheLock.lock()
+        if blockIndex[key] != nil {
+            blockIndex[key]?[index] = Int64(data.count)
+        }
+        feedCacheLock.unlock()
         lock.lock()
         if approxTotalBytes >= 0 { approxTotalBytes += Int64(data.count) }
         lock.unlock()
@@ -949,32 +1085,62 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 正式播放 demand 未命中（诊断 10 秒节流）：
     /// 块字节位置 vs 预缓存前沿，区分区间有洞与
     /// 前沿未追上；独占让路只对前者武装（见上）。
+    /// 预载让路保持时长：洞内未命中独占窗 10 秒；
+    /// 前沿前方未命中（片尾段/拖动远跳，正式正在
+    /// 现拉未缓存块）只短停预载 3 秒，未命中持续
+    /// 刷新即持续让路，孤立探索远读不长期堵百分比。
+    static func preloadMissHoldSeconds(
+        armsExclusive: Bool) -> TimeInterval {
+        armsExclusive ? 10 : 3
+    }
+
     func noteDemandMiss(key: String, index: Int64, total: Int64) {
         lock.lock()
         let frontier = continuousFrontier
         let formalKey = prefetchKey ?? lastPrefetchRequest.flatMap {
             Self.cacheKey(fromProxyURL: $0.proxyURL)
         }
-        let isFormal = prefetchPlaying && formalKey == key
+        // 正式集未命中分两档：洞内未命中武装独占窗
+        // （停远端预缓存+洞填）；前沿前方未命中不武装
+        // 独占（防预缓存自锁），但预载是第三优先级，
+        // 停它不挡前沿追赶——旧版前沿前方未命中完全
+        // 不停预载，片尾段正式现拉与预载续拉 4MB/s
+        // 抢同一 spider/网盘上游，领先虚高（缓冲位
+        // 在洞后）让路门也看不见，拉预载就卡
+        // （2026-12-21 13:26 诊断片尾未命中 95.6%/
+        // 97.9%、领先 41.7 秒预载照拉）。
+        let isFormalMiss = prefetchPlaying && formalKey == key
             && key != promotedPreloadKey
+        let armsExclusive = isFormalMiss
             && Self.demandMissArmsExclusiveHold(
                 missIndex: index, total: total,
                 frontier: frontier)
-        if isFormal {
-            demandMissHoldUntil = Date().addingTimeInterval(10)
+        if isFormalMiss {
             lastDemandMissAt = Date()
+            preloadMissHoldUntil = Date().addingTimeInterval(
+                Self.preloadMissHoldSeconds(
+                    armsExclusive: armsExclusive))
+            preloadYielding = true
+        }
+        if armsExclusive {
+            demandMissHoldUntil = Date().addingTimeInterval(10)
             // 预缓存派发节拍排到独占窗口后，防真停
             // 远端块后调度器立刻补位 4 路抢正式块。
             throttleVirtualFinish = max(
                 throttleVirtualFinish, demandMissHoldUntil)
-            preloadYielding = true
         }
         let shouldLog = Date().timeIntervalSince(
             demandMissLogAt) >= 10
         if shouldLog { demandMissLogAt = Date() }
         let isPrefetchKey = prefetchKey == key
         lock.unlock()
-        if isFormal {
+        if isFormalMiss, !armsExclusive {
+            let stopped = cancelPreloadOwnedFlights()
+            if stopped > 0 {
+                log("正式未命中 前沿前方 预载让路真停\(stopped)块 块\(index)")
+            }
+        }
+        if armsExclusive {
             // 正式需求独占窗口：不等领先跌破阈值/卡顿
             // 上报，真停预载、旧洞填与远端预缓存块，只
             // 留正式块及紧邻 2 块。旧版只停预载，洞填
@@ -1102,7 +1268,18 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 立即真停预载在途块并保持让路 10 秒（每次
     /// 未命中刷新），未命中停了才恢复续拉。
     private var demandMissHoldUntil = Date.distantPast
+    /// 预载专用未命中让路保持期（前沿前方未命中只
+    /// 停预载、不进 demandMissHoldUntil，防预缓存
+    /// 派发被排到窗口后自锁）。
+    private var preloadMissHoldUntil = Date.distantPast
     private var lastDemandMissAt = Date.distantPast
+
+    /// 正式是否真卡顿（首段让路封顶判定：卡顿中
+    /// 不适用 5 秒短让路硬推）。
+    var formalStruggling: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return prefetchPlaying && playbackStruggling
+    }
     /// 洞填优先任务（正式未命中后方缺块单路串行填，
     /// 替代预载占用的上游做正式马上要用的活）。
     private var holeFillTask: Task<Void, Never>?
@@ -1145,8 +1322,10 @@ final class SparseMediaCache: @unchecked Sendable {
             return false
         }
         // 正式未命中保持期：领先再高也让路，未命中
-        // 刷新保持期，正式连续命中 10 秒后才恢复。
-        if Date() < demandMissHoldUntil {
+        // 刷新保持期，正式连续命中后才恢复。洞内
+        // 独占窗与前沿前方预载短停同口径。
+        if Date() < demandMissHoldUntil
+            || Date() < preloadMissHoldUntil {
             preloadYielding = true
             return true
         }
@@ -1755,7 +1934,8 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 正式真卡顿/洞内未命中仍真停在途块兜底。
     static func preloadPaceCapMBps(
         aheadSeconds: Double?,
-        initialSegment: Bool = false) -> Double {
+        initialSegment: Bool = false,
+        recentFormalMiss: Bool = false) -> Double {
         let base: Double
         if let aheadSeconds {
             if aheadSeconds < 8 { base = 0.75 }
@@ -1764,7 +1944,11 @@ final class SparseMediaCache: @unchecked Sendable {
         } else {
             base = 1.5
         }
-        return initialSegment ? max(base, 2.5) : base
+        let cap = initialSegment ? max(base, 2.5) : base
+        // 近 10 秒正式未命中（片尾现拉/洞填中）封顶
+        // 0.75，首段地板同压：让路保持期过后立刻
+        // 回 4MB/s 突发会把刚恢复的正式块再饿死。
+        return recentFormalMiss ? min(cap, 0.75) : cap
     }
 
     /// 续拉等备机 load 上限（秒）：旧版封顶 20 秒，
@@ -1790,25 +1974,44 @@ final class SparseMediaCache: @unchecked Sendable {
         initialSegment ? 5 : 30
     }
 
+    /// 真卡顿中首段不短让路硬推：5 秒封顶是防短集
+    /// 被领先门拖完，正式已饿死时再推首段只延长
+    /// 卡顿，改与续拉同 30 秒长让路（卡顿解除即
+    /// 恢复，不等满）。
+    static func preloadYieldWaitCap(
+        initialSegment: Bool,
+        struggling: Bool) -> TimeInterval {
+        struggling ? 30
+            : preloadYieldWaitCap(
+                initialSegment: initialSegment)
+    }
+
     /// 预载限速延迟：首段与续拉同口径自适应封顶，
     /// <15 秒领先由让路暂停处理。
     private var preloadPaceLogAt = Date.distantPast
-    private func preloadPaceDelay(bytes: Int64,
-                                  elapsed: TimeInterval,
-                                  initialSegment: Bool = false)
+    /// 预载限速延迟（直链块/HLS 分片窗口共用）：
+    /// 无正式播放（详情页预载）不限速，领先值是
+    /// 上一会话残留、按它封顶只会拖慢详情预载。
+    func preloadPaceDelay(bytes: Int64,
+                          elapsed: TimeInterval,
+                          initialSegment: Bool = false)
         -> TimeInterval {
         lock.lock()
         let ahead = playbackBufferAheadSeconds
         let struggling = playbackStruggling
+        let playing = prefetchPlaying
+        let recentMiss = Date().timeIntervalSince(
+            lastDemandMissAt) < 10
         let shouldLog = Date().timeIntervalSince(
             preloadPaceLogAt) >= 30
         if shouldLog { preloadPaceLogAt = Date() }
         lock.unlock()
-        guard !struggling else { return 0 }
+        guard playing, !struggling else { return 0 }
         let aheadValue = ahead ?? 0
         let capMBps = Self.preloadPaceCapMBps(
             aheadSeconds: ahead,
-            initialSegment: initialSegment)
+            initialSegment: initialSegment,
+            recentFormalMiss: recentMiss)
         let delay = max(0, Double(bytes) / 1048576 / capMBps
                         - elapsed)
         if delay > 0, shouldLog {
@@ -1876,7 +2079,8 @@ final class SparseMediaCache: @unchecked Sendable {
                         while shouldYieldPreloadContinuation(
                                 key: key),
                               waited < Self.preloadYieldWaitCap(
-                                  initialSegment: initialSegment),
+                                  initialSegment: initialSegment,
+                                  struggling: formalStruggling),
                               !Task.isCancelled {
                             if waited == 0 {
                                 log("预载续拉让路正式播放 暂停续拉")
@@ -1988,7 +2192,8 @@ final class SparseMediaCache: @unchecked Sendable {
                     var waited: TimeInterval = 0
                     while shouldYieldPreloadContinuation(key: key),
                           waited < Self.preloadYieldWaitCap(
-                              initialSegment: initialSegment),
+                              initialSegment: initialSegment,
+                              struggling: formalStruggling),
                           !Task.isCancelled {
                         try? await Task.sleep(
                             nanoseconds: 500_000_000)
@@ -2196,6 +2401,7 @@ final class SparseMediaCache: @unchecked Sendable {
             let size = Self.directorySize(dir)
             try? fm.removeItem(at: dir)
             total -= size
+            dropFeedCache(key: dir.lastPathComponent)
             lock.lock()
             validatedUpstream.removeValue(forKey: dir.lastPathComponent)
             lock.unlock()
@@ -2270,6 +2476,8 @@ final class SparseMediaCache: @unchecked Sendable {
                         for block in blocks.sorted(by: { $0.0 < $1.0 }) {
                             if total <= target { break }
                             try? fm.removeItem(at: block.1)
+                            noteBlockMissing(key: protectedKey,
+                                             index: block.0)
                             total -= block.2
                         }
                     }
@@ -2318,6 +2526,7 @@ final class SparseMediaCache: @unchecked Sendable {
         let dir = episodeDirectory(key)
         let size = Self.directorySize(dir)
         try? FileManager.default.removeItem(at: dir)
+        dropFeedCache(key: key)
         lock.lock()
         if approxTotalBytes >= 0 {
             approxTotalBytes = max(approxTotalBytes - size, 0)
@@ -2417,6 +2626,7 @@ final class SparseMediaCache: @unchecked Sendable {
         lastPrefetchRequest = nil
         currentKey = nil
         lock.unlock()
+        dropAllFeedCache()
         CrashLogStore.breadcrumb("启动清理缓存改名隔离")
         guard FileManager.default.fileExists(atPath: cacheDir.path) else {
             log("删除全部影视缓存 启动清理上次会话 释放0MB"
@@ -2495,6 +2705,7 @@ final class SparseMediaCache: @unchecked Sendable {
         lastPrefetchRequest = nil
         currentKey = nil
         lock.unlock()
+        dropAllFeedCache()
         log("删除全部影视缓存 \(reason) 释放\(size / 1024 / 1024)MB"
             + "（TMDB/弹幕/图片缓存保留）")
     }
@@ -4927,20 +5138,27 @@ final class CachedDirectStream: @unchecked Sendable {
     private let range: String?
     private let headOnly: Bool
     private let key: String
-    private let onFinish: () -> Void
+    /// 客户端请求保活且响应长度已知时，喂完不关
+    /// 连接、交回代理收下一条 Range 请求（旧版每
+    /// 请求 Connection: close，seek 探索每条小读
+    /// 都新建 TCP+HTTP 解析）。onFinish(true)=连接
+    /// 可复用，false=已关/须关。
+    private let keepAlive: Bool
+    private let onFinish: (Bool) -> Void
     private var task: Task<Void, Never>?
     private var fallbackStream: DirectProxyStream?
 
     init(connection: NWConnection, upstream: URL,
          headers: [String: String], range: String?,
-         headOnly: Bool, key: String,
-         onFinish: @escaping () -> Void) {
+         headOnly: Bool, key: String, keepAlive: Bool = false,
+         onFinish: @escaping (Bool) -> Void) {
         self.connection = connection
         self.upstream = upstream
         self.headers = headers
         self.range = range
         self.headOnly = headOnly
         self.key = key
+        self.keepAlive = keepAlive
         self.onFinish = onFinish
     }
 
@@ -4955,29 +5173,33 @@ final class CachedDirectStream: @unchecked Sendable {
         }
         task = Task { [weak self] in
             guard let self else { return }
-            await self.run()
-            self.onFinish()
+            self.onFinish(await self.run())
         }
     }
 
-    private func run() async {
+    /// 返回连接是否可复用收下一条请求。
+    private func run() async -> Bool {
         let cache = SparseMediaCache.shared
         guard let validated = await cache.validate(
             key: key, upstream: upstream, headers: headers) else {
             // fail-open：原转发（含预载片头喂缓存逻辑）。
-            await withCheckedContinuation { continuation in
+            let reusable = await withCheckedContinuation {
+                (continuation: CheckedContinuation<Bool, Never>) in
                 let once = OnceResumeBox()
                 let fallback = DirectProxyStream(
                     connection: connection, upstream: upstream,
                     headers: headers, range: range,
-                    headOnly: headOnly) {
-                    if once.claim() { continuation.resume() }
+                    headOnly: headOnly, keepAlive: keepAlive) {
+                    reusable in
+                    if once.claim() {
+                        continuation.resume(returning: reusable)
+                    }
                 }
                 self.fallbackStream = fallback
                 fallback.start()
             }
             fallbackStream = nil
-            return
+            return reusable
         }
         let total = validated.total
         var start: Int64 = 0
@@ -5002,18 +5224,18 @@ final class CachedDirectStream: @unchecked Sendable {
         }
         guard start >= 0, start < total, end >= start else {
             await send(Self.head(status: 416, contentType: "text/plain",
-                                 length: 0, range: nil, total: total))
-            await finishConnection()
-            return
+                                 length: 0, range: nil, total: total,
+                                 keepAlive: keepAlive))
+            return await finishConnection(reusable: keepAlive)
         }
         let length = end - start + 1
         await send(Self.head(
             status: isRange ? 206 : 200,
             contentType: validated.contentType, length: length,
-            range: isRange ? (start, end) : nil, total: total))
+            range: isRange ? (start, end) : nil, total: total,
+            keepAlive: keepAlive))
         if headOnly {
-            await finishConnection()
-            return
+            return await finishConnection(reusable: keepAlive)
         }
         var position = start
         while position <= end, !Task.isCancelled {
@@ -5025,12 +5247,44 @@ final class CachedDirectStream: @unchecked Sendable {
             let want = min(blockExpected - offset, end - position + 1)
             if cache.hasBlock(key: key, index: index,
                               expected: blockExpected),
-               let slice = cache.readBlockSlice(
-                key: key, index: index, offset: offset, length: want) {
-                cache.noteHit(bytes: want)
-                await send(slice)
-                position += want
-                continue
+               let handle = cache.openBlock(key: key, index: index) {
+                // 命中分片 pread 直发：256KB 一片边读
+                // 边发，首字节不等整块 4MB 读完；句柄
+                // 打开后淘汰 unlink 不断流。首片读不到
+                // （索引与磁盘不一致）摘索引回落未命中
+                // 现拉；已发部分后读失败只能断流明示。
+                var sent: Int64 = 0
+                var readFailed = false
+                do {
+                    try handle.seek(toOffset: UInt64(offset))
+                    while sent < want, !Task.isCancelled {
+                        let chunkLength = SparseMediaCache
+                            .feedChunkLength(remaining: want - sent)
+                        let chunk = try handle.read(
+                            upToCount: Int(chunkLength))
+                        guard let chunk,
+                              Int64(chunk.count) == chunkLength
+                        else { readFailed = true; break }
+                        cache.noteHit(bytes: chunkLength)
+                        await send(chunk)
+                        sent += chunkLength
+                    }
+                } catch {
+                    readFailed = true
+                }
+                try? handle.close()
+                if Task.isCancelled {
+                    return await finishConnection(reusable: false)
+                }
+                if !readFailed, sent == want {
+                    position += want
+                    continue
+                }
+                cache.noteBlockMissing(key: key, index: index)
+                if sent > 0 {
+                    return await finishConnection(reusable: false)
+                }
+                // 首片未发：落到下面未命中现拉补齐。
             }
             // 未命中：块级单飞拉取。首拉者与同块等待者
             // 都边收边喂（等待者先回放已收前缀），不重复
@@ -5058,8 +5312,7 @@ final class CachedDirectStream: @unchecked Sendable {
             }
             if Task.isCancelled || outcome.cancelled {
                 // 引擎已断开/切集：静默收尾，不记失败刷屏。
-                await finishConnection()
-                return
+                return await finishConnection(reusable: false)
             }
             guard Int64(outcome.data.count) == blockExpected else {
                 // 失败定性面包屑（不带地址）：块号/状态码/
@@ -5076,23 +5329,30 @@ final class CachedDirectStream: @unchecked Sendable {
                 // 已发头后上游真失败（已重试 1 次）：断流
                 // 明示，引擎走换线/重解析；不写半块、不拼
                 // 数据。诊断只在汇总计数，不逐块刷屏。
-                await finishConnection()
-                return
+                return await finishConnection(reusable: false)
             }
             if !streamed || sentUpTo < offset + want {
                 // 重试补齐/未边收边喂：从整块数据补发
                 // 尚未喂出的部分（sentUpTo 为已喂连续终点）。
                 let from = min(streamed ? sentUpTo : offset,
                                offset + want)
-                if from < offset + want {
+                var resendFrom = from
+                while resendFrom < offset + want {
+                    let chunkLength = SparseMediaCache
+                        .feedChunkLength(
+                            remaining: offset + want - resendFrom)
                     await send(outcome.data.subdata(
-                        in: Int(from)..<Int(offset + want)))
+                        in: Int(resendFrom)..<Int(resendFrom + chunkLength)))
+                    resendFrom += chunkLength
                 }
             }
             cache.noteMiss(bytes: want)
             position += want
         }
-        await finishConnection()
+        if Task.isCancelled {
+            return await finishConnection(reusable: false)
+        }
+        return await finishConnection(reusable: keepAlive)
     }
 
     private func send(_ data: Data) async {
@@ -5115,7 +5375,10 @@ final class CachedDirectStream: @unchecked Sendable {
         _ = semaphore.wait(timeout: .now() + 30)
     }
 
-    private func finishConnection() async {
+    /// reusable 时不发 finalMessage、不关连接，交回
+    /// 代理在同一连接收下一条请求；否则半关+取消。
+    private func finishConnection(reusable: Bool) async -> Bool {
+        if reusable { return true }
         await withCheckedContinuation { continuation in
             connection.send(content: nil,
                             contentContext: .finalMessage,
@@ -5125,12 +5388,14 @@ final class CachedDirectStream: @unchecked Sendable {
             })
         }
         connection.cancel()
+        return false
     }
 
     private static func head(status: Int, contentType: String,
                              length: Int64,
                              range: (Int64, Int64)?,
-                             total: Int64) -> Data {
+                             total: Int64,
+                             keepAlive: Bool) -> Data {
         var text = "HTTP/1.1 \(status) "
             + "\(HTTPURLResponse.localizedString(forStatusCode: status))\r\n"
         text += "Content-Type: \(contentType)\r\n"
@@ -5138,7 +5403,8 @@ final class CachedDirectStream: @unchecked Sendable {
         if let range {
             text += "Content-Range: bytes \(range.0)-\(range.1)/\(total)\r\n"
         }
-        text += "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+        text += "Accept-Ranges: bytes\r\nConnection: "
+            + (keepAlive ? "keep-alive" : "close") + "\r\n\r\n"
         return Data(text.utf8)
     }
 }

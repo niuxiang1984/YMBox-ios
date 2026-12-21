@@ -304,3 +304,23 @@ final class PrebufferCacheTests: XCTestCase {
         XCTAssertNil(kept["User-Agent"])
     }
 }
+
+/// 代理保活（2026-12-21 优化代理）：1.1 默认保活、
+/// close 关、1.0 显式 keep-alive 才保活。
+extension PrebufferCacheTests {
+    func testShouldKeepAlive() {
+        XCTAssertTrue(PrebufferProxyServer.shouldKeepAlive(
+            httpVersion: "HTTP/1.1", connection: nil))
+        XCTAssertTrue(PrebufferProxyServer.shouldKeepAlive(
+            httpVersion: "HTTP/1.1", connection: "keep-alive"))
+        XCTAssertFalse(PrebufferProxyServer.shouldKeepAlive(
+            httpVersion: "HTTP/1.1", connection: "close"))
+        XCTAssertFalse(PrebufferProxyServer.shouldKeepAlive(
+            httpVersion: "HTTP/1.1",
+            connection: "keep-alive, close"))
+        XCTAssertFalse(PrebufferProxyServer.shouldKeepAlive(
+            httpVersion: "HTTP/1.0", connection: nil))
+        XCTAssertTrue(PrebufferProxyServer.shouldKeepAlive(
+            httpVersion: "HTTP/1.0", connection: "Keep-Alive"))
+    }
+}

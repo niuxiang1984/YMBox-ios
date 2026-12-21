@@ -325,6 +325,8 @@ final class PrebufferCacheService {
         urlString: String, headers: [String: String],
         byteLimit: Int, outroSeconds: Int = 0,
         introSeconds: Int = 0,
+        yieldToFormalPlayback: Bool = false,
+        initialSegment: Bool = false,
         onProgress: (@Sendable (Int) -> Void)? = nil
     ) async -> Int {
         // 已是自家代理 playlist（预载先改写再预拉的
@@ -339,6 +341,8 @@ final class PrebufferCacheService {
                 playlistURL: playlistURL, byteLimit: byteLimit,
                 outroSeconds: outroSeconds,
                 introSeconds: introSeconds,
+                yieldToFormalPlayback: yieldToFormalPlayback,
+                initialSegment: initialSegment,
                 onProgress: onProgress)
         }
         if Self.isHLS(urlString),
@@ -348,7 +352,16 @@ final class PrebufferCacheService {
                 playlistURL: playlistURL, byteLimit: byteLimit,
                 outroSeconds: outroSeconds,
                 introSeconds: introSeconds,
+                yieldToFormalPlayback: yieldToFormalPlayback,
+                initialSegment: initialSegment,
                 onProgress: onProgress)
+        }
+        // 直链 heads 兜底同让路：整段 Range 一拉最高
+        // 32MB，正式播放期不让路与直链首段同抢上游。
+        if yieldToFormalPlayback {
+            await Self.waitPreloadYield(
+                key: "", initialSegment: initialSegment)
+            if Task.isCancelled { return 0 }
         }
         // 直链（网盘原画等）：Range 预拉片头落盘+片尾
         // （MKV Cues 常在尾部，引擎 load 要探尾），起播经
@@ -450,9 +463,33 @@ final class PrebufferCacheService {
         return max(durations.count - 1, 0)
     }
 
+    /// 预载让路等待（HLS 分片/heads 兜底共用，
+    /// 与直链块同口径）：正式卡顿/领先不足/未命中
+    /// 保持期暂停，单轮封顶防健康状态 stale 挂死。
+    static func waitPreloadYield(key: String,
+                                 initialSegment: Bool) async {
+        var waited: TimeInterval = 0
+        while SparseMediaCache.shared
+                .shouldYieldPreloadContinuation(key: key),
+              waited < SparseMediaCache.preloadYieldWaitCap(
+                  initialSegment: initialSegment,
+                  struggling: SparseMediaCache.shared
+                      .formalStruggling),
+              !Task.isCancelled {
+            if waited == 0 {
+                AppDiagnosticStore.shared.appendCacheNote(
+                    "HLS预载让路正式播放 暂停预拉")
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            waited += 0.5
+        }
+    }
+
     private func prefetchSegments(
         playlistURL: URL, byteLimit: Int,
         outroSeconds: Int = 0, introSeconds: Int = 0,
+        yieldToFormalPlayback: Bool = false,
+        initialSegment: Bool = false,
         onProgress: (@Sendable (Int) -> Void)? = nil
     ) async -> Int {
         let config = URLSessionConfiguration.ephemeral
@@ -490,6 +527,8 @@ final class PrebufferCacheService {
                 playlistURL: segmentURLs[0], byteLimit: byteLimit,
                 outroSeconds: outroSeconds,
                 introSeconds: introSeconds,
+                yieldToFormalPlayback: yieldToFormalPlayback,
+                initialSegment: initialSegment,
                 onProgress: onProgress)
         }
         // 并行分片预取（4 路）：旧版串行逐片拉，采集源
@@ -519,8 +558,20 @@ final class PrebufferCacheService {
         if index >= endIndex { index = 0 }
         var consecutiveZeroWindows = 0
         var firstZeroStatuses: [Int] = []
+        // HLS 预载让路+限速（旧版 4 路并行无限速，
+        // 采集线预载与正式分片同抢上游照样卡）：
+        // 窗口间查让路，窗口后按直链同档封顶延迟。
+        let preloadKey = SparseMediaCache.cacheKey(
+            fromProxyURL: playlistURL.absoluteString) ?? ""
         while index < endIndex, fetched < byteLimit,
               !Task.isCancelled {
+            if yieldToFormalPlayback {
+                await Self.waitPreloadYield(
+                    key: preloadKey,
+                    initialSegment: initialSegment)
+                if Task.isCancelled { break }
+            }
+            let windowStartedAt = Date()
             let window = Array(segmentURLs[index..<min(index + 4, endIndex)])
             index += window.count
             let windowResult = await withTaskGroup(
@@ -552,6 +603,23 @@ final class PrebufferCacheService {
             }
             fetched += windowResult.bytes
             onProgress?(fetched)
+            if yieldToFormalPlayback, windowResult.bytes > 0 {
+                let delay = SparseMediaCache.shared
+                    .preloadPaceDelay(
+                        bytes: Int64(windowResult.bytes),
+                        elapsed: Date().timeIntervalSince(
+                            windowStartedAt),
+                        initialSegment: initialSegment)
+                if delay > 0 {
+                    var remaining = delay
+                    while remaining > 0, !Task.isCancelled {
+                        let step = min(remaining, 0.5)
+                        try? await Task.sleep(nanoseconds:
+                            UInt64(step * 1_000_000_000))
+                        remaining -= step
+                    }
+                }
+            }
             if windowResult.bytes == 0 {
                 if firstZeroStatuses.isEmpty {
                     firstZeroStatuses = windowResult.statuses
@@ -684,7 +752,16 @@ final class OnceResumeBox: @unchecked Sendable {
 /// 拉上游落盘再出。只监听回环，请求头按会话 token 保存
 /// （猫源 UA/Referer/Cookie 透传上游）。
 final class PrebufferProxyServer: @unchecked Sendable {
+    /// 状态串行队列：sessions/流登记/playlist 缓存
+    /// 等字典只在此队列读写（或 queue.sync 进入）。
     private let queue = DispatchQueue(label: "com.tvbox.prebuffer-proxy")
+    /// 连接并发队列（2026-12-21 优化代理）：旧版
+    /// listener 与所有连接共用一条串行队列，正式/
+    /// 备机/抽帧连接的收发回调互相排队。连接回调改
+    /// 并发队列，状态访问仍回串行队列同步取。
+    private let connectionQueue = DispatchQueue(
+        label: "com.tvbox.prebuffer-proxy.connections",
+        attributes: .concurrent)
     private var listener: NWListener?
     private var port: UInt16 = 0
     private var startWaiters: [(UInt16?) -> Void] = []
@@ -775,7 +852,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
     }
 
     private func ensureStarted() async -> UInt16? {
-        if port != 0 { return port }
+        let knownPort = queue.sync { port }
+        if knownPort != 0 { return knownPort }
         // 2s 超时：监听起不来/状态回调丢失时 publishPlayUrl
         // 不能无限等在代理启动上（playUrl 恒 nil 全屏转圈），
         // 超时回 nil 调用方回退原地址直连。续体只回一次，
@@ -796,7 +874,11 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 do {
                     // 只监听回环：旧版 .any 绑全部接口，局域网
                     // 可达此代理（与类注释「只监听回环」不符）。
-                    let parameters = NWParameters.tcp
+                    // noDelay：响应头/小分片不等 Nagle 合并，
+                    // seek 小读首字节不被攒包拖住。
+                    let tcp = NWProtocolTCP.Options()
+                    tcp.noDelay = true
+                    let parameters = NWParameters(tls: nil, tcp: tcp)
                     parameters.requiredLocalEndpoint = .hostPort(
                         host: .ipv4(.loopback), port: .any)
                     let listener = try NWListener(using: parameters)
@@ -835,27 +917,122 @@ final class PrebufferProxyServer: @unchecked Sendable {
     }
 
     private func handle(_ connection: NWConnection) {
-        connection.start(queue: queue)
+        connection.start(queue: connectionQueue)
+        receiveRequest(connection, buffer: Data())
+    }
+
+    /// 保活请求循环（2026-12-21 优化代理）：响应长度
+    /// 已知且客户端请求保活时，喂完在同一连接收下一
+    /// 条请求，seek 探索的小 Range 读不再每条新建
+    /// TCP。增量收头（头可能分片到达）、流水线残留
+    /// 字节带入下一轮、请求体按 Content-Length 消费
+    /// 后才收下一条，防串帧。
+    private func receiveRequest(_ connection: NWConnection,
+                                buffer: Data) {
+        if let parsed = Self.parseRequest(buffer) {
+            let leftover = buffer.subdata(
+                in: parsed.headerLength..<buffer.count)
+            dispatch(connection, request: parsed.request,
+                     leftover: leftover)
+            return
+        }
+        // 头已收满却解析不出请求行=坏请求，立即断开
+        // 不等 64KB 上限/客户端关闭。
+        guard buffer.count < 65536,
+              buffer.range(of: Data("\r\n\r\n".utf8)) == nil else {
+            connection.cancel()
+            return
+        }
         connection.receive(minimumIncompleteLength: 1,
-                           maximumLength: 65536) { [weak self] data, _, _, _ in
-            guard let self, let data,
-                  let request = Self.parseRequest(data) else {
+                           maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self, let data, !data.isEmpty,
+                  error == nil else {
                 connection.cancel()
                 return
             }
-            // 直链转发流式进行（整文件不能进内存走 respond）。
-            if request.path == "/direct"
-                || request.path.hasPrefix("/direct.") {
-                self.streamDirect(connection: connection, request: request)
+            var next = buffer
+            next.append(data)
+            if isComplete, Self.parseRequest(next) == nil {
+                connection.cancel()
                 return
             }
-            Task {
-                let response = await self.respond(to: request)
-                connection.send(content: response,
-                                completion: .contentProcessed { _ in
-                                    connection.cancel()
-                                })
+            self.receiveRequest(connection, buffer: next)
+        }
+    }
+
+    private func dispatch(_ connection: NWConnection,
+                          request: Request, leftover: Data) {
+        // 请求体（GET/HEAD 正常无体）：先消费满
+        // Content-Length，剩余才是下一条请求字节；
+        // 声明超 1MB 的体不是播放请求，直接断开防
+        // 无界累积。
+        guard request.contentLength <= 1024 * 1024 else {
+            connection.cancel()
+            return
+        }
+        guard leftover.count >= request.contentLength else {
+            connection.receive(minimumIncompleteLength: 1,
+                               maximumLength: 65536) { [weak self] data, _, _, error in
+                guard let self, let data, !data.isEmpty,
+                      error == nil else {
+                    connection.cancel()
+                    return
+                }
+                var next = leftover
+                next.append(data)
+                self.dispatch(connection, request: request,
+                              leftover: next)
             }
+            return
+        }
+        let pipelined = leftover.subdata(
+            in: request.contentLength..<leftover.count)
+        // 直链转发流式进行（整文件不能进内存走 respond）。
+        if request.path == "/direct"
+            || request.path.hasPrefix("/direct.") {
+            streamDirect(connection: connection, request: request,
+                         leftover: pipelined)
+            return
+        }
+        Task {
+            let response = await self.respond(to: request)
+            self.sendChunked(connection, data: response) { [weak self] in
+                guard let self else {
+                    connection.cancel()
+                    return
+                }
+                if request.keepAlive {
+                    self.receiveRequest(connection, buffer: pipelined)
+                } else {
+                    connection.cancel()
+                }
+            }
+        }
+    }
+
+    /// 分片发送整包响应（HLS 分片可达数 MB）：256KB
+    /// 一片顺序发，首片不等整包拷贝/发送完成信号
+    /// 逐片背压，不把数 MB 一次压进连接队列。
+    private func sendChunked(_ connection: NWConnection,
+                             data: Data,
+                             completion: @escaping () -> Void) {
+        func sendFrom(_ offset: Int) {
+            guard offset < data.count else {
+                completion()
+                return
+            }
+            let length = Int(SparseMediaCache.feedChunkLength(
+                remaining: Int64(data.count - offset)))
+            connection.send(
+                content: data.subdata(in: offset..<(offset + length)),
+                completion: .contentProcessed { _ in
+                    sendFrom(offset + length)
+                })
+        }
+        if data.isEmpty {
+            completion()
+        } else {
+            sendFrom(0)
         }
     }
 
@@ -864,15 +1041,42 @@ final class PrebufferProxyServer: @unchecked Sendable {
         var path: String
         var query: [String: String]
         var range: String?
+        var keepAlive: Bool
+        var contentLength: Int
     }
 
-    private static func parseRequest(_ data: Data) -> Request? {
-        guard let text = String(data: data, encoding: .utf8) else { return nil }
-        let lines = text.split(separator: "\r\n", omittingEmptySubsequences: false)
+    /// HTTP 保活判定：1.1 默认保活（Connection: close
+    /// 关），1.0 仅显式 keep-alive。
+    static func shouldKeepAlive(httpVersion: String,
+                                connection: String?) -> Bool {
+        let tokens = (connection ?? "").lowercased()
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        if tokens.contains("close") { return false }
+        if httpVersion == "HTTP/1.0" {
+            return tokens.contains("keep-alive")
+        }
+        return true
+    }
+
+    /// 头未收满返回 nil（调用方继续收）；头收满但
+    /// 请求行坏也返回 nil，靠 64KB 上限/连接关闭收尾。
+    private static func parseRequest(_ data: Data)
+        -> (request: Request, headerLength: Int)? {
+        let terminator = Data("\r\n\r\n".utf8)
+        guard let headerRange = data.range(of: terminator) else {
+            return nil
+        }
+        let headerData = data.subdata(in: 0..<headerRange.upperBound)
+        guard let text = String(data: headerData, encoding: .utf8)
+        else { return nil }
+        let lines = text.split(separator: "\r\n",
+                               omittingEmptySubsequences: false)
         guard let first = lines.first else { return nil }
         let parts = first.split(separator: " ")
         guard parts.count >= 2 else { return nil }
         let target = String(parts[1])
+        let version = parts.count >= 3 ? String(parts[2]) : "HTTP/1.1"
         let pathQuery = target.split(separator: "?", maxSplits: 1)
         var query: [String: String] = [:]
         if pathQuery.count == 2 {
@@ -884,18 +1088,34 @@ final class PrebufferProxyServer: @unchecked Sendable {
             }
         }
         var range: String?
+        var connection: String?
+        var contentLength = 0
         for line in lines.dropFirst() {
-            if line.lowercased().hasPrefix("range:") {
+            let lower = line.lowercased()
+            if lower.hasPrefix("range:") {
                 range = line.dropFirst(6)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if lower.hasPrefix("connection:") {
+                connection = line.dropFirst(11)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if lower.hasPrefix("content-length:") {
+                contentLength = max(Int(line.dropFirst(15)
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines)) ?? 0, 0)
             }
         }
-        return Request(method: String(parts[0]),
-                       path: String(pathQuery.first ?? "/"),
-                       query: query, range: range)
+        let request = Request(
+            method: String(parts[0]),
+            path: String(pathQuery.first ?? "/"),
+            query: query, range: range,
+            keepAlive: shouldKeepAlive(httpVersion: version,
+                                       connection: connection),
+            contentLength: contentLength)
+        return (request, headerRange.upperBound)
     }
 
-    private func streamDirect(connection: NWConnection, request: Request) {
+    private func streamDirect(connection: NWConnection,
+                              request: Request, leftover: Data) {
         guard let encoded = request.query["u"],
               let upstreamData = Self.base64URLDecode(encoded),
               let upstream = String(data: upstreamData, encoding: .utf8),
@@ -909,13 +1129,23 @@ final class PrebufferProxyServer: @unchecked Sendable {
               !PrebufferCacheService.isOwnProxyURL(upstream)
         else {
             connection.send(
-                content: Self.httpResponse(status: 400, body: Data(),
-                                           contentType: "text/plain"),
-                completion: .contentProcessed { _ in connection.cancel() })
+                content: Self.httpResponse(
+                    status: 400, body: Data(),
+                    contentType: "text/plain",
+                    keepAlive: request.keepAlive),
+                completion: .contentProcessed { [weak self] _ in
+                    guard let self, request.keepAlive else {
+                        connection.cancel()
+                        return
+                    }
+                    self.receiveRequest(connection, buffer: leftover)
+                })
             return
         }
-        // streamDirect 在连接队列（即 queue）回调里执行，禁止 queue.sync 回本串行队列（自死锁）。
-        let headers = sessions[request.query["t"] ?? ""] ?? [:]
+        // 连接回调在并发队列，状态字典回串行队列取/登记。
+        let headers = queue.sync {
+            sessions[request.query["t"] ?? ""] ?? [:]
+        }
         // 预缓冲开且带集键：稀疏落盘缓存应答（命中读盘、
         // 未命中边拉边存）；关/无集键走原转发。
         if AppSettings.prebufferToFile, let key = request.query["k"] {
@@ -923,13 +1153,22 @@ final class PrebufferProxyServer: @unchecked Sendable {
             let stream = CachedDirectStream(
                 connection: connection, upstream: upstreamURL,
                 headers: headers, range: request.range,
-                headOnly: request.method == "HEAD", key: key) {
-                [weak self] in
-                self?.queue.async {
-                    self?.cachedStreams.removeValue(forKey: id)
+                headOnly: request.method == "HEAD", key: key,
+                keepAlive: request.keepAlive) { [weak self] reusable in
+                guard let self else {
+                    connection.cancel()
+                    return
+                }
+                self.queue.async {
+                    self.cachedStreams.removeValue(forKey: id)
+                }
+                if reusable {
+                    self.receiveRequest(connection, buffer: leftover)
+                } else {
+                    connection.cancel()
                 }
             }
-            cachedStreams[id] = stream
+            queue.sync { cachedStreams[id] = stream }
             stream.start()
             return
         }
@@ -937,20 +1176,44 @@ final class PrebufferProxyServer: @unchecked Sendable {
         let stream = DirectProxyStream(
             connection: connection, upstream: upstreamURL,
             headers: headers, range: request.range,
-            headOnly: request.method == "HEAD") { [weak self] in
-            self?.queue.async { self?.directStreams.removeValue(forKey: id) }
+            headOnly: request.method == "HEAD",
+            keepAlive: request.keepAlive) { [weak self] reusable in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            self.queue.async {
+                self.directStreams.removeValue(forKey: id)
+            }
+            if reusable {
+                self.receiveRequest(connection, buffer: leftover)
+            } else {
+                connection.cancel()
+            }
         }
-        directStreams[id] = stream
+        queue.sync { directStreams[id] = stream }
         stream.start()
     }
 
     private func respond(to request: Request) async -> Data {
+        // 响应头保活口径与请求一致；port 回串行队列
+        // 取快照（连接回调已改并发队列）。
+        func response(status: Int, body: Data,
+                      contentType: String,
+                      range: String? = nil,
+                      headOnly: Bool = false) -> Data {
+            Self.httpResponse(status: status, body: body,
+                              contentType: contentType, range: range,
+                              headOnly: headOnly,
+                              keepAlive: request.keepAlive)
+        }
+        let portSnapshot = queue.sync { port }
         if request.path == "/localplaylist.m3u8" {
             let token = request.query["t"] ?? ""
             let content = queue.sync { localPlaylists[token] }
             guard let content,
                   let base = URL(string: "http://127.0.0.1/") else {
-                return Self.httpResponse(status: 404, body: Data(),
+                return response(status: 404, body: Data(),
                                          contentType: "text/plain")
             }
             if let key = queue.sync(execute: {
@@ -962,8 +1225,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     durations: parsed.durations)
             }
             let rewritten = Self.rewritePlaylist(
-                content, base: base, port: port, token: token)
-            return Self.httpResponse(
+                content, base: base, port: portSnapshot, token: token)
+            return response(
                 status: 200, body: Data(rewritten.utf8),
                 contentType: "application/vnd.apple.mpegurl",
                 headOnly: request.method == "HEAD")
@@ -977,7 +1240,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
               // 口径放行），只挡自家代理套自己成环。
               !PrebufferCacheService.isOwnProxyURL(upstream)
         else {
-            return Self.httpResponse(status: 400, body: Data(),
+            return response(status: 400, body: Data(),
                                      contentType: "text/plain")
         }
         let headers = queue.sync { sessions[request.query["t"] ?? ""] ?? [:] }
@@ -1008,7 +1271,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     // 上游 200 回防盗链 HTML 页也走这里：回 502
                     // 让失败梯队绕代理/换线，不把 HTML 当
                     // playlist 喂引擎报 sourceRefused 无从定性。
-                    return Self.httpResponse(
+                    return response(
                         status: 502, body: Data(),
                         contentType: "text/plain")
                 }
@@ -1033,9 +1296,9 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     durations: parsed.durations)
             }
             let rewritten = Self.rewritePlaylist(
-                text, base: baseURL, port: port,
+                text, base: baseURL, port: portSnapshot,
                 token: request.query["t"] ?? "")
-            return Self.httpResponse(
+            return response(
                 status: 200, body: Data(rewritten.utf8),
                 contentType: "application/vnd.apple.mpegurl",
                 headOnly: request.method == "HEAD")
@@ -1048,7 +1311,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 // 命中刷新 mtime，淘汰按最近使用走。
                 try? FileManager.default.setAttributes(
                     [.modificationDate: Date()], ofItemAtPath: cacheFile.path)
-                return Self.httpResponse(
+                return response(
                     status: 200, body: cached,
                     contentType: Self.contentType(for: upstreamURL),
                     range: request.range,
@@ -1074,7 +1337,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 }
             }
             guard let data = fetchedData else {
-                return Self.httpResponse(status: 502, body: Data(),
+                return response(status: 502, body: Data(),
                                          contentType: "text/plain")
             }
             let segKey = queue.sync(execute: {
@@ -1099,13 +1362,13 @@ final class PrebufferProxyServer: @unchecked Sendable {
                         bytes: Int64(data.count))
                 }
             }
-            return Self.httpResponse(
+            return response(
                 status: 200, body: data,
                 contentType: Self.contentType(for: upstreamURL),
                 range: request.range,
                 headOnly: request.method == "HEAD")
         }
-        return Self.httpResponse(status: 404, body: Data(),
+        return response(status: 404, body: Data(),
                                  contentType: "text/plain")
     }
 
@@ -1318,7 +1581,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
     static func httpResponse(status: Int, body: Data,
                                      contentType: String,
                                      range: String? = nil,
-                                     headOnly: Bool = false) -> Data {
+                                     headOnly: Bool = false,
+                                     keepAlive: Bool = false) -> Data {
         var payload = body
         var statusLine = "\(status) \(status == 200 ? "OK" : "Error")"
         var extraHeaders = ""
@@ -1333,7 +1597,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
             + "Content-Length: \(payload.count)\r\n"
             + "Accept-Ranges: bytes\r\n"
             + extraHeaders
-            + "Connection: close\r\n\r\n"
+            + "Connection: \(keepAlive ? "keep-alive" : "close")\r\n\r\n"
         var response = Data(header.utf8)
         if !headOnly {
             response.append(payload)
@@ -1383,7 +1647,10 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
     private let headers: [String: String]
     private let range: String?
     private let headOnly: Bool
-    private let onFinish: () -> Void
+    /// 保活且响应长度已知、完整喂完才交回连接复用；
+    /// 无长度（靠关连接定界）/上游失败一律关。
+    private let keepAlive: Bool
+    private let onFinish: (Bool) -> Void
     private var session: URLSession?
     private var task: URLSessionDataTask?
     private var sentHead = false
@@ -1394,20 +1661,25 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
     /// 预载缓存已喂字节后上游续拉的 Range 覆盖。
     private var upstreamRangeOverride: String?
     private var cacheServedBytes = 0
+    /// 本响应应喂体字节（头 Content-Length）与已喂
+    /// 字节：完整喂完才可保活复用，防截断串帧。
+    private var expectedBodyBytes: Int64?
+    private var sentBodyBytes: Int64 = 0
 
     init(connection: NWConnection, upstream: URL,
          headers: [String: String], range: String?,
-         headOnly: Bool, onFinish: @escaping () -> Void) {
+         headOnly: Bool, keepAlive: Bool = false,
+         onFinish: @escaping (Bool) -> Void) {
         self.connection = connection
         self.upstream = upstream
         self.headers = headers
         self.range = range
         self.headOnly = headOnly
+        self.keepAlive = keepAlive
         self.onFinish = onFinish
     }
 
     func start() {
-        if servePreloadCacheIfHit() { return }
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .cancelled, .failed:
@@ -1416,6 +1688,7 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
                 break
             }
         }
+        if servePreloadCacheIfHit() { return }
         startUpstream()
     }
 
@@ -1498,19 +1771,41 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
         if isRange {
             head += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
         }
-        head += "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+        head += "Accept-Ranges: bytes\r\nConnection: "
+            + (keepAlive ? "keep-alive" : "close") + "\r\n\r\n"
         sentHead = true
         cacheServedBytes = Int(serveCount)
-        connection.send(content: Data(head.utf8) + body,
+        expectedBodyBytes = length
+        sentBodyBytes = serveCount
+        // 片头缓存可达 8/16MB：256KB 分片顺序发，
+        // 不整包压连接队列（发送 FIFO 保序，上游
+        // 续拉数据排在其后）。
+        connection.send(content: Data(head.utf8),
                         completion: .contentProcessed { _ in })
+        var chunkOffset = 0
+        while chunkOffset < body.count {
+            let chunkLength = Int(SparseMediaCache
+                .feedChunkLength(
+                    remaining: Int64(body.count - chunkOffset)))
+            connection.send(
+                content: body.subdata(
+                    in: chunkOffset..<(chunkOffset + chunkLength)),
+                completion: .contentProcessed { _ in })
+            chunkOffset += chunkLength
+        }
         let next = start + serveCount
         if next > end {
-            connection.send(content: nil, contentContext: .finalMessage,
-                            isComplete: true,
-                            completion: .contentProcessed { [weak self] _ in
-                                self?.connection.cancel()
-                                self?.onFinish()
-                            })
+            if keepAlive {
+                onFinish(true)
+            } else {
+                connection.send(
+                    content: nil, contentContext: .finalMessage,
+                    isComplete: true,
+                    completion: .contentProcessed { [weak self] _ in
+                        self?.connection.cancel()
+                        self?.onFinish(false)
+                    })
+            }
             return true
         }
         // 续拉上游剩余范围；响应头已发，上游 didReceive
@@ -1573,8 +1868,15 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
         }
         if !sentHead {
             sentHead = true
-            connection.send(content: Self.responseHead(http),
-                            completion: .contentProcessed { _ in })
+            if http.expectedContentLength >= 0 {
+                expectedBodyBytes = http.expectedContentLength
+            }
+            connection.send(
+                content: Self.responseHead(
+                    http,
+                    keepAlive: keepAlive
+                        && expectedBodyBytes != nil),
+                completion: .contentProcessed { _ in })
         }
         completionHandler(.allow)
     }
@@ -1582,6 +1884,7 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive data: Data) {
         guard !headOnly else { return }
+        sentBodyBytes += Int64(data.count)
         SparseMediaCache.shared
             .noteUpstreamReceived(bytes: Int64(data.count))
         lock.lock()
@@ -1617,22 +1920,35 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
             let body = Data("upstream refused".utf8)
             connection.send(
                 content: PrebufferProxyServer.httpResponse(
-                    status: 502, body: body, contentType: "text/plain"),
+                    status: 502, body: body, contentType: "text/plain",
+                    keepAlive: keepAlive),
                 completion: .contentProcessed { [weak self] _ in
-                    self?.connection.cancel()
-                    self?.onFinish()
+                    guard let self else { return }
+                    if !self.keepAlive { self.connection.cancel() }
+                    self.onFinish(self.keepAlive)
                 })
+            return
+        }
+        // 长度已知且完整喂完（HEAD 无体）才保活复用；
+        // 无长度靠关连接定界、截断/上游失败一律关，
+        // 防下一条响应与残体串帧。
+        let reusable = keepAlive && error == nil
+            && expectedBodyBytes != nil
+            && (headOnly || sentBodyBytes == expectedBodyBytes)
+        if reusable {
+            onFinish(true)
             return
         }
         connection.send(content: nil, contentContext: .finalMessage,
                         isComplete: true,
                         completion: .contentProcessed { [weak self] _ in
                             self?.connection.cancel()
-                            self?.onFinish()
+                            self?.onFinish(false)
                         })
     }
 
-    private static func responseHead(_ http: HTTPURLResponse) -> Data {
+    private static func responseHead(_ http: HTTPURLResponse,
+                                     keepAlive: Bool) -> Data {
         let reason = HTTPURLResponse.localizedString(
             forStatusCode: http.statusCode)
         var head = "HTTP/1.1 \(http.statusCode) \(reason)\r\n"
@@ -1652,7 +1968,7 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
         if !seen.contains("accept-ranges") {
             head += "Accept-Ranges: bytes\r\n"
         }
-        head += "Connection: close\r\n\r\n"
+        head += "Connection: \(keepAlive ? "keep-alive" : "close")\r\n\r\n"
         return Data(head.utf8)
     }
 }

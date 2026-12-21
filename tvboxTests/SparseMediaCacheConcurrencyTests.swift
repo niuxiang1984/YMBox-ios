@@ -104,6 +104,37 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
         XCTAssertEqual(
             SparseMediaCache.preloadYieldWaitCap(
                 initialSegment: false), 30)
+        // 真卡顿中首段不短让路硬推。
+        XCTAssertEqual(
+            SparseMediaCache.preloadYieldWaitCap(
+                initialSegment: true, struggling: true), 30)
+        XCTAssertEqual(
+            SparseMediaCache.preloadYieldWaitCap(
+                initialSegment: true, struggling: false), 5)
+    }
+
+    func testPreloadMissHoldAndPaceCapRecentMiss() {
+        // 洞内未命中独占窗 10 秒，前沿前方（片尾
+        // 现拉）只短停预载 3 秒、不停预缓存。
+        XCTAssertEqual(
+            SparseMediaCache.preloadMissHoldSeconds(
+                armsExclusive: true), 10)
+        XCTAssertEqual(
+            SparseMediaCache.preloadMissHoldSeconds(
+                armsExclusive: false), 3)
+        // 近正式未命中封顶 0.75，首段地板同压。
+        XCTAssertEqual(
+            SparseMediaCache.preloadPaceCapMBps(
+                aheadSeconds: 22,
+                recentFormalMiss: true), 0.75)
+        XCTAssertEqual(
+            SparseMediaCache.preloadPaceCapMBps(
+                aheadSeconds: 22, initialSegment: true,
+                recentFormalMiss: true), 0.75)
+        XCTAssertEqual(
+            SparseMediaCache.preloadPaceCapMBps(
+                aheadSeconds: 22,
+                recentFormalMiss: false), 4.0)
     }
 
     func testDesiredConcurrencyYieldingDropsToOne() {
@@ -467,5 +498,37 @@ extension SparseMediaCacheConcurrencyTests {
             completed: false, frontier: 0.95, upper: 0.95,
             taskRunning: false, unavailable: false,
             capStopped: false, playheadFraction: 0.97))
+    }
+}
+
+/// 代理喂数优化（2026-12-21）：命中块 256KB 分片
+/// pread 直发、块索引文件名解析。
+extension SparseMediaCacheConcurrencyTests {
+    func testFeedChunkLengthCapsAt256KB() {
+        XCTAssertEqual(SparseMediaCache.feedChunkBytes, 256 * 1024)
+        XCTAssertEqual(
+            SparseMediaCache.feedChunkLength(
+                remaining: SparseMediaCache.blockSize),
+            256 * 1024)
+        XCTAssertEqual(
+            SparseMediaCache.feedChunkLength(remaining: 100), 100)
+        XCTAssertEqual(
+            SparseMediaCache.feedChunkLength(remaining: 0), 0)
+        XCTAssertEqual(
+            SparseMediaCache.feedChunkLength(remaining: -5), 0)
+    }
+
+    func testBlockIndexFromFileName() {
+        XCTAssertEqual(
+            SparseMediaCache.blockIndex(fromFileName: "block-0.bin"), 0)
+        XCTAssertEqual(
+            SparseMediaCache.blockIndex(
+                fromFileName: "block-1234.bin"), 1234)
+        XCTAssertNil(
+            SparseMediaCache.blockIndex(fromFileName: "block-1.tmp"))
+        XCTAssertNil(
+            SparseMediaCache.blockIndex(fromFileName: "meta.json"))
+        XCTAssertNil(
+            SparseMediaCache.blockIndex(fromFileName: "block-x.bin"))
     }
 }

@@ -1637,7 +1637,7 @@ class DetailViewModel: ObservableObject {
                 headers: headers, byteLimit: initialLimit,
                 // 首段也让路+限速：旧版首段不限速串行
                 // 拉与正式播放抢上游照样卡几秒。
-                yieldToFormalPlayback: source == "预载下一集",
+                yieldToFormalPlayback: true,
                 paceContinuation: source == "预载下一集",
                 // 首段短让路：触发门领先>=8 与让路门
                 // <15 之间触发即暂停 30 秒，短集下集
@@ -1651,6 +1651,8 @@ class DetailViewModel: ObservableObject {
                 urlString: prefetchTarget, headers: headers,
                 byteLimit: initialLimit, outroSeconds: outroSeconds,
                 introSeconds: introSeconds,
+                yieldToFormalPlayback: true,
+                initialSegment: true,
                 onProgress: { reportProgress($0, 0) })
         }
         guard !Task.isCancelled else { return false }
@@ -1778,7 +1780,7 @@ class DetailViewModel: ObservableObject {
                         identity: preparedIdentity,
                         upstreamString: resolvedURL,
                         headers: headers, byteLimit: byteLimit,
-                        yieldToFormalPlayback: source == "预载下一集",
+                        yieldToFormalPlayback: true,
                         paceContinuation: source == "预载下一集",
                         onProgress: reportProgress)
             } else if isHLS {
@@ -1789,6 +1791,7 @@ class DetailViewModel: ObservableObject {
                                   byteLimit: byteLimit,
                                   outroSeconds: outroSeconds,
                                   introSeconds: introSeconds,
+                                  yieldToFormalPlayback: true,
                                   onProgress: {
                                       reportProgress($0, 0)
                                   })
