@@ -184,7 +184,7 @@ final class PlayerChromeStateTests: XCTestCase {
     }
 
     func testPreloadProgressHiddenUntilDisplayWindow() {
-        // 首段 16MB 登记、总目标 100MB；百分比离片尾 10 分钟
+        // 首段 16MB 登记、总目标 150MB；百分比离片尾 10 分钟
         // （剩余≤片尾+600 秒）才显示，窗外内部
         // 跟踪不露，reveal 后露出当前值。
         XCTAssertEqual(
@@ -192,7 +192,7 @@ final class PlayerChromeStateTests: XCTestCase {
             16 * 1024 * 1024)
         XCTAssertEqual(
             PreloadProgressMath.targetBytes,
-            100 * 1024 * 1024)
+            150 * 1024 * 1024)
         let model = PreloadProgressModel.shared
         model.clear()
         model.begin(

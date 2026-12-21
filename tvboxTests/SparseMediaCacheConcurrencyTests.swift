@@ -660,49 +660,35 @@ extension SparseMediaCacheConcurrencyTests {
     }
 }
 
-/// 预载落点窗口（2026-12-21）：文件头留 2 块，
-/// 其余预算拉片头落点窗口。
+/// 预载连头连续（2026-12-21 用户定 150MB）：
+/// 不再估算片头落点窗口，从文件头连续拉满，
+/// 落点在 150MB 内必然命中。
 extension SparseMediaCacheConcurrencyTests {
-    func testPreloadBlockIndicesLandingWindow() {
-        // 3.3GB、落点 98 秒、参考时长 2798 秒：
-        // 估算落点约 115MB（块 28），回退 12 块
-        // 窗口从块 16 起（诊断实测落点块 35 在
-        // 100MB 窗内；第 13 集估算块 41、实际读
-        // 块 26-30，回退 2 块盖不住）。
-        let total: Int64 = 3300 * 1024 * 1024
+    func testPreloadBlockIndicesContinuousFromHead() {
+        // 5.6GB、实际落点块 34/35（19:49 诊断）：
+        // 150MB 计划块 0-37 连续，盖住落点。
+        let total: Int64 = 5727 * 1024 * 1024
         let plan = SparseMediaCache.preloadBlockIndices(
-            total: total, byteLimit: 100 * 1024 * 1024,
-            landingSeconds: 98, referenceDuration: 2798)
-        XCTAssertEqual(plan.count, 25)
-        XCTAssertEqual(Array(plan.prefix(2)), [0, 1])
-        XCTAssertEqual(plan[2], 16)
-        XCTAssertEqual(plan.last, 38)
-        // 首段 16MB 同窗口起点，续拉只补新块。
-        let head = SparseMediaCache.preloadBlockIndices(
-            total: total, byteLimit: 16 * 1024 * 1024,
-            landingSeconds: 98, referenceDuration: 2798)
-        XCTAssertEqual(head, [0, 1, 16, 17])
-    }
-
-    func testPreloadBlockIndicesFallsBackToHead() {
-        let total: Int64 = 3300 * 1024 * 1024
-        // 无片头点/无参考时长：从头连续。
+            total: total, byteLimit: 150 * 1024 * 1024)
+        XCTAssertEqual(plan, Array(0..<38))
+        XCTAssertTrue(plan.contains(34))
+        XCTAssertTrue(plan.contains(35))
+        // 首段 16MB 同样从头连续，续拉补齐。
         XCTAssertEqual(
             SparseMediaCache.preloadBlockIndices(
-                total: total, byteLimit: 16 * 1024 * 1024,
-                landingSeconds: 0, referenceDuration: 2798),
+                total: total, byteLimit: 16 * 1024 * 1024),
             [0, 1, 2, 3])
+        // 短文件整集拉完不越尾。
         XCTAssertEqual(
             SparseMediaCache.preloadBlockIndices(
-                total: total, byteLimit: 16 * 1024 * 1024,
-                landingSeconds: 98, referenceDuration: 0),
-            [0, 1, 2, 3])
-        // 落点贴近文件头：连续拉盖住。
-        XCTAssertEqual(
-            SparseMediaCache.preloadBlockIndices(
-                total: total, byteLimit: 50 * 1024 * 1024,
-                landingSeconds: 5, referenceDuration: 2798),
-            Array(0..<13))
+                total: 10 * 1024 * 1024,
+                byteLimit: 150 * 1024 * 1024),
+            [0, 1, 2])
+        // 无效输入空计划。
+        XCTAssertTrue(SparseMediaCache.preloadBlockIndices(
+            total: 0, byteLimit: 150 * 1024 * 1024).isEmpty)
+        XCTAssertTrue(SparseMediaCache.preloadBlockIndices(
+            total: total, byteLimit: 0).isEmpty)
     }
 }
 

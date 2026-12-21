@@ -31,6 +31,27 @@ final class PlayerStartupProfileTests: XCTestCase {
         XCTAssertEqual(profile.maxAnalyzeDurationMicroseconds, 5_000_000)
     }
 
+    func testPreloadHitDirectLowersProbe() {
+        let url = URL(string: "http://127.0.0.1:57814/direct?t=x")!
+        let hit = AetherPlayerSessionController.startupProfile(
+            url: url, isLive: false, preloadHit: true)
+        XCTAssertEqual(hit.probesize, 2 * 1024 * 1024)
+        XCTAssertEqual(hit.maxAnalyzeDurationMicroseconds, 2_000_000)
+        let cold = AetherPlayerSessionController.startupProfile(
+            url: url, isLive: false)
+        XCTAssertEqual(cold.probesize, 8 * 1024 * 1024)
+        XCTAssertEqual(cold.maxAnalyzeDurationMicroseconds, 5_000_000)
+        // 开字幕/有外挂禁用降探测：保晚解析字幕轨
+        // 发现，预载命中也走冷起播 8MiB/5s。
+        let subtitled = AetherPlayerSessionController.startupProfile(
+            url: url, isLive: false, preloadHit: true,
+            subtitlesWanted: true)
+        XCTAssertEqual(subtitled.probesize, 8 * 1024 * 1024)
+        XCTAssertEqual(
+            subtitled.maxAnalyzeDurationMicroseconds, 5_000_000)
+        XCTAssertTrue(subtitled.note.contains("字幕禁用降探测"))
+    }
+
     func testAudioOnlyAndLiveDefaults() {
         let audio = AetherPlayerSessionController.startupProfile(
             url: URL(string: "https://cdn.example.test/song.flac")!,

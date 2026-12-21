@@ -907,7 +907,9 @@ final class AetherPlayerSessionController: ObservableObject {
             && Self.consumePreloadHit(url: url)
         let profile = Self.startupProfile(
             url: url, isLive: currentIsLive,
-            preloadHit: preloadHit)
+            preloadHit: preloadHit,
+            subtitlesWanted: subtitleWanted
+                || !currentSubtitles.isEmpty)
         if let probesize = profile.probesize {
             options.probesize = probesize
         }
@@ -1017,7 +1019,8 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     nonisolated static func startupProfile(
-        url: URL, isLive: Bool, preloadHit: Bool = false
+        url: URL, isLive: Bool, preloadHit: Bool = false,
+        subtitlesWanted: Bool = false
     ) -> StartupProfile {
         let ext = url.pathExtension.lowercased()
         let audioExtensions = ["mp3", "m4a", "aac", "flac", "wav",
@@ -1053,15 +1056,26 @@ final class AetherPlayerSessionController: ObservableObject {
                 nativeRemoteHLS: false,
                 note: "m3u8 probesize=2MiB analyze=2s 摄取优先nativeRemoteHLS=关")
         }
-        if preloadHit {
+        if preloadHit, !subtitlesWanted {
             // 预载命中降探测：文件头+片头落点已落盘，
             // 探针读本地缓存不等网络，2MiB/2s 压
             // load→首帧（实测 1.1–2.0 秒大头在此）；
             // 冷起播保持 8MiB/5s 防多轨漏解析。
+            // 开字幕/有外挂禁用降探测（2026-12-21
+            // 19:49 诊断：手动开字幕、提前量已恢复
+            // 30s，预载命中 2MiB/2s 下引擎字幕轨仍
+            // 0 条；字幕轨是晚解析轨，先保轨发现，
+            // 切集首帧让位于字幕可用）。
             return StartupProfile(
                 probesize: 2 * 1024 * 1024,
                 maxAnalyzeDurationMicroseconds: 2_000_000,
                 note: "直链/网盘原画 预载命中降探测 probesize=2MiB analyze=2s")
+        }
+        if preloadHit, subtitlesWanted {
+            return StartupProfile(
+                probesize: 8 * 1024 * 1024,
+                maxAnalyzeDurationMicroseconds: 5_000_000,
+                note: "直链/网盘原画 预载命中字幕禁用降探测 probesize=8MiB analyze=5s")
         }
         return StartupProfile(
             probesize: 8 * 1024 * 1024,

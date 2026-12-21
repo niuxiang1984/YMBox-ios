@@ -470,11 +470,14 @@ enum PreloadProgressMath {
     /// 切集不等续拉完成。
     static let headTargetBytes = 16 * 1024 * 1024
 
-    /// 预拉总目标（2026-12-21 用户定改 100MB 试）：
-    /// 晚触发+无备机后首段登记再续拉到 100MB，
-    /// 百分比分母即此目标，100%=100MB 落盘
+    /// 预拉总目标（2026-12-21 用户定改 150MB）：
+    /// 直链从文件头连续拉 150MB，不再估算片头
+    /// 落点窗口（估偏盖不住落点、拉满切集仍
+    /// 缓冲）；落点在 150MB 内切集直接命中。
+    /// 首段登记后续拉到 150MB，百分比
+    /// 分母即此目标，100%=150MB 落盘
     /// （短集按总长取小，无备机）。
-    static let targetBytes = 100 * 1024 * 1024
+    static let targetBytes = 150 * 1024 * 1024
 
     static func fraction(fetchedBytes: Int, targetBytes: Int,
                          totalBytes: Int64) -> Double {
@@ -490,7 +493,7 @@ enum PreloadProgressMath {
         String(format: "%.2f%%", min(max(fraction, 0), 1) * 100)
     }
 
-    /// 100% 判定（无备机）：预拉满 100MB 目标即就绪，
+    /// 100% 判定（无备机）：预拉满 150MB 目标即就绪，
     /// 切集正式 load 命中缓存；预拉 0KB
     /// 永不报满，走限次重备/正式解析。
     static func isReady(fraction: Double,
@@ -548,7 +551,7 @@ enum StandbyBufferPolicy {
 /// 短集整集在窗内。
 enum StandbyDeferPolicy {
     /// 触发/显示剩余阈值（媒体秒）：片尾标记前
-    /// 600 秒，2 倍速约 300 墙钟秒余量拉 100MB。
+    /// 600 秒，2 倍速约 300 墙钟秒余量拉 150MB。
     static func standbyStartRemaining(
         outroSeconds: Int) -> Double {
         600 + Double(max(outroSeconds, 0))

@@ -1263,6 +1263,52 @@ final class SparseMediaCache: @unchecked Sendable {
             + " 独占\(armsExclusive) 预载让路\(yieldsPreload)")
     }
 
+    /// 探索远读延后：预载优先期（下一集首段/
+    /// 续拉在途）正式健康时，scrub 关键帧爬帧的
+    /// 远端未命中先等至多 6 秒给预载让上游。
+    /// 2026-12-21 20:00 诊断第 3 集：预载触发后
+    /// 解析约 18 秒，首段 5 块并行 76 秒无一
+    /// 落盘（0KB 切集），期间正式探索远读每约
+    /// 10 秒拉一块抢同一百度上游；退出后详情
+    /// 预载立刻拉到 8MB，竞争是主因。贴近正式
+    /// 需求/领先不足/卡顿的未命中不延后。
+    func waitExplorationMissForPreload(
+        key: String, index: Int64, total: Int64) async {
+        var waited: TimeInterval = 0
+        var logged = false
+        while waited < 6, !Task.isCancelled {
+            lock.lock()
+            let formalKey = prefetchKey
+                ?? lastPrefetchRequest.flatMap {
+                    Self.cacheKey(fromProxyURL: $0.proxyURL)
+                }
+            let bufferAheadFraction: Double? =
+                if let ahead = playbackBufferAheadSeconds,
+                   prefetchDurationSeconds > 0 {
+                    ahead * max(playbackRate, 0.25)
+                        / prefetchDurationSeconds
+                } else { nil }
+            let shouldWait = preloadPriorityCount > 0
+                && prefetchPlaying && formalKey == key
+                && key != promotedPreloadKey
+                && !Self.demandMissYieldsPreload(
+                    missIndex: index, total: total,
+                    playheadFraction:
+                        lastPrefetchRequest?.fraction,
+                    bufferAheadFraction: bufferAheadFraction,
+                    aheadSeconds: playbackBufferAheadSeconds,
+                    struggling: playbackStruggling)
+            lock.unlock()
+            guard shouldWait else { return }
+            if !logged {
+                logged = true
+                log("探索远读延后让预载 块\(index)")
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            waited += 0.5
+        }
+    }
+
     /// 洞填排队：正式未命中且前沿已越过未命中点
     /// （区间有洞/淘汰散块）时，等当前正式块落盘且
     /// 2 秒无新未命中后，单路补紧邻 2 块。旧版未
@@ -1637,7 +1683,7 @@ final class SparseMediaCache: @unchecked Sendable {
                 ? "预载开始 串行队列暂停本集连续预缓存"
                 : "预载开始 不暂停本集连续预缓存")
             preloadPriorityWatchdog?.cancel()
-            // 串行队列封顶 180 秒（解析+首段+续拉100MB
+            // 串行队列封顶 180 秒（解析+首段+续拉150MB
             // 自适应限速+备机），普通闸门 20 秒防挂死；
             // 超时恢复预缓存，预载靠正式未命中独占/
             // 自适应限速继续让路。
@@ -1858,6 +1904,7 @@ final class SparseMediaCache: @unchecked Sendable {
                     preloadOwned: Bool = false,
                     pacePreload: Bool = false,
                     paceInitialSegment: Bool = false,
+                    requestTimeout: TimeInterval = 30,
                     onChunk: ((Data, Int64) -> Void)? = nil) async
         -> (outcome: BlockFetchOutcome, streamed: Bool) {
         if hasBlock(key: key, index: index, expected: expected),
@@ -1908,7 +1955,8 @@ final class SparseMediaCache: @unchecked Sendable {
                 key: key, index: index, expected: expected,
                 upstream: upstream, headers: headers,
                 pacePreload: pacePreload,
-                paceInitialSegment: paceInitialSegment
+                paceInitialSegment: paceInitialSegment,
+                requestTimeout: requestTimeout
             ) { chunk, start in
                 hub.publish(chunk, start: start)
             }
@@ -1930,6 +1978,7 @@ final class SparseMediaCache: @unchecked Sendable {
         upstream: URL, headers: [String: String],
         pacePreload: Bool = false,
         paceInitialSegment: Bool = false,
+        requestTimeout: TimeInterval = 30,
         onChunk: ((Data, Int64) -> Void)?) async -> BlockFetchOutcome {
         let blockStart = index * Self.blockSize
         lock.lock()
@@ -1953,7 +2002,7 @@ final class SparseMediaCache: @unchecked Sendable {
                 // 整块数据补齐缺口（forwarded 计数对账）。
             }
             var request = URLRequest(url: upstream)
-            request.timeoutInterval = 30
+            request.timeoutInterval = requestTimeout
             request.cachePolicy = .reloadIgnoringLocalCacheData
             for (name, value) in headers {
                 request.setValue(value, forHTTPHeaderField: name)
@@ -2105,7 +2154,7 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 卡顿源是备机 load 接入已去掉，限速封顶
     /// 反被 scrub 探索未命中反复刷新压到
     /// 0.75MB/s，首段 16MB 拉 45 秒。正式健康
-    /// 时全速拉完 100MB 就安静；正式未命中/领先
+    /// 时全速拉完 150MB 就安静；正式未命中/领先
     /// 见底/真卡顿仍由让路门暂停+真停在途块
     /// 兜底（shouldYieldPreloadContinuation 与
     /// preloadOwned 取消不变）。档位纯函数
@@ -2150,54 +2199,29 @@ final class SparseMediaCache: @unchecked Sendable {
         return max(0, Double(bytes) / rate - elapsed)
     }
 
-    /// 预载落点窗口块计划（2026-12-21 诊断定性）：
-    /// 旧版恒拉文件头 50MB，片头跳过落点 98 秒在
-    /// 3.3GB 文件约 4% 处（约 140MB），预载字节
-    /// 切集后基本用不上、播一下就缓冲。改：文件头
-    /// 只留 2 块供引擎 load 探测，其余预算拉落点
-    /// 窗口——落点字节按总长×落点秒/参考时长估算
-    /// （参考时长取本集时长，同剧集长相近），窗口
-    /// 起点回退 12 块吸收 VBR/集长差（18:52 诊断
-    /// 第 13 集估算块 41、引擎实际读块 26-30，
-    /// 回退 2 块窗口全在落点之后、洞内现拉等
-    /// 首帧 25 秒），100MB 窗口向前仍盖估算
-    /// 落点后约 44MB。落点近文件头/无参考时长时
-    /// 退回从头连续拉（旧口径）。
+    /// 预载块计划（2026-12-21 用户定）：从文件头
+    /// 连续拉满目标（150MB），不再估算片头落点
+    /// 窗口——落点字节按总长×片头秒/时长估算
+    /// 误差可达 20 块，窗口盖不住实际落点、
+    /// 预载拉满切集仍缓冲（19:49 诊断第 2 集
+    /// 窗口起始块 42、实际落点块 34/35）。
+    /// 连头连续拉，落点在 150MB 内必然命中；
+    /// 首段 16MB 同样从头连续，续拉补齐到
+    /// 150MB（已落盘块复用计数不重拉）。
     static func preloadBlockIndices(
-        total: Int64, byteLimit: Int,
-        landingSeconds: Double,
-        referenceDuration: Double) -> [Int64] {
+        total: Int64, byteLimit: Int) -> [Int64] {
         guard total > 0, byteLimit > 0 else { return [] }
         let budget = max(
             (Int64(byteLimit) + blockSize - 1) / blockSize, 1)
         let lastIndex = (total - 1) / blockSize
-        guard landingSeconds > 0, referenceDuration > 0,
-              landingSeconds < referenceDuration else {
-            return Array(0..<min(budget, lastIndex + 1))
-        }
-        let estimated = Int64(
-            Double(total) * landingSeconds / referenceDuration)
-        let windowStart = max(
-            estimated / blockSize - 12, 0)
-        let headBlocks = min(Int64(2), budget)
-        // 落点窗口与文件头相接/重叠：连续拉即可。
-        guard windowStart > headBlocks else {
-            return Array(0..<min(budget, lastIndex + 1))
-        }
-        var indices = Array(0..<headBlocks)
-        var index = windowStart
-        while Int64(indices.count) < budget, index <= lastIndex {
-            indices.append(index)
-            index += 1
-        }
-        return indices
+        return Array(0..<min(budget, lastIndex + 1))
     }
 
     /// 预载片头走稀疏缓存块：已落盘块直接复用计数，
     /// 缺块经单飞拉取落盘（含尾块供 MKV 索引探测），
     /// 不再与正式播放/缓存预拉重复拉同一片头。
-    /// 落点窗口见 preloadBlockIndices。
-    /// 返回已备字节数（文件头+落点窗口+尾块），
+    /// 块计划见 preloadBlockIndices（连头连续）。
+    /// 返回已备字节数（文件头连续块+尾块），
     /// 不可缓存返回 0。
     func prefetchHeadBlocks(
         identity: String, upstreamString: String,
@@ -2205,8 +2229,6 @@ final class SparseMediaCache: @unchecked Sendable {
         yieldToFormalPlayback: Bool = false,
         paceContinuation: Bool = false,
         initialSegment: Bool = false,
-        landingSeconds: Double = 0,
-        referenceDuration: Double = 0,
         onProgress: (@Sendable (Int, Int64) -> Void)? = nil
     ) async -> Int {
         guard let upstream = URL(string: upstreamString) else { return 0 }
@@ -2227,13 +2249,8 @@ final class SparseMediaCache: @unchecked Sendable {
         }
         let total = validated.total
         let plan = Self.preloadBlockIndices(
-            total: total, byteLimit: byteLimit,
-            landingSeconds: landingSeconds,
-            referenceDuration: referenceDuration)
-        if let windowStart = plan.dropFirst(2).first,
-           windowStart > 2 {
-            log("预载落点窗口 落点\(Int(landingSeconds))s 参考时长\(Int(referenceDuration))s 窗口起始块\(windowStart) 计划块\(plan.count)")
-        }
+            total: total, byteLimit: byteLimit)
+        log("预载连头连续 计划块\(plan.count) 起始块0 目标\(byteLimit / 1024 / 1024)MB")
         // 并行拉块（2026-12-21 18:47 诊断）：旧版
         // 首段 4 块串行，百度单连接慢时 2 分钟没
         // 拉完首段、片尾等待超时转正式解析。改
@@ -2350,7 +2367,12 @@ final class SparseMediaCache: @unchecked Sendable {
                 preloadOwned: yieldToFormalPlayback,
                 pacePreload: paceContinuation
                     && yieldToFormalPlayback,
-                paceInitialSegment: initialSegment)
+                paceInitialSegment: initialSegment,
+                // 首段块 15 秒超时（正式/预缓存 30）：
+                // 慢线单块挂满 30 秒×2 次重试，首段
+                // 76 秒 0KB 无日志（2026-12-21 20:00
+                // 第 3 集），早失败早补拉/定性。
+                requestTimeout: initialSegment ? 15 : 30)
             if outcome.cancelled {
                 if Task.isCancelled || !yieldToFormalPlayback {
                     return (0, nil, true)
@@ -5628,6 +5650,8 @@ final class CachedDirectStream: @unchecked Sendable {
             // 都边收边喂（等待者先回放已收前缀），不重复
             // 拉上游、不互相断流。收满整块落盘（部分块不存）。
             cache.noteDemandMiss(key: key, index: index, total: total)
+            await cache.waitExplorationMissForPreload(
+                key: key, index: index, total: total)
             var sentUpTo = offset
             let (outcome, streamed) = await cache.fetchBlock(
                 key: key, index: index, expected: blockExpected,
