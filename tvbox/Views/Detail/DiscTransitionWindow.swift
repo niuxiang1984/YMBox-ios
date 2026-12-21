@@ -348,13 +348,16 @@ final class DiscTransitionWindowController {
     func fadeOutAndDismissAfterRenderedFrames(
         frames: Int = 4,
         duration: TimeInterval = 0.12,
+        onFadeStart: (() -> Void)? = nil,
         completion: (() -> Void)? = nil
     ) {
         // iPad 真页面积大、雾效/玻璃重组装慢，等帧下限
         // 抬到 30 帧再淡盖层，防真页未提交完交叉淡出
         // 露暗帧（用户 2026-12-21 iPad 淡黑闪）。
+        // 手机同样抬到 10 帧：4 帧时真页玻璃/雾效
+        // 未提交完就淡盖层，偶发淡黑闪（光碟闪修复）。
         let frames = UIDevice.current.userInterfaceIdiom == .pad
-            ? max(frames, 30) : frames
+            ? max(frames, 30) : max(frames, 10)
         fadeWaitGeneration += 1
         let generation = fadeWaitGeneration
         // 快照路径先把快照交棒到主窗再撤转场窗：
@@ -418,6 +421,9 @@ final class DiscTransitionWindowController {
         fadeWaitLink = link
         let finishFade = { [weak self] in
             guard let self else { return }
+            // 淡出起步回调：状态栏恢复与盖层淡出同帧，
+            // 系统淡入与交叉淡出重叠，不在动画后单独闪。
+            onFadeStart?()
             if let cover {
                 UIView.animate(withDuration: duration,
                                animations: { cover.alpha = 0 },

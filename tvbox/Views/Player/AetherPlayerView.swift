@@ -145,6 +145,7 @@ final class AetherPlayerSessionController: ObservableObject {
     private var wantsPlay = false
     /// 拖动预览 5 秒桶缓存（AE 缓存帧命中后复用，拖回秒出）。
     private var scrubPreviewCache: [Int: PlatformImage] = [:]
+    private var collectionPreviewPrewarmInFlight = false
     /// AE FrameExtractor（任意时间点关键帧抽帧，第二 demuxer）：
     /// 缓存帧未覆盖的未播段兜底。只对回环 spider/自家代理/
     /// 本地文件启用——这类地址可复用多连接；远程直链可能
@@ -383,10 +384,16 @@ final class AetherPlayerSessionController: ObservableObject {
                                subtitles: [SourceSubtitle],
                                source: String,
                                startPosition: Double = 0,
-                               showKeys: [String] = []) {
+                               showKeys: [String] = [],
+                               identityURLString: String? = nil,
+                               fallbackURLString: String? = nil) {
+        // 备机身份地址=预备登记地址（自家代理），
+        // 实际 load 地址可为回退直连：接管/就绪判定
+        // 认身份地址，引擎读直连不影响消费命中。
+        let identity = identityURLString ?? url.absoluteString
         // 同地址已就绪/在途不重启：重复触发曾取消重 load，
         // 备机永远差几秒就绪、切集只能等超时转正式 load。
-        if standbyURLString == url.absoluteString,
+        if standbyURLString == identity,
            standbyReady || standbyInFlight { return }
         cancelStandby(reason: "换备机目标")
         standbyFailedURLString = nil
@@ -395,7 +402,7 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyReady = false
         standbyInFlight = true
         standbyStartPosition = startPosition.isFinite ? max(startPosition, 0) : 0
-        standbyURLString = url.absoluteString
+        standbyURLString = identity
         // 起始也记一条：只有完成/失败记录时，备机 load
         // 挂住与没启动在诊断里分不开（采集 HLS 备机
         // 17 秒未就绪无任何记录，2026-12-15 诊断）。
@@ -417,6 +424,31 @@ final class AetherPlayerSessionController: ObservableObject {
             cancelStandby(reason: "\(source)预load超\(Int(StandbyBufferPolicy.watchdogSeconds))秒")
         }
         standbyTask = Task { @MainActor in
+            // 经自家代理预热失败回退直连预热一次：
+            // 采集直链（头条系 mp4）代理块拉正常、
+            // 引擎经代理 load 报 No response，正式
+            // 绕代理直连可播（2026-12-21 23:22
+            // 诊断云初令三集备机全灭）。只预热无
+            // 落盘兜底后不回退即整集无预热。身份
+            // 地址保持代理登记地址，接管照常命中。
+            func retryDirectFallback(reason: String) -> Bool {
+                guard let fallbackURLString,
+                      fallbackURLString != url.absoluteString,
+                      let fallback = URL(string: fallbackURLString),
+                      fallback.scheme == "http"
+                        || fallback.scheme == "https"
+                else { return false }
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "备机预load失败 \(source) \(reason) 回退直连预热")
+                Self.preloadStandby(
+                    url: fallback, headers: headers,
+                    subtitles: subtitles, source: source,
+                    startPosition: startPosition,
+                    showKeys: showKeys,
+                    identityURLString: identity,
+                    fallbackURLString: nil)
+                return true
+            }
             var gateReleased = false
             defer {
                 if !gateReleased {
@@ -484,7 +516,7 @@ final class AetherPlayerSessionController: ObservableObject {
                     options: options)
                 guard !Task.isCancelled,
                       standbyGeneration == generation,
-                      standbyURLString == url.absoluteString else {
+                      standbyURLString == identity else {
                     engine.stop()
                     return
                 }
@@ -511,7 +543,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 while Date() < bufferDeadline,
                       !Task.isCancelled,
                       standbyGeneration == generation,
-                      standbyURLString == url.absoluteString,
+                      standbyURLString == identity,
                       engine.clock.bufferedPosition
                           < standbyStartPosition + 2,
                       !engine.hasFirstFrameReadyForDisplay {
@@ -529,16 +561,18 @@ final class AetherPlayerSessionController: ObservableObject {
                 }
                 guard !Task.isCancelled,
                       standbyGeneration == generation,
-                      standbyURLString == url.absoluteString else {
+                      standbyURLString == identity else {
                     engine.stop()
                     return
                 }
                 guard engine.clock.bufferedPosition
                         >= standbyStartPosition + 2
                         || engine.hasFirstFrameReadyForDisplay else {
+                    if retryDirectFallback(
+                        reason: "继续缓冲仍无缓冲") { return }
                     standbyReady = false
                     standbyInFlight = false
-                    standbyFailedURLString = url.absoluteString
+                    standbyFailedURLString = identity
                     standbyWatchdog?.cancel()
                     standbyWatchdog = nil
                     standbyEngine = nil
@@ -557,9 +591,11 @@ final class AetherPlayerSessionController: ObservableObject {
                     "备机预load完成 \(source) 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms 起播点\(Self.safeSeconds(standbyStartPosition))s 缓冲到\(Self.safeSeconds(engine.clock.bufferedPosition))s 切集只切换")
             } catch {
                 guard standbyGeneration == generation else { return }
+                if retryDirectFallback(
+                    reason: error.localizedDescription) { return }
                 standbyReady = false
                 standbyInFlight = false
-                standbyFailedURLString = url.absoluteString
+                standbyFailedURLString = identity
                 standbyWatchdog?.cancel()
                 standbyWatchdog = nil
                 AppDiagnosticStore.shared.appendPreloadNote(
@@ -1899,7 +1935,65 @@ final class AetherPlayerSessionController: ObservableObject {
                 forKey: scrubPreviewCache.keys.min() ?? bucket)
         }
         scrubPreviewCache[bucket] = image
+        // 采集 HLS 预热：单分片取帧命中后后台预抽
+        // 邻近 ±10/±20 秒桶进缓存，继续拖动秒出，
+        // 不再每桶现拉一片等数秒（对齐 Rex 预生成）。
+        if hitSource.contains("单分片AVPlayer") {
+            Task { @MainActor [weak self] in
+                await self?.prewarmCollectionPreviewNeighbors(
+                    around: seconds)
+            }
+        }
         return image
+    }
+
+    /// 采集预览邻桶预热（单飞）：只抽未缓存邻桶，
+    /// 经自家代理落盘分片/单飞拉一片，不抢正式播放
+    /// 需求窗；失败静默，下次拖到再现抽。
+    private func prewarmCollectionPreviewNeighbors(
+        around seconds: Double) async {
+        guard !collectionPreviewPrewarmInFlight,
+              durationSeconds > 0 else { return }
+        collectionPreviewPrewarmInFlight = true
+        defer { collectionPreviewPrewarmInFlight = false }
+        for delta in [10.0, -10.0, 20.0, -20.0] {
+            let target = seconds + delta
+            guard target >= 0, target < durationSeconds else {
+                continue
+            }
+            let bucket = Int(target / 5)
+            guard scrubPreviewCache[bucket] == nil,
+                  let plan = SparseMediaCache.shared
+                      .hlsSegmentPreviewPlan(
+                          proxyURL: currentURLString,
+                          fraction: target / durationSeconds)
+            else { continue }
+            let content = SparseMediaCache
+                .singleSegmentPreviewPlaylist(
+                    upstream: plan.upstream, index: plan.index,
+                    durationSeconds: plan.durationSeconds,
+                    headerLines: plan.headerLines)
+            guard let previewURL = await PrebufferCacheService
+                    .shared.previewPlaylistURL(
+                        content: content, headers: plan.headers),
+                  let url = URL(string: previewURL) else {
+                continue
+            }
+            let result = await Self.singleSegmentPlayerThumbnail(
+                playlistURL: url,
+                offsetSeconds: plan.offsetSeconds)
+            guard let frame = result.image else { continue }
+            #if os(iOS)
+            scrubPreviewCache[bucket] = UIImage(cgImage: frame)
+            #else
+            scrubPreviewCache[bucket] = NSImage(
+                cgImage: frame,
+                size: NSSize(width: frame.width,
+                             height: frame.height))
+            #endif
+            logScrubState("采集预热",
+                "采集预览邻桶预热命中 \(Int(target))s")
+        }
     }
 
     /// 单分片 AVPlayer 取帧：静音暂停的 AVPlayer +
