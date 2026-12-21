@@ -1625,6 +1625,23 @@ class DetailViewModel: ObservableObject {
             artworkURL: artworkURL, fetchedBytes: 0,
             standbyStartPosition: Double(introSeconds),
             localProxy: localProxy)
+        // Arcane式引擎预热必须地址备好即起，不能排在
+        // 首段预拉之后：2026-12-21 21:59 诊断百度
+        // 首段单路拉不到块0，预拉不返回、备机永远
+        // 轮不到启动（无引擎预热/备机预load记录），
+        // 点播等8秒超时取消预载转正式解析，预热
+        // 形同没做。备机经自家代理读块与首段预拉
+        // 单飞合并；下方登记后再调一次同址在途
+        // 直接返回，0KB回退直连时才换址重起。
+        if let standbyURL = URL(string: finalURL) {
+            AetherPlayerSessionController.preloadStandby(
+                url: standbyURL, headers: headers,
+                subtitles: subtitles, source: source,
+                startPosition: Double(introSeconds),
+                showKeys: showNameCandidates)
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "\(source)引擎预热启动 第\(index + 1)集 起播点\(introSeconds)s 地址备好即起不等首段")
+        }
         var fetched = 0
         var usedSparseHead = false
         if let preparedIdentity,
@@ -1997,8 +2014,14 @@ class DetailViewModel: ObservableObject {
     private func preparedIsConsumable(key: String) -> Bool {
         guard let prepared = preparedPlaybacks[key]
         else { return false }
-        if AetherPlayerSessionController.standbyReady(
-            for: prepared.playURL),
+        // 备机就绪或在途都可消费：play() 见在途备机
+        // 等至多5秒接管，等不到取消备机转正式load
+        // 同址。旧版只认就绪，0KB+备机在途时点播
+        // 等满8秒取消预载转正式解析，预热白做。
+        if (AetherPlayerSessionController.standbyReady(
+                for: prepared.playURL)
+            || AetherPlayerSessionController.standbyInFlight(
+                for: prepared.playURL)),
            Date().timeIntervalSince(prepared.preparedAt) < 1800 {
             return true
         }
@@ -2026,6 +2049,8 @@ class DetailViewModel: ObservableObject {
         // 尾帧保留不挂黑屏占位。
         if prepared.fetchedBytes == 0,
            !AetherPlayerSessionController.standbyReady(
+               for: prepared.playURL),
+           !AetherPlayerSessionController.standbyInFlight(
                for: prepared.playURL) {
             AppDiagnosticStore.shared.appendPreloadNote(
                 "预载未备成不消费 第\(selectedEpisodeIndex + 1)集 预拉0KB无备机 来源\(reason) 重新解析")
