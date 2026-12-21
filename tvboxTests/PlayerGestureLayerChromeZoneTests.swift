@@ -62,25 +62,24 @@ struct PlayerGestureLayerChromeZoneTests {
                      lockButtonVisible: true) == true)
     }
 
-    /// 手势面盖在控制栏上：按钮区命中必须转发到下层按钮，
-    /// 不能只返回 nil（SwiftUI overlay 容器会吞掉 nil，
-    /// iPad 按键全失效）；空白区命中归手势面本身。
-    @Test("按钮区命中转发下层按钮，空白区归手势面")
+    /// 手势面在控制栏之下：按钮区手势面不吃命中（按钮
+    /// 在上层先命中，不要转发命中——转发到的不是
+    /// SwiftUI 按钮的命中链，按键全失效）；空白区命中
+    /// 归手势面本身（单击隐藏/双击暂停）。
+    @Test("按钮区手势面不吃命中，空白区归手势面")
     @MainActor
-    func hitTestForwardsChromeZoneToButtonBelow() {
-        let root = UIView(frame: CGRect(x: 0, y: 0, width: 1366, height: 1024))
-        let button = UIButton(frame: CGRect(x: 48, y: 24, width: 48, height: 48))
-        root.addSubview(button)
-        let surface = PlayerGestureHitView(frame: root.bounds)
+    func hitTestChromeZoneNilBlankSurface() {
+        let surface = PlayerGestureHitView(
+            frame: CGRect(x: 0, y: 0, width: 1366, height: 1024))
         surface.config = PlayerGestureSurfaceConfig(
             gesturesActive: true, controlsVisible: true,
             isLocked: false, isFullScreen: true,
             centerPlayButtonVisible: false, lockButtonVisible: false,
             doubleTapSeek: true, disableGestures: false,
             currentTime: 0, duration: 100)
-        root.addSubview(surface)
 
-        #expect(surface.hitTest(CGPoint(x: 72, y: 48), with: nil) === button)
+        #expect(surface.hitTest(CGPoint(x: 72, y: 48), with: nil) == nil)
+        #expect(surface.hitTest(CGPoint(x: 683, y: 980), with: nil) == nil)
         #expect(surface.hitTest(CGPoint(x: 683, y: 512), with: nil) === surface)
     }
 

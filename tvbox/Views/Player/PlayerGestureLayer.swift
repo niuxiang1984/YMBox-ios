@@ -26,17 +26,19 @@ enum PlayerDoubleTapZone {
 ///   右半竖滑真改系统音量（MPVolumeView 滑杆，见 PlayerSystemVolume）
 /// - 捏合缩放 1~3；锁定态只响应单击（闪现解锁钮）
 ///
-/// 挂载方式（2026-12-21 iPad 手势再修）：UIKit 手势面
-/// 压在控制栏之上，hitTest 只吃空白区、控制栏按钮/
-/// 进度条/侧钮/中间圆钮区返回 nil 穿透给按钮。旧版
-/// SwiftUI 手势层在控制栏之下，iPad 上呼出后单击不
-/// 隐藏、双击不暂停（控制栏可见时空白点按落不到
-/// 手势层或被区守卫吞掉），隐藏时却能呼出。UIKit
-/// 识别器（单击等双击失败/双击分区/拖动/长按/捏合）
-/// 不与 SwiftUI 按钮手势图竞争，尺寸/安全区取手势面
-/// 实际 bounds，不靠 @State 量取（旋转/分屏下不 stale）。
-/// 弹窗/报错/停用时 hitTest 全穿透，选项与报错按钮
-/// 不被抢；选集抽屉/弹幕面板在更上层，天然挡住本层。
+/// 挂载方式（2026-12-21 手势/按键再修）：UIKit 手势面
+/// 在控制栏之下，控制栏按钮/进度条/侧钮/中间圆钮先
+/// 命中，空白区穿透到手势面。旧版 SwiftUI 手势层
+/// iPad 上呼出后单击不隐藏、双击不暂停（区守卫靠
+/// @State 量取尺寸，旋转/分屏下 stale 把空白误判成
+/// 按钮区）；手势面压到控制栏之上后，按钮区靠
+/// hitTest 转发命中又吞掉 SwiftUI 按钮（转发到的
+/// 不是按钮的命中链，手机按键全失效）。UIKit 识别器
+/// （单击等双击失败/双击分区/拖动/长按/捏合）尺寸/
+/// 安全区取手势面实际 bounds，不 stale；按钮区/
+/// 弹窗/报错/停用时 hitTest 返回 nil 不吃命中，
+/// 选项与报错按钮在上层先命中；选集抽屉/弹幕面板
+/// 在更上层，天然挡住本层。
 struct PlayerGestureLayer: View {
     // MARK: - Callbacks
     /// 横滑预览目标秒数；nil 表示预览结束。
@@ -54,9 +56,9 @@ struct PlayerGestureLayer: View {
     /// 拖动预览开关：关时连预览小窗一起不显，只留
     /// 快进/快退图标与时间指示。
     var seekPreviewEnabled: Bool = true
-    /// 控制栏可见时手势层避开顶/底/侧按钮区：simultaneous 手势
-    /// 在按钮上方也会抢（点图标同时触发单击显隐/拖动取消按钮），
-    /// 表现为图标要点好几次。控制栏隐藏时全屏可点唤出。
+    /// 控制栏可见时手势面避开顶/底/侧按钮区：按钮在上层
+    /// 先命中，区内空白点按也不切控制栏。控制栏隐藏时
+    /// 全屏可点唤出。
     var controlsVisible: Bool = false
     /// 倍速/画面弹窗打开期间整层停用：弹窗选项伸进手势区，
     /// 单击手势识别会抢点（回调守卫 chrome 区没用，选项在
@@ -69,10 +71,8 @@ struct PlayerGestureLayer: View {
     /// 指示器不显。修饰器常驻挂载，靠此开关而非条件挂载，
     /// 避免切音频模式重建手势状态。
     var enabled: Bool = true
-    /// 暂停常驻中间播放圆钮可见：圆钮区点按让给圆钮，
-    /// 根容器 simultaneous 手势不抢（旧 overlay 层级下
-    /// 圆钮在手势层之上天然消费点按，改挂根容器后
-    /// 必须显式守卫，否则点圆钮续播同时切控制栏）。
+    /// 暂停常驻中间播放圆钮可见：圆钮在上层先命中，
+    /// 圆钮区空白也不切控制栏（显式守卫）。
     var centerPlayButtonVisible: Bool = false
     /// 锁定态解锁钮可见：侧边解锁钮区点按让给解锁钮，
     /// 不同时触发单击闪现（锁定态 controlsVisible=false，
@@ -390,10 +390,11 @@ struct PlayerGestureSurfaceCallbacks {
     var onLongPressingChange: (Bool) -> Void
 }
 
-/// 透明手势面：只吃空白区命中。控制栏按钮区/弹窗/
-/// 报错/停用时 hitTest 返回 nil，触摸穿透到下层按钮；
-/// 空白区触摸归本层识别器（单击显隐/双击/拖动/长按/
-/// 捏合），不与 SwiftUI 手势图竞争。
+/// 透明手势面：挂在控制栏之下，只吃穿透下来的空白区
+/// 命中。控制栏按钮区/弹窗/报错/停用时 hitTest 返回
+/// nil 不吃命中（按钮在上层已先命中，区内空白点按
+/// 也不切控制栏）；空白区触摸归本层识别器（单击
+/// 显隐/双击/拖动/长按/捏合）。
 final class PlayerGestureHitView: UIView {
     var config: PlayerGestureSurfaceConfig?
 
@@ -413,30 +414,10 @@ final class PlayerGestureHitView: UIView {
                 forTap: true)
             if !inChrome { return self }
         }
-        // 按钮区/弹窗/报错/停用：不能只返回 nil 指望系统
-        // 继续命中下层——SwiftUI overlay 容器会把 nil 吞掉，
-        // 触摸落不到控制栏按钮（iPad 手势好了按键全失效，
-        // 2026-12-21）。沿祖先链逐层找本层之下的兄弟视图，
-        // 把命中手动转发给下层（按钮/弹窗选项/报错按钮）。
-        return hitTestBelow(point: point, with: event)
-    }
-
-    /// 在祖先链每一层里，按 z 序从上到下对本层之下的
-    /// 兄弟视图做 hitTest，返回第一个命中的下层视图。
-    private func hitTestBelow(point: CGPoint, with event: UIEvent?) -> UIView? {
-        var node: UIView = self
-        while let parent = node.superview {
-            let siblings = parent.subviews
-            if let index = siblings.firstIndex(of: node) {
-                for sibling in siblings[..<index].reversed() {
-                    let converted = sibling.convert(point, from: self)
-                    if let hit = sibling.hitTest(converted, with: event) {
-                        return hit
-                    }
-                }
-            }
-            node = parent
-        }
+        // 按钮区/弹窗/报错/停用：不吃命中。手势面在
+        // 控制栏之下，按钮已在上层先命中；不要手动转发
+        // 命中给下层兄弟视图——转发到的不是 SwiftUI
+        // 按钮的命中链，按键会全失效（2026-12-21）。
         return nil
     }
 }
