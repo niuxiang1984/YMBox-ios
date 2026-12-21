@@ -128,21 +128,21 @@ final class PlayerChromeStateTests: XCTestCase {
 
     func testStandbyDeferPolicyDefersEarlyPreload() {
         // 晚触发/显示窗阈值：剩余 2088 秒窗外不
-        // 触发不显示；剩余到片尾+300 秒进窗，
+        // 触发不显示；剩余到片尾+600 秒进窗，
         // 短集剩余 60 秒在窗内。
         XCTAssertEqual(
             StandbyDeferPolicy.standbyStartRemaining(
-                outroSeconds: 143), 443)
+                outroSeconds: 143), 743)
         XCTAssertTrue(StandbyDeferPolicy.shouldDefer(
             remaining: 2088, outroSeconds: 143))
         XCTAssertFalse(StandbyDeferPolicy.shouldDefer(
-            remaining: 443, outroSeconds: 143))
+            remaining: 743, outroSeconds: 143))
         XCTAssertFalse(StandbyDeferPolicy.shouldDefer(
             remaining: 200, outroSeconds: 143))
         XCTAssertFalse(StandbyDeferPolicy.shouldDefer(
             remaining: 60, outroSeconds: 0))
         XCTAssertTrue(StandbyDeferPolicy.shouldDefer(
-            remaining: 301, outroSeconds: 0))
+            remaining: 601, outroSeconds: 0))
     }
 
     func testStandbyBufferPolicyKeepsEngineBuffering() {
@@ -184,17 +184,20 @@ final class PlayerChromeStateTests: XCTestCase {
     }
 
     func testPreloadProgressHiddenUntilDisplayWindow() {
-        // 首段 16MB 目标；百分比离片尾 5 分钟
-        // （剩余≤片尾+300 秒）才显示，窗外内部
+        // 首段 16MB 登记、总目标 50MB；百分比离片尾 10 分钟
+        // （剩余≤片尾+600 秒）才显示，窗外内部
         // 跟踪不露，reveal 后露出当前值。
         XCTAssertEqual(
             PreloadProgressMath.headTargetBytes,
             16 * 1024 * 1024)
+        XCTAssertEqual(
+            PreloadProgressMath.targetBytes,
+            50 * 1024 * 1024)
         let model = PreloadProgressModel.shared
         model.clear()
         model.begin(
             key: "next",
-            targetBytes: PreloadProgressMath.headTargetBytes,
+            targetBytes: PreloadProgressMath.targetBytes,
             visible: false)
         model.update(key: "next", fraction: 0.9999)
         XCTAssertEqual(model.fraction, 0.9999)
@@ -202,7 +205,7 @@ final class PlayerChromeStateTests: XCTestCase {
         // prepare 内同 key 重 begin 保留隐藏。
         model.begin(
             key: "next",
-            targetBytes: PreloadProgressMath.headTargetBytes)
+            targetBytes: PreloadProgressMath.targetBytes)
         XCTAssertNil(model.visibleFraction)
         model.update(key: "next", fraction: 0.9999)
         model.reveal(key: "other")

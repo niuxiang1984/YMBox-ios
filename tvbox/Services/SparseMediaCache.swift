@@ -2057,53 +2057,22 @@ final class SparseMediaCache: @unchecked Sendable {
                 initialSegment: initialSegment)
     }
 
-    /// 预载限速延迟：首段与续拉同口径自适应封顶，
-    /// <15 秒领先由让路暂停处理。
-    private var preloadPaceLogAt = Date.distantPast
 
-    /// 块内真限速当前速率（字节/秒）：拉取中逐块
-    /// 复评，领先/未命中变化即时改档。无正式播放
-    /// （详情页预载、未播）不限速，领先值是上一
-    /// 会话残留、按它封顶只会拖慢详情预载；播放期
-    /// 残留的详情预载同受限速。正式已提升本集
-    /// （切集消费）或正式在等同一块时解除限速，
-    /// 不拖正式起播。真卡顿中让路真停在途块，
-    /// 等待封顶后硬推也只按最低档 0.75MB/s，
-    /// 不再旧版不限速突发。
+    /// 预载速率（字节/秒，nil=不限速）：用户
+    /// 2026-12-21 拍板无备机后不限速只让路——
+    /// 卡顿源是备机 load 接入已去掉，限速封顶
+    /// 反被 scrub 探索未命中反复刷新压到
+    /// 0.75MB/s，首段 16MB 拉 45 秒。正式健康
+    /// 时全速拉完 50MB 就安静；正式未命中/领先
+    /// 见底/真卡顿仍由让路门暂停+真停在途块
+    /// 兜底（shouldYieldPreloadContinuation 与
+    /// preloadOwned 取消不变）。档位纯函数
+    /// preloadPaceCapMBps 保留 dormant，真机若
+    /// 全速拉取顿画面再恢复封顶。
     func preloadPaceRateBytesPerSecond(
         initialSegment: Bool = false,
         flightKey: String? = nil) -> Double? {
-        lock.lock()
-        let ahead = playbackBufferAheadSeconds
-        let struggling = playbackStruggling
-        let playing = prefetchPlaying
-        let recentMiss = Date().timeIntervalSince(
-            lastDemandMissAt) < 10
-        let promoted = flightKey.map {
-            promotedPreloadKey != nil
-                && $0.hasPrefix(promotedPreloadKey! + "|")
-        } ?? false
-        let formalWaiting = flightKey.flatMap {
-            inflightBlocks[$0]?.externalWaiters
-        }.map { $0 > 0 } ?? false
-        let shouldLog = Date().timeIntervalSince(
-            preloadPaceLogAt) >= 30
-        if shouldLog { preloadPaceLogAt = Date() }
-        lock.unlock()
-        guard playing, !promoted, !formalWaiting else {
-            return nil
-        }
-        let capMBps = struggling ? 0.75
-            : Self.preloadPaceCapMBps(
-                aheadSeconds: ahead,
-                initialSegment: initialSegment,
-                recentFormalMiss: recentMiss)
-        if shouldLog {
-            log("预载块内真限速 领先"
-                + String(format: "%.1f", ahead ?? 0)
-                + "s 封顶\(capMBps)MB/s")
-        }
-        return capMBps * 1048576
+        nil
     }
 
     /// 块内真限速挂起时长纯函数：已收字节按速率

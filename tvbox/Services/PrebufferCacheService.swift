@@ -585,15 +585,13 @@ final class PrebufferCacheService {
         if index >= endIndex { index = 0 }
         var consecutiveZeroWindows = 0
         var firstZeroStatuses: [Int] = []
-        // HLS 预载让路+块内真限速（旧版 4 路并行
-        // 整片突发、窗口后睡摊平均，采集线预载与
-        // 正式分片同抢上游照样卡）：播放期让路时
-        // 收 1 路逐片拉、连接内按直链同档挂起节流；
-        // 无正式播放（详情预载）保持 4 路全速。
-        // 窗口间查让路，窗口后限速延迟兜底。
+        // HLS 预载不限速只让路（用户 2026-12-21
+        // 拍板，无备机后）：播放期恢复 4 路并行
+        // 全速，窗口间查让路——正式卡顿/领先不足
+        // 时暂停预拉，健康时拉完就安静。
         let preloadKey = SparseMediaCache.cacheKey(
             fromProxyURL: playlistURL.absoluteString) ?? ""
-        let windowSize = yieldToFormalPlayback ? 1 : 4
+        let windowSize = 4
         while index < endIndex, fetched < byteLimit,
               !Task.isCancelled {
             if yieldToFormalPlayback {

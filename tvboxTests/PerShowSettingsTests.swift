@@ -94,18 +94,18 @@ final class PerShowSettingsTests: XCTestCase {
     }
 
     func testNextPreloadTriggerCountsFromOutroStart() {
-        // 没设片尾：距集尾 5 分钟。
+        // 没设片尾：距集尾 10 分钟。
         XCTAssertEqual(
             DetailViewModel.nextPreloadTriggerRemaining(outroSeconds: 0),
-            300)
-        // 片尾 120 秒：距片尾开始 5 分钟，即距集尾 420 秒。
+            600)
+        // 片尾 120 秒：距片尾开始 10 分钟，即距集尾 720 秒。
         XCTAssertEqual(
             DetailViewModel.nextPreloadTriggerRemaining(outroSeconds: 120),
-            420)
+            720)
         // 异常负值按没设处理。
         XCTAssertEqual(
             DetailViewModel.nextPreloadTriggerRemaining(outroSeconds: -5),
-            300)
+            600)
     }
 
     func testShortEpisodePreloadQueueReady() {
@@ -131,23 +131,23 @@ final class PerShowSettingsTests: XCTestCase {
         XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: true, prebufferEnabled: true,
             duration: 2700, remaining: 2000, outroSeconds: 120))
-        // 剩余到片尾+300 秒窗内且预缓存真完成放行
-        // （片尾 143 秒阈值 443，边界含等号）。
+        // 剩余到片尾+600 秒窗内且预缓存真完成放行
+        // （片尾 143 秒阈值 743，边界含等号）。
         XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: true, prebufferEnabled: true,
-            duration: 2700, remaining: 443, outroSeconds: 143))
+            duration: 2700, remaining: 743, outroSeconds: 143))
         XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: true, prebufferEnabled: true,
-            duration: 2700, remaining: 444, outroSeconds: 143))
+            duration: 2700, remaining: 744, outroSeconds: 143))
         // 窗内预缓存没完成仍不放行（串行口径不变，
         // 到片尾正式解析）。
         XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: true,
-            duration: 2700, remaining: 443, outroSeconds: 143))
+            duration: 2700, remaining: 743, outroSeconds: 143))
         // 预缓冲关：短集也按剩余阈值，不提前抢起播。
         XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: false,
-            duration: 60, remaining: 400, outroSeconds: 0))
+            duration: 60, remaining: 700, outroSeconds: 0))
         XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: false,
             duration: 60, remaining: 55, outroSeconds: 0))
