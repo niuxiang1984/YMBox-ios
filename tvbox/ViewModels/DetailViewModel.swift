@@ -1001,7 +1001,7 @@ class DetailViewModel: ObservableObject {
                   self.selectedFlag == flag,
                   self.selectedEpisodeIndex == index else { return }
             AppDiagnosticStore.shared.appendPreloadNote(
-                "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 预拉上限150MB")
+                "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 只预热不预载落盘")
             self.startWatchPreloadReady(
                 key: key, index: index, source: "详情预载",
                 requirePlayingPrevious: false)
@@ -1090,10 +1090,11 @@ class DetailViewModel: ObservableObject {
     /// 上游；普通集预缓存没完成（含不可用/达
     /// 上限/未拉满）就不预载，到片尾走自动切集
     /// 正式解析。触发即显示百分比，100% 变绿。
-    /// 预拉首段 16MB 登记后续拉到 150MB 连头连续
-    /// （2026-12-21 用户定改 150MB 连头拉），不起备机（用户
-    /// 2026-12-21：画面卡顿定位备机 load 接入，
-    /// 声音连续；切集正式 load 命中首段缓存）。
+    /// 现行口径（2026-12-21 晚用户定照 Arcane）：
+    /// 预缓存真完成即提前触发，只起备机引擎预热、
+    /// 不预载拉块落盘（150MB 落盘切集后百度仍
+    /// 几秒后缓冲已弃），百分比晚显示、备机完成
+    /// 置 100%，切集备机接管秒切。
     private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
         let outroSeconds = skipOutroSecondsMax
         let remaining = duration - seconds
@@ -1148,13 +1149,18 @@ class DetailViewModel: ObservableObject {
         guard nextPreloadZeroKBGaveUpKey != key else { return }
         var reprepareDeadPrepared = false
         if let prepared = preparedPlaybacks[key] {
-            // HLS 预拉 0KB：删死
-            // 预备重新解析新鲜地址，但限次+退避
-            // （ZeroKBPreloadRetryPolicy）：旧版每 30 秒
-            // 无限重备整集轮转抢上游（2026-12-20）。
-            // 预算耗尽放弃本集预载，清百分比与死预备，
-            // 到片尾自动切集正式解析。
-            if prepared.fetchedBytes == 0 {
+            // 只预热不预载落盘后 fetchedBytes 恒 0，
+            // 死预备判定只认备机：备机就绪/在途即
+            // 预备有效（走下方已预备分支）；0KB 且
+            // 备机未就绪未在途（预热失败/地址已死）
+            // 才删死预备重新解析，限次+退避
+            // （ZeroKBPreloadRetryPolicy），预算耗尽
+            // 放弃本集预载，到片尾正式解析。
+            if prepared.fetchedBytes == 0,
+               !AetherPlayerSessionController.standbyReady(
+                   for: prepared.playURL),
+               !AetherPlayerSessionController.standbyInFlight(
+                   for: prepared.playURL) {
                 if ZeroKBPreloadRetryPolicy.shouldGiveUp(
                     repreparesDone: nextPreloadZeroKBReprepares) {
                     preparedPlaybacks.removeValue(forKey: key)
@@ -1213,7 +1219,7 @@ class DetailViewModel: ObservableObject {
                         source: "预载下一集",
                         requirePlayingPrevious: true)
                     AppDiagnosticStore.shared.appendPreloadNote(
-                        "预载下一集进度跟踪恢复 第\(nextIndex + 1)集 预拉\(prepared.fetchedBytes / 1024)KB 无备机")
+                        "预载下一集进度跟踪恢复 第\(nextIndex + 1)集 只预热")
                 }
                 return
             }
@@ -1266,7 +1272,7 @@ class DetailViewModel: ObservableObject {
         let inDisplayWindow = !StandbyDeferPolicy.shouldDefer(
             remaining: remaining, outroSeconds: outroSeconds)
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集提前预热触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉首段+引擎预热 预缓存已完成=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集同档一并预载" : "") 串行队列 "
+            "预载下一集提前预热触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 只引擎预热不预载落盘 预缓存已完成=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集同档一并预载" : "") 串行队列 "
             + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
         let byteLimit = PreloadProgressMath.targetBytes
@@ -1277,8 +1283,8 @@ class DetailViewModel: ObservableObject {
                 key: key, targetBytes: byteLimit,
                 visible: inDisplayWindow)
         }
-        // 百分比 100% 判定与预备并行等：续拉满
-        // 150MB 即置 100% 变绿（无备机）。
+        // 百分比 100% 判定与预备并行等：备机
+        // 预load完成即置 100% 变绿。
         startWatchPreloadReady(
             key: key, index: nextIndex, source: "预载下一集",
             requirePlayingPrevious: true)
@@ -1322,13 +1328,13 @@ class DetailViewModel: ObservableObject {
         }
     }
 
-    /// 预载百分比 100% 判定（无备机，用户
-    /// 2026-12-21 定）：预拉满 150MB 目标
-    /// （短集按总长）即置 100% 变绿，切集正式
-    /// load 命中首段缓存。预拉 0KB 不报满：
+    /// 预载百分比 100% 判定（只预热，用户
+    /// 2026-12-21 定照 Arcane）：备机预load
+    /// 完成即置 100% 变绿，切集备机接管秒切。
+    /// 备机失败（0KB 且未就绪未在途）不报满：
     /// 下一集保留内部跟踪并由调度限次重备，
     /// 详情清掉。与预备并行轮询，至多等
-    /// 600 秒（慢线首段可数分钟）；切集消费/
+    /// 600 秒；切集消费/
     /// 取消清模型后 isActive 失效即退出，不串集。
     /// 下一集额外要求仍在播上一集，详情要求仍
     /// 停在该集未点播（点播消费清模型同样退出）。
@@ -1368,13 +1374,14 @@ class DetailViewModel: ObservableObject {
                     AppDiagnosticStore.shared.appendPreloadNote(
                         "\(source)就绪100% 第\(index + 1)集 "
                         + "预拉\(prepared.fetchedBytes / 1024)KB "
-                        + "预热就绪/150MB就绪")
+                        + "预热就绪")
                     return
                 }
-                // 预拉 0KB：无备机兜底，不报满。下一集
-                // 记失败时刻供调度退避后限次删死预备
-                // 重新解析（预算耗尽则放弃）；详情清掉。
-                // 登记满 8 秒才判，避免抢在预拉收尾前。
+                // 备机未就绪未在途：预热失败，不报满。
+                // 下一集记失败时刻供调度退避后限次删
+                // 死预备重新解析（预算耗尽则放弃）；
+                // 详情清掉。登记满 8 秒才判，避免抢在
+                // 备机启动前。
                 if prepared.fetchedBytes == 0,
                    !AetherPlayerSessionController.standbyReady(
                        for: prepared.playURL),
@@ -1434,8 +1441,13 @@ class DetailViewModel: ObservableObject {
         return ok
     }
 
-    /// 预备一集：与正式起播同一解析/净化/代理口径，片头
-    /// 预拉落盘；失败静默（正式起播时重新解析报错）。
+    /// 预备一集：与正式起播同一解析/净化/代理口径，
+    /// 只起备机引擎预热、不预载拉块落盘（2026-12-21
+    /// 用户定照 Arcane：Arcane 只有预热没有预载；
+    /// 150MB 落盘切集后百度仍几秒后缓冲，预热接管
+    /// 才秒切）。备机经自家代理读块，读到的块经代理
+    /// 顺带落盘属引擎缓冲副产物，不再主动预拉首段/
+    /// 续拉。失败静默（正式起播时重新解析报错）。
     @discardableResult
     private func preparePlayback(flag: String, index: Int,
                                  episodeID: String, byteLimit: Int,
@@ -1446,9 +1458,9 @@ class DetailViewModel: ObservableObject {
         let startedAt = Date()
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
         guard preparedPlaybacks[key] == nil else { return true }
-        // 进度从预载触发起正常显示推进；解析失败/
-        // 取消清除；续拉满 150MB 置 100%（无备机，
-        // watchPreloadReady 判定）。
+        // 百分比模型保留：只预热无落盘字节推进，
+        // 备机预load完成由 watchPreloadReady 置
+        // 100% 变绿；解析失败/取消清除。
         PreloadProgressModel.shared.begin(key: key, targetBytes: byteLimit)
         var preloadSucceeded = false
         defer {
@@ -1465,36 +1477,10 @@ class DetailViewModel: ObservableObject {
                 preparedPlaybacks.removeValue(forKey: key)
             }
         }
-        // 进度回调逐块上报（稀疏块 4MB/HLS 分片窗）；
-        // 分母目标与总长取小，封顶 99.99% 等拉满判定。
-        let reportProgress: @Sendable (Int, Int64) -> Void = {
-            [weak self] fetchedBytes, totalBytes in
-            let fraction = PreloadProgressMath.fraction(
-                fetchedBytes: fetchedBytes, targetBytes: byteLimit,
-                totalBytes: totalBytes)
-            Task { @MainActor [weak self] in
-                PreloadProgressModel.shared.update(
-                    key: key, fraction: fraction,
-                    fetchedBytes: fetchedBytes,
-                    targetBytes: byteLimit,
-                    totalBytes: totalBytes)
-                // 首段门槛：登记已提前到预拉开始前，
-                // 任一块落盘即更新已拉字节，等待消费
-                // 轮询见 >0 即可消费，不再等首段
-                // 16MB 整份拉完（2026-12-21 18:47
-                // 百度首段 2 分钟没拉完、片尾等待
-                // 8 秒超时转正式解析缓冲）。
-                if let self,
-                   var prepared = self.preparedPlaybacks[key],
-                   fetchedBytes > prepared.fetchedBytes {
-                    prepared.fetchedBytes = fetchedBytes
-                    self.preparedPlaybacks[key] = prepared
-                }
-            }
-        }
-        // 串行队列闸门：下一集预载期间新一轮预缓存
-        // 挂起排队（prioritizeOverPrefetch），不并行
-        // 抢上游。
+        // 串行队列闸门：解析期间新一轮预缓存挂起
+        // 排队（prioritizeOverPrefetch）；只预热后
+        // 本函数地址备好即返回，闸门随即释放，
+        // 备机缓冲与预缓存靠正式健康/让路口径共存。
         let gate = SparseMediaCache.shared.beginPreloadPriority(
             pauseCurrentPrefetch: prioritizeOverPrefetch)
         defer {
@@ -1583,40 +1569,21 @@ class DetailViewModel: ObservableObject {
             }
         }
         guard !Task.isCancelled else { return false }
-        // 无备机（用户 2026-12-21 定）：只解析+
-        // 预拉首段落盘，不起第二引擎——备机 load
-        // 接入时画面卡顿、声音连续（16:39 诊断
-        // 拖到剩 5 分钟百分比露出、备机起机同刻卡）。
-        // 切集正式 load 命中首段缓存出画。
-        let isHLS = PrebufferCacheService.isHLSContent(finalURL)
-        let prefetchTarget = isHLS ? finalURL : resolvedURL
-        // 片头点：正式起播/连续预缓存/预载预拉
-        // 同起点。旧版 HLS 预拉恒从 0，采集线
-        // 片头前广告/失效片首窗全失败
-        // （2026-12-20 热播线路二，正式 147s 起播与
-        // 预缓存都正常）；片头点分片由预拉同窗落盘、
-        // /seg 单飞共享，不再是未预拉裸拉。
+        // 只预热不预载落盘（2026-12-21 用户定照
+        // Arcane）：不再预拉首段 16MB/续拉 150MB，
+        // 地址备好登记后立即喂备机引擎提前 load
+        // 缓冲，切集备机接管秒切；备机失败/未就绪
+        // 回退正式 load 同址（代理读块顺带落盘的
+        // 部分仍可命中）。fetchedBytes 恒 0 表示无
+        // 主动落盘预拉，就绪判定只认备机
+        // ready/inFlight（watch/消费/调度三处同口径）。
         let introSeconds = [vodInfo?.name ?? "",
                             TmdbService.cleanTitle(vodInfo?.name ?? ""),
                             tmdbTitleForSkipMarks]
             .map { AppSettings.skipMarks(show: $0).intro }
             .max() ?? 0
-        // 直链预载连头连续拉 150MB（2026-12-21
-        // 用户定）：不再估算片头落点窗口，估偏
-        // 盖不住落点、拉满切集仍缓冲；落点在
-        // 150MB 内必然命中。首段 16MB 先拉完
-        // 登记可消费，再续拉补齐到 150MB：
-        // 晚触发+无备机，续拉不限速只让路；
-        // 拉满 150MB 即 100%。
-        let initialLimit = min(byteLimit, initialLimit)
-        // 预拉终点不越片尾（HLS 按 EXTINF 精确截停；
-        // 直链靠 150MB 上限，短集整集拉完含片尾
-        // 属边界）。
-        let outroSeconds = skipOutroSecondsMax
-        // 提前登记（fetchedBytes=0 不可消费）：预拉
-        // 任一块落盘经 reportProgress 更新字节后即
-        // 可消费，切集等待不再被首段整份完成卡住；
-        // 正式 load 缺块经代理单飞共享在途拉取。
+        _ = byteLimit
+        _ = initialLimit
         preparedPlaybacks[key] = PreparedPlayback(
             flag: flag, index: index, episodeID: episodeID,
             playURL: finalURL, headers: headers, subtitles: subtitles,
@@ -1625,178 +1592,32 @@ class DetailViewModel: ObservableObject {
             artworkURL: artworkURL, fetchedBytes: 0,
             standbyStartPosition: Double(introSeconds),
             localProxy: localProxy)
-        // Arcane式引擎预热必须地址备好即起，不能排在
-        // 首段预拉之后：2026-12-21 21:59 诊断百度
-        // 首段单路拉不到块0，预拉不返回、备机永远
-        // 轮不到启动（无引擎预热/备机预load记录），
-        // 点播等8秒超时取消预载转正式解析，预热
-        // 形同没做。备机经自家代理读块与首段预拉
-        // 单飞合并；下方登记后再调一次同址在途
-        // 直接返回，0KB回退直连时才换址重起。
-        if let standbyURL = URL(string: finalURL) {
-            AetherPlayerSessionController.preloadStandby(
-                url: standbyURL, headers: headers,
-                subtitles: subtitles, source: source,
-                startPosition: Double(introSeconds),
-                showKeys: showNameCandidates)
-            AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)引擎预热启动 第\(index + 1)集 起播点\(introSeconds)s 地址备好即起不等首段")
-        }
-        var fetched = 0
-        var usedSparseHead = false
-        if let preparedIdentity,
-           !PrebufferCacheService.isHLSContent(resolvedURL) {
-            fetched = await SparseMediaCache.shared.prefetchHeadBlocks(
-                identity: preparedIdentity, upstreamString: resolvedURL,
-                headers: headers, byteLimit: initialLimit,
-                // 首段不限速只让路（无备机后用户拍板）：
-                // 正式卡顿/领先不足暂停+真停在途块，
-                // 健康时全速拉完。
-                yieldToFormalPlayback: true,
-                paceContinuation: true,
-                // 首段短让路：触发门领先>=8 与让路门
-                // <15 之间触发即暂停 30 秒，短集下集
-                // 整集没预载（2026-12-20 22:44）。
-                initialSegment: true,
-                onProgress: reportProgress)
-            usedSparseHead = fetched > 0
-        }
-        if fetched == 0, !Task.isCancelled {
-            fetched = await PrebufferCacheService.shared.prefetchHead(
-                urlString: prefetchTarget, headers: headers,
-                byteLimit: initialLimit, outroSeconds: outroSeconds,
-                introSeconds: introSeconds,
-                yieldToFormalPlayback: true,
-                initialSegment: true,
-                onProgress: { reportProgress($0, 0) })
-        }
-        guard !Task.isCancelled else { return false }
-        // 预拉 0KB 且已套自家代理：代理上游探活/Range/
-        // 分片不通，正式 load 走代理必堵。回退
-        // spider/原地址直连（headers 原样透传），
-        // 切集正式 load 直连；本集
-        // 不走落盘缓存，下一集重新判定。采集 HLS 不全量
-        // 直连：代理正常时预缓存/缓存条/去广告/预载
-        // 百分比全靠它，只在 0KB 证伪代理时切直连
-        // （2026-12-20 评估，旧版 HLS 被排除在兜底外）。
-        if fetched == 0,
-           PrebufferCacheService.isOwnProxyURL(finalURL) {
-            AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)预拉0KB回退直连地址 第\(index + 1)集 不经落盘代理 头名=\(PrebufferCacheService.headerNamesNote(headers))")
-            finalURL = resolvedURL
-        }
-        // 预备登记：首段已落盘、地址已备，切集
-        // 即可消费正式 load 经代理命中缓存。
-        // 无备机，登记即可消费（0KB 除外）。
-        preparedPlaybacks[key] = PreparedPlayback(
-            flag: flag, index: index, episodeID: episodeID,
-            playURL: finalURL, headers: headers, subtitles: subtitles,
-            notice: notice, spiderQualityOptions: spiderQuality,
-            qualityBaseURL: resolvedURL, diagnostic: diagnostic,
-            artworkURL: artworkURL, fetchedBytes: fetched,
-            standbyStartPosition: Double(introSeconds),
-            localProxy: localProxy)
         if preparedPlaybacks.count > 4 {
             preparedPlaybacks.removeValue(
                 forKey: preparedPlaybacks.keys.sorted().first ?? key)
         }
-        // Arcane式引擎预热：地址备好即喂备机引擎提前
-        // load缓冲（详情选集/播放早期触发，避开片尾
-        // 窗口接入卡顿）；切集备机接管秒切，失败回退
-        // 正式load命中首段缓存。预热经自家代理读块，
-        // 与首段预拉单飞合并，不重复拉上游。
-        if let standbyURL = URL(string: finalURL) {
-            AetherPlayerSessionController.preloadStandby(
-                url: standbyURL, headers: headers,
-                subtitles: subtitles, source: source,
-                startPosition: Double(introSeconds),
-                showKeys: showNameCandidates)
+        guard let standbyURL = URL(string: finalURL) else {
             AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)引擎预热启动 第\(index + 1)集 起播点\(introSeconds)s")
+                "\(source)预热失败 第\(index + 1)集 地址无效")
+            return false
         }
+        AetherPlayerSessionController.preloadStandby(
+            url: standbyURL, headers: headers,
+            subtitles: subtitles, source: source,
+            startPosition: Double(introSeconds),
+            showKeys: showNameCandidates)
         let kind = PrebufferCacheService.isHLSContent(resolvedURL)
             ? "HLS" : "直链"
         AppDiagnosticStore.shared.appendPreloadNote(
-            "\(source)完成 第\(index + 1)集 \(kind) 预拉\(fetched / 1024)KB 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms\(fetched == 0 ? "（未拉到数据，无备机待重备）" : "")")
+            "\(source)引擎预热启动 第\(index + 1)集 \(kind) 起播点\(introSeconds)s 只预热不预载落盘 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
         AppDiagnosticStore.shared.preloadRealDataSection =
             "\(source) 第\(index + 1)集 \(kind)"
-            + " 目标\(byteLimit / 1024 / 1024)MB"
-            + " 首段目标\(initialLimit / 1024 / 1024)MB"
-            + " 已拉\(fetched / 1024)KB"
-            + " 路径\(usedSparseHead ? "稀疏块" : (isHLS ? "HLS分片" : "heads兜底"))"
+            + " 只预热不预载落盘"
             + " 地址形态\(PrebufferCacheService.isOwnProxyURL(finalURL) ? (SparseMediaCache.cacheKey(fromProxyURL: finalURL) != nil ? "自家缓存代理" : "自家纯转发代理无k") : "直连")"
-            + " 续拉\(byteLimit > initialLimit ? "待续" : "无需")"
             + " @\(ISO8601DateFormatter().string(from: Date()))"
-        // 续拉：byteLimit 150MB>initialLimit 16MB，
-        // 首段登记后继续连头补到 150MB：
-        // 已登记可消费，续拉只补落盘块/分片。
-        // 切集消费后继续拉即当前集片头预缓存；退出/
-        // 换目标 cancelPreloads 取消本任务即停。直链
-        // 非稀疏兜底（heads 文件）不续拉，见
-        // PrebufferCacheService 兜底封顶。HLS 分片经
-        // 代理缓存命中已拉段，只补新段。
-        if byteLimit > initialLimit, fetched > 0,
-           !Task.isCancelled {
-            var full = fetched
-            var continuationPath = "未续拉"
-            if let preparedIdentity,
-               !PrebufferCacheService.isHLSContent(resolvedURL) {
-                // heads 兜底也尝试稀疏续拉：片头总长已落
-                // headmeta，validate 免探活种子切块后可
-                // 继续拉到 byteLimit（旧版 heads 兜底直接跳过
-                // 续拉且无记录，百分比停 11%）。
-                continuationPath = usedSparseHead
-                    ? "稀疏续拉" : "heads转稀疏续拉"
-                full = await SparseMediaCache.shared
-                    .prefetchHeadBlocks(
-                        identity: preparedIdentity,
-                        upstreamString: resolvedURL,
-                        headers: headers, byteLimit: byteLimit,
-                        yieldToFormalPlayback: true,
-                        paceContinuation: true,
-                        onProgress: reportProgress)
-            } else if isHLS {
-                continuationPath = "HLS续拉"
-                full = await PrebufferCacheService.shared
-                    .prefetchHead(urlString: prefetchTarget,
-                                  headers: headers,
-                                  byteLimit: byteLimit,
-                                  outroSeconds: outroSeconds,
-                                  introSeconds: introSeconds,
-                                  yieldToFormalPlayback: true,
-                                  onProgress: {
-                                      reportProgress($0, 0)
-                                  })
-            }
-            // 续拉结果必记：旧版 full==fetched 不记，
-            // 断块/跳过/取消在诊断里全无记录。
-            AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)续拉结束 第\(index + 1)集 \(kind)"
-                + " 路径\(continuationPath)"
-                + " 预拉\(full / 1024)KB/目标\(byteLimit / 1024 / 1024)MB"
-                + " 首段\(fetched / 1024)KB"
-                + " 取消\(Task.isCancelled)"
-                + " 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
-            AppDiagnosticStore.shared.preloadRealDataSection =
-                "\(source) 第\(index + 1)集 \(kind)"
-                + " 目标\(byteLimit / 1024 / 1024)MB"
-                + " 已拉\(max(full, fetched) / 1024)KB"
-                + " 续拉路径\(continuationPath)"
-                + " 取消\(Task.isCancelled)"
-                + " @\(ISO8601DateFormatter().string(from: Date()))"
-            if full > fetched {
-                fetched = full
-                preparedPlaybacks[key]?.fetchedBytes = full
-            }
-        } else {
-            AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)未续拉 第\(index + 1)集 \(kind)"
-                + " 目标\(byteLimit / 1024 / 1024)MB"
-                + " 首段目标\(initialLimit / 1024 / 1024)MB"
-                + " 已拉\(fetched / 1024)KB 取消\(Task.isCancelled)")
-        }
-        // 预备已登记即留百分比等 100% 判定
-        // （续拉满 150MB 即 100%，无备机）。
+        // 预热已启动即预备成功：百分比等备机完成
+        // 置 100%（watchPreloadReady），备机失败由
+        // watch 判死后调度限次重备/切集正式解析。
         preloadSucceeded = true
         return true
     }
