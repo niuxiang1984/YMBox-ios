@@ -538,7 +538,10 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 下一集备机 80% 晚触发、预缓存已
                 // 串行拉完上游空闲才接入，提前缓冲
                 // 上限 500MB（UZN 设置截图）：前向
-                // 窗给 Int.max（AE 钳 2700 段）+
+                // 窗给 2700 段（AE 文档上限；曾给
+                // Int.max，首段拉完挂备机即 SIGABRT，
+                // 疑 AE 内部段数乘算溢出，2026-12-22
+                // 06:57 诊断）+
                 // sessionCacheByteBudget 500MB，
                 // producer 拉满 500MB 停（AE 文档：
                 // 前向窗 >150 段时真实边界是 session
@@ -560,7 +563,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 // .nextEpisodeStandbyBufferByteLimit
                 // 保持一致（500MB）。
                 options.forwardBufferSegments =
-                    source == "预载下一集" ? Int.max : 4
+                    source == "预载下一集" ? 2700 : 4
                 if source == "预载下一集" {
                     options.sessionCacheByteBudget =
                         500 * 1024 * 1024
@@ -584,6 +587,8 @@ final class AetherPlayerSessionController: ObservableObject {
                     && source != "预载下一集"
                 options.skipsContainerAttachments = true
                 let startedAt = Date()
+                CrashLogStore.breadcrumb(
+                    "备机load调用 \(source) 窗\(options.forwardBufferSegments) secondary\(source == "预载下一集")")
                 _ = try await engine.load(
                     url: url,
                     startPosition: standbyStartPosition > 0

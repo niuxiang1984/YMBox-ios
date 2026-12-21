@@ -1731,6 +1731,8 @@ class DetailViewModel: ObservableObject {
             // 封顶），切集接管秒切。首段 0KB 也挂：
             // 备机经代理失败回退直连直拉兜底，
             // 仍失败由 watch 判死限次重备。
+            CrashLogStore.breadcrumb(
+                "首段完成挂备机调用 第\(index + 1)集")
             AetherPlayerSessionController.preloadStandby(
                 url: standbyURL, headers: headers,
                 subtitles: subtitles, source: source,
