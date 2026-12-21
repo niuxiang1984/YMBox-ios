@@ -622,7 +622,7 @@ struct AppTheme {
 
     // MARK: 首页布局规格（对齐 Android 实测值，供首页批次引用）
 
-    /// 横向货架卡片宽度。
+    /// 横向货架卡片宽度（手机基准；iPad 144 见 HomeGrid）。
     static let shelfCardWidth: CGFloat = 110
     /// 横向货架卡片间距。
     static let shelfSpacing: CGFloat = 12

@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 // MARK: - 网格规格
 
@@ -13,8 +16,45 @@ enum HomeGrid {
     }
     static let horizontalPadding: CGFloat = 16
     static let rowSpacing: CGFloat = 16
-    /// 货架卡宽 110、间距 12、边距 16。
-    static let shelfCardWidth: CGFloat = 110
+    /// 首页普通模式网格：竖卡同沉浸模式货架尺寸
+    /// （手机 110×165、iPad 144×216，用户 2026-12-21 选定），
+    /// 列数按屏宽自适应（横竖屏/分屏都保持卡宽不变，间距 12）；
+    /// macOS 保持原自适应列宽。分类列表页仍用 `columns`，
+    /// 不在此口径内。
+    static func normalModeColumns(isPad: Bool) -> [GridItem] {
+        #if os(iOS)
+        let width = shelfCardWidth(isPad: isPad)
+        return [GridItem(.adaptive(minimum: width, maximum: width),
+                         spacing: 12)]
+        #else
+        return columns
+        #endif
+    }
+    static var normalModeColumns: [GridItem] {
+        normalModeColumns(isPad: isPadDevice)
+    }
+    /// 货架竖版小卡：手机 110×165、iPad 144×216
+    /// （用户 2026-12-21 选定，手机不动）；间距 12、边距 16。
+    /// 首页货架与详情页相似作品共用此规格，骨架同宽。
+    static func shelfCardWidth(isPad: Bool) -> CGFloat {
+        isPad ? 144 : 110
+    }
+    static func shelfCardHeight(isPad: Bool) -> CGFloat {
+        shelfCardWidth(isPad: isPad) * 1.5
+    }
+    static var isPadDevice: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        false
+        #endif
+    }
+    static var shelfCardWidth: CGFloat {
+        shelfCardWidth(isPad: isPadDevice)
+    }
+    static var shelfCardHeight: CGFloat {
+        shelfCardHeight(isPad: isPadDevice)
+    }
     static let shelfSpacing: CGFloat = 12
 }
 
@@ -275,8 +315,9 @@ struct HomeRecommendationSectionView: View {
 // MARK: - 网格骨架（18 张）
 
 struct HomeGridSkeleton: View {
+    var columns: [GridItem] = HomeGrid.columns
     var body: some View {
-        LazyVGrid(columns: HomeGrid.columns, spacing: HomeGrid.rowSpacing) {
+        LazyVGrid(columns: columns, spacing: HomeGrid.rowSpacing) {
             ForEach(0..<18, id: \.self) { _ in VodCardSkeleton() }
         }
         .padding(.horizontal, HomeGrid.horizontalPadding)

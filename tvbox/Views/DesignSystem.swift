@@ -1110,18 +1110,22 @@ final class NativeMistUIView: UIView {
                 layer.timeOffset = layer.convertTime(
                     CACurrentMediaTime(), from: nil)
             } else {
-                // 恢复时按绝对时钟重组装，相位前进暂停时长
-                // （与旧 TimelineView paused 口径一致）。
+                // 恢复续冻结点相位，不按绝对时钟重组装：
+                // 详情雾效整段播放+出场被冻（快照拍的正是
+                // 冻结点附近相位），旧版恢复重组装让相位
+                // 跳过整个暂停时长，Hero 光晕团在盖层淡出
+                // 后整页跳位，iPad 光晕团大最明显（用户
+                // 2026-12-21 iPad 光碟退场后详情闪一下）。
+                // 标准 CA 续播：beginTime 回拨暂停时长，
+                // 本地时钟从 timeOffset 续走，显示相位与
+                // 冻结帧逐帧连续。暂停期 bounds 变化已
+                // 重组装的，冻结帧即其显示相位，同样续走
+                // 不跳。首页被详情盖住暂停后返回同理。
+                let pausedTime = layer.timeOffset
                 layer.speed = 1
                 layer.timeOffset = 0
-                layer.beginTime = 0
-                configKey = ""
-                if let pending {
-                    configure(kind: pending.kind,
-                              alphaScale: pending.alphaScale,
-                              paused: false,
-                              reduceMotion: pending.reduceMotion)
-                }
+                layer.beginTime = CACurrentMediaTime()
+                    - pausedTime
             }
         }
     }
@@ -1445,11 +1449,13 @@ final class NativeShimmerUIView: UIView {
             layer.timeOffset = layer.convertTime(
                 CACurrentMediaTime(), from: nil)
         } else {
+            // 同雾效续冻结点相位（见 NativeMistUIView）：
+            // 旧版恢复重组装按绝对时钟，扫光带跳位；
+            // 尺寸变化暂停期 layout 已重组装，不靠恢复重建。
+            let pausedTime = layer.timeOffset
             layer.speed = 1
             layer.timeOffset = 0
-            layer.beginTime = 0
-            builtSize = .zero
-            rebuildIfNeeded()
+            layer.beginTime = CACurrentMediaTime() - pausedTime
         }
     }
 

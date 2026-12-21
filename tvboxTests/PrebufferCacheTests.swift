@@ -167,6 +167,24 @@ final class PrebufferCacheTests: XCTestCase {
             "https://localhost@cdn.example.com/index.m3u8"))
     }
 
+    func testShouldProxyPlaylistUpstreamAllowsSpiderLoopback() {
+        // spider 回环 HLS 必须能套自家 playlist 代理：
+        // 旧版 playlistURL 拒一切回环，正式播放绕代理、
+        // 预缓存上下文无 playlist 地址轮轮 0MB 假结束
+        // （2026-12-21 免费分享线）。只挡自家代理套自己。
+        XCTAssertTrue(PrebufferCacheService
+            .shouldProxyPlaylistUpstream(
+                "http://127.0.0.1:9988/spider/x/3/proxy/y/m3u8?domain=a&path=b&ck=c&type=1"))
+        XCTAssertTrue(PrebufferCacheService
+            .shouldProxyPlaylistUpstream(
+                "https://cdn.example.com/vod/index.m3u8"))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldProxyPlaylistUpstream(
+                "http://127.0.0.1:18080/playlist.m3u8?u=abc&t=tok"))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldProxyPlaylistUpstream("file:///tmp/a.m3u8"))
+    }
+
     func testValidatedHTTPURLRejectsBadAddresses() {
         XCTAssertNil(PrebufferCacheService.validatedHTTPURL(
             "https://cdn.example.com:99999/index.m3u8"))

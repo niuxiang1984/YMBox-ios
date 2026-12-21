@@ -183,6 +183,21 @@ final class PrebufferCacheService {
         isHLSContent(urlString) && !isOwnProxyURL(urlString)
     }
 
+    /// playlist 上游能否套自家代理：spider 回环 HLS
+    /// （127.0.0.1:9988/spider/…/m3u8）是正常上游，
+    /// 必须放行——旧版 playlistURL 一律拒回环，isHLS
+    /// 判定说要套、代理层却套不上，正式播放绕代理
+    /// 直连 spider、上下文 playlistProxyURL 为空，
+    /// 连续预缓存每轮 0.1 秒拉 0MB 假结束、5 秒轮询
+    /// 反复重启（2026-12-21《新聊斋》免费分享线：
+    /// 起点 59%/90% 轮轮 0MB、现有缓存 0MB）。只挡
+    /// 自家代理套自己成环，与 respond/direct 同口径。
+    nonisolated static func shouldProxyPlaylistUpstream(
+        _ urlString: String) -> Bool {
+        validatedHTTPURL(urlString) != nil
+            && !isOwnProxyURL(urlString)
+    }
+
     /// 诊断用请求头名清单（只记名不记值）：分片 400 时
     /// 对照猫源给了哪些头、代理/引擎带了哪些头。
     nonisolated static func headerNamesNote(
@@ -312,11 +327,13 @@ final class PrebufferCacheService {
         introSeconds: Int = 0,
         onProgress: (@Sendable (Int) -> Void)? = nil
     ) async -> Int {
-        // 已是本机代理 playlist（预载先改写再预拉的常态）：
-        // 直接拉它分片。旧版再走 proxiedPlaylistURL 被回环
-        // 守卫挡回 nil、落到直链分支跳过，HLS 片头从未预拉。
-        if Self.isHLSContent(urlString),
-           Self.isLoopbackHost(URL(string: urlString)?.host),
+        // 已是自家代理 playlist（预载先改写再预拉的
+        // 常态）：直接拉它分片经 /seg 落盘。spider
+        // 回环 HLS 不是自家代理，落到下方先套代理——
+        // 直拉 spider playlist 分片不落盘，预拉字节
+        // 计数了、正式播放却命中不了。
+        if Self.isOwnProxyURL(urlString),
+           Self.isHLSContent(urlString),
            let playlistURL = URL(string: urlString) {
             return await prefetchSegments(
                 playlistURL: playlistURL, byteLimit: byteLimit,
@@ -726,9 +743,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
 
     func playlistURL(upstream: String, headers: [String: String],
                      cacheKey: String? = nil) async -> String? {
-        guard PrebufferCacheService.validatedHTTPURL(upstream) != nil,
-              !PrebufferCacheService.isLoopbackHost(
-                URL(string: upstream)?.host),
+        guard PrebufferCacheService
+                .shouldProxyPlaylistUpstream(upstream),
               let port = await ensureStarted() else { return nil }
         let token = registerSession(headers: headers, cacheKey: cacheKey)
         let encoded = Self.base64URL(Data(upstream.utf8))
@@ -1665,9 +1681,16 @@ final class ProxyFetchDelegate: NSObject, URLSessionDataDelegate,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
+        // 远程重定向落本机不跟；上游本身是 spider
+        // 回环时站内重定向落回环正常放行（与 fetch
+        // 落点口径一致），只挡自家代理成环。
+        let originalIsLoopback = task.originalRequest?.url.map {
+            PrebufferCacheService.isLoopbackHost($0.host)
+        } ?? false
         guard !(request.url.map {
             PrebufferCacheService.isOwnProxyURL($0.absoluteString)
-                || PrebufferCacheService.isLoopbackHost($0.host)
+                || (PrebufferCacheService.isLoopbackHost($0.host)
+                    && !originalIsLoopback)
         } ?? false) else {
             completionHandler(nil)
             return

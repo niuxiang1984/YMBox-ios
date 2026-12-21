@@ -169,6 +169,33 @@ final class HeroLayoutTests: XCTestCase {
         XCTAssertEqual(cached.2, base.2, accuracy: 0.001)
     }
 
+    func testShelfCardSizePadOnly() {
+        // iPad 竖版小卡 144×216，手机保持 110×165。
+        XCTAssertEqual(HomeGrid.shelfCardWidth(isPad: true), 144)
+        XCTAssertEqual(HomeGrid.shelfCardHeight(isPad: true), 216)
+        XCTAssertEqual(HomeGrid.shelfCardWidth(isPad: false), 110)
+        XCTAssertEqual(HomeGrid.shelfCardHeight(isPad: false), 165)
+    }
+
+    func testNormalModeGridMatchesShelfCardWidth() {
+        // 首页普通模式竖卡同沉浸模式货架：iPad 144、手机 110，
+        // 均为固定宽自适应列（列数随屏宽走）。
+        let padColumns = HomeGrid.normalModeColumns(isPad: true)
+        XCTAssertEqual(padColumns.count, 1)
+        guard case .adaptive(minimum: 144, maximum: 144) = padColumns[0].size else {
+            XCTFail("iPad 普通模式应为 144 固定宽自适应列")
+            return
+        }
+        #if os(iOS)
+        let phoneColumns = HomeGrid.normalModeColumns(isPad: false)
+        XCTAssertEqual(phoneColumns.count, 1)
+        guard case .adaptive(minimum: 110, maximum: 110) = phoneColumns[0].size else {
+            XCTFail("手机普通模式应为 110 固定宽自适应列")
+            return
+        }
+        #endif
+    }
+
     func testImageSizeTierByPixelWidth() {
         XCTAssertEqual(HeroCarouselView.imageSizeTier(pixelWidth: 402 * 3),
                        "w1280")

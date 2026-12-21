@@ -1838,7 +1838,11 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     // 全屏 frame 问题，2026-12-19 iPad 点空白不隐藏）。
     @ViewBuilder
     private func rotateSideButton(width: CGFloat, insets: EdgeInsets) -> some View {
+        // iPad 隐藏旋转钮：保留分屏时多任务模式忽略方向
+        // 掩码，钮点了也不转；横竖屏随重力感应即可
+        // （用户 2026-12-21）。手机保留手动旋转。
         if isFullScreen, let onRotate = actions.onRotate,
+           !isPadDevice,
            state.showControls, !state.locked {
             let edge: CGFloat = width >= 600 ? 48 : 16
             sideButton(icon: "rectangle.portrait.rotate", label: "旋转屏幕") {
@@ -1847,6 +1851,14 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
             }
             .padding(.leading, edge + insets.leading)
         }
+    }
+
+    private var isPadDevice: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        return false
+        #endif
     }
 
     @ViewBuilder

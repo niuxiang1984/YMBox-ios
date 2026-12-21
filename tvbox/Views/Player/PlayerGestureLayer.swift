@@ -211,6 +211,12 @@ struct PlayerGestureLayer: View {
                     onLongPressEnd()
                 }
             }
+            // 停用（音频模式/弹窗/报错）时整层不吃命中：
+            // hitTest 返回 nil 只挡 UIKit 面本身，iPad 上
+            // SwiftUI overlay 容器仍可能吞掉下层按钮命中
+            // （2026-12-21 iPad 音频返回钮失效）。指示器
+            // 本就不吃命中，关整层无副作用。
+            .allowsHitTesting(gesturesActive)
     }
 
     /// 控制栏按钮区判定（顶栏/底栏/侧边旋转锁钮），区内
@@ -229,7 +235,8 @@ struct PlayerGestureLayer: View {
         isFullScreen: Bool,
         centerPlayButtonVisible: Bool,
         lockButtonVisible: Bool,
-        forTap: Bool = false
+        forTap: Bool = false,
+        showsRotateButton: Bool = true
     ) -> Bool {
         guard size.width > 0, size.height > 0 else { return false }
         // 中间播放圆钮（76pt）区：点按/拖动起手让给圆钮。
@@ -255,10 +262,13 @@ struct PlayerGestureLayer: View {
             // Logo/徽章行空白可点隐藏；竖屏控件行数多，保持原值。
             let bottomZone: CGFloat = portrait ? 220 : (forTap ? 112 : 156)
             if location.y > size.height - insets.bottom - bottomZone { return true }
-            // 侧边按钮：左右边缘、垂直居中。iPad 边距 48 +
+            // 侧边按钮：左右边缘、垂直居中。边距 48 +
             // 钮宽 52 = 100，旧值 88 盖不住钮外侧，点钮外侧
-            // 会同时切控制栏；取 120 两端同口径。
-            if (location.x < 120 || location.x > size.width - 120),
+            // 会同时切控制栏；取 120。iPad 旋转钮已隐藏，
+            // 左侧不留死区（点按照常显隐控制栏），右侧
+            // 锁钮区不变。
+            let inRotateZone = showsRotateButton && location.x < 120
+            if (inRotateZone || location.x > size.width - 120),
                abs(location.y - size.height / 2) < 44 { return true }
             return false
         }
@@ -411,7 +421,8 @@ final class PlayerGestureHitView: UIView {
                 isFullScreen: config.isFullScreen,
                 centerPlayButtonVisible: config.centerPlayButtonVisible,
                 lockButtonVisible: config.lockButtonVisible,
-                forTap: true)
+                forTap: true,
+                showsRotateButton: UIDevice.current.userInterfaceIdiom != .pad)
             if !inChrome { return self }
         }
         // 按钮区/弹窗/报错/停用：不吃命中。手势面在
@@ -535,7 +546,8 @@ struct PlayerGestureSurfaceView: UIViewRepresentable {
                 isFullScreen: config.isFullScreen,
                 centerPlayButtonVisible: config.centerPlayButtonVisible,
                 lockButtonVisible: config.lockButtonVisible,
-                forTap: forTap)
+                forTap: forTap,
+                showsRotateButton: UIDevice.current.userInterfaceIdiom != .pad)
         }
 
         private func publishIndicator() {

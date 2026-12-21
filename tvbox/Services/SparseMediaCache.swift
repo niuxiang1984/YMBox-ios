@@ -3842,7 +3842,19 @@ final class SparseMediaCache: @unchecked Sendable {
     private func prefetchHLS(ctx: Context,
                              positionFraction: Double,
                              range: ClosedRange<Double>) async {
-        guard let playlist = ctx.playlistProxyURL else { return }
+        guard let playlist = ctx.playlistProxyURL else {
+            // 无 playlist 代理地址（代理改写失败/绕代理
+            // 直连登记的上下文）：静默 return 会让
+            // finishPrefetch 把起点前沿当本轮结果，
+            // 0MB 假结束、5 秒轮询反复重启空转，起点
+            // 恰在片尾时还假完成放行预载（2026-12-21
+            // spider 回环 HLS 套不上代理轮轮 0MB）。
+            // 记不可用退避，seek 换锚点清退避重试。
+            markPrefetchUnavailable(
+                key: ctx.key,
+                state: "连续预缓存不可用（无playlist代理地址）")
+            return
+        }
         // 优先用引擎拉 playlist 时代理已登记的分片清单：
         // 采集站 getM3u8 类地址常带时效/一次性签名，引擎
         // 首拉成功后预缓存再拉同一 playlist 上游回 HTML/

@@ -572,16 +572,6 @@ struct AVPlayerContentView: View {
                                playbackRate: Double(rate))
             }
         }
-        .overlay {
-            if audioMode?.wrappedValue == true, let audioInfo {
-                AudioModeView(info: audioInfo, playback: AudioModePlayback(
-                    isPlaying: isPlaying, isPreparing: isPreparing,
-                    currentTime: currentTime, duration: duration, rate: rate,
-                    onTogglePlayPause: { togglePlayPause() },
-                    onSeekTo: { seek(to: $0) },
-                    onSelectRate: { setPlaybackRate($0) }))
-            }
-        }
         #if !os(iOS)
         .onTapGesture(count: 2) {
             onToggleFullScreen?()
@@ -655,6 +645,22 @@ struct AVPlayerContentView: View {
                     subtitles.select(selection)
                 }
             }
+            }
+        }
+        // 音频层必须在手势面/控制栏之上（同控制栏口径）：
+        // 音频时手势面停用、hitTest 返回 nil，但 iPad 上
+        // SwiftUI overlay 容器仍吞掉下层命中，音频返回钮
+        // 点了没反应（2026-12-21 iPad 实证；控制栏提到
+        // 手势面之上后按键恢复，音频层漏了同一步）。
+        // 音频/控制栏互斥显隐，提层不改画面。
+        .overlay {
+            if audioMode?.wrappedValue == true, let audioInfo {
+                AudioModeView(info: audioInfo, playback: AudioModePlayback(
+                    isPlaying: isPlaying, isPreparing: isPreparing,
+                    currentTime: currentTime, duration: duration, rate: rate,
+                    onTogglePlayPause: { togglePlayPause() },
+                    onSeekTo: { seek(to: $0) },
+                    onSelectRate: { setPlaybackRate($0) }))
             }
         }
         // 弹幕弹窗走播放器内 overlay（非系统 sheet）：系统

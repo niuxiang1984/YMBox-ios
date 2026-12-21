@@ -150,6 +150,15 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 一次性 token，不开第二连接消费。按地址保留一份。
     private var frameExtractor: FrameExtractor?
     private var frameExtractorURLString: String?
+    /// 抽帧单飞：在途抽帧任务与代次。新桶/新偏移
+    /// 先取消上一份再起新的——旧版换桶只取消视图
+    /// scrubTask，抽帧子任务是孤儿继续跑，快速拖动
+    /// 数十桶并发压同一抽帧器，AE 饥饿让路/忙碌
+    /// 全回 nil，停住的最后一桶也被孤儿饿死
+    /// （2026-12-21 采集 HLS 预缓存已完成、领先
+    /// 108 秒拖动仍恒未命中）。
+    private var frameExtractTask: Task<CGImage?, Never>?
+    private var frameExtractGeneration = 0
     /// 预览诊断去重：同结果只记首次，状态变化才再记，
     /// 防拖动逐桶刷屏把诊断段挤爆。
     private var lastScrubLogState: String?
@@ -1572,6 +1581,11 @@ final class AetherPlayerSessionController: ObservableObject {
     /// AE 预生成（主机/备机均跟开关）为唯一后台来源。
     func scrubPreviewImage(seconds: Double) async -> PlatformImage? {
         guard isOwner, seconds.isFinite, seconds >= 0 else { return nil }
+        // 新请求 supersede 上一桶在途抽帧：孤儿抽帧
+        // 不取消会与本桶并发压同一抽帧器全饿死。
+        frameExtractGeneration += 1
+        frameExtractTask?.cancel()
+        frameExtractTask = nil
         let bucket = Int(seconds / 5)
         if let cached = scrubPreviewCache[bucket] {
             logScrubState("命中本地桶",
@@ -1604,14 +1618,28 @@ final class AetherPlayerSessionController: ObservableObject {
             let cached = SparseMediaCache.shared.isCached(
                 proxyURL: proxyURL, fraction: fraction)
             // 采集 HLS 分片多为 TS：iOS AVFoundation 不读
-            // 独立 TS 文件（只认 HLS 播放），单片本地抽帧
-            // 恒失败；此前每桶先拉一片+AVAsset 失败才轮到
-            // FrameExtractor，拖动换桶取消时抽帧器根本没
-            // 开始。HLS 跳过此路直走抽帧器；仅 mp4/mov
-            // 分片（fMP4 无 init 同样解不了）保留尝试。
+            // 独立 TS 文件（只认 HLS 播放形态），单片
+            // 本地抽帧恒失败；但已落盘分片包一层本地
+            // playlist 再抽是 HLS 形态，无第二连接、不受
+            // 抽帧器饥饿让路影响——预缓存已完成段拖动
+            // 应即时出图（2026-12-21 预缓存到 94%、
+            // 领先 108 秒抽帧器仍恒 nil）。只用已落盘
+            // 分片，不为预览现拉一片堵抽帧器；未落盘
+            // 远段仍走抽帧器单飞。mp4/mov 分片保留
+            // 单片直抽。
             let isHLS = proxyURL.map {
                 PrebufferCacheService.isHLSContent($0)
             } ?? false
+            if cgImage == nil, isHLS,
+               let segment = SparseMediaCache.shared
+                   .cachedSegmentPreviewFile(
+                       proxyURL: proxyURL, fraction: fraction),
+               let local = await Self.localHLSSegmentThumbnail(
+                   fileURL: segment.file,
+                   offsetSeconds: segment.offsetSeconds) {
+                cgImage = local
+                hitSource = "落盘分片本地抽帧"
+            }
             if cgImage == nil, !isHLS,
                let segment = await SparseMediaCache.shared
                    .segmentPreviewFile(
@@ -1625,6 +1653,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 hitSource = "分片本地抽帧"
             }
             let materialized: URL? = cached && cgImage == nil
+                && !isHLS
                 ? await Task.detached(priority: .utility) {
                     SparseMediaCache.shared.materializedPreviewFile(
                         proxyURL: proxyURL, fraction: fraction)
@@ -1650,7 +1679,9 @@ final class AetherPlayerSessionController: ObservableObject {
                     failureReason = "已缓存段本地抽帧失败(MKV/无关键帧)"
                 }
             } else if cached {
-                failureReason = "已缓存段物化失败(头块缺失)"
+                failureReason = isHLS
+                    ? "已缓存分片本地抽帧失败"
+                    : "已缓存段物化失败(头块缺失)"
             }
         }
         // 缓存帧未覆盖（未播远段/阶梯未爬到）：FrameExtractor
@@ -1685,10 +1716,16 @@ final class AetherPlayerSessionController: ObservableObject {
                     // 取消时任务组会等它跑完，真机报未命中
                     // 拖到 8-9.4 秒（2026-12-15）。超时直接
                     // 放弃并 shutdown 抽帧器，下次重建。
+                    // 单飞：上一偏移/上一桶抽帧先取消，
+                    // 不与本轮并发压同一抽帧器（并发即
+                    // 饥饿让路全 nil 的来源之一）。
+                    frameExtractGeneration += 1
+                    frameExtractTask?.cancel()
                     let extractTask = Task {
                         await extractor.thumbnail(
                             at: target, maxWidth: 320)
                     }
+                    frameExtractTask = extractTask
                     let frame: CGImage? = await withCheckedContinuation {
                         (continuation: CheckedContinuation<CGImage?, Never>) in
                         let once = OnceResumeBox()
@@ -1725,11 +1762,15 @@ final class AetherPlayerSessionController: ObservableObject {
                     }
                 }
                 if cgImage == nil {
+                    // 超时放弃的在途抽帧真取消，不留孤儿
+                    // 压下一桶（单飞口径）。
+                    frameExtractTask?.cancel()
+                    frameExtractTask = nil
                     let elapsed = Date().timeIntervalSince(startedAt)
                     failureReason = elapsed > 8
                         ? "抽帧超时/连接慢(\(String(format: "%.1f", elapsed))s)"
                         : (isHLS
-                            ? "HLS抽帧器未出图(播放饥饿让路/二连接被拒)"
+                            ? "HLS抽帧器未出图(单飞串行后仍nil:饥饿让路/二连接被拒)"
                             : "抽帧无关键帧/连接失败")
                 }
             } else {
@@ -1759,6 +1800,34 @@ final class AetherPlayerSessionController: ObservableObject {
         }
         scrubPreviewCache[bucket] = image
         return image
+    }
+
+    /// 已落盘 HLS 分片本地抽帧：独立 TS 文件 AVAsset
+    /// 不读，包一层只含该分片的本地 playlist（HLS
+    /// 形态）再抽片内偏移。无第二连接、不抢上游、
+    /// 不受抽帧器饥饿让路影响；失败回 nil 走抽帧器。
+    private static func localHLSSegmentThumbnail(
+        fileURL: URL, offsetSeconds: Double) async -> CGImage? {
+        let duration = max(offsetSeconds + 5, 10)
+        let playlist = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:\(Int(duration.rounded(.up)))
+        #EXT-X-MEDIA-SEQUENCE:0
+        #EXTINF:\(String(format: "%.3f", duration)),
+        \(fileURL.absoluteString)
+        #EXT-X-ENDLIST
+        """
+        let playlistURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "ymbox-seg-preview-"
+                + fileURL.deletingPathExtension()
+                    .lastPathComponent + ".m3u8")
+        guard (try? playlist.write(
+            to: playlistURL, atomically: true,
+            encoding: .utf8)) != nil else { return nil }
+        return await localFileThumbnail(
+            fileURL: playlistURL, seconds: offsetSeconds)
     }
 
     /// 本地物化文件抽帧（AVAsset，MP4/MOV；MKV 返回 nil
@@ -2969,19 +3038,6 @@ struct AetherPlayerContentView: View {
                     playbackRate: Double(controller.effectivePlaybackRate))
             }
         }
-        .overlay {
-            if audioMode?.wrappedValue == true, let audioInfo {
-                AudioModeView(info: audioInfo, playback: AudioModePlayback(
-                    isPlaying: controller.isPlaying,
-                    isPreparing: controller.isPreparing,
-                    currentTime: controller.currentTimeSeconds,
-                    duration: controller.durationSeconds,
-                    rate: controller.playbackRate,
-                    onTogglePlayPause: { controller.togglePlayback() },
-                    onSeekTo: { controller.seek(to: $0) },
-                    onSelectRate: { controller.setPlaybackRate($0) }))
-            }
-        }
         #if os(iOS)
         // 手势面在控制栏之下：控制栏按钮先命中，空白区
         // 穿透到 UIKit 手势面（单击隐藏/双击暂停靠真实
@@ -3030,6 +3086,25 @@ struct AetherPlayerContentView: View {
                 ) {
                     EmptyView()
                 }
+            }
+        }
+        // 音频层必须在手势面/控制栏之上（同控制栏口径）：
+        // 音频时手势面停用、hitTest 返回 nil，但 iPad 上
+        // SwiftUI overlay 容器仍吞掉下层命中，音频返回钮
+        // 点了没反应（2026-12-21 iPad 实证；控制栏提到
+        // 手势面之上后按键恢复，音频层漏了同一步）。
+        // 音频/控制栏互斥显隐，提层不改画面。
+        .overlay {
+            if audioMode?.wrappedValue == true, let audioInfo {
+                AudioModeView(info: audioInfo, playback: AudioModePlayback(
+                    isPlaying: controller.isPlaying,
+                    isPreparing: controller.isPreparing,
+                    currentTime: controller.currentTimeSeconds,
+                    duration: controller.durationSeconds,
+                    rate: controller.playbackRate,
+                    onTogglePlayPause: { controller.togglePlayback() },
+                    onSeekTo: { controller.seek(to: $0) },
+                    onSelectRate: { controller.setPlaybackRate($0) }))
             }
         }
         // 弹幕弹窗走播放器内 overlay（非系统 sheet）：系统

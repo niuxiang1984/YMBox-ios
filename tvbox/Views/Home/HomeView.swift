@@ -819,7 +819,10 @@ struct HomeView: View {
     private var normalGrid: some View {
         if viewModel.categorySorts.isEmpty {
             if viewModel.isLoadingHome || viewModel.isLoading {
-                ScrollView { HomeGridSkeleton().padding(.top, 14) }
+                ScrollView {
+                    HomeGridSkeleton(columns: HomeGrid.normalModeColumns)
+                        .padding(.top, 14)
+                }
             } else if let error = viewModel.errorMessage {
                 wholePageError(error)
             } else {
@@ -831,7 +834,7 @@ struct HomeView: View {
                     if let first = viewModel.browseFilters.first {
                         inlineFilterRow(first)
                     }
-                    HomeGridSkeleton()
+                    HomeGridSkeleton(columns: HomeGrid.normalModeColumns)
                 }
                 .padding(.vertical, 12)
             }
@@ -848,7 +851,7 @@ struct HomeView: View {
                                    ? "该分类暂无内容" : "暂无符合筛选条件的影片")
                             .padding(.top, 40)
                     } else {
-                        LazyVGrid(columns: HomeGrid.columns, spacing: HomeGrid.rowSpacing) {
+                        LazyVGrid(columns: HomeGrid.normalModeColumns, spacing: HomeGrid.rowSpacing) {
                             ForEach(viewModel.categoryVideos, id: \.resourceID) { video in
                                 HomeVideoCardLink(
                                     video: video,

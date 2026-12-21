@@ -17,7 +17,8 @@ struct PlayerGestureLayerChromeZoneTests {
         isLocked: Bool = false,
         centerPlayButtonVisible: Bool = false,
         lockButtonVisible: Bool = false,
-        forTap: Bool = true
+        forTap: Bool = true,
+        showsRotateButton: Bool = true
     ) -> Bool {
         PlayerGestureLayer.isInChromeZone(
             location: point, size: size,
@@ -27,7 +28,8 @@ struct PlayerGestureLayerChromeZoneTests {
             isFullScreen: true,
             centerPlayButtonVisible: centerPlayButtonVisible,
             lockButtonVisible: lockButtonVisible,
-            forTap: forTap)
+            forTap: forTap,
+            showsRotateButton: showsRotateButton)
     }
 
     @Test("iPad 横屏控制栏可见时中心空白不算按钮区")
@@ -43,6 +45,14 @@ struct PlayerGestureLayerChromeZoneTests {
         #expect(zone(CGPoint(x: 683, y: 980)) == true)
         #expect(zone(CGPoint(x: 60, y: 512)) == true)
         #expect(zone(CGPoint(x: 1306, y: 512)) == true)
+    }
+
+    @Test("iPad 无旋转钮时左侧空白不算按钮区，右侧锁区不变")
+    func padNoRotateButtonLeftBlank() {
+        #expect(zone(CGPoint(x: 60, y: 512),
+                     showsRotateButton: false) == false)
+        #expect(zone(CGPoint(x: 1306, y: 512),
+                     showsRotateButton: false) == true)
     }
 
     @Test("控制栏隐藏时全屏不算按钮区")
@@ -81,6 +91,25 @@ struct PlayerGestureLayerChromeZoneTests {
         #expect(surface.hitTest(CGPoint(x: 72, y: 48), with: nil) == nil)
         #expect(surface.hitTest(CGPoint(x: 683, y: 980), with: nil) == nil)
         #expect(surface.hitTest(CGPoint(x: 683, y: 512), with: nil) === surface)
+    }
+
+    /// 音频模式手势面停用：全屏任意点（含左上返回钮区）
+    /// 都不吃命中，音频层按钮才能收到点按（音频层已提
+    /// 到手势面之上 + 停用整层 allowsHitTesting 关）。
+    @Test("停用时手势面全屏不吃命中")
+    @MainActor
+    func hitTestDisabledNilEverywhere() {
+        let surface = PlayerGestureHitView(
+            frame: CGRect(x: 0, y: 0, width: 1366, height: 1024))
+        surface.config = PlayerGestureSurfaceConfig(
+            gesturesActive: false, controlsVisible: false,
+            isLocked: false, isFullScreen: true,
+            centerPlayButtonVisible: false, lockButtonVisible: false,
+            doubleTapSeek: true, disableGestures: false,
+            currentTime: 0, duration: 100)
+
+        #expect(surface.hitTest(CGPoint(x: 72, y: 48), with: nil) == nil)
+        #expect(surface.hitTest(CGPoint(x: 683, y: 512), with: nil) == nil)
     }
 
     @Test("双击分区按实际宽度三等分")

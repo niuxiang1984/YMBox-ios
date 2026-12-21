@@ -229,7 +229,14 @@ enum PlayerOrientation {
         pendingRestore?.cancel()
         pendingRestore = nil
         guard UIDevice.current.userInterfaceIdiom == .phone else {
-            mask = .allButUpsideDown
+            // iPad 首次进播放放开全方向随重力感应（无旋转
+            // 钮、保留分屏）；会话中切集/内核重建重挂载不
+            // 重置掩码，避免无谓通知系统重查。退出恢复
+            // 负责回到全方向。
+            if !sessionActive {
+                setMask(.allButUpsideDown)
+            }
+            sessionActive = true
             return
         }
         if savedVideoMask != nil {
@@ -311,7 +318,8 @@ enum PlayerOrientation {
         sessionActive = true
         logOrientation("进入音频模式")
         guard UIDevice.current.userInterfaceIdiom == .phone else {
-            mask = .allButUpsideDown
+            // iPad 进音频保持当前方向掩码随重力感应，
+            // 理由同 allowLandscape。
             return
         }
         if savedVideoMask == nil {
@@ -336,10 +344,17 @@ enum PlayerOrientation {
 
     @MainActor
     static func rotate() {
+        // iPad 无旋转钮、保留分屏：方向恒随重力感应，
+        // 任何入口都不锁横/竖屏（用户 2026-12-21）。
+        guard UIDevice.current.userInterfaceIdiom != .pad else {
+            setMask(.allButUpsideDown)
+            return
+        }
         if blockedByExitPortraitLock("旋转请求") { return }
         // 用户手动旋转是明确意图，解除进场横屏拦截，
         // 缓冲期转竖屏也不被自愈打回。
         entryLandscapePending = false
+        sessionActive = true
         let scene = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }.first
         let isLandscape = scene?.interfaceOrientation.isLandscape ?? false
@@ -485,7 +500,9 @@ enum PlayerOrientation {
             portraitLockAfterExit = true
             apply(.portrait)
         } else {
-            mask = .allButUpsideDown
+            // 回全方向并通知系统重查，旧版只改变量不通知，
+            // 详情页可能仍停在播放方向。
+            setMask(.allButUpsideDown)
         }
     }
 

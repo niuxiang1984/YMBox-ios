@@ -825,7 +825,14 @@ struct DetailView: View {
     var body: some View {
         detailLifecycle(detailSheets(detailRoot))
         #if os(iOS)
-        .statusBarHidden(discEntering || discExiting)
+        // 出场收尾保持期（快照盖层淡出+0.25 秒）状态栏
+        // 继续隐藏：快照不含状态栏，旧版 finish 翻
+        // discExiting=false 后转场窗一撤状态栏就压在
+        // 淡出中的快照上先跳出来，iPad 状态栏区大、
+        // 与盖层淡出同帧成闪一下（用户 2026-12-21）。
+        // 保持期满真页静止露出后系统再淡入。
+        .statusBarHidden(discEntering || discExiting
+                         || discExitAnimationHold)
         #endif
     }
 
@@ -3089,7 +3096,8 @@ struct DetailView: View {
                                             .overlay(Image(systemName: "film.fill")
                                                 .foregroundStyle(.secondary))
                                     }
-                                    .frame(width: 110, height: 165)
+                                    .frame(width: HomeGrid.shelfCardWidth,
+                                           height: HomeGrid.shelfCardHeight)
                                     .clipped()
                                     .clipShape(RoundedRectangle(cornerRadius: 12))
                                     Text(item.title)
@@ -3103,7 +3111,7 @@ struct DetailView: View {
                                         .foregroundStyle(pageSecondaryColor)
                                         .lineLimit(1)
                                 }
-                                .frame(width: 110, alignment: .leading)
+                                .frame(width: HomeGrid.shelfCardWidth, alignment: .leading)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
