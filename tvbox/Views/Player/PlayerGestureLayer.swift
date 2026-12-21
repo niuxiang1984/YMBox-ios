@@ -26,18 +26,17 @@ enum PlayerDoubleTapZone {
 ///   右半竖滑真改系统音量（MPVolumeView 滑杆，见 PlayerSystemVolume）
 /// - 捏合缩放 1~3；锁定态只响应单击（闪现解锁钮）
 ///
-/// 挂载方式（2026-12-19 iPad 按钮全灭修复）：独立 overlay
-/// 层压在控制栏之下、画面之上。祖先 simultaneousGesture
-/// 挂根容器在 iPad 上仍与子层 SwiftUI Button 竞争并取消
-/// 按压（守卫只挡回调挡不住手势消费），表现为只能呼出
-/// 控制栏、除投屏（UIKit AVRoutePickerView，不走 SwiftUI
-/// 手势图）外按钮全无反应；手机端同构风险一并消除。
-/// 本层只吃空白区命中：控制栏按钮/进度条/弹窗在上层
-/// 天然优先，空白区点按/双击/滑动落到本层；按钮区另有
-/// isInChromeZone 守卫防底栏空白误切控制栏。控制栏
-/// 顶/底/侧栏以 overlay 贴边只占自身尺寸（全屏 frame
-/// 会吞整屏空白、点按无法隐藏，2026-12-19 iPad 实证），
-/// 栏外空白穿透到本层；渐变底/非交互文字已关命中。
+/// 挂载方式（2026-12-21 iPad 手势再修）：UIKit 手势面
+/// 压在控制栏之上，hitTest 只吃空白区、控制栏按钮/
+/// 进度条/侧钮/中间圆钮区返回 nil 穿透给按钮。旧版
+/// SwiftUI 手势层在控制栏之下，iPad 上呼出后单击不
+/// 隐藏、双击不暂停（控制栏可见时空白点按落不到
+/// 手势层或被区守卫吞掉），隐藏时却能呼出。UIKit
+/// 识别器（单击等双击失败/双击分区/拖动/长按/捏合）
+/// 不与 SwiftUI 按钮手势图竞争，尺寸/安全区取手势面
+/// 实际 bounds，不靠 @State 量取（旋转/分屏下不 stale）。
+/// 弹窗/报错/停用时 hitTest 全穿透，选项与报错按钮
+/// 不被抢；选集抽屉/弹幕面板在更上层，天然挡住本层。
 struct PlayerGestureLayer: View {
     // MARK: - Callbacks
     /// 横滑预览目标秒数；nil 表示预览结束。
@@ -94,22 +93,12 @@ struct PlayerGestureLayer: View {
     /// 位置都按中间区暂停/播放。
     @AppStorage(HawkConfig.PLAY_DOUBLE_TAP_SEEK) private var doubleTapSeek = true
 
-    // MARK: - State
+    // MARK: - State（指示器镜像，识别状态在 UIKit coordinator）
     @State private var gestureMode: PlayerGestureMode = .none
-    @State private var zoomScale: CGFloat = 1.0
-    @State private var dragStartX: CGFloat = 0
     @State private var dragStartTime: Double = 0
-    @State private var startBrightness: CGFloat = 0.5
-    @State private var startVolume: CGFloat = 0.5
     @State private var longPressing = false
     /// 音量指示值：outputVolume 异步更新，指示器用拖动目标值。
     @State private var volumeValue: CGFloat = 0.5
-    @State private var dragMoved = false
-    /// 根容器尺寸/安全区（background GeometryReader 量取，
-    /// 手势回调里算 chrome 区与双击分区；首帧为零时
-    /// 守卫按无 chrome 区处理，不误吞点按）。
-    @State private var containerSize: CGSize = .zero
-    @State private var containerInsets: EdgeInsets = EdgeInsets()
 
     /// 手势总开关：弹窗/报错层打开或整层停用时全停，
     /// 选项与报错按钮不被手势抢。
@@ -181,46 +170,38 @@ struct PlayerGestureLayer: View {
     // MARK: - Body
 
     var body: some View {
-        // 全屏透明命中面：只接控制栏之下的空白区触摸，
-        // 按钮/进度条/弹窗在上层先命中，本层不与之竞争。
-        Color.clear
-            .contentShape(Rectangle())
-            // 单击/双击：本层独占识别（双击优先），按钮区
-            // 触摸根本落不到本层；底栏空白另有
-            // isInChromeZone 守卫吞回调不误切。
-            // 弹窗/报错层/停用时整层关命中。
-            .gesture(tapGestures,
-                     including: gesturesActive ? .all : .none)
-            // 拖动（横滑进度/左亮度/右音量）控制栏显隐都可用：
-            // minimumDistance 12，点按无位移不识别；
-            // 起手在底栏区由 isInChromeZone 守卫让给进度条。
-            .simultaneousGesture(dragGesture,
-                                 including: gesturesActive ? .all : .none)
-            // 长按串联 DragGesture(minimumDistance: 0) 落指即识别，
-            // 控制栏可见时仍停用（保持既有口径）。
-            .simultaneousGesture(longPressGesture,
-                                 including: gesturesActive && !controlsVisible ? .all : .none)
-            .simultaneousGesture(pinchGesture,
-                                 including: gesturesActive ? .all : .none)
-            .allowsHitTesting(gesturesActive)
+        PlayerGestureSurfaceView(
+            config: PlayerGestureSurfaceConfig(
+                gesturesActive: gesturesActive,
+                controlsVisible: controlsVisible,
+                isLocked: isLocked,
+                isFullScreen: isFullScreen,
+                centerPlayButtonVisible: centerPlayButtonVisible,
+                lockButtonVisible: lockButtonVisible,
+                doubleTapSeek: doubleTapSeek,
+                disableGestures: disableGestures,
+                currentTime: currentTime,
+                duration: duration),
+            callbacks: PlayerGestureSurfaceCallbacks(
+                onSeekPreview: onSeekPreview,
+                onSeekCommit: onSeekCommit,
+                onDoubleTap: onDoubleTap,
+                onToggleControls: onToggleControls,
+                onZoomChanged: onZoomChanged,
+                onLongPressStart: onLongPressStart,
+                onLongPressEnd: onLongPressEnd,
+                onIndicatorChange: { mode, startTime, volume in
+                    gestureMode = mode
+                    dragStartTime = startTime
+                    volumeValue = volume
+                },
+                onLongPressingChange: { pressing in
+                    longPressing = pressing
+                }))
             .overlay {
                 if enabled {
                     gestureIndicatorOverlay
                 }
-            }
-            .background {
-                GeometryReader { geometry in
-                    Color.clear
-                        .onAppear {
-                            containerSize = geometry.size
-                            containerInsets = geometry.safeAreaInsets
-                        }
-                        .onChange(of: geometry.size) { _, size in
-                            containerSize = size
-                            containerInsets = geometry.safeAreaInsets
-                        }
-                }
-                .allowsHitTesting(false)
             }
             .onDisappear {
                 // 按住倍速时切集/退页：手势层消失也要恢复倍速，
@@ -232,21 +213,31 @@ struct PlayerGestureLayer: View {
             }
     }
 
-    /// 控制栏按钮区判定（顶栏/底栏/侧边旋转锁钮），区内手势让给按钮。
-    /// 点按只避让真按钮/进度条行：旧版底避让横屏 156pt 把
-    /// Logo/徽章行右侧空白也算按钮区，控制栏显示时点下半屏
-    /// 空白不隐藏、只有点上半屏才隐藏（用户 2026-12-14 报告）。
-    /// 拖动/长按保留宽避让，起手在底栏区不抢进度条与按钮。
-    private func isInChromeZone(_ location: CGPoint,
-                                forTap: Bool = false) -> Bool {
+    /// 控制栏按钮区判定（顶栏/底栏/侧边旋转锁钮），区内
+    /// hitTest 穿透给按钮。点按只避让真按钮/进度条行：
+    /// 旧版底避让横屏 156pt 把 Logo/徽章行右侧空白也算
+    /// 按钮区，控制栏显示时点下半屏空白不隐藏、只有点
+    /// 上半屏才隐藏（用户 2026-12-14 报告）。拖动/长按
+    /// 保留宽避让，起手在底栏区不抢进度条与按钮。
+    /// size/insets 取手势面实际 bounds/safeAreaInsets。
+    static func isInChromeZone(
+        location: CGPoint,
+        size: CGSize,
+        insets: EdgeInsets,
+        controlsVisible: Bool,
+        isLocked: Bool,
+        isFullScreen: Bool,
+        centerPlayButtonVisible: Bool,
+        lockButtonVisible: Bool,
+        forTap: Bool = false
+    ) -> Bool {
+        guard size.width > 0, size.height > 0 else { return false }
         // 中间播放圆钮（76pt）区：点按/拖动起手让给圆钮。
-        if centerPlayButtonVisible, containerSize.width > 0,
-           abs(location.x - containerSize.width / 2) < 48,
-           abs(location.y - containerSize.height / 2) < 48 {
+        if centerPlayButtonVisible,
+           abs(location.x - size.width / 2) < 48,
+           abs(location.y - size.height / 2) < 48 {
             return true
         }
-        let size = containerSize
-        guard size.width > 0, size.height > 0 else { return false }
         // 锁定态解锁钮（右边缘垂直居中）区让给解锁钮。
         if isLocked, lockButtonVisible, isFullScreen,
            location.x > size.width - 120,
@@ -258,7 +249,6 @@ struct PlayerGestureLayer: View {
             let portrait = size.width < size.height
             // 顶/底栏已避安全区下移/上抬，避让区同步跟随，
             // 否则竖屏返回钮落在手势区内被抢点。
-            let insets = containerInsets
             let topZone: CGFloat = portrait ? 72 : (forTap ? 64 : 84)
             if location.y < insets.top + topZone { return true }
             // 横屏点按底避让只含进度条行+按钮行（约 112pt），
@@ -276,145 +266,14 @@ struct PlayerGestureLayer: View {
         return location.y > size.height - 116
     }
 
-    // MARK: - Tap Gestures
-
-    private var tapGestures: some Gesture {
-        let single = SpatialTapGesture(count: 1).onEnded { value in
-            guard !isInChromeZone(value.location, forTap: true) else { return }
-            onToggleControls()
-        }
-        let double = SpatialTapGesture(count: 2).onEnded { value in
-            guard !isInChromeZone(value.location, forTap: true) else { return }
-            guard !isLocked else {
-                onToggleControls()
-                return
-            }
-            HapticManager.shared.lightImpact()
-            guard doubleTapSeek else {
-                onDoubleTap(.center)
-                return
-            }
-            let x = value.location.x
-            let width = containerSize.width
-            if x < width / 3 {
-                onDoubleTap(.left)
-            } else if x > width * 2 / 3 {
-                onDoubleTap(.right)
-            } else {
-                onDoubleTap(.center)
-            }
-        }
-        // 双击优先：exclusively(before:) 是前者优先、后者等前者
-        // 失败才触发。旧写法 single 在前，单击落指即成功、双击
-        // 永不触发，表现为双击不能暂停/快进（用户 2026-12-13
-        // 报告）。双击在前则单击等双击窗口失败后才显隐控制栏
-        // （Android tapPending + 300ms 窗口的等价行为）。
-        return double.exclusively(before: single)
-    }
-
-    // MARK: - Long Press（长按倍速）
-
-    /// 必须用 sequenced 串 DragGesture：LongPressGesture 单独的
-    /// onChanged 在手指刚落下时就回调（pressing=true），并非满
-    /// 0.5 秒才回调；旧写法单击即弹倍速，且快速松手时手势
-    /// 失败、onEnded 永不回调，倍速永不恢复——倍速一路播到
-    /// 片尾跳下一集（或播完停播）。串联后 .second 阶段才是
-    /// 「已满 0.5 秒且手指仍按住」，松手走 onEnded 恢复倍速；
-    /// 未满 0.5 秒松手手势失败，倍速从未启动，单击只显隐控制层。
-    private var longPressGesture: some Gesture {
-        LongPressGesture(minimumDuration: 0.5)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .onChanged { value in
-                guard case .second(true, let drag?) = value,
-                      !isInChromeZone(drag.startLocation),
-                      !longPressing, !isLocked, !dragMoved, gestureMode == .none
-                else { return }
-                longPressing = true
-                HapticManager.shared.lightImpact()
-                onLongPressStart()
-            }
-            .onEnded { _ in
-                guard longPressing else { return }
-                longPressing = false
-                onLongPressEnd()
-            }
-    }
-
-    // MARK: - Drag Gesture
-
-    private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 12)
-            .onChanged { value in
-                guard !isLocked, !longPressing,
-                      !isInChromeZone(value.startLocation) else { return }
-                if !dragMoved {
-                    dragMoved = true
-                    dragStartX = value.startLocation.x
-                    dragStartTime = currentTime
-                    startBrightness = UIScreen.main.brightness
-                    startVolume = CGFloat(PlayerSystemVolume.current)
-                }
-                // 边缘起手交给系统手势（Android edge IGNORE）。
-                if dragStartX < 16 || dragStartX > containerSize.width - 16 {
-                    return
-                }
-                let mode = Self.classifyGesture(
-                    startX: dragStartX,
-                    containerWidth: containerSize.width,
-                    translation: value.translation
-                )
-                guard mode != .none else { return }
-                if disableGestures {
-                    switch mode {
-                    case .adjustingBrightness, .adjustingVolume:
-                        return
-                    case .none, .seeking:
-                        break
-                    }
-                }
-                gestureMode = mode
-                switch mode {
-                case .seeking(let offset):
-                    let target = Self.computeSeekTarget(
-                        currentTime: dragStartTime, offset: offset, duration: max(duration, dragStartTime))
-                    onSeekPreview(target)
-                case .adjustingBrightness(let delta):
-                    UIScreen.main.brightness = Self.clampAdjustment(
-                        currentValue: startBrightness, delta: delta)
-                case .adjustingVolume(let delta):
-                    let target = Self.clampAdjustment(currentValue: startVolume, delta: delta)
-                    volumeValue = target
-                    PlayerSystemVolume.set(Float(target))
-                case .none:
-                    break
-                }
-            }
-            .onEnded { _ in
-                if case .seeking(let offset) = gestureMode {
-                    let target = Self.computeSeekTarget(
-                        currentTime: dragStartTime, offset: offset, duration: max(duration, dragStartTime))
-                    onSeekPreview(nil)
-                    onSeekCommit(target)
-                }
-                gestureMode = .none
-                dragMoved = false
-            }
-    }
-
-    // MARK: - Pinch Gesture
-
-    private var pinchGesture: some Gesture {
-        MagnifyGesture()
-            .onChanged { value in
-                guard !isLocked else { return }
-                let newScale = Self.clampZoom(scale: value.magnification * zoomScale)
-                onZoomChanged(newScale)
-            }
-            .onEnded { value in
-                guard !isLocked else { return }
-                zoomScale = Self.clampZoom(scale: value.magnification * zoomScale)
-                onZoomChanged(zoomScale)
-            }
+    /// 双击分区：两侧快退/快进、中间暂停；关双击快进
+    /// 设置时任意位置都按中间区。width 取实际 bounds。
+    static func doubleTapZone(x: CGFloat, width: CGFloat,
+                              doubleTapSeek: Bool) -> PlayerDoubleTapZone {
+        guard doubleTapSeek, width > 0 else { return .center }
+        if x < width / 3 { return .left }
+        if x > width * 2 / 3 { return .right }
+        return .center
     }
 
     // MARK: - Gesture Indicator Overlay
@@ -501,4 +360,324 @@ struct PlayerGestureLayer: View {
         Int(max(0, seconds)).durationString
     }
 }
+
+// MARK: - UIKit 手势面
+
+/// 手势面配置快照：SwiftUI 每次更新刷新，识别器回调
+/// 读最新值（控制栏显隐/锁定/弹窗/当前时间）。
+struct PlayerGestureSurfaceConfig {
+    var gesturesActive: Bool
+    var controlsVisible: Bool
+    var isLocked: Bool
+    var isFullScreen: Bool
+    var centerPlayButtonVisible: Bool
+    var lockButtonVisible: Bool
+    var doubleTapSeek: Bool
+    var disableGestures: Bool
+    var currentTime: Double
+    var duration: Double
+}
+
+struct PlayerGestureSurfaceCallbacks {
+    var onSeekPreview: (Double?) -> Void
+    var onSeekCommit: (Double) -> Void
+    var onDoubleTap: (PlayerDoubleTapZone) -> Void
+    var onToggleControls: () -> Void
+    var onZoomChanged: (CGFloat) -> Void
+    var onLongPressStart: () -> Void
+    var onLongPressEnd: () -> Void
+    var onIndicatorChange: (PlayerGestureMode, Double, CGFloat) -> Void
+    var onLongPressingChange: (Bool) -> Void
+}
+
+/// 透明手势面：只吃空白区命中。控制栏按钮区/弹窗/
+/// 报错/停用时 hitTest 返回 nil，触摸穿透到下层按钮；
+/// 空白区触摸归本层识别器（单击显隐/双击/拖动/长按/
+/// 捏合），不与 SwiftUI 手势图竞争。
+final class PlayerGestureHitView: UIView {
+    var config: PlayerGestureSurfaceConfig?
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard let config, config.gesturesActive,
+              bounds.contains(point) else { return nil }
+        let insets = EdgeInsets(
+            top: safeAreaInsets.top, leading: safeAreaInsets.left,
+            bottom: safeAreaInsets.bottom, trailing: safeAreaInsets.right)
+        let inChrome = PlayerGestureLayer.isInChromeZone(
+            location: point, size: bounds.size, insets: insets,
+            controlsVisible: config.controlsVisible,
+            isLocked: config.isLocked,
+            isFullScreen: config.isFullScreen,
+            centerPlayButtonVisible: config.centerPlayButtonVisible,
+            lockButtonVisible: config.lockButtonVisible,
+            forTap: true)
+        return inChrome ? nil : self
+    }
+}
+
+struct PlayerGestureSurfaceView: UIViewRepresentable {
+    let config: PlayerGestureSurfaceConfig
+    let callbacks: PlayerGestureSurfaceCallbacks
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(config: config, callbacks: callbacks)
+    }
+
+    func makeUIView(context: Context) -> PlayerGestureHitView {
+        let view = PlayerGestureHitView()
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.config = config
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateUIView(_ view: PlayerGestureHitView, context: Context) {
+        view.config = config
+        context.coordinator.config = config
+        context.coordinator.callbacks = callbacks
+    }
+
+    static func dismantleUIView(_ view: PlayerGestureHitView,
+                                coordinator: Coordinator) {
+        coordinator.teardown()
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var config: PlayerGestureSurfaceConfig
+        var callbacks: PlayerGestureSurfaceCallbacks
+
+        private var gestureMode: PlayerGestureMode = .none
+        private var zoomScale: CGFloat = 1.0
+        private var dragStartLocation: CGPoint = .zero
+        private var dragStartTime: Double = 0
+        private var startBrightness: CGFloat = 0.5
+        private var startVolume: CGFloat = 0.5
+        private var volumeValue: CGFloat = 0.5
+        private var dragMoved = false
+        private var longPressing = false
+        private var pinching = false
+
+        init(config: PlayerGestureSurfaceConfig,
+             callbacks: PlayerGestureSurfaceCallbacks) {
+            self.config = config
+            self.callbacks = callbacks
+        }
+
+        func attach(to view: PlayerGestureHitView) {
+            let single = UITapGestureRecognizer(
+                target: self, action: #selector(handleSingleTap(_:)))
+            single.numberOfTapsRequired = 1
+            let double = UITapGestureRecognizer(
+                target: self, action: #selector(handleDoubleTap(_:)))
+            double.numberOfTapsRequired = 2
+            // 单击等双击失败才显隐（Android 300ms 窗口等价）；
+            // 双击中间暂停/两侧快进不被单击抢先切掉控制栏。
+            single.require(toFail: double)
+            let pan = UIPanGestureRecognizer(
+                target: self, action: #selector(handlePan(_:)))
+            pan.maximumNumberOfTouches = 1
+            let longPress = UILongPressGestureRecognizer(
+                target: self, action: #selector(handleLongPress(_:)))
+            longPress.minimumPressDuration = 0.5
+            let pinch = UIPinchGestureRecognizer(
+                target: self, action: #selector(handlePinch(_:)))
+            for recognizer in [single, double, pan, longPress, pinch] {
+                recognizer.delegate = self
+                recognizer.cancelsTouchesInView = true
+                view.addGestureRecognizer(recognizer)
+            }
+        }
+
+        func teardown() {
+            if longPressing {
+                longPressing = false
+                callbacks.onLongPressEnd()
+            }
+            if case .seeking = gestureMode {
+                callbacks.onSeekPreview(nil)
+            }
+            gestureMode = .none
+            dragMoved = false
+        }
+
+        // 拖动/长按/捏合可同时识别（逻辑守卫互斥）；
+        // 点按与它们互斥，移动/长按/捏合即取消点按。
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            let pair = [gestureRecognizer, other]
+            let hasTap = pair.contains { $0 is UITapGestureRecognizer }
+            return !hasTap
+        }
+
+        private func inChromeZone(_ location: CGPoint,
+                                  in view: UIView,
+                                  forTap: Bool) -> Bool {
+            let insets = EdgeInsets(
+                top: view.safeAreaInsets.top,
+                leading: view.safeAreaInsets.left,
+                bottom: view.safeAreaInsets.bottom,
+                trailing: view.safeAreaInsets.right)
+            return PlayerGestureLayer.isInChromeZone(
+                location: location, size: view.bounds.size,
+                insets: insets,
+                controlsVisible: config.controlsVisible,
+                isLocked: config.isLocked,
+                isFullScreen: config.isFullScreen,
+                centerPlayButtonVisible: config.centerPlayButtonVisible,
+                lockButtonVisible: config.lockButtonVisible,
+                forTap: forTap)
+        }
+
+        private func publishIndicator() {
+            callbacks.onIndicatorChange(gestureMode, dragStartTime, volumeValue)
+        }
+
+        @objc private func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended else { return }
+            callbacks.onToggleControls()
+        }
+
+        @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended,
+                  let view = recognizer.view else { return }
+            guard !config.isLocked else {
+                callbacks.onToggleControls()
+                return
+            }
+            HapticManager.shared.lightImpact()
+            let x = recognizer.location(in: view).x
+            callbacks.onDoubleTap(PlayerGestureLayer.doubleTapZone(
+                x: x, width: view.bounds.width,
+                doubleTapSeek: config.doubleTapSeek))
+        }
+
+        /// 长按倍速：满 0.5 秒且手指仍按住才启动，松开恢复；
+        /// 控制栏可见时不启动（保持既有口径），拖动中不启动。
+        @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+            switch recognizer.state {
+            case .began:
+                guard let view = recognizer.view,
+                      !config.controlsVisible, !config.isLocked,
+                      !longPressing, !dragMoved, gestureMode == .none,
+                      !inChromeZone(recognizer.location(in: view),
+                                    in: view, forTap: false)
+                else { return }
+                longPressing = true
+                callbacks.onLongPressingChange(true)
+                HapticManager.shared.lightImpact()
+                callbacks.onLongPressStart()
+            case .ended, .cancelled, .failed:
+                guard longPressing else { return }
+                longPressing = false
+                callbacks.onLongPressingChange(false)
+                callbacks.onLongPressEnd()
+            default:
+                break
+            }
+        }
+
+        /// 拖动：横滑进度预览（松开落地）、左半竖滑亮度、
+        /// 右半竖滑音量。位移满 12pt 才算拖动，点按不误触。
+        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            switch recognizer.state {
+            case .began:
+                let translation = recognizer.translation(in: view)
+                let location = recognizer.location(in: view)
+                dragStartLocation = CGPoint(
+                    x: location.x - translation.x,
+                    y: location.y - translation.y)
+                dragMoved = false
+            case .changed:
+                guard !config.isLocked, !longPressing, !pinching,
+                      recognizer.numberOfTouches <= 1,
+                      !inChromeZone(dragStartLocation, in: view,
+                                    forTap: false) else { return }
+                let translation = recognizer.translation(in: view)
+                if !dragMoved {
+                    guard hypot(translation.x, translation.y) >= 12
+                    else { return }
+                    dragMoved = true
+                    dragStartTime = config.currentTime
+                    startBrightness = UIScreen.main.brightness
+                    startVolume = CGFloat(PlayerSystemVolume.current)
+                }
+                // 边缘起手交给系统手势（Android edge IGNORE）。
+                if dragStartLocation.x < 16
+                    || dragStartLocation.x > view.bounds.width - 16 {
+                    return
+                }
+                let mode = PlayerGestureLayer.classifyGesture(
+                    startX: dragStartLocation.x,
+                    containerWidth: view.bounds.width,
+                    translation: CGSize(width: translation.x,
+                                        height: translation.y))
+                guard mode != .none else { return }
+                if config.disableGestures {
+                    switch mode {
+                    case .adjustingBrightness, .adjustingVolume:
+                        return
+                    case .none, .seeking:
+                        break
+                    }
+                }
+                gestureMode = mode
+                switch mode {
+                case .seeking(let offset):
+                    let target = PlayerGestureLayer.computeSeekTarget(
+                        currentTime: dragStartTime, offset: offset,
+                        duration: max(config.duration, dragStartTime))
+                    callbacks.onSeekPreview(target)
+                case .adjustingBrightness(let delta):
+                    UIScreen.main.brightness = PlayerGestureLayer.clampAdjustment(
+                        currentValue: startBrightness, delta: delta)
+                case .adjustingVolume(let delta):
+                    let target = PlayerGestureLayer.clampAdjustment(
+                        currentValue: startVolume, delta: delta)
+                    volumeValue = target
+                    PlayerSystemVolume.set(Float(target))
+                case .none:
+                    break
+                }
+                publishIndicator()
+            case .ended, .cancelled, .failed:
+                if case .seeking(let offset) = gestureMode {
+                    let target = PlayerGestureLayer.computeSeekTarget(
+                        currentTime: dragStartTime, offset: offset,
+                        duration: max(config.duration, dragStartTime))
+                    callbacks.onSeekPreview(nil)
+                    if recognizer.state == .ended {
+                        callbacks.onSeekCommit(target)
+                    }
+                }
+                gestureMode = .none
+                dragMoved = false
+                publishIndicator()
+            default:
+                break
+            }
+        }
+
+        @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+            guard !config.isLocked else { return }
+            switch recognizer.state {
+            case .began, .changed:
+                pinching = true
+                callbacks.onZoomChanged(PlayerGestureLayer.clampZoom(
+                    scale: recognizer.scale * zoomScale))
+            case .ended, .cancelled, .failed:
+                pinching = false
+                zoomScale = PlayerGestureLayer.clampZoom(
+                    scale: recognizer.scale * zoomScale)
+                callbacks.onZoomChanged(zoomScale)
+            default:
+                break
+            }
+        }
+    }
+}
+
 #endif

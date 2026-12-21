@@ -163,10 +163,19 @@ struct DownloadsView: View {
             switch item.status {
             case .completed:
                 if manager.localURL(for: item) != nil {
+                    // 不用 .borderedProminent：List 行内该样式会把按钮
+                    // 拉满可用宽度、文字被挤到右侧（用户 2026-12-21
+                    // 真机截图）。自绘胶囊固定内边距，图标文字居中。
                     Button { playingItem = item } label: {
                         Label("播放", systemImage: "play.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(AppTheme.primary, in: Capsule())
                     }
-                    .buttonStyle(.borderedProminent).tint(AppTheme.primary)
+                    .buttonStyle(.plain)
+                    .fixedSize()
                 } else {
                     Button("重新下载") { perform { try manager.resume(item.id) } }
                 }

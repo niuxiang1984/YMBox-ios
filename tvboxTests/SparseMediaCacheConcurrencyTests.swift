@@ -37,18 +37,33 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
     }
 
     func testPreloadPaceCapAdaptsToFormalLead() {
+        // 2 倍速可达档位：领先 22 秒不再卡 0.75。
         XCTAssertEqual(
             SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: nil), 0.75)
+                aheadSeconds: nil), 1.5)
         XCTAssertEqual(
             SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: 10), 0.75)
+                aheadSeconds: 5), 0.75)
         XCTAssertEqual(
             SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: 30), 1.5)
+                aheadSeconds: 10), 1.5)
         XCTAssertEqual(
             SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: 45), 2.5)
+                aheadSeconds: 22), 4.0)
+        // 首段地板 2.5 快速起备机，高领先仍用高档。
+        XCTAssertEqual(
+            SparseMediaCache.preloadPaceCapMBps(
+                aheadSeconds: 10, initialSegment: true), 2.5)
+        XCTAssertEqual(
+            SparseMediaCache.preloadPaceCapMBps(
+                aheadSeconds: nil, initialSegment: true), 2.5)
+        XCTAssertEqual(
+            SparseMediaCache.preloadPaceCapMBps(
+                aheadSeconds: 22, initialSegment: true), 4.0)
+        // 续拉等备机只短错峰，不再堵 20 秒。
+        XCTAssertEqual(
+            SparseMediaCache
+                .preloadContinuationStandbyWaitCap, 5)
         // 正式未命中独占窗口预缓存收 1 路。
         XCTAssertEqual(
             SparseMediaCache.desiredConcurrency(

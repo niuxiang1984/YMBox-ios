@@ -1737,15 +1737,38 @@ final class SparseMediaCache: @unchecked Sendable {
         return suppressed
     }
 
-    /// 预载限速封顶（MB/s）：正式领先越低封顶越低。
-    /// 恒定 2.5MB/s 在慢上游仍占正式码率大半，
-    /// 2026-12-20 20:01 诊断预载期正式连续未命中。
-    static func preloadPaceCapMBps(aheadSeconds: Double?) -> Double {
-        guard let aheadSeconds else { return 0.75 }
-        if aheadSeconds < 25 { return 0.75 }
-        if aheadSeconds < 40 { return 1.5 }
-        return 2.5
+    /// 预载限速封顶（MB/s）：档位须在 2 倍速可达。
+    /// 旧档未知/<25 秒 0.75、25-40 秒 1.5、>=40 秒
+    /// 2.5，但 2 倍速正式领先通常只有约 10-24 墙钟
+    /// 秒，几乎永远最低档，50MB 光限速就要约 67 秒
+    /// （2026-12-21 08:10 诊断领先 22.4 秒触发、约
+    /// 89 秒只拉 24MB）。串行队列下本集预缓存已到
+    /// 片尾、正式主要读缓存，改领先 <8 秒 0.75、
+    /// 8-15 秒 1.5、>=15 秒 4.0；未知按 1.5（让路
+    /// 门仍先暂停未知/卡顿，等待封顶后才按此推进）。
+    /// 首段 8MB 地板 2.5MB/s 快速起备机（约 3 秒），
+    /// 正式真卡顿/洞内未命中仍真停在途块兜底。
+    static func preloadPaceCapMBps(
+        aheadSeconds: Double?,
+        initialSegment: Bool = false) -> Double {
+        let base: Double
+        if let aheadSeconds {
+            if aheadSeconds < 8 { base = 0.75 }
+            else if aheadSeconds < 15 { base = 1.5 }
+            else { base = 4.0 }
+        } else {
+            base = 1.5
+        }
+        return initialSegment ? max(base, 2.5) : base
     }
+
+    /// 续拉等备机 load 上限（秒）：旧版封顶 20 秒，
+    /// 首段完成后百分比被备机 load 堵住（2026-12-21
+    /// 诊断 08:09:40-08:10:00 近等满）。直链首段已
+    /// 落盘、备机经代理命中缓存，5 秒错峰足够，
+    /// 之后续拉与备机并行、正式未命中仍真停预载。
+    static let preloadContinuationStandbyWaitCap:
+        TimeInterval = 5
 
     /// 预载让路单轮等待上限：触发门领先>=8 秒，
     /// 让路门领先<15 秒进入——领先 8-15 秒触发后
@@ -1753,7 +1776,7 @@ final class SparseMediaCache: @unchecked Sendable {
     /// （约60秒/2倍速整集30墙钟秒）预载这集完成
     /// 下集整集没动静（2026-12-20 22:44 第14集
     /// 触发领先10.2秒、30秒后切集仍未备完）。
-    /// 首段只短等 5 秒就按 0.75MB/s 限速推进
+    /// 首段只短等 5 秒就按首段地板 2.5MB/s 推进
     /// （串行队列下本集预缓存已完成、正式读缓存，
     /// 正式未命中仍真停在途块兜底）；续拉保持
     /// 30 秒长让路不抢正式播放。
@@ -1766,7 +1789,8 @@ final class SparseMediaCache: @unchecked Sendable {
     /// <15 秒领先由让路暂停处理。
     private var preloadPaceLogAt = Date.distantPast
     private func preloadPaceDelay(bytes: Int64,
-                                  elapsed: TimeInterval)
+                                  elapsed: TimeInterval,
+                                  initialSegment: Bool = false)
         -> TimeInterval {
         lock.lock()
         let ahead = playbackBufferAheadSeconds
@@ -1778,7 +1802,8 @@ final class SparseMediaCache: @unchecked Sendable {
         guard !struggling else { return 0 }
         let aheadValue = ahead ?? 0
         let capMBps = Self.preloadPaceCapMBps(
-            aheadSeconds: ahead)
+            aheadSeconds: ahead,
+            initialSegment: initialSegment)
         let delay = max(0, Double(bytes) / 1048576 / capMBps
                         - elapsed)
         if delay > 0, shouldLog {
@@ -1894,14 +1919,15 @@ final class SparseMediaCache: @unchecked Sendable {
                                 bytes: expected,
                                 elapsed: Date()
                                     .timeIntervalSince(
-                                        blockStartedAt))
+                                        blockStartedAt),
+                                initialSegment: initialSegment)
                             if delay > 0 {
                                 // 限速延迟分片睡：切集提升后
                                 // 本集已是正式目标，不再按
                                 // 下一集口径等满限速延迟
-                                // （4MB 块 0.75MB/s 延迟约
-                                // 5 秒，短集切集等待复用
-                                // 被它拖过 8 秒封顶）。
+                                // （4MB 块低档延迟数秒，
+                                // 短集切集等待复用被它拖
+                                // 过 8 秒封顶）。
                                 var remaining = delay
                                 while remaining > 0,
                                       !Task.isCancelled {

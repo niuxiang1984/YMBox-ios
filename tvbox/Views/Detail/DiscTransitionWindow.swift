@@ -98,10 +98,25 @@ final class DiscTransitionWindowController {
         format.opaque = true
         let renderer = UIGraphicsImageRenderer(
             size: main.bounds.size, format: format)
-        detailSnapshot = renderer.image { _ in
+        // afterScreenUpdates=true：false 按 model 层树渲染，
+        // CA 动画 presentation 值、玻璃/羽化合成层不进图，
+        // iPad 大屏快照比真页暗一截，收尾交叉淡出即淡黑
+        // 闪一下（用户 2026-12-21 iPad 报告；手机同路径
+        // 已多轮修时序仍只剩 iPad）。捕获在详情空闲预备
+        // 期，强制提交一帧的开销可接受。
+        let captured = renderer.image { _ in
             main.drawHierarchy(in: main.bounds,
-                               afterScreenUpdates: false)
+                               afterScreenUpdates: true)
         }
+        // 近纯黑快照（拍到黑垫/未渲染帧）直接弃用，
+        // reveal 走真页兜底，不拿黑图盖满再淡出。
+        if Self.meanLuminance(captured) < 8 {
+            CrashLogStore.breadcrumb(
+                "详情快照弃用 近纯黑亮度\(Self.meanLuminance(captured))")
+            detailSnapshot = nil
+            return
+        }
+        detailSnapshot = captured
         // 快照本身是否黑的定性面包屑（2026-12-20
         // 交棒盖层后淡黑仍有）：亮度近 0 = 拍到黑页，
         // 盖层再对也淡黑；正常亮度则查盖层/真页提交。
@@ -136,6 +151,21 @@ final class DiscTransitionWindowController {
               let root = window?.rootViewController
                 as? DiscTransitionViewController else {
             return false
+        }
+        // 快照方向与当前屏不一致（iPad 详情竖屏拍、播放
+        // 横屏返回，或反之）：scaleToFill 拉伸的快照与
+        // 真页几何全对不上，展开+交叉淡出必闪。弃用
+        // 快照走真页 reveal，收尾也不再交棒盖层淡出。
+        if let bounds = window?.bounds, bounds.height > 0,
+           image.size.height > 0 {
+            let imageAspect = image.size.width / image.size.height
+            let boundsAspect = bounds.width / bounds.height
+            if abs(imageAspect - boundsAspect) / boundsAspect > 0.02 {
+                CrashLogStore.breadcrumb(
+                    "快照方向不一致弃用 图\(Int(image.size.width))x\(Int(image.size.height)) 窗\(Int(bounds.width))x\(Int(bounds.height))")
+                detailSnapshot = nil
+                return false
+            }
         }
         snapshotRevealActive = true
         isFadingOut = false
@@ -320,6 +350,11 @@ final class DiscTransitionWindowController {
         duration: TimeInterval = 0.12,
         completion: (() -> Void)? = nil
     ) {
+        // iPad 真页面积大、雾效/玻璃重组装慢，等帧下限
+        // 抬到 30 帧再淡盖层，防真页未提交完交叉淡出
+        // 露暗帧（用户 2026-12-21 iPad 淡黑闪）。
+        let frames = UIDevice.current.userInterfaceIdiom == .pad
+            ? max(frames, 30) : frames
         fadeWaitGeneration += 1
         let generation = fadeWaitGeneration
         // 快照路径先把快照交棒到主窗再撤转场窗：

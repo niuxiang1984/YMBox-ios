@@ -603,9 +603,24 @@ struct AVPlayerContentView: View {
             .opacity(0.01)
             .allowsHitTesting(false)
         }
+        .overlay {
+            if audioMode?.wrappedValue != true {
+            PlayerChromeOverlay(
+                state: chrome,
+                context: chromeContext,
+                model: chromeModel,
+                actions: chromeActions
+            ) {
+                SubtitleMenu(state: subtitles.state, iconOnly: isFullScreen) { selection in
+                    chrome.wake()
+                    subtitles.select(selection)
+                }
+            }
+            }
+        }
         #if os(iOS)
-        // 手势层在控制栏之下：只吃空白区，按钮天然优先
-        // （祖先手势在 iPad 取消 SwiftUI 按钮按压）。
+        // 手势面压在控制栏之上：UIKit hitTest 只吃空白区，
+        // 按钮区穿透（iPad 呼出后单击隐藏/双击暂停，2026-12-21）。
         .overlay {
             PlayerGestureLayer(
                 onSeekPreview: { seconds in
@@ -640,21 +655,6 @@ struct AVPlayerContentView: View {
             )
         }
         #endif
-        .overlay {
-            if audioMode?.wrappedValue != true {
-            PlayerChromeOverlay(
-                state: chrome,
-                context: chromeContext,
-                model: chromeModel,
-                actions: chromeActions
-            ) {
-                SubtitleMenu(state: subtitles.state, iconOnly: isFullScreen) { selection in
-                    chrome.wake()
-                    subtitles.select(selection)
-                }
-            }
-            }
-        }
         // 弹幕弹窗走播放器内 overlay（非系统 sheet）：系统
         // sheet dimming 会把整屏压黑且 SwiftUI 关不掉，
         // overlay 单层轻 scrim 下播放画面保留可见。
