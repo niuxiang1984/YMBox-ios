@@ -1274,6 +1274,11 @@ class DetailViewModel: ObservableObject {
         startWatchPreloadReady(
             key: key, index: nextIndex, source: "预载下一集",
             requirePlayingPrevious: true)
+        // 残留续拉（本集详情预载续拉等）到此已无
+        // 价值：预缓存已完成/短集同档，取消免与
+        // 下一集预载抢上游（18:52 诊断第 12 集
+        // 续拉拖到切第 13 集后还在跑）。
+        cancelResidualPreloads(exceptKey: key, reason: "预载下一集触发")
         nextPreloadTask = Task { [weak self] in
             let ok = await self?.trackedPrepare(
                 key: key, flag: flag, index: nextIndex,
@@ -1439,20 +1444,38 @@ class DetailViewModel: ObservableObject {
             if !preloadSucceeded, source != "预载下一集" {
                 PreloadProgressModel.shared.clear(key: key)
             }
+            // 提前登记的 0KB 预备失败/取消要清掉，
+            // 否则下轮 prepare 被同键登记挡住不重试。
+            if !preloadSucceeded,
+               preparedPlaybacks[key]?.fetchedBytes == 0 {
+                preparedPlaybacks.removeValue(forKey: key)
+            }
         }
         // 进度回调逐块上报（稀疏块 4MB/HLS 分片窗）；
         // 分母目标与总长取小，封顶 99.99% 等拉满判定。
         let reportProgress: @Sendable (Int, Int64) -> Void = {
-            fetchedBytes, totalBytes in
+            [weak self] fetchedBytes, totalBytes in
             let fraction = PreloadProgressMath.fraction(
                 fetchedBytes: fetchedBytes, targetBytes: byteLimit,
                 totalBytes: totalBytes)
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 PreloadProgressModel.shared.update(
                     key: key, fraction: fraction,
                     fetchedBytes: fetchedBytes,
                     targetBytes: byteLimit,
                     totalBytes: totalBytes)
+                // 首段门槛：登记已提前到预拉开始前，
+                // 任一块落盘即更新已拉字节，等待消费
+                // 轮询见 >0 即可消费，不再等首段
+                // 16MB 整份拉完（2026-12-21 18:47
+                // 百度首段 2 分钟没拉完、片尾等待
+                // 8 秒超时转正式解析缓冲）。
+                if let self,
+                   var prepared = self.preparedPlaybacks[key],
+                   fetchedBytes > prepared.fetchedBytes {
+                    prepared.fetchedBytes = fetchedBytes
+                    self.preparedPlaybacks[key] = prepared
+                }
             }
         }
         // 串行队列闸门：下一集预载期间新一轮预缓存
@@ -1582,6 +1605,18 @@ class DetailViewModel: ObservableObject {
         // 直链靠 100MB 上限，短集整集拉完含片尾
         // 属边界）。
         let outroSeconds = skipOutroSecondsMax
+        // 提前登记（fetchedBytes=0 不可消费）：预拉
+        // 任一块落盘经 reportProgress 更新字节后即
+        // 可消费，切集等待不再被首段整份完成卡住；
+        // 正式 load 缺块经代理单飞共享在途拉取。
+        preparedPlaybacks[key] = PreparedPlayback(
+            flag: flag, index: index, episodeID: episodeID,
+            playURL: finalURL, headers: headers, subtitles: subtitles,
+            notice: notice, spiderQualityOptions: spiderQuality,
+            qualityBaseURL: resolvedURL, diagnostic: diagnostic,
+            artworkURL: artworkURL, fetchedBytes: 0,
+            standbyStartPosition: Double(introSeconds),
+            localProxy: localProxy)
         var fetched = 0
         var usedSparseHead = false
         if let preparedIdentity,
@@ -1770,6 +1805,39 @@ class DetailViewModel: ObservableObject {
         scheduleDetailPreload()
     }
 
+    /// 残留预载取消（2026-12-21 18:52 诊断）：
+    /// 上一集详情预载续拉在切到下一集后仍跑
+    /// （第 12 集续拉总耗时 253 秒、切第 13 集
+    /// 后还在拉，被领先见底反复真停又重拉，
+    /// 与正式起播抢同一上游，首帧等 25 秒）。
+    /// 消费/等待某一集时取消其他集在途预备，
+    /// 本集续拉保留（即当前集片头预缓存）。
+    private func cancelResidualPreloads(
+        exceptKey: String, reason: String) {
+        var cancelled = 0
+        for (key, task) in prepareTasks where key != exceptKey {
+            task.cancel()
+            prepareTasks.removeValue(forKey: key)
+            cancelled += 1
+        }
+        if let armed = detailPreloadArmedKey, armed != exceptKey {
+            detailPreloadTask?.cancel()
+            detailPreloadTask = nil
+            detailPreloadArmedKey = nil
+            cancelled += 1
+        }
+        if let armed = nextPreloadArmedKey, armed != exceptKey {
+            nextPreloadTask?.cancel()
+            nextPreloadTask = nil
+            nextPreloadArmedKey = nil
+            cancelled += 1
+        }
+        if cancelled > 0 {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "残留预载取消 \(cancelled)个 来源\(reason)")
+        }
+    }
+
     func cancelPreloads(clearPrepared: Bool = false) {
         PreloadProgressModel.shared.clear()
         // 无备机后 cancelStandby 为兜底清理
@@ -1820,6 +1888,7 @@ class DetailViewModel: ObservableObject {
         // fail-open 重解析不等待：它要的正是新鲜地址。
         if reason != "fail-open重解析",
            let inflight = prepareTasks[key] {
+            cancelResidualPreloads(exceptKey: key, reason: reason)
             AppDiagnosticStore.shared.appendPreloadNote(
                 "等待在途预载复用 第\(selectedEpisodeIndex + 1)集 来源\(reason)")
             // 切集即提升：该集已是正式目标，预载不再
@@ -1940,6 +2009,7 @@ class DetailViewModel: ObservableObject {
         }
         AppDiagnosticStore.shared.appendPreloadNote(
             "预载命中消费 第\(selectedEpisodeIndex + 1)集 备好\(Int(Date().timeIntervalSince(prepared.preparedAt)))s前 解析0ms 来源\(reason)")
+        cancelResidualPreloads(exceptKey: key, reason: reason)
         preparedPlaybacks.removeValue(forKey: key)
         PreloadProgressModel.shared.clear(key: key)
         lastConsumedPrepared = (key, prepared)

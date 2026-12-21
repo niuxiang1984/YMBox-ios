@@ -2157,8 +2157,11 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 只留 2 块供引擎 load 探测，其余预算拉落点
     /// 窗口——落点字节按总长×落点秒/参考时长估算
     /// （参考时长取本集时长，同剧集长相近），窗口
-    /// 起点回退 2 块吸收 VBR/集长差，100MB 窗口
-    /// 向前盖约 92MB。落点近文件头/无参考时长时
+    /// 起点回退 12 块吸收 VBR/集长差（18:52 诊断
+    /// 第 13 集估算块 41、引擎实际读块 26-30，
+    /// 回退 2 块窗口全在落点之后、洞内现拉等
+    /// 首帧 25 秒），100MB 窗口向前仍盖估算
+    /// 落点后约 44MB。落点近文件头/无参考时长时
     /// 退回从头连续拉（旧口径）。
     static func preloadBlockIndices(
         total: Int64, byteLimit: Int,
@@ -2175,7 +2178,7 @@ final class SparseMediaCache: @unchecked Sendable {
         let estimated = Int64(
             Double(total) * landingSeconds / referenceDuration)
         let windowStart = max(
-            estimated / blockSize - 2, 0)
+            estimated / blockSize - 12, 0)
         let headBlocks = min(Int64(2), budget)
         // 落点窗口与文件头相接/重叠：连续拉即可。
         guard windowStart > headBlocks else {
@@ -2231,169 +2234,68 @@ final class SparseMediaCache: @unchecked Sendable {
            windowStart > 2 {
             log("预载落点窗口 落点\(Int(landingSeconds))s 参考时长\(Int(referenceDuration))s 窗口起始块\(windowStart) 计划块\(plan.count)")
         }
-        var prepared: Int64 = 0
-        var planPosition = 0
-        var breakState: String?
-        while planPosition < plan.count, !Task.isCancelled {
-            let index = plan[planPosition]
-            let expected = min(Self.blockSize,
-                               total - index * Self.blockSize)
-            guard expected > 0 else { break }
-            if hasBlock(key: key, index: index, expected: expected) {
-                prepared += expected
-            } else {
-                // 单块拉取：让路暂停/卡顿真停取消/断块
-                // 退避补拉都在块内循环，不再一断整份续拉
-                // 停在 85%（f066a1b 块42 超时 -1001 后
-                // 百分比永久停住，fetchBlock 内 2 次重试
-                // 用完即 break、无外层补拉）。
-                var blockRounds = 0
-                while true {
-                    // 下一集续拉让路：正式卡顿/领先不足时
-                    // 暂停续拉（单轮封顶等 30 秒防健康状态
-                    // stale 永久挂起），恢复后继续；切集后
-                    // 本集变正式集自动不再让路。
-                    if yieldToFormalPlayback {
-                        var waited: TimeInterval = 0
-                        while shouldYieldPreloadContinuation(
-                                key: key),
-                              waited < Self.preloadYieldWaitCap(
-                                  initialSegment: initialSegment,
-                                  struggling: formalStruggling),
-                              !Task.isCancelled {
-                            if waited == 0 {
-                                log("预载续拉让路正式播放 暂停续拉")
-                            }
-                            try? await Task.sleep(
-                                nanoseconds: 500_000_000)
-                            waited += 0.5
-                        }
-                    }
-                    if Task.isCancelled {
-                        noteHeadPrefetch(
-                            key: key, target: byteLimit,
-                            prepared: Int(prepared), total: total,
-                            state: "取消 块\(index)")
-                        return Int(prepared)
-                    }
-                    // 预载块内真限速+健康门：领先不足/
-                    // 卡顿已在上方暂停让路，拉取中连接
-                    // 按档均匀收数据不再整块突发。
-                    // preloadOwned 使卡顿真停能取消在途
-                    // 块，不等整块拉完。
-                    let blockStartedAt = Date()
-                    let (outcome, _) = await fetchBlock(
-                        key: key, index: index, expected: expected,
-                        upstream: upstream, headers: headers,
-                        preloadOwned: yieldToFormalPlayback,
-                        pacePreload: paceContinuation
-                            && yieldToFormalPlayback,
-                        paceInitialSegment: initialSegment)
-                    if outcome.cancelled {
-                        if Task.isCancelled || !yieldToFormalPlayback {
-                            noteHeadPrefetch(
-                                key: key, target: byteLimit,
-                                prepared: Int(prepared),
-                                total: total,
-                                state: "取消 块\(index)")
-                            return Int(prepared)
-                        }
-                        // 卡顿真停取消的在途块：回让路等待
-                        // 重拉同块，不算断块、不停续拉。
-                        log("预载在途块被卡顿让路取消 块\(index) 恢复后重拉")
-                        continue
-                    }
-                    if Int64(outcome.data.count) == expected {
-                        prepared += expected
-                        if paceContinuation,
-                           yieldToFormalPlayback {
-                            let delay = preloadPaceDelay(
-                                bytes: expected,
-                                elapsed: Date()
-                                    .timeIntervalSince(
-                                        blockStartedAt),
-                                initialSegment: initialSegment)
-                            if delay > 0 {
-                                // 限速延迟分片睡：切集提升后
-                                // 本集已是正式目标，不再按
-                                // 下一集口径等满限速延迟
-                                // （4MB 块低档延迟数秒，
-                                // 短集切集等待复用被它拖
-                                // 过 8 秒封顶）。
-                                var remaining = delay
-                                while remaining > 0,
-                                      !Task.isCancelled {
-                                    lock.lock()
-                                    let promoted =
-                                        promotedPreloadKey == key
-                                    lock.unlock()
-                                    if promoted { break }
-                                    let step = min(remaining, 0.5)
-                                    try? await Task.sleep(
-                                        nanoseconds: UInt64(
-                                            step * 1_000_000_000))
-                                    remaining -= step
-                                }
-                            }
-                        }
-                        break
-                    }
-                    blockRounds += 1
-                    breakState = "断块\(index) status=\(outcome.http?.statusCode ?? 0) error=\(outcome.errorCode.map(String.init) ?? "无") 已收\(outcome.data.count)/\(expected)"
-                    guard blockRounds <= 3 else { break }
-                    // 断块退避补拉 2/5/10 秒（熔断 5 秒
-                    // 同期过期），期间让路检查在轮首。
-                    let backoff = [2.0, 5.0, 10.0][blockRounds - 1]
-                    log("预载断块补拉 块\(index) 第\(blockRounds)轮 退避\(Int(backoff))s")
-                    var slept: TimeInterval = 0
-                    while slept < backoff, !Task.isCancelled {
-                        try? await Task.sleep(
-                            nanoseconds: 500_000_000)
-                        slept += 0.5
-                    }
-                    breakState = nil
-                }
-                if breakState != nil { break }
-            }
-            planPosition += 1
-            noteHeadPrefetch(key: key, target: byteLimit,
-                             prepared: Int(prepared), total: total,
-                             state: "进行中 块\(planPosition)/\(plan.count)")
-            onProgress?(Int(prepared), total)
-        }
-        // 尾块（MKV Cues/时长探测常读尾部）。
+        // 并行拉块（2026-12-21 18:47 诊断）：旧版
+        // 首段 4 块串行，百度单连接慢时 2 分钟没
+        // 拉完首段、片尾等待超时转正式解析。改
+        // 4 路并行（同预缓存并发），尾块并入计划
+        // 一起拉；让路真停仍可取消在途块，正式
+        // 不健康时各路回让路等待重拉。
+        var work = plan
         let lastIndex = (total - 1) / Self.blockSize
-        if !plan.contains(lastIndex), !Task.isCancelled {
-            let expected = min(Self.blockSize,
-                               total - lastIndex * Self.blockSize)
-            if hasBlock(key: key, index: lastIndex, expected: expected) {
-                prepared += expected
-            } else {
-                // 尾块同让路：旧版尾块绕过让路/限速
-                // 直接突发 4MB，首段刚让路尾块又抢。
-                if yieldToFormalPlayback {
-                    var waited: TimeInterval = 0
-                    while shouldYieldPreloadContinuation(key: key),
-                          waited < Self.preloadYieldWaitCap(
-                              initialSegment: initialSegment,
-                              struggling: formalStruggling),
-                          !Task.isCancelled {
-                        try? await Task.sleep(
-                            nanoseconds: 500_000_000)
-                        waited += 0.5
+        if !work.contains(lastIndex) { work.append(lastIndex) }
+        log("预载并行拉块 路数4 计划块\(work.count) 目标\(byteLimit / 1024 / 1024)MB 首段\(initialSegment)")
+        var prepared: Int64 = 0
+        var completed = 0
+        var breakState: String?
+        var nextPosition = 0
+        await withTaskGroup(
+            of: (Int64, String?, Bool).self
+        ) { group in
+            var inFlight = 0
+            while nextPosition < work.count, inFlight < 4,
+                  breakState == nil, !Task.isCancelled {
+                let index = work[nextPosition]
+                nextPosition += 1
+                inFlight += 1
+                group.addTask {
+                    await self.fetchPreloadBlock(
+                        key: key, index: index, total: total,
+                        upstream: upstream, headers: headers,
+                        yieldToFormalPlayback:
+                            yieldToFormalPlayback,
+                        paceContinuation: paceContinuation,
+                        initialSegment: initialSegment)
+                }
+            }
+            while let (bytes, state, cancelled) = await group.next() {
+                inFlight -= 1
+                prepared += bytes
+                completed += 1
+                if let state, breakState == nil {
+                    breakState = state
+                }
+                if cancelled, Task.isCancelled {
+                    group.cancelAll()
+                }
+                noteHeadPrefetch(
+                    key: key, target: byteLimit,
+                    prepared: Int(prepared), total: total,
+                    state: "进行中 块\(completed)/\(work.count)")
+                onProgress?(Int(prepared), total)
+                while nextPosition < work.count, inFlight < 4,
+                      breakState == nil, !Task.isCancelled {
+                    let index = work[nextPosition]
+                    nextPosition += 1
+                    inFlight += 1
+                    group.addTask {
+                        await self.fetchPreloadBlock(
+                            key: key, index: index, total: total,
+                            upstream: upstream, headers: headers,
+                            yieldToFormalPlayback:
+                                yieldToFormalPlayback,
+                            paceContinuation: paceContinuation,
+                            initialSegment: initialSegment)
                     }
-                }
-                if !Task.isCancelled {
-                let (outcome, _) = await fetchBlock(
-                    key: key, index: lastIndex, expected: expected,
-                    upstream: upstream, headers: headers,
-                    preloadOwned: yieldToFormalPlayback,
-                    pacePreload: paceContinuation
-                        && yieldToFormalPlayback,
-                    paceInitialSegment: initialSegment)
-                if Int64(outcome.data.count) == expected {
-                    prepared += expected
-                }
                 }
             }
         }
@@ -2403,6 +2305,97 @@ final class SparseMediaCache: @unchecked Sendable {
             state: breakState ?? (Task.isCancelled ? "取消收尾" : "完成"))
         onProgress?(Int(prepared), total)
         return Int(prepared)
+    }
+
+    /// 预载单块拉取：已落盘直接计数；让路暂停/
+    /// 卡顿真停取消/断块退避补拉都在块内循环。
+    /// 返回（已备字节， 断块状态， 是否取消）。
+    private func fetchPreloadBlock(
+        key: String, index: Int64, total: Int64,
+        upstream: URL, headers: [String: String],
+        yieldToFormalPlayback: Bool,
+        paceContinuation: Bool,
+        initialSegment: Bool
+    ) async -> (Int64, String?, Bool) {
+        let expected = min(Self.blockSize,
+                           total - index * Self.blockSize)
+        guard expected > 0 else { return (0, nil, false) }
+        if hasBlock(key: key, index: index, expected: expected) {
+            return (expected, nil, false)
+        }
+        var blockRounds = 0
+        while true {
+            if yieldToFormalPlayback {
+                var waited: TimeInterval = 0
+                while shouldYieldPreloadContinuation(key: key),
+                      waited < Self.preloadYieldWaitCap(
+                          initialSegment: initialSegment,
+                          struggling: formalStruggling),
+                      !Task.isCancelled {
+                    if waited == 0 {
+                        log("预载续拉让路正式播放 暂停续拉")
+                    }
+                    try? await Task.sleep(
+                        nanoseconds: 500_000_000)
+                    waited += 0.5
+                }
+            }
+            if Task.isCancelled {
+                return (0, nil, true)
+            }
+            let blockStartedAt = Date()
+            let (outcome, _) = await fetchBlock(
+                key: key, index: index, expected: expected,
+                upstream: upstream, headers: headers,
+                preloadOwned: yieldToFormalPlayback,
+                pacePreload: paceContinuation
+                    && yieldToFormalPlayback,
+                paceInitialSegment: initialSegment)
+            if outcome.cancelled {
+                if Task.isCancelled || !yieldToFormalPlayback {
+                    return (0, nil, true)
+                }
+                log("预载在途块被卡顿让路取消 块\(index) 恢复后重拉")
+                continue
+            }
+            if Int64(outcome.data.count) == expected {
+                if paceContinuation, yieldToFormalPlayback {
+                    let delay = preloadPaceDelay(
+                        bytes: expected,
+                        elapsed: Date().timeIntervalSince(
+                            blockStartedAt),
+                        initialSegment: initialSegment)
+                    if delay > 0 {
+                        var remaining = delay
+                        while remaining > 0, !Task.isCancelled {
+                            lock.lock()
+                            let promoted = promotedPreloadKey == key
+                            lock.unlock()
+                            if promoted { break }
+                            let step = min(remaining, 0.5)
+                            try? await Task.sleep(
+                                nanoseconds: UInt64(
+                                    step * 1_000_000_000))
+                            remaining -= step
+                        }
+                    }
+                }
+                return (expected, nil, false)
+            }
+            blockRounds += 1
+            let state = "断块\(index) status=\(outcome.http?.statusCode ?? 0) error=\(outcome.errorCode.map(String.init) ?? "无") 已收\(outcome.data.count)/\(expected)"
+            guard blockRounds <= 3 else {
+                return (0, state, false)
+            }
+            let backoff = [2.0, 5.0, 10.0][blockRounds - 1]
+            log("预载断块补拉 块\(index) 第\(blockRounds)轮 退避\(Int(backoff))s")
+            var slept: TimeInterval = 0
+            while slept < backoff, !Task.isCancelled {
+                try? await Task.sleep(
+                    nanoseconds: 500_000_000)
+                slept += 0.5
+            }
+        }
     }
 
     /// 写盘守卫：全局占用达上限或磁盘余量不足 1GB 时只

@@ -665,21 +665,23 @@ extension SparseMediaCacheConcurrencyTests {
 extension SparseMediaCacheConcurrencyTests {
     func testPreloadBlockIndicesLandingWindow() {
         // 3.3GB、落点 98 秒、参考时长 2798 秒：
-        // 估算落点约 115MB（块 28），回退 2 块
-        // 窗口从块 26 起（诊断实测落点块 35 在窗内），50MB 预算 13 块。
+        // 估算落点约 115MB（块 28），回退 12 块
+        // 窗口从块 16 起（诊断实测落点块 35 在
+        // 100MB 窗内；第 13 集估算块 41、实际读
+        // 块 26-30，回退 2 块盖不住）。
         let total: Int64 = 3300 * 1024 * 1024
         let plan = SparseMediaCache.preloadBlockIndices(
-            total: total, byteLimit: 50 * 1024 * 1024,
+            total: total, byteLimit: 100 * 1024 * 1024,
             landingSeconds: 98, referenceDuration: 2798)
-        XCTAssertEqual(plan.count, 13)
+        XCTAssertEqual(plan.count, 25)
         XCTAssertEqual(Array(plan.prefix(2)), [0, 1])
-        XCTAssertEqual(plan[2], 26)
-        XCTAssertEqual(plan.last, 36)
+        XCTAssertEqual(plan[2], 16)
+        XCTAssertEqual(plan.last, 38)
         // 首段 16MB 同窗口起点，续拉只补新块。
         let head = SparseMediaCache.preloadBlockIndices(
             total: total, byteLimit: 16 * 1024 * 1024,
             landingSeconds: 98, referenceDuration: 2798)
-        XCTAssertEqual(head, [0, 1, 26, 27])
+        XCTAssertEqual(head, [0, 1, 16, 17])
     }
 
     func testPreloadBlockIndicesFallsBackToHead() {

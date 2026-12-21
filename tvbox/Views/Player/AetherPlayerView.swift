@@ -137,7 +137,7 @@ final class AetherPlayerSessionController: ObservableObject {
             + " 引擎轨\(subtitleTracks.count)条 [\(tracksText)]"
             + " 外挂声明 \(externalText)"
             + " 偏好语言 zh-Hans>zh>chi>en"
-            + " 主字幕偏移 0s(无偏移UI,提前量已关)"
+            + " 主字幕偏移 0s(无偏移UI,提前量\(subtitleWanted || !currentSubtitles.isEmpty ? 30 : 10)s)"
             + " 当前cue \(subtitleCues.count)条"
             + " \(subtitleAutoNote)"
     }
@@ -242,10 +242,10 @@ final class AetherPlayerSessionController: ObservableObject {
     ) {
         engine.retainsVideoPipelineWhenBackgrounded = true
         engine.backgroundTeardownGraceSeconds = 3600
-        // 耗电大头：AE 字幕提前量默认 60s，MKV 上会开
-        // 第二 demuxer 把整片再读一遍（2 倍速时总 IO 约
-        // 4 倍码率）。主字幕无偏移 UI，第二字幕延迟是
-        // 宿主自绘，不依赖提前量，直接关零。
+        // 字幕提前量默认先关零省电，正式 load 前按本集
+        // 是否开字幕/有外挂恢复（见 startLoad）：恒关零
+        // 时真机内嵌 ass/srt 引擎轨恒 0 条、菜单无轨可选
+        // （2026-12-21 诊断，文件头探针明明有轨）。
         engine.maximumSubtitleOffsetSeconds = 0
     }
 
@@ -865,13 +865,21 @@ final class AetherPlayerSessionController: ObservableObject {
                 language: subtitle.language,
                 httpHeaders: subtitle.headers.isEmpty ? nil : subtitle.headers)
         }
-        if subtitleWanted {
-            options.preferredSubtitleLanguages =
-                ["zh-Hans", "zh", "chi", "en"]
-            subtitleAutoNote = "自动选轨 已触发(按剧记忆开,下发偏好语言)"
-        } else {
-            subtitleAutoNote = "自动选轨 未触发(默认关/记忆关,不下发偏好语言)"
-        }
+        // 偏好语言恒下发：不下发时引擎可能不 demux/不
+        // 发布字幕轨，菜单恒空、用户无从手动开（字幕
+        // 没用）。未开字幕的剧引擎自动选上后由
+        // activeSubtitleTrackIndex sink 立即 clear 拦截，
+        // 默认关口径不变，只借下发让轨列表出来。
+        options.preferredSubtitleLanguages =
+            ["zh-Hans", "zh", "chi", "en"]
+        // 提前量恢复：开字幕/有外挂 30s，未开 10s 只为
+        // 轨发现；恒 0 真机引擎轨 0 条。代价第二 demuxer
+        // 提前读，30/10 远小于默认 60。
+        engine.maximumSubtitleOffsetSeconds =
+            (subtitleWanted || !currentSubtitles.isEmpty) ? 30 : 10
+        subtitleAutoNote = subtitleWanted
+            ? "自动选轨 已触发(按剧记忆开,下发偏好语言)"
+            : "自动选轨 未开(偏好已下发只为出轨列表,自动选上即拦截)"
         updateSubtitleDiagnostic()
         // 秒播口径（对照 ReelFlow 桥接显式传参形态，数值按
         // AE 7.82 文档默认值收紧，非 ReelFlow 数值）：
@@ -895,10 +903,11 @@ final class AetherPlayerSessionController: ObservableObject {
         // forwardBufferSegments 6（默认 10 段约 40s，起播期
         // 生产者抢带宽）；拖动预览开关开时后台预生成预览帧、跳过 MKV
         // 附件读取，首帧优先。
+        let preloadHit = !currentIsLive
+            && Self.consumePreloadHit(url: url)
         let profile = Self.startupProfile(
             url: url, isLive: currentIsLive,
-            preloadHit: !currentIsLive
-                && Self.consumePreloadHit(url: url))
+            preloadHit: preloadHit)
         if let probesize = profile.probesize {
             options.probesize = probesize
         }
@@ -923,7 +932,10 @@ final class AetherPlayerSessionController: ObservableObject {
         // 路径；关时不生成、也不显预览小窗。
         options.generatesBackgroundScrubPreviews =
             AppSettings.seekPreviewThumbnail && !currentIsLive
-        options.skipsContainerAttachments = true
+        // 开字幕/有外挂时不跳容器附件：ASS 字体在附件里，
+        // 跳过可能连字幕轨一起不发布；未开保持跳过省首帧。
+        options.skipsContainerAttachments =
+            !subtitleWanted && currentSubtitles.isEmpty
         if profile.audioOnly { options.audioOnly = true }
         startupProfileNote = profile.note
             + (forceIngest ? " · 回退摄取nativeRemoteHLS=关" : "")
@@ -974,15 +986,23 @@ final class AetherPlayerSessionController: ObservableObject {
         // 首帧看门狗：load 不报错也不出画（过期预载地址/
         // 切集解析到死链）时黑屏 0x0 无限卡住。15 秒无首帧
         // 且未播放即报失败，走自动换线/新鲜地址重试链。
+        // 预载命中放宽到 30 秒（2026-12-21 18:52 诊断：
+        // 第 13 集预载命中、洞内块现拉中，15 秒看门狗
+        // 把在途 load 判死走同地址重试，探测标记已消费
+        // 回 8MiB 重探，首帧拖到切集后 33 秒；地址已
+        // 验活、块在落盘，等它拉完比重置重探快）。
+        let watchdogSeconds: UInt64 = preloadHit ? 30 : 15
         firstFrameWatchdogTask?.cancel()
         firstFrameWatchdogTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            try? await Task.sleep(
+                nanoseconds: watchdogSeconds * 1_000_000_000)
             guard let self, !Task.isCancelled,
                   self.loadGeneration == generation, self.isOwner,
                   self.wantsPlay, !self.currentIsLive,
                   self.firstFrameRecordedGeneration != generation,
                   !self.isPlaying else { return }
-            self.reportFailure(message: "起播超时（15 秒无首帧），已自动重试")
+            self.reportFailure(
+                message: "起播超时（\(watchdogSeconds) 秒无首帧），已自动重试")
         }
     }
 
@@ -2496,6 +2516,22 @@ final class AetherPlayerSessionController: ObservableObject {
         }
         selectedSubtitleTrackID = subtitleWanted
             ? engine.activeSubtitleTrackIndex : nil
+        // 偏好语言没匹配上（轨语言 und/轨名 Track 2 (ass)
+        // 这类）时引擎不自动选，开着字幕却无当前轨：
+        // 兜底选中文/ass/srt 优先、否则第一条。手动关
+        // 会把按剧记忆写 false，wanted 变假不再兜底。
+        if subtitleWanted, engine.activeSubtitleTrackIndex == nil,
+           !subtitleTracks.isEmpty {
+            let preferred = subtitleTracks.first {
+                let name = $0.name.lowercased()
+                return name.contains("简") || name.contains("中文")
+                    || name.contains("chi") || name.contains("zh")
+                    || name.contains("ass") || name.contains("srt")
+            } ?? subtitleTracks[0]
+            engine.selectSubtitleTrack(index: preferred.id)
+            selectedSubtitleTrackID = preferred.id
+            subtitleAutoNote = "自动选轨 偏好未匹配兜底选#\(preferred.id)"
+        }
         if engine.sourceVideoWidth == 0, !engine.audioTracks.isEmpty,
            isPlaying || !isPreparing {
             isAudioOnly = true
