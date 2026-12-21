@@ -163,34 +163,44 @@ struct DownloadsView: View {
             switch item.status {
             case .completed:
                 if manager.localURL(for: item) != nil {
-                    // 不用 .borderedProminent：List 行内该样式会把按钮
-                    // 拉满可用宽度、文字被挤到右侧（用户 2026-12-21
-                    // 真机截图）。自绘胶囊固定内边距，图标文字居中。
+                    // 恢复旧版紧凑胶囊（▶+播放文字），但保留普通
+                    // Button 程序化导航保证可点：旧 NavigationLink
+                    // 会被行 onTapGesture 吞掉只剩长按。
+                    // 不用 Label：外层 borderless 样式下真机只剩
+                    // 图标且胶囊被撑大（用户 2026-12-21 截图）；
+                    // 显式 HStack+固定尺寸锁死旧版大小。
                     Button { playingItem = item } label: {
-                        Label("播放", systemImage: "play.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(AppTheme.primary, in: Capsule())
+                        HStack(spacing: 4) {
+                            Image(systemName: "play.fill")
+                            Text("播放")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 72, height: 32)
+                        .background(AppTheme.primary, in: Capsule())
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
                 } else {
                     Button("重新下载") { perform { try manager.resume(item.id) } }
+                        .buttonStyle(.borderless)
                 }
             case .queued, .preparing, .downloading:
                 Button { perform { try manager.pause(item.id) } } label: { Image(systemName: "pause.fill") }
+                    .buttonStyle(.borderless)
                     .help("暂停下载").accessibilityLabel("暂停下载")
             case .paused, .failed:
                 Button { perform { try manager.resume(item.id) } } label: {
                     Image(systemName: item.status == .failed ? "arrow.clockwise" : "play.fill")
-                }.help("继续下载").accessibilityLabel("继续下载")
+                }
+                .buttonStyle(.borderless)
+                .help("继续下载").accessibilityLabel("继续下载")
             }
             Button(role: .destructive) { pendingRemoval = item } label: { Image(systemName: "trash") }
+                .buttonStyle(.borderless)
                 .help("删除下载").accessibilityLabel("删除下载")
         }
-        .buttonStyle(.borderless)
     }
 
     private func perform(_ action: () throws -> Void) {

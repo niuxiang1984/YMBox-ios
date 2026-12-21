@@ -322,6 +322,14 @@ struct DetailView: View {
     /// 不撤、主窗底色不恢复，防浅色主题露白一帧
     /// （用户 2026-12-19 多次报告出场白底）。
     @State private var discExitBlackHold = false
+    /// 出场动画保持：与黑垫分开。黑垫淡出前清（真页
+    /// 主题底恢复、不透黑显暗），但雾效/轮播须冻到
+    /// 快照盖层淡出完成+0.25 秒：旧版两者同清，finish
+    /// 起雾效在不透明快照下恢复漂移约 0.7 秒，相位与
+    /// 快照错开，盖层一淡详情整页闪一下（用户
+    /// 2026-12-21 手机音频返回报告；音频竖屏无转屏
+    /// 黑等待盖住这段，最明显）。
+    @State private var discExitAnimationHold = false
     /// 出场快照淡出完成前推迟重型退出清理（落历史/
     /// 停引擎/删影视缓存）：showFullScreen 翻 false 的
     /// onChange 同步删数 GB 缓存堵主线程，真详情帧
@@ -398,7 +406,8 @@ struct DetailView: View {
             && scenePhase == .active
             && !showFullScreen && !discEntering
             && !discExiting && !discRevealing
-            && !discExitBlackHold && !detailSheetPresented
+            && !discExitBlackHold && !discExitAnimationHold
+            && !detailSheetPresented
     }
     @State private var selectedCast: CastMember?
     @State private var trailerKey: String?
@@ -1457,6 +1466,7 @@ struct DetailView: View {
         discExiting = false
         discEnterBlackWait = false
         discExitBlackWait = false
+        discExitAnimationHold = false
         DiscTransitionWindowController.shared.dismiss()
         #endif
         sharedSystemController.stop()
@@ -3426,6 +3436,7 @@ struct DetailView: View {
         episodeScrollID = viewModel.selectedEpisodeIndex
         #if os(iOS)
         discExitBlackHold = true
+        discExitAnimationHold = true
         // 状态翻转前先立推迟清理标记，onChange 据此
         // 让路（见 discExitDeferTeardown）。音频模式
         // 返回详情常无快照 reveal（音乐键进场快照未
@@ -3448,13 +3459,14 @@ struct DetailView: View {
         // 过的闪）。淡出等真页渲染帧数见控制器
         // fadeOutAndDismissAfterRenderedFrames。
         var deferExitWorkToFadeCompletion = false
-        // 黑垫/雾效在淡出前恢复（2026-12-20 诊断：快照
+        // 黑垫在淡出前恢复、雾效冻到淡出后（见
+        // discExitAnimationHold；2026-12-20 诊断：快照
         // 亮度 82 交棒成功，退出后捕获真页仅 53）：旧版
         // discExitBlackHold 拖到淡出完成 +0.25 秒才清，
         // 盖层交叉淡出期间真页垫黑底、雾效暂停、玻璃
         // 卡片透黑，整页比快照暗一截，淡出即淡黑、黑垫
-        // 撤除后才亮回。改淡出前清黑垫，16 帧等待期
-        // 在不透明盖层下恢复雾效/主题底，落定再淡。
+        // 撤除后才亮回。改淡出前只清黑垫恢复主题底，
+        // 雾效保持冻结与快照同相位，落定再淡。
         discExitBlackHold = false
         if DiscTransitionWindowController.shared
             .snapshotRevealActive {
@@ -3471,42 +3483,36 @@ struct DetailView: View {
             // 盖不住这段纯黑。
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 0.4) {
+            // 重型清理/选集钉位/恢复预备提前到盖层淡出
+            // 前、在不透明快照下跑完：旧版拖到淡出完成，
+            // teardown 翻 isPlaying/音频态、钉位滚动、
+            // 预载状态发布全在真页露出后同帧发生，动画
+            // 结束后详情闪一下（2026-12-21 手机音频）。
+            // 淡出前的等帧等待在清理之后，真页终帧帧
+            // 提交有保证；清理堵主线程只延长快照保持，
+            // 不露黑垫。期间转场窗盖满不可点播，无重入。
+            discExitDeferTeardown = false
+            if discExitTeardownPending {
+                discExitTeardownPending = false
+                performExitTeardown()
+            }
+            episodeScrollID = viewModel.selectedEpisodeIndex
+            viewModel.restorePreparedAfterExit()
             DiscTransitionWindowController.shared
                 .fadeOutAndDismissAfterRenderedFrames(
                     frames: 16, duration: 0.12) {
                     DiscTransitionWindowController.shared
                         .restoreMainWindowBackgrounds()
-                    // 真页已露出，推迟的重型清理现在跑；
-                    // 期间已重新点播则不清理，防停新播放。
-                    discExitDeferTeardown = false
-                    if discExitTeardownPending {
-                        discExitTeardownPending = false
-                        if !showFullScreen {
-                            performExitTeardown()
-                        }
-                    }
                     // 撤窗后界面若仍横屏（转屏被收尾撤层
                     // 打断），自愈重申竖屏，不卡横屏。
                     PlayerOrientation.reassertPortraitAfterExit()
-                    // 黑垫撤除/雾效恢复/选集再钉位/恢复
-                    // 预备推迟到撤窗后 0.25 秒：旧版四件
-                    // 与撤窗同帧叠加，整页重渲染+雾团相位
-                    // 跳变+选集滚动在快照消失的同一帧发生，
-                    // 详情页闪一下（用户 2026-12-19 回归
-                    // 报告）。先让与快照终帧一致的真页静止
-                    // 露出，再做这些更新；黑垫在不透明取色
-                    // 底下不可见，保持期无观感差。期间已
-                    // 重新点播则不钉位/不恢复预备，防打断
-                    // 新播放；黑垫照常清（播放层黑底由
-                    // showFullScreen 条件另行承接）。
+                    // 雾效恢复推迟到撤窗后 0.25 秒：先让
+                    // 与快照同相位的真页静止露出，再恢复
+                    // 漂移，不与快照消失同帧跳变。
                     DispatchQueue.main.asyncAfter(
                         deadline: .now() + 0.25) {
                         discExitBlackHold = false
-                        guard !showFullScreen, !discExiting
-                        else { return }
-                        episodeScrollID =
-                            viewModel.selectedEpisodeIndex
-                        viewModel.restorePreparedAfterExit()
+                        discExitAnimationHold = false
                     }
                 }
             }
@@ -3525,27 +3531,31 @@ struct DetailView: View {
             // 盖不住这段纯黑。
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 0.4) {
+            // 重型清理/选集钉位/恢复预备提前到盖层淡出
+            // 前、在不透明快照下跑完：旧版拖到淡出完成，
+            // teardown 翻 isPlaying/音频态、钉位滚动、
+            // 预载状态发布全在真页露出后同帧发生，动画
+            // 结束后详情闪一下（2026-12-21 手机音频）。
+            // 淡出前的等帧等待在清理之后，真页终帧帧
+            // 提交有保证；清理堵主线程只延长快照保持，
+            // 不露黑垫。期间转场窗盖满不可点播，无重入。
+            discExitDeferTeardown = false
+            if discExitTeardownPending {
+                discExitTeardownPending = false
+                performExitTeardown()
+            }
+            episodeScrollID = viewModel.selectedEpisodeIndex
+            viewModel.restorePreparedAfterExit()
             DiscTransitionWindowController.shared
                 .fadeOutAndDismissAfterRenderedFrames(
                     frames: 16, duration: 0.12) {
                     DiscTransitionWindowController.shared
                         .restoreMainWindowBackgrounds()
-                    discExitDeferTeardown = false
-                    if discExitTeardownPending {
-                        discExitTeardownPending = false
-                        if !showFullScreen {
-                            performExitTeardown()
-                        }
-                    }
                     PlayerOrientation.reassertPortraitAfterExit()
                     DispatchQueue.main.asyncAfter(
                         deadline: .now() + 0.25) {
                         discExitBlackHold = false
-                        guard !showFullScreen, !discExiting
-                        else { return }
-                        episodeScrollID =
-                            viewModel.selectedEpisodeIndex
-                        viewModel.restorePreparedAfterExit()
+                        discExitAnimationHold = false
                     }
                 }
             }

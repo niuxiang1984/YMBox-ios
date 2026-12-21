@@ -1,6 +1,7 @@
 #if os(iOS)
 import Testing
 import SwiftUI
+import UIKit
 @testable import TVBox
 
 /// iPad 手势面区判定：控制栏可见时空白区不算按钮区
@@ -59,6 +60,28 @@ struct PlayerGestureLayerChromeZoneTests {
                      controlsVisible: false,
                      isLocked: true,
                      lockButtonVisible: true) == true)
+    }
+
+    /// 手势面盖在控制栏上：按钮区命中必须转发到下层按钮，
+    /// 不能只返回 nil（SwiftUI overlay 容器会吞掉 nil，
+    /// iPad 按键全失效）；空白区命中归手势面本身。
+    @Test("按钮区命中转发下层按钮，空白区归手势面")
+    @MainActor
+    func hitTestForwardsChromeZoneToButtonBelow() {
+        let root = UIView(frame: CGRect(x: 0, y: 0, width: 1366, height: 1024))
+        let button = UIButton(frame: CGRect(x: 48, y: 24, width: 48, height: 48))
+        root.addSubview(button)
+        let surface = PlayerGestureHitView(frame: root.bounds)
+        surface.config = PlayerGestureSurfaceConfig(
+            gesturesActive: true, controlsVisible: true,
+            isLocked: false, isFullScreen: true,
+            centerPlayButtonVisible: false, lockButtonVisible: false,
+            doubleTapSeek: true, disableGestures: false,
+            currentTime: 0, duration: 100)
+        root.addSubview(surface)
+
+        #expect(surface.hitTest(CGPoint(x: 72, y: 48), with: nil) === button)
+        #expect(surface.hitTest(CGPoint(x: 683, y: 512), with: nil) === surface)
     }
 
     @Test("双击分区按实际宽度三等分")

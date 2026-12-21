@@ -268,28 +268,9 @@ final class PrebufferCacheTests: XCTestCase {
         XCTAssertTrue(rewritten.contains(encoded))
     }
 
-    func testDirectPlayHLSOnlyForFastLineOrQuarkHost() {
-        // 夸克极速线（上游藏 spider 回环后）按线路名直连。
-        XCTAssertTrue(PrebufferCacheService.shouldDirectPlayHLS(
-            flag: "夸克极速#01",
-            urlString: "http://127.0.0.1:9988/spider/x/proxy/getM3u8?name=a"))
-        // host 明示 quark 的 HLS 同口径。
-        XCTAssertTrue(PrebufferCacheService.shouldDirectPlayHLS(
-            flag: "线路一",
-            urlString: "https://video.drive.quark.cn/v/index.m3u8"))
-        // 普通采集 HLS 不直连，仍走代理落盘。
-        XCTAssertFalse(PrebufferCacheService.shouldDirectPlayHLS(
-            flag: "线路二",
-            urlString: "https://cdn.example.com/v/index.m3u8"))
-        // 极速直链（原画）不套 HLS 直连判定。
-        XCTAssertFalse(PrebufferCacheService.shouldDirectPlayHLS(
-            flag: "夸克极速#01",
-            urlString: "https://video.drive.quark.cn/v/movie.mkv"))
-        // 自家代理地址不判定（防套自己）。
-        XCTAssertFalse(PrebufferCacheService.shouldDirectPlayHLS(
-            flag: "夸克极速#01",
-            urlString: "http://127.0.0.1:18080/playlist.m3u8?u=a&t=b"))
-        // 头名清单只记名、补默认 UA。
+    func testHeaderNamesNoteOnlyNamesWithDefaultUA() {
+        // 极速已改回走代理（2026-12-21），无直连判定；
+        // 头名清单只记名、补默认 UA，供分片失败定性。
         XCTAssertEqual(PrebufferCacheService.headerNamesNote(
             ["Referer": "https://a/", "Cookie": "x"]),
             "cookie,referer,user-agent")

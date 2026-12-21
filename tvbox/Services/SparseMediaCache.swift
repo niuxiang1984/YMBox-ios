@@ -81,6 +81,11 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 越过前沿或冷却过后才续拉到上限/片尾。
     private var incompletePrefetchKey: String?
     private var incompletePrefetchAt = Date.distantPast
+    /// 本轮真失败（上游失败中断/HLS 补洞后仍留洞）
+    /// 标记：只有真失败收尾才记 incomplete 走 60 秒
+    /// 守卫；被独占远停取消/卡顿让路收尾不记，轮询
+    /// 5 秒即可续拉，不再停等一分钟（2026-12-21 1+2）。
+    private var prefetchFailedRoundKey: String?
     /// 滚动淘汰保留播放点后方余量：直链 16 块=64MB、
     /// HLS 20 个分片，小回拖/引擎回读不至于立刻重拉。
     private static let rollingKeepBehindBlocks: Int64 = 16
@@ -2975,6 +2980,9 @@ final class SparseMediaCache: @unchecked Sendable {
         continuousFrontier = fraction
         prefetchFetchedBytes = 0
         prefetchCompletedKey = nil
+        if prefetchFailedRoundKey == key {
+            prefetchFailedRoundKey = nil
+        }
         if capStoppedKey == key { capStoppedKey = nil }
         prefetchStartedAt = Date()
         prefetchState = "连续预缓存中"
@@ -3079,11 +3087,29 @@ final class SparseMediaCache: @unchecked Sendable {
                     prefetchState = "连续预缓存完成"
                     prefetchCompletedKey = key
                     incompletePrefetchKey = nil
-                } else {
+                    if prefetchFailedRoundKey == key {
+                        prefetchFailedRoundKey = nil
+                    }
+                } else if prefetchFailedRoundKey == key {
+                    // 真失败（上游中断/留洞）才走 60 秒
+                    // 守卫防轮询空转撞坏片；取消/让路
+                    // 收尾不记，5 秒轮询直接续拉。
                     prefetchState = "连续预缓存未拉满（待续拉）"
                     incompletePrefetchKey = key
                     incompletePrefetchAt = Date()
+                } else {
+                    prefetchState = "连续预缓存未拉满（待续拉）"
+                    if incompletePrefetchKey == key {
+                        incompletePrefetchKey = nil
+                    }
                 }
+            } else if prefetchFailedRoundKey == key,
+                      !prefetchState.contains("完成") {
+                // 上游失败中断收尾（状态已是中断/不可用）：
+                // 真失败记 incomplete，60 秒守卫防轮询
+                // 空转；状态文案保留中断口径供诊断定性。
+                incompletePrefetchKey = key
+                incompletePrefetchAt = Date()
             } else if prefetchState.contains("完成") {
                 prefetchCompletedKey = key
             }
@@ -3762,7 +3788,22 @@ final class SparseMediaCache: @unchecked Sendable {
                     continue
                 }
                 if result.cancelled {
-                    stopped = true
+                    // 调度任务本身未取消（上面已处理）时，
+                    // 在途块被取消只可能是洞内未命中独占
+                    // 远停：块重新排队不停整轮，派发节拍
+                    // 已排到独占窗后、窗口内 1 路让路档，
+                    // 窗口过后自行补位。旧版整轮停+60 秒
+                    // 守卫，每次洞内未命中代价一分钟空档
+                    // （2026-12-21 1+2）。seek/切集/卡顿
+                    // 真停走调度任务取消，不进这里。
+                    if result.attempt > 1 {
+                        attempts[index] = result.attempt - 1
+                    } else {
+                        attempts.removeValue(forKey: index)
+                    }
+                    if !retryQueue.contains(index) {
+                        retryQueue.append(index)
+                    }
                     continue
                 }
                 if result.status == 403 || result.status == 429 {
@@ -3782,6 +3823,7 @@ final class SparseMediaCache: @unchecked Sendable {
                 if !stopped {
                     lock.lock()
                     prefetchState = "连续预缓存中断（上游失败）"
+                    prefetchFailedRoundKey = ctx.key
                     lock.unlock()
                 }
                 stopped = true
@@ -4082,6 +4124,13 @@ final class SparseMediaCache: @unchecked Sendable {
                     stopped = true
                 }
             }
+        }
+        if !holeIndices.isEmpty, !Task.isCancelled {
+            // 补洞一轮后仍留洞：真失败，finish 走
+            // 60 秒守卫防轮询反复扫已缓存片撞坏片。
+            lock.lock()
+            prefetchFailedRoundKey = ctx.key
+            lock.unlock()
         }
     }
 

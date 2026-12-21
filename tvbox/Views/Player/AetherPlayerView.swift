@@ -1603,17 +1603,21 @@ final class AetherPlayerSessionController: ObservableObject {
             let proxyURL = currentURLString
             let cached = SparseMediaCache.shared.isCached(
                 proxyURL: proxyURL, fraction: fraction)
-            // HLS 已落盘分片本地抽帧优先（无第二连接）：
-            // 分片文件 + 片内偏移，TS/fMP4 分片 AVAsset
-            // 可解；失败再走下方物化/引擎抽帧。
-            // 未落盘也按需拉目标分片一片再抽：采集源
-            // 预缓存不可用时远段永不落盘，只等落盘恒
-            // 无画面（AVAsset 直开 playlist 代理报
-            // resource unavailable）。
-            if cgImage == nil,
+            // 采集 HLS 分片多为 TS：iOS AVFoundation 不读
+            // 独立 TS 文件（只认 HLS 播放），单片本地抽帧
+            // 恒失败；此前每桶先拉一片+AVAsset 失败才轮到
+            // FrameExtractor，拖动换桶取消时抽帧器根本没
+            // 开始。HLS 跳过此路直走抽帧器；仅 mp4/mov
+            // 分片（fMP4 无 init 同样解不了）保留尝试。
+            let isHLS = proxyURL.map {
+                PrebufferCacheService.isHLSContent($0)
+            } ?? false
+            if cgImage == nil, !isHLS,
                let segment = await SparseMediaCache.shared
                    .segmentPreviewFile(
                        proxyURL: proxyURL, fraction: fraction),
+               ["mp4", "mov", "m4v"].contains(
+                   segment.file.pathExtension.lowercased()),
                let local = await Self.localFileThumbnail(
                    fileURL: segment.file,
                    seconds: segment.offsetSeconds) {
@@ -1657,7 +1661,15 @@ final class AetherPlayerSessionController: ObservableObject {
         if cgImage == nil {
             if let extractor = extractorIfEligible() {
                 let startedAt = Date()
-                for offset in [0.0, -5, 5, -15, 15, -30, 30] {
+                let isHLS = currentURLString.map {
+                    PrebufferCacheService.isHLSContent($0)
+                } ?? false
+                // HLS 抽帧器二 demuxer 开 playlist+定位分片
+                // 本就慢，7 个偏移串行只会拖满预算还没出图
+                // 就被换桶取消；只试目标±5 秒。
+                let offsets: [Double] = isHLS
+                    ? [0, -5, 5] : [0, -5, 5, -15, 15, -30, 30]
+                for offset in offsets {
                     // 抽帧总预算 4 秒封顶：旧版逐偏移串行等，
                     // spider 连接慢时单次拖动等 20 秒才报未
                     // 命中，期间还抢播放带宽。超时只显时间。
@@ -1688,7 +1700,9 @@ final class AetherPlayerSessionController: ObservableObject {
                         }
                         Task {
                             try? await Task.sleep(
-                                nanoseconds: 8_000_000_000)
+                                nanoseconds: isHLS
+                                    ? 4_000_000_000
+                                    : 8_000_000_000)
                             if once.claim() {
                                 continuation.resume(returning: nil)
                             }
@@ -1714,7 +1728,9 @@ final class AetherPlayerSessionController: ObservableObject {
                     let elapsed = Date().timeIntervalSince(startedAt)
                     failureReason = elapsed > 8
                         ? "抽帧超时/连接慢(\(String(format: "%.1f", elapsed))s)"
-                        : "抽帧无关键帧/连接失败"
+                        : (isHLS
+                            ? "HLS抽帧器未出图(播放饥饿让路/二连接被拒)"
+                            : "抽帧无关键帧/连接失败")
                 }
             } else {
                 failureReason = "抽帧不可(远程直链不开第二连接)"
@@ -1774,8 +1790,14 @@ final class AetherPlayerSessionController: ObservableObject {
         guard !currentIsLive, let engine,
               let urlString = currentURLString,
               let url = URL(string: urlString) else { return nil }
+        // 远程 HLS（预缓冲关/绕代理直连）也放行：抽帧器
+        // 带会话头开 playlist 二连接，采集 playlist 地址
+        // 一般可复用，失败只回 nil 不影响正式播放；此前
+        // 只认回环，这类线远段预览恒无图。远程直链仍不
+        // 开（一次性 token 风险）。
         let eligible = url.isFileURL
             || PrebufferCacheService.isLoopbackHost(url.host)
+            || PrebufferCacheService.isHLSContent(urlString)
         guard eligible else { return nil }
         if frameExtractorURLString == urlString,
            let frameExtractor {
@@ -3396,8 +3418,14 @@ struct AetherPlayerContentView: View {
         // AVAsset 抽帧兜底（HLS/MP4/本地/回环代理）与 AE
         // 缓存帧并行：AE 命中优先显示，兜底图只在 AE 无帧
         // 时露出（scrubPreviewImage ?? fallback.image）。
+        // HLS 不跑 AVAsset playlist 兜底：AVAssetImageGenerator
+        // 对 HLS 只认 I-frame playlist，采集源没有，恒失败；
+        // 并行开 playlist+拉分片还与正式播放/抽帧器抢上游，
+        // 抽帧器饥饿让路更出不了图。HLS 只靠 AE 缓存帧+
+        // FrameExtractor。
         let fallbackOK = SeekPreviewThumbnailProvider
             .fallbackEligible(urlString: urlString)
+            && !PrebufferCacheService.isHLSContent(urlString)
         let bucket = Int(seconds / 5)
         // 诊断去重汇总：一次拖动只记首请求，结束记桶数，
         // 逐桶请求不再刷屏。

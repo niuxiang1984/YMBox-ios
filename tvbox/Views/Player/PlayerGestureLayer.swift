@@ -398,20 +398,46 @@ final class PlayerGestureHitView: UIView {
     var config: PlayerGestureSurfaceConfig?
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard let config, config.gesturesActive,
-              bounds.contains(point) else { return nil }
-        let insets = EdgeInsets(
-            top: safeAreaInsets.top, leading: safeAreaInsets.left,
-            bottom: safeAreaInsets.bottom, trailing: safeAreaInsets.right)
-        let inChrome = PlayerGestureLayer.isInChromeZone(
-            location: point, size: bounds.size, insets: insets,
-            controlsVisible: config.controlsVisible,
-            isLocked: config.isLocked,
-            isFullScreen: config.isFullScreen,
-            centerPlayButtonVisible: config.centerPlayButtonVisible,
-            lockButtonVisible: config.lockButtonVisible,
-            forTap: true)
-        return inChrome ? nil : self
+        guard bounds.contains(point) else { return nil }
+        if let config, config.gesturesActive {
+            let insets = EdgeInsets(
+                top: safeAreaInsets.top, leading: safeAreaInsets.left,
+                bottom: safeAreaInsets.bottom, trailing: safeAreaInsets.right)
+            let inChrome = PlayerGestureLayer.isInChromeZone(
+                location: point, size: bounds.size, insets: insets,
+                controlsVisible: config.controlsVisible,
+                isLocked: config.isLocked,
+                isFullScreen: config.isFullScreen,
+                centerPlayButtonVisible: config.centerPlayButtonVisible,
+                lockButtonVisible: config.lockButtonVisible,
+                forTap: true)
+            if !inChrome { return self }
+        }
+        // 按钮区/弹窗/报错/停用：不能只返回 nil 指望系统
+        // 继续命中下层——SwiftUI overlay 容器会把 nil 吞掉，
+        // 触摸落不到控制栏按钮（iPad 手势好了按键全失效，
+        // 2026-12-21）。沿祖先链逐层找本层之下的兄弟视图，
+        // 把命中手动转发给下层（按钮/弹窗选项/报错按钮）。
+        return hitTestBelow(point: point, with: event)
+    }
+
+    /// 在祖先链每一层里，按 z 序从上到下对本层之下的
+    /// 兄弟视图做 hitTest，返回第一个命中的下层视图。
+    private func hitTestBelow(point: CGPoint, with event: UIEvent?) -> UIView? {
+        var node: UIView = self
+        while let parent = node.superview {
+            let siblings = parent.subviews
+            if let index = siblings.firstIndex(of: node) {
+                for sibling in siblings[..<index].reversed() {
+                    let converted = sibling.convert(point, from: self)
+                    if let hit = sibling.hitTest(converted, with: event) {
+                        return hit
+                    }
+                }
+            }
+            node = parent
+        }
+        return nil
     }
 }
 

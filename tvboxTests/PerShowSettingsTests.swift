@@ -107,4 +107,35 @@ final class PerShowSettingsTests: XCTestCase {
             DetailViewModel.nextPreloadTriggerRemaining(outroSeconds: -5),
             300)
     }
+
+    func testShortEpisodePreloadQueueReady() {
+        // 短集（≤180 秒）预缓存未完成也一并放行，
+        // 执行走同档串行闸门不并行抢上游。
+        XCTAssertTrue(DetailViewModel.isShortEpisodeForPreload(
+            duration: 60))
+        XCTAssertTrue(DetailViewModel.isShortEpisodeForPreload(
+            duration: 180))
+        XCTAssertFalse(DetailViewModel.isShortEpisodeForPreload(
+            duration: 181))
+        XCTAssertFalse(DetailViewModel.isShortEpisodeForPreload(
+            duration: 0))
+        XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
+            precacheFinished: false, prebufferEnabled: true,
+            duration: 60, remaining: 55, outroSeconds: 0))
+        // 普通集预缓存未完成不放行。
+        XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
+            precacheFinished: false, prebufferEnabled: true,
+            duration: 2700, remaining: 2000, outroSeconds: 120))
+        // 预缓存真完成放行（普通集串行口径不变）。
+        XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
+            precacheFinished: true, prebufferEnabled: true,
+            duration: 2700, remaining: 2000, outroSeconds: 120))
+        // 预缓冲关：短集也按剩余阈值，不提前抢起播。
+        XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
+            precacheFinished: false, prebufferEnabled: false,
+            duration: 60, remaining: 400, outroSeconds: 0))
+        XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
+            precacheFinished: false, prebufferEnabled: false,
+            duration: 60, remaining: 55, outroSeconds: 0))
+    }
 }

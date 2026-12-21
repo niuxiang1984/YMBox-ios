@@ -549,8 +549,7 @@ class DetailViewModel: ObservableObject {
     private func publishPlayUrl(_ url: String,
                                 localProxy: Bool = false,
                                 diagnostic: String? = nil,
-                                bypassCacheProxy: Bool = false,
-                                forceCacheProxy: Bool = false) {
+                                bypassCacheProxy: Bool = false) {
         if let diagnostic {
             AppDiagnosticStore.shared.resolveNote = diagnostic
         }
@@ -565,20 +564,17 @@ class DetailViewModel: ObservableObject {
         purifyTask?.cancel()
         let token = UUID()
         purifyToken = token
-        // 夸克极速直连对齐 Rex：首播绕自家代理、原地址
-        // + headers 直交引擎，不净化不改写（代理分片
-        // 上游 400 即此线）；失败链同地址重试时
-        // forceCacheProxy 回退代理档试一次，两档互为兜底。
-        let directHLS = !forceCacheProxy
-            && PrebufferCacheService.shouldDirectPlayHLS(
-                flag: selectedFlag, urlString: url)
+        // 夸克极速同其它 HLS 走自家缓存代理落盘预缓存
+        // （2026-12-21 用户定：直连无落盘/无缓存条，
+        // 改回代理；分片上游拒绝时失败链绕代理直连档
+        // 兜底、预载 0KB 回退直连备机，不卡死）。
         // 绕代理直连档必须真绕：旧版 bypass 只挡直链代理，
         // HLS 仍净化+套缓存代理，采集线代理层失败时
         // 直连档与上一档同路必再失败。
-        let needsPurify = !bypassCacheProxy && !directHLS
+        let needsPurify = !bypassCacheProxy
             && M3u8Purifier.shouldPurify(url, flag: selectedFlag)
-        let needsProxy = !bypassCacheProxy && !directHLS
-            && (forceCacheProxy || AppSettings.prebufferToFile)
+        let needsProxy = !bypassCacheProxy
+            && AppSettings.prebufferToFile
             && PrebufferCacheService.isHLS(url)
         // 百度探活全拒的本地直链代理不可跳过：直连已被
         // 探活+真机双证被拒，跳过等于必失败。
@@ -595,20 +591,17 @@ class DetailViewModel: ObservableObject {
         guard needsPurify || needsProxy || needsDirectProxy
             || needsDirectCache else {
             playbackDiagnostic = Self.diagnostic(
-                stage: directHLS ? "极速直连" : "直连",
-                urlString: url)
+                stage: "直连", urlString: url)
             AppDiagnosticStore.shared.startupTimingNote =
                 "解析\(resolveElapsedMs.map { "\($0)ms" } ?? "—")"
-                + " · 净化/代理0ms（\(directHLS ? "极速直连" : "直连")）"
+                + " · 净化/代理0ms（直连）"
             AppDiagnosticStore.shared.appendCacheNote(
-                "地址发布 \(directHLS ? "极速直连绕自家代理" : "直连")"
+                "地址发布 直连"
                 + " 绕代理\(bypassCacheProxy)"
                 + " 预缓冲\(AppSettings.prebufferToFile)"
                 + " 本地代理要求\(localProxy)"
                 + " HLS\(PrebufferCacheService.isHLS(url))"
-                + (directHLS
-                    ? " 头名=\(PrebufferCacheService.headerNamesNote(playbackHeaders))"
-                    : "")
+                + " 头名=\(PrebufferCacheService.headerNamesNote(playbackHeaders))"
                 + " 地址\(AppDiagnosticStore.maskedURL(url))")
             assignPlayUrl(url)
             endResolveTracking(outcome: "地址发布")
@@ -638,7 +631,6 @@ class DetailViewModel: ObservableObject {
             if needsProxy, PrebufferCacheService.isHLS(finalURL),
                let proxied = await PrebufferCacheService.shared
                    .proxiedPlaylistURL(for: finalURL, headers: headers,
-                                       force: forceCacheProxy,
                                        cacheIdentity: cacheIdentity) {
                 finalURL = proxied
             } else if needsProxy, finalURL.hasPrefix("file://"),
@@ -733,13 +725,7 @@ class DetailViewModel: ObservableObject {
             playReloadToken += 1
             return true
         }
-        // 极速直连首播失败：本级强制回退代理档试一次
-        // （两档互为兜底），预缓冲关也放行。
-        let directHLS = rawPlayURL.map {
-            PrebufferCacheService.shouldDirectPlayHLS(
-                flag: selectedFlag, urlString: $0)
-        } ?? false
-        guard AppSettings.prebufferToFile || directHLS,
+        guard AppSettings.prebufferToFile,
               let raw = rawPlayURL, !raw.isEmpty,
               PrebufferCacheService.isHLS(raw)
                 || (PrebufferCacheService.validatedHTTPURL(raw) != nil
@@ -751,11 +737,10 @@ class DetailViewModel: ObservableObject {
         isPlaying = true
         AppDiagnosticStore.shared.appendPreloadNote(
             "同地址缓存重试 第\(selectedEpisodeIndex + 1)集 "
-            + "\(directHLS ? "极速直连失败回退代理档" : "直连改经缓存代理")不重解析 保进度\(Int(progress))s")
+            + "直连改经缓存代理不重解析 保进度\(Int(progress))s")
         // 重新发布走净化/缓存代理改写；改写回退原址时
         // assignPlayUrl 递增重载 token，不卡失败态。
-        publishPlayUrl(raw, localProxy: lastLocalProxy,
-                       forceCacheProxy: directHLS)
+        publishPlayUrl(raw, localProxy: lastLocalProxy)
         return true
     }
 
@@ -1053,11 +1038,42 @@ class DetailViewModel: ObservableObject {
         300 + Double(max(outroSeconds, 0))
     }
 
+    /// 短集判定（2026-12-21 用户定）：整集 ≤180 秒
+    /// （归墟环类约 60 秒/2 倍速整集 30 墙钟秒）等
+    /// 本集预缓存拉满再串行预载来不及，改为预缓存
+    /// 期间就一并触发预载。执行仍走同一档串行闸门
+    /// （预载占档暂停本集预缓存、完后自动恢复），
+    /// 不与预缓存并行抢上游；正式播放洞内未命中
+    /// 独占真停预载、健康门/限速不变。
+    static func isShortEpisodeForPreload(
+        duration: Double) -> Bool {
+        duration > 0 && duration <= 180
+    }
+
+    /// 预载触发队列放行纯函数：预缓存真完成放行；
+    /// 短集预缓存期间一并放行（同档闸门串行执行）；
+    /// 预缓冲关无队列可等，剩余到片尾+300 秒放行。
+    static func nextPreloadQueueReady(
+        precacheFinished: Bool, prebufferEnabled: Bool,
+        duration: Double, remaining: Double,
+        outroSeconds: Int) -> Bool {
+        if precacheFinished { return true }
+        if prebufferEnabled,
+           isShortEpisodeForPreload(duration: duration) {
+            return true
+        }
+        return !prebufferEnabled
+            && remaining <= nextPreloadTriggerRemaining(
+                outroSeconds: outroSeconds)
+    }
+
     /// 预载下一集（串行队列，2026-12-20 用户定）：
-    /// 与本集预缓存放一起排队——预缓存真拉到片尾
-    /// 完成后再接着预载，不并行抢上游；预缓存没
-    /// 完成（含不可用/达上限/未拉满）就不预载，到
-    /// 片尾走自动切集正式解析。预载开始即正常
+    /// 与本集预缓存放一起排队——普通集预缓存真拉
+    /// 到片尾完成后再接着预载，短集（≤180 秒）预
+    /// 缓存期间一并触发、同档闸门串行执行，都不
+    /// 并行抢上游；普通集预缓存没完成（含不可用/
+    /// 达上限/未拉满）就不预载，到片尾走自动切集
+    /// 正式解析。预载开始即正常
     /// 显示百分比推进，100% 变绿。
     /// 预拉上限 50MB：首段 8MB 先行备机登记，续拉
     /// 到 50MB 停。预缓存开关关时无队列可等，按
@@ -1072,18 +1088,17 @@ class DetailViewModel: ObservableObject {
         let precacheFinished = AppSettings.prebufferToFile
             && SparseMediaCache.shared
                 .currentPrefetchFinishedForPreload()
-        // 极速直连线无落盘预缓存队列可等（绕代理播放，
-        // 预缓存守卫无集键不启动）：同预缓存关口径，
-        // 剩余到片尾+300 秒阈值放行预载，备机直连
-        // 下一集，不因串行队列永不触发。
-        let directLine = playUrl.map {
-            PrebufferCacheService.shouldDirectPlayHLS(
-                flag: selectedFlag, urlString: $0)
-        } ?? false
-        let queueReady = precacheFinished
-            || ((!AppSettings.prebufferToFile || directLine)
-                && remaining <= Self.nextPreloadTriggerRemaining(
-                    outroSeconds: outroSeconds))
+        // 短集预缓存期间一并触发（同档闸门串行执行，
+        // 见 isShortEpisodeForPreload）；普通集等预
+        // 缓存真完成；预缓冲关按剩余阈值。极速已改
+        // 回走代理，同普通 HLS 串行口径。
+        let shortEpisode = AppSettings.prebufferToFile
+            && Self.isShortEpisodeForPreload(duration: duration)
+        let queueReady = Self.nextPreloadQueueReady(
+            precacheFinished: precacheFinished,
+            prebufferEnabled: AppSettings.prebufferToFile,
+            duration: duration, remaining: remaining,
+            outroSeconds: outroSeconds)
         guard AppSettings.preloadNextEpisode, isPlaying,
               duration > 0, seconds > 0,
               queueReady,
@@ -1218,7 +1233,7 @@ class DetailViewModel: ObservableObject {
         }
         nextPreloadArmedKey = key
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限50MB 预缓存已完成=\(precacheFinished) 串行队列 "
+            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限50MB 预缓存已完成=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集同档一并预载" : "") 串行队列 "
             + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
         let byteLimit = 50 * 1024 * 1024
@@ -1514,19 +1529,10 @@ class DetailViewModel: ObservableObject {
             localProxy = result.localProxy
         }
         var finalURL = resolvedURL
-        // 极速直连预备同正式口径：不净化、不套代理，
-        // 备机原地址+headers 直连 load；片头分片不经
-        // 代理预拉（分片上游 400、且二次拉 playlist
-        // 消费一次性签名），预拉 0KB 靠备机真实缓冲
-        // 置 100%（watch 0KB 口径）。
-        let directHLS = PrebufferCacheService.shouldDirectPlayHLS(
-            flag: flag, urlString: finalURL)
-        if directHLS {
-            AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)极速直连备机 第\(index + 1)集 绕自家代理 头名=\(PrebufferCacheService.headerNamesNote(headers))")
-        }
-        if !directHLS,
-           M3u8Purifier.shouldPurify(finalURL, flag: flag) {
+        // 极速预备同正式口径走代理：净化（开关开时）+
+        // 套缓存代理预拉分片落盘、百分比正常推进；
+        // 预拉 0KB 证伪代理时下面回退直连备机兜底。
+        if M3u8Purifier.shouldPurify(finalURL, flag: flag) {
             let result = await M3u8Purifier.purify(
                 urlString: finalURL, headers: headers)
             finalURL = result.url
@@ -1535,7 +1541,7 @@ class DetailViewModel: ObservableObject {
         let preparedIdentity = AppSettings.prebufferToFile
             ? cacheIdentity(flag: flag, index: index,
                             episodeID: episodeID) : nil
-        if !directHLS, PrebufferCacheService.isHLS(finalURL),
+        if PrebufferCacheService.isHLS(finalURL),
            let proxied = await PrebufferCacheService.shared
                .proxiedPlaylistURL(for: finalURL, headers: headers,
                                    force: true,
@@ -1640,7 +1646,7 @@ class DetailViewModel: ObservableObject {
                 onProgress: reportProgress)
             usedSparseHead = fetched > 0
         }
-        if fetched == 0, !directHLS, !Task.isCancelled {
+        if fetched == 0, !Task.isCancelled {
             fetched = await PrebufferCacheService.shared.prefetchHead(
                 urlString: prefetchTarget, headers: headers,
                 byteLimit: initialLimit, outroSeconds: outroSeconds,
@@ -1651,7 +1657,7 @@ class DetailViewModel: ObservableObject {
         // 预拉 0KB 且已套自家代理：代理上游探活/Range/
         // 分片不通，备机与正式 load 走代理必堵。回退
         // spider/原地址直连引擎备机（headers 原样透传，
-        // 同极速直连口径），切集备机接管不黑屏；本集
+        // headers 原样透传），切集备机接管不黑屏；本集
         // 不走落盘缓存，下一集重新判定。采集 HLS 不全量
         // 直连：代理正常时预缓存/缓存条/去广告/预载
         // 百分比全靠它，只在 0KB 证伪代理时切直连
