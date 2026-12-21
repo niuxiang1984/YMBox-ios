@@ -1135,6 +1135,39 @@ final class SparseMediaCache: @unchecked Sendable {
         armsExclusive ? 10 : 3
     }
 
+    /// 未命中是否让预载让路（真停在途块+短停保持）：
+    /// 与独占窗同口径区分正式需求与探索远读。旧版
+    /// 正式集任何未命中都真停预载，scrub 关键帧爬
+    /// 帧每约 5-10 秒一次远读（离播放点几十个百分
+    /// 点）连环取消预载块、续拉反复暂停重拉，50MB
+    /// 不限速仍拉 36-45 秒（2026-12-21 17:54 诊断
+    /// 块 537/525/800/514… 非独占连环真停）。
+    /// 让路条件：真卡顿、领先未知、领先 <8 墙钟秒
+    /// （正式不健康，任何未命中都是信号），或未命
+    /// 中贴近正式需求窗（播放点到缓冲位 ±1%，含片
+    /// 尾段前沿前方现拉，领先虚高也要让）。播放点
+    /// 未知退回旧口径让路，防漏让路饿死正式。
+    static func demandMissYieldsPreload(
+        missIndex: Int64, total: Int64,
+        playheadFraction: Double? = nil,
+        bufferAheadFraction: Double? = nil,
+        aheadSeconds: Double? = nil,
+        struggling: Bool = false
+    ) -> Bool {
+        if struggling { return true }
+        guard let aheadSeconds else { return true }
+        if aheadSeconds < 8 { return true }
+        guard total > 0, let playheadFraction else {
+            return true
+        }
+        let missFraction = Double(missIndex * blockSize)
+            / Double(total)
+        let demandUpper = playheadFraction
+            + max(bufferAheadFraction ?? 0, 0) + 0.01
+        return missFraction >= playheadFraction - 0.01
+            && missFraction <= demandUpper
+    }
+
     func noteDemandMiss(key: String, index: Int64, total: Int64) {
         lock.lock()
         let frontier = continuousFrontier
@@ -1169,7 +1202,16 @@ final class SparseMediaCache: @unchecked Sendable {
                 bufferAheadFraction: bufferAheadFraction,
                 aheadSeconds: playbackBufferAheadSeconds,
                 struggling: playbackStruggling)
-        if isFormalMiss {
+        // 预载让路只认正式需求/不健康未命中，探索
+        // 远读不真停预载（见 demandMissYieldsPreload）。
+        let yieldsPreload = isFormalMiss
+            && (armsExclusive || Self.demandMissYieldsPreload(
+                missIndex: index, total: total,
+                playheadFraction: lastPrefetchRequest?.fraction,
+                bufferAheadFraction: bufferAheadFraction,
+                aheadSeconds: playbackBufferAheadSeconds,
+                struggling: playbackStruggling))
+        if yieldsPreload {
             lastDemandMissAt = Date()
             preloadMissHoldUntil = Date().addingTimeInterval(
                 Self.preloadMissHoldSeconds(
@@ -1188,7 +1230,7 @@ final class SparseMediaCache: @unchecked Sendable {
         if shouldLog { demandMissLogAt = Date() }
         let isPrefetchKey = prefetchKey == key
         lock.unlock()
-        if isFormalMiss, !armsExclusive {
+        if yieldsPreload, !armsExclusive {
             let stopped = cancelPreloadOwnedFlights()
             if stopped > 0 {
                 log("正式未命中 非独占 预载让路真停\(stopped)块 块\(index)")
@@ -1218,7 +1260,7 @@ final class SparseMediaCache: @unchecked Sendable {
         log("正式播放未命中块 块\(index) 字节位置"
             + "\(String(format: "%.1f", percent))% 预缓存前沿"
             + "\(Int(frontier * 100))% 同集\(isPrefetchKey)"
-            + " 独占\(armsExclusive)")
+            + " 独占\(armsExclusive) 预载让路\(yieldsPreload)")
     }
 
     /// 洞填排队：正式未命中且前沿已越过未命中点
@@ -1595,7 +1637,7 @@ final class SparseMediaCache: @unchecked Sendable {
                 ? "预载开始 串行队列暂停本集连续预缓存"
                 : "预载开始 不暂停本集连续预缓存")
             preloadPriorityWatchdog?.cancel()
-            // 串行队列封顶 180 秒（解析+首段+续拉50MB
+            // 串行队列封顶 180 秒（解析+首段+续拉100MB
             // 自适应限速+备机），普通闸门 20 秒防挂死；
             // 超时恢复预缓存，预载靠正式未命中独占/
             // 自适应限速继续让路。
@@ -2063,7 +2105,7 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 卡顿源是备机 load 接入已去掉，限速封顶
     /// 反被 scrub 探索未命中反复刷新压到
     /// 0.75MB/s，首段 16MB 拉 45 秒。正式健康
-    /// 时全速拉完 50MB 就安静；正式未命中/领先
+    /// 时全速拉完 100MB 就安静；正式未命中/领先
     /// 见底/真卡顿仍由让路门暂停+真停在途块
     /// 兜底（shouldYieldPreloadContinuation 与
     /// preloadOwned 取消不变）。档位纯函数
@@ -2108,16 +2150,60 @@ final class SparseMediaCache: @unchecked Sendable {
         return max(0, Double(bytes) / rate - elapsed)
     }
 
+    /// 预载落点窗口块计划（2026-12-21 诊断定性）：
+    /// 旧版恒拉文件头 50MB，片头跳过落点 98 秒在
+    /// 3.3GB 文件约 4% 处（约 140MB），预载字节
+    /// 切集后基本用不上、播一下就缓冲。改：文件头
+    /// 只留 2 块供引擎 load 探测，其余预算拉落点
+    /// 窗口——落点字节按总长×落点秒/参考时长估算
+    /// （参考时长取本集时长，同剧集长相近），窗口
+    /// 起点回退 2 块吸收 VBR/集长差，100MB 窗口
+    /// 向前盖约 92MB。落点近文件头/无参考时长时
+    /// 退回从头连续拉（旧口径）。
+    static func preloadBlockIndices(
+        total: Int64, byteLimit: Int,
+        landingSeconds: Double,
+        referenceDuration: Double) -> [Int64] {
+        guard total > 0, byteLimit > 0 else { return [] }
+        let budget = max(
+            (Int64(byteLimit) + blockSize - 1) / blockSize, 1)
+        let lastIndex = (total - 1) / blockSize
+        guard landingSeconds > 0, referenceDuration > 0,
+              landingSeconds < referenceDuration else {
+            return Array(0..<min(budget, lastIndex + 1))
+        }
+        let estimated = Int64(
+            Double(total) * landingSeconds / referenceDuration)
+        let windowStart = max(
+            estimated / blockSize - 2, 0)
+        let headBlocks = min(Int64(2), budget)
+        // 落点窗口与文件头相接/重叠：连续拉即可。
+        guard windowStart > headBlocks else {
+            return Array(0..<min(budget, lastIndex + 1))
+        }
+        var indices = Array(0..<headBlocks)
+        var index = windowStart
+        while Int64(indices.count) < budget, index <= lastIndex {
+            indices.append(index)
+            index += 1
+        }
+        return indices
+    }
+
     /// 预载片头走稀疏缓存块：已落盘块直接复用计数，
     /// 缺块经单飞拉取落盘（含尾块供 MKV 索引探测），
     /// 不再与正式播放/缓存预拉重复拉同一片头。
-    /// 返回已备字节数（片头+尾块），不可缓存返回 0。
+    /// 落点窗口见 preloadBlockIndices。
+    /// 返回已备字节数（文件头+落点窗口+尾块），
+    /// 不可缓存返回 0。
     func prefetchHeadBlocks(
         identity: String, upstreamString: String,
         headers: [String: String], byteLimit: Int,
         yieldToFormalPlayback: Bool = false,
         paceContinuation: Bool = false,
         initialSegment: Bool = false,
+        landingSeconds: Double = 0,
+        referenceDuration: Double = 0,
         onProgress: (@Sendable (Int, Int64) -> Void)? = nil
     ) async -> Int {
         guard let upstream = URL(string: upstreamString) else { return 0 }
@@ -2137,12 +2223,19 @@ final class SparseMediaCache: @unchecked Sendable {
             return 0
         }
         let total = validated.total
-        let headBlocks = max(
-            (Int64(byteLimit) + Self.blockSize - 1) / Self.blockSize, 1)
+        let plan = Self.preloadBlockIndices(
+            total: total, byteLimit: byteLimit,
+            landingSeconds: landingSeconds,
+            referenceDuration: referenceDuration)
+        if let windowStart = plan.dropFirst(2).first,
+           windowStart > 2 {
+            log("预载落点窗口 落点\(Int(landingSeconds))s 参考时长\(Int(referenceDuration))s 窗口起始块\(windowStart) 计划块\(plan.count)")
+        }
         var prepared: Int64 = 0
-        var index: Int64 = 0
+        var planPosition = 0
         var breakState: String?
-        while index < headBlocks, !Task.isCancelled {
+        while planPosition < plan.count, !Task.isCancelled {
+            let index = plan[planPosition]
             let expected = min(Self.blockSize,
                                total - index * Self.blockSize)
             guard expected > 0 else { break }
@@ -2262,15 +2355,15 @@ final class SparseMediaCache: @unchecked Sendable {
                 }
                 if breakState != nil { break }
             }
-            index += 1
+            planPosition += 1
             noteHeadPrefetch(key: key, target: byteLimit,
                              prepared: Int(prepared), total: total,
-                             state: "进行中 块\(index)/\(headBlocks)")
+                             state: "进行中 块\(planPosition)/\(plan.count)")
             onProgress?(Int(prepared), total)
         }
         // 尾块（MKV Cues/时长探测常读尾部）。
         let lastIndex = (total - 1) / Self.blockSize
-        if lastIndex >= headBlocks, !Task.isCancelled {
+        if !plan.contains(lastIndex), !Task.isCancelled {
             let expected = min(Self.blockSize,
                                total - lastIndex * Self.blockSize)
             if hasBlock(key: key, index: lastIndex, expected: expected) {
@@ -2808,11 +2901,52 @@ final class SparseMediaCache: @unchecked Sendable {
 
     // MARK: - 进度条缓存区间（实际落盘）
 
-    /// 缓存条显示区间：只画从播放点（连续预缓存 anchor）
-    /// 起的连续已缓存段，整条连起来；散段（引擎探针/抽帧
-    /// 落的孤块）不画。anchor 块未落盘时在 ±2 块内找正式
-    /// 播放已落盘的连续段先画（时间比例与字节比例因 VBR
-    /// 有偏差，旧版 anchor 块缺失整条不画、看着没预缓存）。
+    /// 缓存条连续段筛选：画范围内全部连续落盘段，
+    /// 不只画 anchor 向前一段。旧版拖动/seek 后 anchor
+    /// 跟到新播放点，anchor 之前已预缓存完整的整段被
+    /// 丢弃，缓存条突然空出一大段（2026-12-21 拖到
+    /// 35 分钟）。引擎探针/抽帧落的孤立小段仍不画：
+    /// 连续段至少 3 个单位，或贴近 anchor（±2 单位，
+    /// 吸收 VBR 时间/字节比例偏差）才画。
+    static func cachedBarRuns(
+        units: [(start: Double, end: Double, present: Bool)],
+        anchor: Double, range: ClosedRange<Double>,
+        minimumRunUnits: Int = 3
+    ) -> [ClosedRange<Double>] {
+        guard !units.isEmpty else { return [] }
+        let anchorIndex = units.firstIndex {
+            anchor < $0.end
+        } ?? units.count - 1
+        var runs: [ClosedRange<Double>] = []
+        var runStartIndex: Int?
+        func finishRun(endIndex: Int) {
+            guard let startIndex = runStartIndex else { return }
+            runStartIndex = nil
+            let count = endIndex - startIndex + 1
+            let nearAnchor = startIndex - 2 <= anchorIndex
+                && anchorIndex <= endIndex + 2
+            guard count >= minimumRunUnits || nearAnchor
+            else { return }
+            let drawnStart = max(units[startIndex].start,
+                                 range.lowerBound)
+            let drawnEnd = min(units[endIndex].end,
+                               range.upperBound)
+            guard drawnEnd > drawnStart else { return }
+            runs.append(drawnStart...drawnEnd)
+        }
+        for (index, unit) in units.enumerated() {
+            if unit.present {
+                if runStartIndex == nil { runStartIndex = index }
+            } else {
+                finishRun(endIndex: index - 1)
+            }
+        }
+        finishRun(endIndex: units.count - 1)
+        return runs
+    }
+
+    /// 缓存条显示区间：范围内全部连续已缓存段整条
+    /// 连起来画（见 cachedBarRuns），散段不画。
     func cachedFractions(proxyURL: String?) -> [ClosedRange<Double>] {
         guard let key = resolvedKey(forPlaybackURL: proxyURL),
               let ctx = context(forKey: key) else { return [] }
@@ -2848,78 +2982,47 @@ final class SparseMediaCache: @unchecked Sendable {
                     atPath: PrebufferCacheService
                         .segmentsDirectory.path)) ?? [])
             var cursor = 0.0
-            var startIndex: Int?
-            var startFraction = 0.0
-            for (index, _) in segments.enumerated() {
-                let segStart = cursor / totalWeight
-                cursor += weights[index]
-                if anchor < cursor / totalWeight {
-                    startIndex = index
-                    startFraction = segStart
-                    break
+            let units: [(start: Double, end: Double,
+                         present: Bool)] = segments.enumerated()
+                .map { index, segment in
+                    let start = cursor / totalWeight
+                    cursor += weights[index]
+                    return (start: start,
+                            end: min(cursor / totalWeight, 1.0),
+                            present: onDisk.contains(
+                                PrebufferCacheService.cacheKey(
+                                    for: segment) + ".seg"))
                 }
-            }
-            guard let anchorIndex = startIndex else { return [] }
-            func exists(_ index: Int) -> Bool {
-                onDisk.contains(
-                    PrebufferCacheService.cacheKey(for: segments[index])
-                        + ".seg")
-            }
-            var start = anchorIndex
-            if !exists(start) {
-                guard let found = [1, -1, 2, -2].compactMap({ offset -> Int? in
-                    let candidate = anchorIndex + offset
-                    return segments.indices.contains(candidate)
-                        && exists(candidate) ? candidate : nil
-                }).first else { return [] }
-                start = found
-                startFraction = weights[..<start].reduce(0, +) / totalWeight
-            }
-            var endFraction = startFraction
-            var weightCursor = weights[..<start].reduce(0, +)
-            for index in start..<segments.count {
-                if !exists(index) { break }
-                weightCursor += weights[index]
-                endFraction = min(weightCursor / totalWeight, 1.0)
-            }
-            let drawnStart = max(startFraction, range.lowerBound)
-            let drawnEnd = min(endFraction, range.upperBound)
-            guard drawnEnd > drawnStart else { return [] }
-            return [drawnStart...drawnEnd]
+            return Self.cachedBarRuns(
+                units: units, anchor: anchor, range: range)
         }
         guard let meta = loadMeta(key), meta.total > 0 else { return [] }
-        let anchorByte = Int64(min(max(anchor, 0), 1)
-            * Double(meta.total))
-        let anchorIndex = anchorByte / Self.blockSize
         func expected(_ index: Int64) -> Int64 {
             min(Self.blockSize, meta.total - index * Self.blockSize)
         }
-        func present(_ index: Int64) -> Bool {
-            index >= 0 && expected(index) > 0
-                && hasBlock(key: key, index: index,
-                            expected: expected(index))
-        }
-        var index = anchorIndex
-        if !present(index) {
-            guard let found = [Int64(1), -1, 2, -2].first(where: {
-                present(anchorIndex + $0)
-            }) else { return [] }
-            index = anchorIndex + found
-        }
-        let startByte = index * Self.blockSize
-        var endByte = startByte
-        while present(index) {
-            endByte = index * Self.blockSize + expected(index)
-            index += 1
-            if endByte >= meta.total { break }
-        }
-        guard endByte > startByte else { return [] }
-        let drawnStart = max(Double(startByte) / Double(meta.total),
-                             range.lowerBound)
-        let drawnEnd = min(Double(endByte) / Double(meta.total),
-                           range.upperBound)
-        guard drawnEnd > drawnStart else { return [] }
-        return [drawnStart...drawnEnd]
+        // 只枚举与预缓存范围相交的块：范围外散块不画，
+        // 也不为画条逐块 stat 整集。
+        let firstIndex = max(
+            Int64(range.lowerBound * Double(meta.total))
+                / Self.blockSize, 0)
+        let lastIndex = min(
+            Int64(range.upperBound * Double(meta.total))
+                / Self.blockSize,
+            (meta.total - 1) / Self.blockSize)
+        guard lastIndex >= firstIndex else { return [] }
+        let units: [(start: Double, end: Double,
+                     present: Bool)] = (firstIndex...lastIndex)
+            .map { index in
+                let startByte = index * Self.blockSize
+                let endByte = startByte + expected(index)
+                return (start: Double(startByte) / Double(meta.total),
+                        end: Double(endByte) / Double(meta.total),
+                        present: hasBlock(
+                            key: key, index: index,
+                            expected: expected(index)))
+            }
+        return Self.cachedBarRuns(
+            units: units, anchor: anchor, range: range)
     }
 
     /// 全部落盘区间（含散段，预览命中判定用，不上缓存条）。

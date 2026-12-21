@@ -175,6 +175,54 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
                 aheadSeconds: nil))
     }
 
+    func testDemandMissYieldsPreloadOnlyDemandOrUnhealthy() {
+        // 播放点 80%、缓冲领先分数 2%、领先健康
+        // 20 秒：scrub 探索远读 65% 不让预载让路
+        // （2026-12-21 17:54 诊断块 537/525/800
+        // 非独占连环真停，50MB 不限速仍拉 36 秒）。
+        let total: Int64 = 100 * SparseMediaCache.blockSize
+        XCTAssertFalse(
+            SparseMediaCache.demandMissYieldsPreload(
+                missIndex: 65, total: total,
+                playheadFraction: 0.80,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 20))
+        // 需求窗内未命中（含片尾前沿前方现拉）领先
+        // 再高也让路。
+        XCTAssertTrue(
+            SparseMediaCache.demandMissYieldsPreload(
+                missIndex: 81, total: total,
+                playheadFraction: 0.80,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 20))
+        // 正式不健康：远读也让路。
+        XCTAssertTrue(
+            SparseMediaCache.demandMissYieldsPreload(
+                missIndex: 65, total: total,
+                playheadFraction: 0.80,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 3))
+        XCTAssertTrue(
+            SparseMediaCache.demandMissYieldsPreload(
+                missIndex: 65, total: total,
+                playheadFraction: 0.80,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 20, struggling: true))
+        XCTAssertTrue(
+            SparseMediaCache.demandMissYieldsPreload(
+                missIndex: 65, total: total,
+                playheadFraction: 0.80,
+                bufferAheadFraction: nil,
+                aheadSeconds: nil))
+        // 播放点未知退回旧口径让路。
+        XCTAssertTrue(
+            SparseMediaCache.demandMissYieldsPreload(
+                missIndex: 65, total: total,
+                playheadFraction: nil,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 20))
+    }
+
     func testPreloadYieldWaitCapInitialSegmentShort() {
         // 首段短让路防短集整集被拖完，续拉长让路。
         XCTAssertEqual(
@@ -609,5 +657,99 @@ extension SparseMediaCacheConcurrencyTests {
             SparseMediaCache.blockIndex(fromFileName: "meta.json"))
         XCTAssertNil(
             SparseMediaCache.blockIndex(fromFileName: "block-x.bin"))
+    }
+}
+
+/// 预载落点窗口（2026-12-21）：文件头留 2 块，
+/// 其余预算拉片头落点窗口。
+extension SparseMediaCacheConcurrencyTests {
+    func testPreloadBlockIndicesLandingWindow() {
+        // 3.3GB、落点 98 秒、参考时长 2798 秒：
+        // 估算落点约 115MB（块 28），回退 2 块
+        // 窗口从块 26 起（诊断实测落点块 35 在窗内），50MB 预算 13 块。
+        let total: Int64 = 3300 * 1024 * 1024
+        let plan = SparseMediaCache.preloadBlockIndices(
+            total: total, byteLimit: 50 * 1024 * 1024,
+            landingSeconds: 98, referenceDuration: 2798)
+        XCTAssertEqual(plan.count, 13)
+        XCTAssertEqual(Array(plan.prefix(2)), [0, 1])
+        XCTAssertEqual(plan[2], 26)
+        XCTAssertEqual(plan.last, 36)
+        // 首段 16MB 同窗口起点，续拉只补新块。
+        let head = SparseMediaCache.preloadBlockIndices(
+            total: total, byteLimit: 16 * 1024 * 1024,
+            landingSeconds: 98, referenceDuration: 2798)
+        XCTAssertEqual(head, [0, 1, 26, 27])
+    }
+
+    func testPreloadBlockIndicesFallsBackToHead() {
+        let total: Int64 = 3300 * 1024 * 1024
+        // 无片头点/无参考时长：从头连续。
+        XCTAssertEqual(
+            SparseMediaCache.preloadBlockIndices(
+                total: total, byteLimit: 16 * 1024 * 1024,
+                landingSeconds: 0, referenceDuration: 2798),
+            [0, 1, 2, 3])
+        XCTAssertEqual(
+            SparseMediaCache.preloadBlockIndices(
+                total: total, byteLimit: 16 * 1024 * 1024,
+                landingSeconds: 98, referenceDuration: 0),
+            [0, 1, 2, 3])
+        // 落点贴近文件头：连续拉盖住。
+        XCTAssertEqual(
+            SparseMediaCache.preloadBlockIndices(
+                total: total, byteLimit: 50 * 1024 * 1024,
+                landingSeconds: 5, referenceDuration: 2798),
+            Array(0..<13))
+    }
+}
+
+/// 缓存条连续段（2026-12-21）：预缓存完整后拖动
+/// anchor 跟到新点，anchor 前已落盘整段不得消失。
+extension SparseMediaCacheConcurrencyTests {
+    private func barUnits(
+        present: Set<Int>, count: Int = 100
+    ) -> [(start: Double, end: Double, present: Bool)] {
+        (0..<count).map { index in
+            (start: Double(index) / Double(count),
+             end: Double(index + 1) / Double(count),
+             present: present.contains(index))
+        }
+    }
+
+    func testCachedBarRunsKeepsSegmentBeforeAnchor() {
+        // 范围 3%...94% 已完整落盘，拖到 75% 后
+        // 整段仍画，不只画 75%...94%。
+        let runs = SparseMediaCache.cachedBarRuns(
+            units: barUnits(present: Set(3..<94)),
+            anchor: 0.75, range: 0.03...0.94)
+        XCTAssertEqual(runs.count, 1)
+        XCTAssertEqual(runs.first?.lowerBound ?? -1,
+                       0.03, accuracy: 0.0001)
+        XCTAssertEqual(runs.first?.upperBound ?? -1,
+                       0.94, accuracy: 0.0001)
+    }
+
+    func testCachedBarRunsShowsRealHoleAndDropsScatter() {
+        // 真洞把连续段分开如实画；远离 anchor 的
+        // 单块散段不画，anchor 附近小段保留。
+        var present = Set(3..<50)
+        present.formUnion(60..<94)
+        present.insert(55)
+        let runs = SparseMediaCache.cachedBarRuns(
+            units: barUnits(present: present),
+            anchor: 0.75, range: 0.03...0.94)
+        XCTAssertEqual(runs.count, 2)
+        XCTAssertEqual(runs.first?.upperBound ?? -1,
+                       0.50, accuracy: 0.0001)
+        XCTAssertEqual(runs.last?.lowerBound ?? -1,
+                       0.60, accuracy: 0.0001)
+
+        let early = SparseMediaCache.cachedBarRuns(
+            units: barUnits(present: [3, 4]),
+            anchor: 0.035, range: 0.03...0.94)
+        XCTAssertEqual(early.count, 1)
+        XCTAssertEqual(early.first?.upperBound ?? -1,
+                       0.05, accuracy: 0.0001)
     }
 }

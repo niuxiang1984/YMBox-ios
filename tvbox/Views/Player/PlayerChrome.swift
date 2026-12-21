@@ -470,11 +470,11 @@ enum PreloadProgressMath {
     /// 切集不等续拉完成。
     static let headTargetBytes = 16 * 1024 * 1024
 
-    /// 预拉总目标（2026-12-21 用户定先改 50MB 试）：
-    /// 晚触发+无备机后首段登记再续拉到 50MB，
-    /// 百分比分母即此目标，100%=50MB 落盘
+    /// 预拉总目标（2026-12-21 用户定改 100MB 试）：
+    /// 晚触发+无备机后首段登记再续拉到 100MB，
+    /// 百分比分母即此目标，100%=100MB 落盘
     /// （短集按总长取小，无备机）。
-    static let targetBytes = 50 * 1024 * 1024
+    static let targetBytes = 100 * 1024 * 1024
 
     static func fraction(fetchedBytes: Int, targetBytes: Int,
                          totalBytes: Int64) -> Double {
@@ -490,7 +490,7 @@ enum PreloadProgressMath {
         String(format: "%.2f%%", min(max(fraction, 0), 1) * 100)
     }
 
-    /// 100% 判定（无备机）：预拉满 50MB 目标即就绪，
+    /// 100% 判定（无备机）：预拉满 100MB 目标即就绪，
     /// 切集正式 load 命中缓存；预拉 0KB
     /// 永不报满，走限次重备/正式解析。
     static func isReady(fraction: Double,
@@ -548,7 +548,7 @@ enum StandbyBufferPolicy {
 /// 短集整集在窗内。
 enum StandbyDeferPolicy {
     /// 触发/显示剩余阈值（媒体秒）：片尾标记前
-    /// 600 秒，2 倍速约 300 墙钟秒余量拉 50MB。
+    /// 600 秒，2 倍速约 300 墙钟秒余量拉 100MB。
     static func standbyStartRemaining(
         outroSeconds: Int) -> Double {
         600 + Double(max(outroSeconds, 0))
@@ -2114,6 +2114,13 @@ struct PlayerSeekBar: View {
 
     @State private var dragging = false
     @State private var dragSeconds: Double = 0
+    /// 手势是否仍在触摸中：SwiftUI DragGesture 被系统
+    /// 取消（控制栏自动隐藏关命中、第二指、弹窗抢占）
+    /// 时不走 onEnded，只靠 dragging 会把拖动秒数冻结
+    /// 在进度条和时间数字上（画面继续播，2026-12-21
+    /// 卡 35 分钟）。GestureState 取消时自动复位，
+    /// 用它识别取消并清状态。
+    @GestureState private var gestureTouching = false
 
     private var displaySeconds: Double { dragging ? dragSeconds : currentTime }
     private var progress: CGFloat {
@@ -2212,6 +2219,9 @@ struct PlayerSeekBar: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($gestureTouching) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         guard duration > 0 else { return }
                         dragging = true
@@ -2228,6 +2238,24 @@ struct PlayerSeekBar: View {
             .opacity(duration > 0 ? 1 : 0.5)
         }
         .frame(height: 44)
+        .onChange(of: gestureTouching) { _, touching in
+            guard !touching, dragging else { return }
+            // 延后一拍：正常松手 onEnded 先清 dragging，
+            // 这里复查仍 dragging 才是手势被取消，只清
+            // 预览不落地 seek，进度回到真实播放时钟。
+            Task { @MainActor in
+                guard dragging, !gestureTouching else { return }
+                dragging = false
+                onScrubbing(nil)
+            }
+        }
+        .onDisappear {
+            // 视图被摘掉（切集/错误层/退出）时手势不会
+            // 再回调，拖动预览必须在这里释放。
+            guard dragging else { return }
+            dragging = false
+            onScrubbing(nil)
+        }
         .accessibilityLabel("播放进度")
         .accessibilityValue("\(displaySeconds.durationString) / \(duration.durationString)")
     }

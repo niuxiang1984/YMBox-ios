@@ -329,6 +329,29 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyInFlight && standbyURLString == urlString
     }
 
+    /// 预载命中一次性标记：详情消费预备结果时登记地址，
+    /// 正式 load 同地址时降探测（文件头+落点已落盘，
+    /// 探针读本地缓存，8MiB/5s 纯等量；降 2MiB/2s
+    /// 压切集首帧，2026-12-21 用户选）。标记只认
+    /// 精确地址、60 秒过期、消费即清，冷起播/正式
+    /// 解析地址不命中保持 8MiB/5s。风险：多轨 MKV
+    /// 晚解析音轨/字幕轨可能漏，真机验轨列表。
+    private static var preloadHitURLString: String?
+    private static var preloadHitAt = Date.distantPast
+
+    static func notePreloadHit(urlString: String) {
+        preloadHitURLString = urlString
+        preloadHitAt = Date()
+    }
+
+    private static func consumePreloadHit(url: URL) -> Bool {
+        guard preloadHitURLString == url.absoluteString,
+              Date().timeIntervalSince(preloadHitAt) < 60
+        else { return false }
+        preloadHitURLString = nil
+        return true
+    }
+
     /// 备机真实数据诊断：就绪/在途/失败/起播点/缓冲到/
     /// 地址形态。No response 时与探活/片头状态对账。
     static var standbyDiagnosticLine: String {
@@ -872,7 +895,10 @@ final class AetherPlayerSessionController: ObservableObject {
         // forwardBufferSegments 6（默认 10 段约 40s，起播期
         // 生产者抢带宽）；拖动预览开关开时后台预生成预览帧、跳过 MKV
         // 附件读取，首帧优先。
-        let profile = Self.startupProfile(url: url, isLive: currentIsLive)
+        let profile = Self.startupProfile(
+            url: url, isLive: currentIsLive,
+            preloadHit: !currentIsLive
+                && Self.consumePreloadHit(url: url))
         if let probesize = profile.probesize {
             options.probesize = probesize
         }
@@ -970,7 +996,9 @@ final class AetherPlayerSessionController: ObservableObject {
         var note: String
     }
 
-    nonisolated static func startupProfile(url: URL, isLive: Bool) -> StartupProfile {
+    nonisolated static func startupProfile(
+        url: URL, isLive: Bool, preloadHit: Bool = false
+    ) -> StartupProfile {
         let ext = url.pathExtension.lowercased()
         let audioExtensions = ["mp3", "m4a", "aac", "flac", "wav",
                                "ogg", "oga", "opus", "wma"]
@@ -1005,6 +1033,16 @@ final class AetherPlayerSessionController: ObservableObject {
                 nativeRemoteHLS: false,
                 note: "m3u8 probesize=2MiB analyze=2s 摄取优先nativeRemoteHLS=关")
         }
+        if preloadHit {
+            // 预载命中降探测：文件头+片头落点已落盘，
+            // 探针读本地缓存不等网络，2MiB/2s 压
+            // load→首帧（实测 1.1–2.0 秒大头在此）；
+            // 冷起播保持 8MiB/5s 防多轨漏解析。
+            return StartupProfile(
+                probesize: 2 * 1024 * 1024,
+                maxAnalyzeDurationMicroseconds: 2_000_000,
+                note: "直链/网盘原画 预载命中降探测 probesize=2MiB analyze=2s")
+        }
         return StartupProfile(
             probesize: 8 * 1024 * 1024,
             maxAnalyzeDurationMicroseconds: 5_000_000,
@@ -1038,7 +1076,8 @@ final class AetherPlayerSessionController: ObservableObject {
     func stop() {
         Self.releaseStandby()
         PowerDiagnosticMonitor.shared.sessionEnded()
-        SparseMediaCache.shared.cancelPrefetch(reason: "退出播放器")
+        SparseMediaCache.shared.cancelPrefetch(
+            reason: "退出播放器", formalPlaybackEnded: true)
         continuousCacheURL = nil
         cachedFractions = []
         loadTask?.cancel(); loadTask = nil
@@ -2805,6 +2844,7 @@ final class AetherPlayerSessionController: ObservableObject {
                                source: String,
                                startPosition: Double = 0,
                                showKeys: [String] = []) {}
+    static func notePreloadHit(urlString: String) {}
     static var standbyDiagnosticLine: String { "备机 无AetherEngine" }
     func applyPlayScale(_ mode: PlayScaleMode) {}
     func togglePictureInPicture() {}
@@ -3279,6 +3319,9 @@ struct AetherPlayerContentView: View {
         }
         .onChange(of: urlString) { _, _ in
             endBoost()
+            // 切集/换线清拖动预览：上一集拖动状态若被
+            // 手势取消吞掉，预览秒数会冻结新集进度条。
+            scrubPreviewSeconds = nil
             scrubPreviewImage = nil
             seekPreviewFallback.configure(
                 urlString: urlString, headers: headers)
@@ -3353,6 +3396,7 @@ struct AetherPlayerContentView: View {
 
     private func handleDisappear() {
         endBoost()
+        scrubPreviewSeconds = nil
         // 画面适配会话标记随播放页退出清零：视图若被
         // 复用播另一部剧，不把本剧手设迁移过去。
         aspectLoadedKeys = []

@@ -1001,7 +1001,7 @@ class DetailViewModel: ObservableObject {
                   self.selectedFlag == flag,
                   self.selectedEpisodeIndex == index else { return }
             AppDiagnosticStore.shared.appendPreloadNote(
-                "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 预拉上限50MB")
+                "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 预拉上限100MB")
             self.startWatchPreloadReady(
                 key: key, index: index, source: "详情预载",
                 requirePlayingPrevious: false)
@@ -1082,8 +1082,8 @@ class DetailViewModel: ObservableObject {
     /// 上游；普通集预缓存没完成（含不可用/达
     /// 上限/未拉满）就不预载，到片尾走自动切集
     /// 正式解析。触发即显示百分比，100% 变绿。
-    /// 预拉首段 16MB 登记后续拉到 50MB
-    /// （2026-12-21 用户定先改 50MB 试），不起备机（用户
+    /// 预拉首段 16MB 登记后续拉到 100MB
+    /// （2026-12-21 用户定改 100MB 试），不起备机（用户
     /// 2026-12-21：画面卡顿定位备机 load 接入，
     /// 声音连续；切集正式 load 命中首段缓存）。
     private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
@@ -1258,7 +1258,7 @@ class DetailViewModel: ObservableObject {
         let inDisplayWindow = !StandbyDeferPolicy.shouldDefer(
             remaining: remaining, outroSeconds: outroSeconds)
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集晚触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉50MB 无备机 预缓存已完成=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集同档一并预载" : "") 串行队列 "
+            "预载下一集晚触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉100MB 无备机 预缓存已完成=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集同档一并预载" : "") 串行队列 "
             + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
         let byteLimit = PreloadProgressMath.targetBytes
@@ -1270,7 +1270,7 @@ class DetailViewModel: ObservableObject {
                 visible: inDisplayWindow)
         }
         // 百分比 100% 判定与预备并行等：续拉满
-        // 50MB 即置 100% 变绿（无备机）。
+        // 100MB 即置 100% 变绿（无备机）。
         startWatchPreloadReady(
             key: key, index: nextIndex, source: "预载下一集",
             requirePlayingPrevious: true)
@@ -1310,7 +1310,7 @@ class DetailViewModel: ObservableObject {
     }
 
     /// 预载百分比 100% 判定（无备机，用户
-    /// 2026-12-21 定）：预拉满 50MB 目标
+    /// 2026-12-21 定）：预拉满 100MB 目标
     /// （短集按总长）即置 100% 变绿，切集正式
     /// load 命中首段缓存。预拉 0KB 不报满：
     /// 下一集保留内部跟踪并由调度限次重备，
@@ -1353,7 +1353,7 @@ class DetailViewModel: ObservableObject {
                     AppDiagnosticStore.shared.appendPreloadNote(
                         "\(source)就绪100% 第\(index + 1)集 "
                         + "预拉\(prepared.fetchedBytes / 1024)KB "
-                        + "50MB就绪无备机")
+                        + "100MB就绪无备机")
                     return
                 }
                 // 预拉 0KB：无备机兜底，不报满。下一集
@@ -1428,7 +1428,7 @@ class DetailViewModel: ObservableObject {
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
         guard preparedPlaybacks[key] == nil else { return true }
         // 进度从预载触发起正常显示推进；解析失败/
-        // 取消清除；续拉满 50MB 置 100%（无备机，
+        // 取消清除；续拉满 100MB 置 100%（无备机，
         // watchPreloadReady 判定）。
         PreloadProgressModel.shared.begin(key: key, targetBytes: byteLimit)
         var preloadSucceeded = false
@@ -1564,13 +1564,22 @@ class DetailViewModel: ObservableObject {
                             tmdbTitleForSkipMarks]
             .map { AppSettings.skipMarks(show: $0).intro }
             .max() ?? 0
+        // 直链预载落点：正式起播跳片头点（详情预载
+        // 同集续播点更靠后取续播点），预拉窗口对准
+        // 落点而非文件头（2026-12-21：第 10 集落点
+        // 98 秒约 140MB，文件头 50MB 用不上缓冲）。
+        // 参考时长取本集时长估算落点字节。
+        let landingSeconds = index == selectedEpisodeIndex
+            ? max(Double(introSeconds), resumeSeconds)
+            : Double(introSeconds)
+        let referenceDuration = lastKnownDurationSeconds
         // 首段 16MB 先拉完登记可消费，再续拉到
-        // 50MB（2026-12-21 用户定先改 50MB 试）：
+        // 100MB（2026-12-21 用户定改 100MB 试）：
         // 晚触发+无备机，续拉不限速只让路；
-        // 拉满 50MB 即 100%。
+        // 拉满 100MB 即 100%。
         let initialLimit = min(byteLimit, initialLimit)
         // 预拉终点不越片尾（HLS 按 EXTINF 精确截停；
-        // 直链靠 50MB 上限，短集整集拉完含片尾
+        // 直链靠 100MB 上限，短集整集拉完含片尾
         // 属边界）。
         let outroSeconds = skipOutroSecondsMax
         var fetched = 0
@@ -1589,6 +1598,8 @@ class DetailViewModel: ObservableObject {
                 // <15 之间触发即暂停 30 秒，短集下集
                 // 整集没预载（2026-12-20 22:44）。
                 initialSegment: true,
+                landingSeconds: landingSeconds,
+                referenceDuration: referenceDuration,
                 onProgress: reportProgress)
             usedSparseHead = fetched > 0
         }
@@ -1644,8 +1655,8 @@ class DetailViewModel: ObservableObject {
             + " 地址形态\(PrebufferCacheService.isOwnProxyURL(finalURL) ? (SparseMediaCache.cacheKey(fromProxyURL: finalURL) != nil ? "自家缓存代理" : "自家纯转发代理无k") : "直连")"
             + " 续拉\(byteLimit > initialLimit ? "待续" : "无需")"
             + " @\(ISO8601DateFormatter().string(from: Date()))"
-        // 续拉：byteLimit 50MB>initialLimit 16MB，
-        // 首段登记后继续补到 50MB：
+        // 续拉：byteLimit 100MB>initialLimit 16MB，
+        // 首段登记后继续补到 100MB：
         // 已登记可消费，续拉只补落盘块/分片。
         // 切集消费后继续拉即当前集片头预缓存；退出/
         // 换目标 cancelPreloads 取消本任务即停。直链
@@ -1671,6 +1682,8 @@ class DetailViewModel: ObservableObject {
                         headers: headers, byteLimit: byteLimit,
                         yieldToFormalPlayback: true,
                         paceContinuation: true,
+                        landingSeconds: landingSeconds,
+                        referenceDuration: referenceDuration,
                         onProgress: reportProgress)
             } else if isHLS {
                 continuationPath = "HLS续拉"
@@ -1713,7 +1726,7 @@ class DetailViewModel: ObservableObject {
                 + " 已拉\(fetched / 1024)KB 取消\(Task.isCancelled)")
         }
         // 预备已登记即留百分比等 100% 判定
-        // （续拉满 50MB 即 100%，无备机）。
+        // （续拉满 100MB 即 100%，无备机）。
         preloadSucceeded = true
         return true
     }
@@ -1962,6 +1975,10 @@ class DetailViewModel: ObservableObject {
             "地址发布 预载命中 已拉\(prepared.fetchedBytes / 1024)KB"
             + " k\(SparseMediaCache.cacheKey(fromProxyURL: prepared.playURL) != nil)"
             + " 地址\(AppDiagnosticStore.maskedURL(prepared.playURL))")
+        // 预载命中降探测标记：正式 load 同地址走
+        // 2MiB/2s（文件头+落点已落盘），冷起播不变。
+        AetherPlayerSessionController.notePreloadHit(
+            urlString: prepared.playURL)
         assignPlayUrl(prepared.playURL)
         endResolveTracking(outcome: "预载命中不挂占位")
         return true

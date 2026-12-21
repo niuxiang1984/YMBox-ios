@@ -734,6 +734,7 @@ struct AVPlayerContentView: View {
         }
         .onChange(of: urlString) { _, _ in
             endBoost()
+            scrubPreviewSeconds = nil
             syncRateFromSettings()
             setupPlayer()
             seekPreview.configure(urlString: urlString, headers: headers)
@@ -776,6 +777,7 @@ struct AVPlayerContentView: View {
         }
         .onDisappear {
             endBoost()
+            scrubPreviewSeconds = nil
             // 画面适配会话标记随播放页退出清零：视图若被
             // 复用播另一部剧，不把本剧手设迁移过去。
             aspectLoadedKeys = []
