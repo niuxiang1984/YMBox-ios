@@ -78,7 +78,7 @@ final class PlayerChromeStateTests: XCTestCase {
     }
 
     func testPreloadProgressMathCapsBelowHundred() {
-        // 预拉满目标封顶 99.99%，真 100% 等备机就绪。
+        // 预拉满目标封顶 99.99%，拉满判定置真 100%。
         XCTAssertEqual(
             PreloadProgressMath.fraction(
                 fetchedBytes: 200, targetBytes: 200, totalBytes: 5000),
@@ -94,18 +94,16 @@ final class PlayerChromeStateTests: XCTestCase {
             0.9999, accuracy: 0.00001)
         XCTAssertEqual(PreloadProgressMath.text(fraction: 1), "100.00%")
         XCTAssertEqual(PreloadProgressMath.text(fraction: 0.5), "50.00%")
-        // 预拉 0KB 直连待命：备机就绪即 100%，未就绪不报满。
+        // 无备机：预拉 0KB 永不报满，走重备/正式解析。
+        XCTAssertFalse(PreloadProgressMath.isReady(
+            fraction: 0, fetchedBytes: 0))
+        XCTAssertFalse(PreloadProgressMath.isReady(
+            fraction: 0.9999, fetchedBytes: 0))
+        // 首段拉满即 100%，半拉不报满。
+        XCTAssertFalse(PreloadProgressMath.isReady(
+            fraction: 0.5, fetchedBytes: 100))
         XCTAssertTrue(PreloadProgressMath.isReady(
-            fraction: 0, fetchedBytes: 0, standbyReady: true))
-        XCTAssertFalse(PreloadProgressMath.isReady(
-            fraction: 0, fetchedBytes: 0, standbyReady: false))
-        // 有预拉数据仍须拉满+备机就绪，半拉不报满。
-        XCTAssertFalse(PreloadProgressMath.isReady(
-            fraction: 0.5, fetchedBytes: 100, standbyReady: true))
-        XCTAssertTrue(PreloadProgressMath.isReady(
-            fraction: 0.9999, fetchedBytes: 200, standbyReady: true))
-        XCTAssertFalse(PreloadProgressMath.isReady(
-            fraction: 0.9999, fetchedBytes: 200, standbyReady: false))
+            fraction: 0.9999, fetchedBytes: 200))
     }
 
     func testZeroKBPreloadRetryPolicyBudgetAndBackoff() {
@@ -129,9 +127,9 @@ final class PlayerChromeStateTests: XCTestCase {
     }
 
     func testStandbyDeferPolicyDefersEarlyPreload() {
-        // 预缓存早完成、剩余 2088 秒触发预载：备机
-        // 推迟，只预拉不起第二引擎；剩余到片尾+300
-        // 秒起机，短集剩余 60 秒不推迟。
+        // 晚触发/显示窗阈值：剩余 2088 秒窗外不
+        // 触发不显示；剩余到片尾+300 秒进窗，
+        // 短集剩余 60 秒在窗内。
         XCTAssertEqual(
             StandbyDeferPolicy.standbyStartRemaining(
                 outroSeconds: 143), 443)

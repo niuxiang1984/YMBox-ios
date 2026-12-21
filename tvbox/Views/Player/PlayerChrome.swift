@@ -445,9 +445,9 @@ struct PlaybackFailureView: View {
 }
 
 /// 预载百分比纯计算：分母取预拉目标与文件总长较小者
-/// （短集整集不足 200MB 也能到 100%）；预拉满但备机
-/// 未就绪封顶 99.99%，真 100% 须备机可接管（旧就绪
-/// 提示同口径，只预拉不报就绪）。
+/// （短集整集不足目标也能到 100%）；内部进度封顶
+/// 99.99%，首段拉满判定置真 100%（无备机，用户
+/// 2026-12-21 定：备机 load 接入画面卡顿）。
 /// 进度条片头/片尾小标记位置（对齐 Rex）：片头结束处
 /// 与片尾开始处各一竖标记；无设置/时长未知不画。
 enum SkipMarkMath {
@@ -470,7 +470,7 @@ enum PreloadProgressMath {
     /// 时代形态）：只拉首段约 16MB 就停，不再续拉
     /// 到 50MB——续拉持续几十秒+备机长待命正是
     /// 预载一加速就卡的负荷来源。百分比
-    /// 分母即此目标，100%=首段落盘+备机就绪。
+    /// 分母即此目标，100%=首段落盘（无备机）。
     static let headTargetBytes = 16 * 1024 * 1024
 
     static func fraction(fetchedBytes: Int, targetBytes: Int,
@@ -487,13 +487,12 @@ enum PreloadProgressMath {
         String(format: "%.2f%%", min(max(fraction, 0), 1) * 100)
     }
 
-    /// 100% 判定：常规路径须预拉满且备机就绪；预拉
-    /// 0KB 的直连待命没有落盘进度可报，备机已 load
-    /// 就绪即真就绪（线路二 2026-12-19 诊断：预拉
-    /// 0KB、备机缓冲到 149s，百分比却被清掉不显示）。
-    static func isReady(fraction: Double, fetchedBytes: Int,
-                        standbyReady: Bool) -> Bool {
-        standbyReady && (fraction >= 0.999 || fetchedBytes == 0)
+    /// 100% 判定（无备机）：首段预拉满即就绪，
+    /// 切集正式 load 命中首段缓存；预拉 0KB
+    /// 永不报满，走限次重备/正式解析。
+    static func isReady(fraction: Double,
+                        fetchedBytes: Int) -> Bool {
+        fetchedBytes > 0 && fraction >= 0.999
     }
 }
 
@@ -538,24 +537,15 @@ enum StandbyBufferPolicy {
     static let watchdogSeconds: TimeInterval = 150
 }
 
-/// 备机推迟起机（2026-12-21 预载仍卡）：预缓存
-/// 早完成时下一集预载在剩余 2000+ 秒就触发，解析+
-/// 预拉有让路/限速管得住，备机引擎 load+待命缓冲
-/// 是第二引擎 demux/探尾/缓冲 demand，非
-/// preloadOwned、让路真停取消不到，与正式生产者
-/// （领先上限约 20 墙钟秒）抢代理喂数/CPU，预载
-/// 一开始就卡约 10 秒。剩余还长时只解析+预拉
-/// 16MB 首段落盘、百分比内部封顶 99.99% 且
-/// 不显示（用户 2026-12-21：百分比等离片尾
-/// 5 分钟再开始显示），备机等剩余到
-/// 片尾+300 秒（与预缓冲关预载触发阈值同口径）
-/// 再起：备机 load 数秒就绪，临近切集仍秒切，
-/// 百分比 100% 只是晚到。短集/临近片尾触发
-/// 剩余已在阈值内，不推迟。
+/// 预载晚触发/百分比显示窗阈值（2026-12-21
+/// 用户定）：剩余到片尾+300 秒（离片尾
+/// 5 分钟）才触发下一集预载并显示百分比，
+/// 此前正式播放完全不被预载挤。无备机后
+/// 此阈值只管触发与显示，不再管备机起机。
+/// 短集整集在窗内。
 enum StandbyDeferPolicy {
-    /// 备机起机剩余阈值（媒体秒）：片尾标记前
-    /// 300 秒起备机，2 倍速约 150 墙钟秒余量，
-    /// 慢线备机 load+继续缓冲窗也够。
+    /// 触发/显示剩余阈值（媒体秒）：片尾标记前
+    /// 300 秒，2 倍速约 150 墙钟秒余量拉首段。
     static func standbyStartRemaining(
         outroSeconds: Int) -> Double {
         300 + Double(max(outroSeconds, 0))
@@ -579,8 +569,8 @@ enum StandbyDeferPolicy {
 final class PreloadProgressModel: ObservableObject {
     static let shared = PreloadProgressModel()
     @Published private(set) var fraction: Double?
-    /// 百分比是否已到显示窗（剩余≤片尾+300 秒，
-    /// 与备机起机同阈值）：窗外内部照常跟踪供
+    /// 百分比是否已到显示窗（剩余≤片尾+300 秒）：
+    /// 窗外内部照常跟踪供
     /// 100% 判定/诊断，底栏不露（用户
     /// 2026-12-21：离片尾 5 分钟再开始显示）。
     @Published private(set) var isVisible = false

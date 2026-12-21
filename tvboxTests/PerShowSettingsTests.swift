@@ -126,10 +126,24 @@ final class PerShowSettingsTests: XCTestCase {
         XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: true,
             duration: 2700, remaining: 2000, outroSeconds: 120))
-        // 预缓存真完成放行（普通集串行口径不变）。
-        XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
+        // 晚触发：预缓存真完成但剩余还长（窗外）
+        // 不放行，不提前解析/预拉挤正式播放。
+        XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: true, prebufferEnabled: true,
             duration: 2700, remaining: 2000, outroSeconds: 120))
+        // 剩余到片尾+300 秒窗内且预缓存真完成放行
+        // （片尾 143 秒阈值 443，边界含等号）。
+        XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
+            precacheFinished: true, prebufferEnabled: true,
+            duration: 2700, remaining: 443, outroSeconds: 143))
+        XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
+            precacheFinished: true, prebufferEnabled: true,
+            duration: 2700, remaining: 444, outroSeconds: 143))
+        // 窗内预缓存没完成仍不放行（串行口径不变，
+        // 到片尾正式解析）。
+        XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
+            precacheFinished: false, prebufferEnabled: true,
+            duration: 2700, remaining: 443, outroSeconds: 143))
         // 预缓冲关：短集也按剩余阈值，不提前抢起播。
         XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: false,
@@ -137,5 +151,22 @@ final class PerShowSettingsTests: XCTestCase {
         XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: false,
             duration: 60, remaining: 55, outroSeconds: 0))
+    }
+
+    func testPreparedConsumableWhileWaitingInflight() {
+        // 等待在途预载轮询判定（无备机）：首段
+        // 落盘即消费正式 load 命中缓存，不等任务
+        // 整份结束（2026-12-21 16:15 诊断等满
+        // 8 秒超时转正式解析）。
+        XCTAssertTrue(DetailViewModel.preparedIsConsumable(
+            fetchedBytes: 11 * 1024 * 1024, ageSeconds: 7))
+        XCTAssertTrue(DetailViewModel.preparedIsConsumable(
+            fetchedBytes: 4 * 1024 * 1024, ageSeconds: 2))
+        // 0KB 不消费不清登记，继续等/重备。
+        XCTAssertFalse(DetailViewModel.preparedIsConsumable(
+            fetchedBytes: 0, ageSeconds: 2))
+        // 备好超 30 分钟过期不消费。
+        XCTAssertFalse(DetailViewModel.preparedIsConsumable(
+            fetchedBytes: 16 * 1024 * 1024, ageSeconds: 1800))
     }
 }

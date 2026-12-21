@@ -3385,8 +3385,22 @@ final class SparseMediaCache: @unchecked Sendable {
         }
     }
 
-    func cancelPrefetch(reason: String, keepSuspended: Bool = false) {
+    func cancelPrefetch(reason: String, keepSuspended: Bool = false,
+                        formalPlaybackEnded: Bool = false) {
         lock.lock()
+        if formalPlaybackEnded {
+            // 退出播放器：正式播放状态一并清掉。旧版
+            // 只停预缓存，prefetchPlaying/领先残留，
+            // 退出后详情预载被当播放期预载压到最低档
+            // 0.75MB/s（2026-12-21 16:15/16:39 诊断，
+            // 无正式播放本该不限速）。卡顿让路等播放
+            // 中停预缓存不传此参，状态保留继续让路。
+            prefetchPlaying = false
+            lastReportedPlaying = false
+            playbackBufferAheadSeconds = nil
+            playbackStruggling = false
+            promotedPreloadKey = nil
+        }
         let had = prefetchTask != nil
         prefetchGeneration += 1
         prefetchTask?.cancel()

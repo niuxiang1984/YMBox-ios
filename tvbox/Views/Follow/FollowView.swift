@@ -118,7 +118,14 @@ struct FollowView: View {
                     Button {
                         manageOpen = true
                     } label: {
-                        Image(systemName: "calendar.badge.gearshape")
+                        // calendar.badge.gearshape 不是有效 SF Symbol，
+                        // 系统渲染成空圆（用户 2026-12-21 截图右上角
+                        // 管理钮无图标）；改竖排三点，与首页顶栏
+                        // 搜索设置钮同形态。
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .rotationEffect(.degrees(90))
                     }
                     .accessibilityLabel("管理追剧")
                 }
