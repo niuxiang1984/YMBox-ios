@@ -341,6 +341,8 @@ final class PrebufferCacheService {
         introSeconds: Int = 0,
         yieldToFormalPlayback: Bool = false,
         initialSegment: Bool = false,
+        pacePreload: Bool = true,
+        stopAtCacheLimit: Bool = false,
         onProgress: (@Sendable (Int) -> Void)? = nil
     ) async -> Int {
         // 已是自家代理 playlist（预载先改写再预拉的
@@ -357,6 +359,8 @@ final class PrebufferCacheService {
                 introSeconds: introSeconds,
                 yieldToFormalPlayback: yieldToFormalPlayback,
                 initialSegment: initialSegment,
+                pacePreload: pacePreload,
+                stopAtCacheLimit: stopAtCacheLimit,
                 onProgress: onProgress)
         }
         if Self.isHLS(urlString),
@@ -368,6 +372,8 @@ final class PrebufferCacheService {
                 introSeconds: introSeconds,
                 yieldToFormalPlayback: yieldToFormalPlayback,
                 initialSegment: initialSegment,
+                pacePreload: pacePreload,
+                stopAtCacheLimit: stopAtCacheLimit,
                 onProgress: onProgress)
         }
         // 直链 heads 兜底同让路：整段 Range 一拉最高
@@ -517,6 +523,8 @@ final class PrebufferCacheService {
         outroSeconds: Int = 0, introSeconds: Int = 0,
         yieldToFormalPlayback: Bool = false,
         initialSegment: Bool = false,
+        pacePreload: Bool = true,
+        stopAtCacheLimit: Bool = false,
         onProgress: (@Sendable (Int) -> Void)? = nil
     ) async -> Int {
         let config = URLSessionConfiguration.ephemeral
@@ -556,6 +564,8 @@ final class PrebufferCacheService {
                 introSeconds: introSeconds,
                 yieldToFormalPlayback: yieldToFormalPlayback,
                 initialSegment: initialSegment,
+                pacePreload: pacePreload,
+                stopAtCacheLimit: stopAtCacheLimit,
                 onProgress: onProgress)
         }
         // 并行分片预取（4 路）：旧版串行逐片拉，采集源
@@ -585,16 +595,28 @@ final class PrebufferCacheService {
         if index >= endIndex { index = 0 }
         var consecutiveZeroWindows = 0
         var firstZeroStatuses: [Int] = []
-        // 播放中下一集 HLS 限速预拉单路（2026-12-22
-        // 用户定 prewarm+限速预拉）：限速按连接
-        // 挂起，4 路并行等于 4×2MB/s 又成全速冲；
-        // 单片串行封顶 2MB/s，窗口间查让路——
-        // 正式卡顿/领先不足时暂停预拉。
+        // 播放中下一集 HLS 首段慢速单路
+        // （2026-12-22 用户定，对齐 UZN）：
+        // 限速按连接挂起，4 路并行等于
+        // 4×2MB/s 又成全速冲，首段单片串行
+        // 封顶 2MB/s；首段就绪后转预缓存
+        // （pacePreload=false）恢复 4 路不限速
+        // 持续拉到片尾，窗口间仍查让路——
+        // 正式卡顿/领先不足时暂停。
         let preloadKey = SparseMediaCache.cacheKey(
             fromProxyURL: playlistURL.absoluteString) ?? ""
-        let windowSize = yieldToFormalPlayback ? 1 : 4
+        let windowSize = (yieldToFormalPlayback
+            && pacePreload) ? 1 : 4
         while index < endIndex, fetched < byteLimit,
               !Task.isCancelled {
+            if stopAtCacheLimit,
+               SparseMediaCache.shared.totalCachedBytes()
+                   >= currentLimitBytes {
+                AppDiagnosticStore.shared.appendCacheNote(
+                    "下一集预缓存达缓存上限"
+                    + "\(currentLimitBytes / 1024 / 1024)MB 停续拉")
+                break
+            }
             if yieldToFormalPlayback {
                 await Self.waitPreloadYield(
                     key: preloadKey,
@@ -613,7 +635,7 @@ final class PrebufferCacheService {
                         // 只计 2xx 非空分片：代理转上游拒绝
                         // 回 502 空体旧版计 0 尚可，带错误体
                         // 时会把错误页字节算成预拉进度。
-                        if yieldToFormalPlayback {
+                        if yieldToFormalPlayback, pacePreload {
                             var request = URLRequest(url: url)
                             request.timeoutInterval = 30
                             let result = await RangeBlockFetcher
@@ -656,7 +678,8 @@ final class PrebufferCacheService {
             }
             fetched += windowResult.bytes
             onProgress?(fetched)
-            if yieldToFormalPlayback, windowResult.bytes > 0 {
+            if yieldToFormalPlayback, pacePreload,
+               windowResult.bytes > 0 {
                 let delay = SparseMediaCache.shared
                     .preloadPaceDelay(
                         bytes: Int64(windowResult.bytes),

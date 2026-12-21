@@ -73,15 +73,21 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
     }
 
     func testNextEpisodePreloadPaceAndTarget() {
-        // 播放中下一集 prewarm+限速预拉：单路
-        // 2MB/s、目标 128MB，不开备机全速冲。
+        // 播放中下一集：80% 晚触发后首段单路
+        // 慢速 2MB/s、首段拉完即就绪挂备机
+        // 持续拉预缓存（对齐 UZN 闪电就绪）。
         XCTAssertEqual(
             SparseMediaCache
                 .nextEpisodePreloadPaceBytesPerSecond,
             2 * 1024 * 1024)
         XCTAssertEqual(
             PreloadProgressMath.nextEpisodeTargetBytes,
-            128 * 1024 * 1024)
+            PreloadProgressMath.headTargetBytes)
+        // 备机提前缓冲上限对齐 UZN 设置 500MB。
+        XCTAssertEqual(
+            PreloadProgressMath
+                .nextEpisodeStandbyBufferByteLimit,
+            500 * 1024 * 1024)
     }
 
     func testPaceSuspendDelayInBlockTrueThrottling() {

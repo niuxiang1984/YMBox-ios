@@ -2386,10 +2386,11 @@ final class SparseMediaCache: @unchecked Sendable {
     }
 
 
-    /// 播放中下一集限速预拉速率（2026-12-22
-    /// 用户定 prewarm+限速预拉）：单路封顶
-    /// 2MB/s，128MB 约 64 秒平缓拉满，不再
-    /// 四路全速冲抢上游（百分比飞涨即卡顿）。
+    /// 播放中下一集首段慢速速率（2026-12-22
+    /// 用户定，对齐 UZN）：预载只慢速拉首段，
+    /// 单路封顶 2MB/s 约 8 秒拉满首段就绪；
+    /// 首段后转下一集预缓存持续拉（多路、
+    /// 不限速、让路正式播放），不再限速。
     /// 正式未命中/领先见底/真卡顿仍由让路门
     /// 暂停+真停在途块兜底；已切集提升为正式
     /// 目标的块解除限速，正式读块不等限速块。
@@ -2479,6 +2480,8 @@ final class SparseMediaCache: @unchecked Sendable {
         yieldToFormalPlayback: Bool = false,
         paceContinuation: Bool = false,
         initialSegment: Bool = false,
+        endFraction: Double = 1,
+        stopAtCacheLimit: Bool = false,
         onProgress: (@Sendable (Int, Int64) -> Void)? = nil
     ) async -> Int {
         guard let upstream = URL(string: upstreamString) else { return 0 }
@@ -2498,8 +2501,16 @@ final class SparseMediaCache: @unchecked Sendable {
             return 0
         }
         let total = validated.total
+        // 下一集预缓存终点：片尾开始处（按本集
+        // 时长比例估下一集同位置），不拉片尾
+        // 段；首段预载 endFraction=1 不受影响。
+        let endBytes = endFraction < 1
+            ? Int(Double(total)
+                  * min(max(endFraction, 0), 1))
+            : byteLimit
         let plan = Self.preloadBlockIndices(
-            total: total, byteLimit: byteLimit)
+            total: total,
+            byteLimit: min(byteLimit, max(endBytes, 0)))
         log("预载连头连续 计划块\(plan.count) 起始块0 目标\(byteLimit / 1024 / 1024)MB")
         // 并行拉块（2026-12-21 18:47 诊断）：旧版
         // 首段 4 块串行，百度单连接慢时 2 分钟没
@@ -2516,9 +2527,11 @@ final class SparseMediaCache: @unchecked Sendable {
         // 最早凑满可消费；部分块存盘续拉+百分比
         // 计部分字节，涓流也不再恒 0%。续拉仍 4
         // 路冲 150MB 总量（带宽够时并行更快）。
-        // 播放中限速预拉恒单路：限速是按连接挂起，
-        // 多路并行等于速率翻倍（4 路×2MB/s 又成
-        // 全速冲），单路才真封顶 2MB/s。
+        // 播放中首段慢拉恒单路：限速是按连接
+        // 挂起，多路并行等于速率翻倍（4 路
+        // ×2MB/s 又成全速冲），单路才真封顶
+        // 2MB/s；首段后预缓存续拉 pace=false
+        // 恢复 4 路不限速。
         let lanes = (paceContinuation
             && yieldToFormalPlayback)
             ? 1
@@ -2539,6 +2552,18 @@ final class SparseMediaCache: @unchecked Sendable {
             // 派发下一块：在途部分字节经 tracker
             // 节流上报，百分比不等整块落盘。
             func dispatch() {
+                // 下一集预缓存达缓存上限停派发：
+                // 已拉块保留、切集正式预缓存滚动
+                // 淘汰接管，不白拉写不进的块。
+                if stopAtCacheLimit, breakState == nil,
+                   let limit = self.context(forKey: key)?
+                       .limitBytes,
+                   limit > 0,
+                   self.totalCachedBytes() >= limit {
+                    breakState = "缓存上限停续拉"
+                    self.log("下一集预缓存达缓存上限"
+                             + "\(limit / 1024 / 1024)MB 停续拉")
+                }
                 while nextPosition < work.count,
                       inFlight < lanes,
                       breakState == nil, !Task.isCancelled {

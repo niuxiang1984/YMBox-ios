@@ -195,7 +195,18 @@ final class AetherPlayerSessionController: ObservableObject {
     private var foregroundRecoveryStartedAt: Date?
     private var loadStartedAt: Date?
     private var loadReturnedAt: Date?
-    private var firstFrameRecordedGeneration = 0
+    /// -1=尚无首帧：旧初值 0 与 loadGeneration 初值
+    /// 同为 0，详情备机接管 subscribe 回放 duration/
+    /// 首帧 sink 时误判首帧已记，提前启动预缓存/徽章
+    /// 重算与接管 seek/play 叠加（2026-12-22 接管后
+    /// SIGABRT 嫌疑之一）。
+    private var firstFrameRecordedGeneration = -1
+    /// 备机接管待补 seek（续播点≠备机片头点）：
+    /// finishAdoptedStandby 里先 await seek 再 play，
+    /// 不在 adopt 内起 seekTask 与紧随的 play 并发
+    /// 打同一台刚接管的引擎（续播 2301s 远 seek +
+    /// play 并发是本次崩溃头号嫌疑）。
+    private var pendingAdoptSeekPosition: Double?
     private var lastBadgeFactsRefreshAt: Date?
     /// 文件头探针结果（补 AE 不暴露的编码/位深/帧率/轨语言）。
     private var badgeProbe: BadgeMediaProbe.Result?
@@ -344,6 +355,7 @@ final class AetherPlayerSessionController: ObservableObject {
         source: String
     ) async -> Bool {
         let startedAt = Date()
+        CrashLogStore.breadcrumb("AEprewarm开始 \(source)")
         let report = await AetherEngine.prewarm(
             url: url,
             httpHeaders: effectiveHeaders(headers))
@@ -355,6 +367,8 @@ final class AetherPlayerSessionController: ObservableObject {
                 ? "已暖 retained=\(report.retainedBytes / 1024)KB"
                 : "未暖 declined=\(report.declined) retained=\(report.retainedBytes / 1024)KB")
             + " 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
+        CrashLogStore.breadcrumb(
+            "AEprewarm结束 \(source) 已暖\(warm)")
         return warm
     }
 
@@ -441,6 +455,8 @@ final class AetherPlayerSessionController: ObservableObject {
         // 17 秒未就绪无任何记录，2026-12-15 诊断）。
         AppDiagnosticStore.shared.appendPreloadNote(
             "备机预load开始 \(source) 起播点\(safeSeconds(standbyStartPosition))s")
+        CrashLogStore.breadcrumb(
+            "备机预load开始 \(source) 起播点\(safeSeconds(standbyStartPosition))s")
         // 备机 load 期间缓存预拉让路（闸门租约，load 结束
         // 释放并恢复被挂起的预拉），防抢连接拖慢备机。
         let gate = SparseMediaCache.shared.beginPreloadPriority()
@@ -518,13 +534,39 @@ final class AetherPlayerSessionController: ObservableObject {
                 }
                 options.progressiveSegmentDelivery = true
                 options.nativeRemoteHLS = false
-                // 备机降档：下一集备机前向缓冲 2 段，
-                // 详情预载 4 段。下一集备机与正式播放
-                // 同期，4 段 load 后仍继续吃上游抢正式
-                // demand；2 段够接管起播，正式预缓存
-                // 接管后补齐。探针分档不动。
+                // UZN 口径（2026-12-22 用户定）：
+                // 下一集备机 80% 晚触发、预缓存已
+                // 串行拉完上游空闲才接入，提前缓冲
+                // 上限 500MB（UZN 设置截图）：前向
+                // 窗给 Int.max（AE 钳 2700 段）+
+                // sessionCacheByteBudget 500MB，
+                // producer 拉满 500MB 停（AE 文档：
+                // 前向窗 >150 段时真实边界是 session
+                // 磁盘预算；≤150 段硬窗不淘汰、预算
+                // 只管窗外余量，单设预算封不住）。
+                // 切集后缓存条约 500MB，接管转主机
+                // 后随播放推进淘汰身后段、预算腾出
+                // 继续拉，正式预缓存从已落盘
+                // frontier 继续。详情备机 4 段够点播
+                // 秒切、不设预算。下一集备机
+                // secondary：不写显示准则、不抢
+                // Now Playing、跳过 play gate 准则
+                // 等待（AE 多引擎契约），接入不抖
+                // 正式画面；接管后整集仍 secondary，
+                // 同剧 HDR 格式一致时准则沿用主机
+                // 已写值。logTag 按契约 load 前设置。
+                // 预算赋值用整数表达式推断字段类型，
+                // 数值与 PreloadProgressMath
+                // .nextEpisodeStandbyBufferByteLimit
+                // 保持一致（500MB）。
                 options.forwardBufferSegments =
-                    source == "预载下一集" ? 2 : 4
+                    source == "预载下一集" ? Int.max : 4
+                if source == "预载下一集" {
+                    options.sessionCacheByteBudget =
+                        500 * 1024 * 1024
+                    options.sharedOutputRole = .secondary
+                    engine.logTag = "standby-next"
+                }
                 // 备机后台 scrub 预生成跟拖动预览开关：
                 // 备机接管即成主机，LoadOptions 随引擎保留，
                 // 恒关会让接管后整集无 AE 预生成帧、拖动
@@ -669,7 +711,14 @@ final class AetherPlayerSessionController: ObservableObject {
         AppDiagnosticStore.shared.appendPreloadNote(
             "备机接管切集 只切换播放 起播点\(Self.safeSeconds(startPosition))s 备机点\(Self.safeSeconds(standbyStart))s 缓冲到\(Self.safeSeconds(standby.clock.bufferedPosition))s")
         if abs(startPosition - standbyStart) > 2 {
-            seek(to: startPosition)
+            // 不在此起 seekTask：finish 紧随 play，
+            // seek/play 并发打刚接管引擎。存待补点，
+            // finish 里 await seek 完成再 play。
+            pendingAdoptSeekPosition = startPosition
+            currentTimeSeconds = startPosition
+            bufferedSeconds = nil
+        } else {
+            pendingAdoptSeekPosition = nil
         }
         return true
     }
@@ -817,6 +866,7 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 旧引擎，engine.play() 播旧机、备机白预 load，
     /// 切集仍缓冲约 3 秒带花瓣即此。
     private func finishAdoptedStandby() {
+        CrashLogStore.breadcrumb("备机接管收尾开始")
         loadGeneration += 1
         didReportFailure = false
         didReportEnded = false
@@ -835,6 +885,37 @@ final class AetherPlayerSessionController: ObservableObject {
         lastBadgeFactsRefreshAt = nil
         badgeRuntimeSources = []
         surfaceRevision += 1
+        let generation = loadGeneration
+        if let seekPosition = pendingAdoptSeekPosition,
+           let engine {
+            pendingAdoptSeekPosition = nil
+            isPreparing = true
+            CrashLogStore.breadcrumb(
+                "备机接管补seek \(Self.safeSeconds(seekPosition))s 先seek后play")
+            seekTask?.cancel()
+            seekTask = Task { @MainActor [weak self] in
+                await engine.seek(to: seekPosition)
+                guard let self, !Task.isCancelled,
+                      self.loadGeneration == generation,
+                      self.isOwner else { return }
+                CrashLogStore.breadcrumb("备机接管补seek完成 play")
+                self.isPreparing = false
+                if self.wantsPlay {
+                    engine.play()
+                    self.applyPlaybackRate()
+                }
+                if engine.hasFirstFrameReadyForDisplay {
+                    self.recordFirstFrame()
+                }
+                self.refreshTracksAndFacts()
+                self.ensurePlayingAfterSwitch(
+                    generation: generation)
+            }
+            refreshTracksAndFacts()
+            CrashLogStore.breadcrumb("备机接管收尾完成 等seek")
+            return
+        }
+        pendingAdoptSeekPosition = nil
         engine?.play()
         applyPlaybackRate()
         if engine?.hasFirstFrameReadyForDisplay == true {
@@ -842,6 +923,7 @@ final class AetherPlayerSessionController: ObservableObject {
         }
         refreshTracksAndFacts()
         ensurePlayingAfterSwitch(generation: loadGeneration)
+        CrashLogStore.breadcrumb("备机接管收尾完成 已play")
     }
 
     /// 切集后自动播放保证（无论设没设片头片尾）：ended
