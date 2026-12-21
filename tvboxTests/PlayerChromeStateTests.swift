@@ -185,6 +185,38 @@ final class PlayerChromeStateTests: XCTestCase {
         XCTAssertNil(model.fraction)
     }
 
+    func testPreloadProgressHiddenUntilDisplayWindow() {
+        // 首段 16MB 目标；百分比离片尾 5 分钟
+        // （剩余≤片尾+300 秒）才显示，窗外内部
+        // 跟踪不露，reveal 后露出当前值。
+        XCTAssertEqual(
+            PreloadProgressMath.headTargetBytes,
+            16 * 1024 * 1024)
+        let model = PreloadProgressModel.shared
+        model.clear()
+        model.begin(
+            key: "next",
+            targetBytes: PreloadProgressMath.headTargetBytes,
+            visible: false)
+        model.update(key: "next", fraction: 0.9999)
+        XCTAssertEqual(model.fraction, 0.9999)
+        XCTAssertNil(model.visibleFraction)
+        // prepare 内同 key 重 begin 保留隐藏。
+        model.begin(
+            key: "next",
+            targetBytes: PreloadProgressMath.headTargetBytes)
+        XCTAssertNil(model.visibleFraction)
+        model.update(key: "next", fraction: 0.9999)
+        model.reveal(key: "other")
+        XCTAssertNil(model.visibleFraction)
+        model.reveal(key: "next")
+        XCTAssertEqual(model.visibleFraction, 0.9999)
+        model.finish(key: "next")
+        XCTAssertEqual(model.visibleFraction, 1)
+        model.clear(key: "next")
+        XCTAssertNil(model.visibleFraction)
+    }
+
     func testPreloadProgressDiagnosticRealData() {
         let model = PreloadProgressModel.shared
         model.clear()

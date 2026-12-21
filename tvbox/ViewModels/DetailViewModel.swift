@@ -1009,15 +1009,16 @@ class DetailViewModel: ObservableObject {
                   self.selectedFlag == flag,
                   self.selectedEpisodeIndex == index else { return }
             AppDiagnosticStore.shared.appendPreloadNote(
-                "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 片头上限50MB")
+                "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 片头上限16MB")
             self.startWatchPreloadReady(
                 key: key, index: index, source: "详情预载",
                 requirePlayingPrevious: false)
             _ = await self.trackedPrepare(
                 key: key, flag: flag, index: index,
                 episodeID: episode.url,
-                byteLimit: 50 * 1024 * 1024, source: "详情预载",
-                initialLimit: 8 * 1024 * 1024)
+                byteLimit: PreloadProgressMath.headTargetBytes,
+                source: "详情预载",
+                initialLimit: PreloadProgressMath.headTargetBytes)
             if self.detailPreloadArmedKey == key {
                 self.detailPreloadArmedKey = nil
             }
@@ -1078,10 +1079,11 @@ class DetailViewModel: ObservableObject {
     /// 缓存期间一并触发、同档闸门串行执行，都不
     /// 并行抢上游；普通集预缓存没完成（含不可用/
     /// 达上限/未拉满）就不预载，到片尾走自动切集
-    /// 正式解析。预载开始即正常
-    /// 显示百分比推进，100% 变绿。
-    /// 预拉上限 50MB：首段 8MB 先行备机登记，续拉
-    /// 到 50MB 停。预缓存开关关时无队列可等，按
+    /// 正式解析。百分比内部跟踪，剩余到片尾+300
+    /// 秒（离片尾 5 分钟）才开始显示，100% 变绿。
+    /// 预拉只拉首段 16MB 就停（2026-12-21 用户
+    /// 定退回提示时代形态，不再续拉 50MB）。
+    /// 预缓存开关关时无队列可等，按
     /// nextPreloadTriggerRemaining 阈值触发。
     private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
         let outroSeconds = skipOutroSecondsMax
@@ -1114,6 +1116,13 @@ class DetailViewModel: ObservableObject {
         let episode = episodes[nextIndex]
         let key = preparedKey(flag: selectedFlag, index: nextIndex,
                               episodeID: episode.url)
+        // 百分比显示窗：剩余到片尾+300 秒露出
+        // （与备机起机同阈值）；在途/已预备都靠
+        // tick 露，不等预载完成。
+        if !StandbyDeferPolicy.shouldDefer(
+            remaining: remaining, outroSeconds: outroSeconds) {
+            PreloadProgressModel.shared.reveal(key: key)
+        }
         guard nextPreloadArmedKey != key else { return }
         // 换集/换线 key 变：0KB 重备预算重置。
         if nextPreloadZeroKBKey != key {
@@ -1157,7 +1166,12 @@ class DetailViewModel: ObservableObject {
                 }
                 if !PreloadProgressModel.shared.isActive(key: key) {
                     PreloadProgressModel.shared.begin(
-                        key: key, targetBytes: 50 * 1024 * 1024)
+                        key: key,
+                        targetBytes: PreloadProgressMath
+                            .headTargetBytes,
+                        visible: !StandbyDeferPolicy.shouldDefer(
+                            remaining: remaining,
+                            outroSeconds: outroSeconds))
                 }
                 let cooldown = ZeroKBPreloadRetryPolicy.cooldown(
                     repreparesDone: nextPreloadZeroKBReprepares) ?? 120
@@ -1181,9 +1195,12 @@ class DetailViewModel: ObservableObject {
                 // 重起 100% 判定，不因 prepared 占位
                 // 永久到不了 100% 露出。
                 if !PreloadProgressModel.shared.isActive(key: key) {
-                    let target = 50 * 1024 * 1024
+                    let target = PreloadProgressMath.headTargetBytes
                     PreloadProgressModel.shared.begin(
-                        key: key, targetBytes: target)
+                        key: key, targetBytes: target,
+                        visible: !StandbyDeferPolicy.shouldDefer(
+                            remaining: remaining,
+                            outroSeconds: outroSeconds))
                     PreloadProgressModel.shared.update(
                         key: key,
                         fraction: PreloadProgressMath.fraction(
@@ -1256,7 +1273,12 @@ class DetailViewModel: ObservableObject {
             // 重试成功到 100% 再露出。
             if !PreloadProgressModel.shared.isActive(key: key) {
                 PreloadProgressModel.shared.begin(
-                    key: key, targetBytes: 50 * 1024 * 1024)
+                    key: key,
+                    targetBytes: PreloadProgressMath
+                        .headTargetBytes,
+                    visible: !StandbyDeferPolicy.shouldDefer(
+                        remaining: remaining,
+                        outroSeconds: outroSeconds))
             }
             return
         }
@@ -1295,17 +1317,18 @@ class DetailViewModel: ObservableObject {
         let deferStandby = StandbyDeferPolicy.shouldDefer(
             remaining: remaining, outroSeconds: outroSeconds)
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限50MB 预缓存已完成=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集同档一并预载" : "")\(deferStandby ? " 备机推迟临近片尾再起" : "") 串行队列 "
+            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉首段16MB 预缓存已完成=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集同档一并预载" : "")\(deferStandby ? " 备机推迟临近片尾再起" : "") 串行队列 "
             + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
-        let byteLimit = 50 * 1024 * 1024
-        // 进度从触发起正常显示推进；
-        // preparePlayback 内 begin 同 key 重置仍为 0。
+        let byteLimit = PreloadProgressMath.headTargetBytes
+        // 百分比内部从触发起跟踪，剩余到片尾+300
+        // 秒才显示；prepare 内 begin 同 key 保留显隐。
         if !PreloadProgressModel.shared.isActive(key: key) {
             PreloadProgressModel.shared.begin(
-                key: key, targetBytes: byteLimit)
+                key: key, targetBytes: byteLimit,
+                visible: !deferStandby)
         }
-        // 百分比 100% 判定与预备并行等：预拉 50MB 拉满
+        // 百分比 100% 判定与预备并行等：首段 16MB 拉满
         // 且备机就绪才置 100% 变绿。
         startWatchPreloadReady(
             key: key, index: nextIndex, source: "预载下一集",
@@ -1315,7 +1338,7 @@ class DetailViewModel: ObservableObject {
                 key: key, flag: flag, index: nextIndex,
                 episodeID: episode.url, byteLimit: byteLimit,
                 source: "预载下一集",
-                initialLimit: 8 * 1024 * 1024,
+                initialLimit: byteLimit,
                 // 串行队列：预载期间新一轮预缓存挂起
                 // 排队，预载完再恢复，不并行抢上游。
                 prioritizeOverPrefetch: true,
@@ -1346,8 +1369,8 @@ class DetailViewModel: ObservableObject {
         }
     }
 
-    /// 预载百分比 100% 判定：预拉满目标（下一集
-    /// 50MB/详情 50MB，短集按总长）且备机已待命可
+    /// 预载百分比 100% 判定：预拉满首段目标
+    /// （16MB，短集按总长）且备机已待命可
     /// 接管才置 100%；推进中正常显示，
     /// 内部进度封顶 99.99%（只预拉满备机未就绪
     /// 切集仍缓冲，报满是误报）。例外：预拉 0KB
@@ -1699,16 +1722,15 @@ class DetailViewModel: ObservableObject {
                 showKeys: [rawName, TmdbService.cleanTitle(rawName),
                            tmdbTitleForSkipMarks])
         }
-        // 首段先行：下一集/详情首段均 8MB 先备机+
-        // 登记可消费，剩余后台续拉到 50MB。旧版下一
-        // 集首段 21MB 不限速，慢上游一拉 60-93 秒，
-        // 正式播放同期连续未命中（2026-12-20 20:01
-        // 诊断）；8MB+自适应限速把突发压到备机所需
-        // 最小量，百分比靠续拉推进到 100%。
+        // 只拉首段 16MB 就停（2026-12-21 用户定
+        // 退回提示时代形态）：byteLimit=initialLimit，
+        // 无续拉。旧 50MB 续拉持续几十秒+备机长
+        // 待命正是预载一加速就卡的负荷；首段拉完
+        // 登记可消费，百分比封顶等备机就绪 100%。
         let initialLimit = min(byteLimit, initialLimit)
-        // 续拉终点不越片尾（HLS 按 EXTINF 精确截停；
-        // 直链预载期无总时长，靠 100/50MB 上限，短集
-        // 整集拉完含片尾属边界）。
+        // 预拉终点不越片尾（HLS 按 EXTINF 精确截停；
+        // 直链靠 16MB 上限，短集整集拉完含片尾
+        // 属边界）。
         let outroSeconds = skipOutroSecondsMax
         var fetched = 0
         var usedSparseHead = false
@@ -1775,7 +1797,7 @@ class DetailViewModel: ObservableObject {
         }
         if deferStandby {
             // 只登记预备+记推迟标记，备机 tick 到
-            // 剩余阈值再起；续拉照常补满 50MB，
+            // 剩余阈值再起；百分比隐藏到同阈值露出，
             // 百分比封顶 99.99% 等备机就绪置 100%。
             deferredStandbyKeys.insert(key)
             AppDiagnosticStore.shared.appendPreloadNote(
@@ -1819,7 +1841,8 @@ class DetailViewModel: ObservableObject {
             + " 地址形态\(PrebufferCacheService.isOwnProxyURL(finalURL) ? (SparseMediaCache.cacheKey(fromProxyURL: finalURL) != nil ? "自家缓存代理" : "自家纯转发代理无k") : "直连")"
             + " 续拉\(byteLimit > initialLimit ? "待续" : "无需")"
             + " @\(ISO8601DateFormatter().string(from: Date()))"
-        // 续拉剩余预拉量到 byteLimit（详情 50MB；下一集续拉至 50MB 停）：
+        // 续拉仅当 byteLimit>initialLimit（现两路均
+        // 16MB=16MB 不续拉，保留路径供将来调目标）：
         // 已登记可消费、备机已起，续拉只补落盘块/分片。
         // 切集消费后继续拉即当前集片头预缓存；退出/
         // 换目标 cancelPreloads 取消本任务即停。直链

@@ -2,6 +2,7 @@ import SwiftUI
 import Combine
 import UniformTypeIdentifiers
 import AVFoundation
+import CoreImage
 #if canImport(AetherEngine)
 import AetherEngine
 #endif
@@ -1617,28 +1618,56 @@ final class AetherPlayerSessionController: ObservableObject {
             let proxyURL = currentURLString
             let cached = SparseMediaCache.shared.isCached(
                 proxyURL: proxyURL, fraction: fraction)
-            // 采集 HLS 分片多为 TS：iOS AVFoundation 不读
-            // 独立 TS 文件（只认 HLS 播放形态），单片
-            // 本地抽帧恒失败；但已落盘分片包一层本地
-            // playlist 再抽是 HLS 形态，无第二连接、不受
-            // 抽帧器饥饿让路影响——预缓存已完成段拖动
-            // 应即时出图（2026-12-21 预缓存到 94%、
-            // 领先 108 秒抽帧器仍恒 nil）。只用已落盘
-            // 分片，不为预览现拉一片堵抽帧器；未落盘
-            // 远段仍走抽帧器单飞。mp4/mov 分片保留
-            // 单片直抽。
+            // 采集 HLS 单分片 AVPlayer 取帧（A 案
+            // 2026-12-21）：AVAssetImageGenerator 对
+            // 非 I-frame HLS 恒失败，落盘分片包本地
+            // playlist 再抽是死路（上一包假设错了，
+            // 认账删除）。改拼单分片 playlist 经自家
+            // 代理 serve（分片/key/map 改写 /seg：
+            // 落盘命中读盘、未落盘单飞拉一片落盘
+            // 复用），静音暂停 AVPlayer seek 片内
+            // 偏移 VideoOutput 取帧——AVPlayer 播
+            // HLS 原生支持不受 I-frame 限。对齐 Rex
+            // 抽帧读共享缓存的形态（其 FFmpeg 抽帧器
+            // 直读单连接缓存，我们 AE 黑盒无自定义
+            // IO，退到同份落盘分片+同代理取数）。
             let isHLS = proxyURL.map {
                 PrebufferCacheService.isHLSContent($0)
             } ?? false
-            if cgImage == nil, isHLS,
-               let segment = SparseMediaCache.shared
-                   .cachedSegmentPreviewFile(
-                       proxyURL: proxyURL, fraction: fraction),
-               let local = await Self.localHLSSegmentThumbnail(
-                   fileURL: segment.file,
-                   offsetSeconds: segment.offsetSeconds) {
-                cgImage = local
-                hitSource = "落盘分片本地抽帧"
+            if cgImage == nil, isHLS {
+                if let plan = SparseMediaCache.shared
+                    .hlsSegmentPreviewPlan(
+                        proxyURL: proxyURL, fraction: fraction) {
+                    let content = SparseMediaCache
+                        .singleSegmentPreviewPlaylist(
+                            upstream: plan.upstream,
+                            index: plan.index,
+                            durationSeconds: plan.durationSeconds,
+                            headerLines: plan.headerLines)
+                    if let previewURL = await PrebufferCacheService
+                        .shared.previewPlaylistURL(
+                            content: content,
+                            headers: plan.headers),
+                       let url = URL(string: previewURL) {
+                        let result = await Self
+                            .singleSegmentPlayerThumbnail(
+                                playlistURL: url,
+                                offsetSeconds: plan.offsetSeconds)
+                        if let frame = result.image {
+                            cgImage = frame
+                            hitSource = plan.landed
+                                ? "单分片AVPlayer取帧(落盘)"
+                                : "单分片AVPlayer取帧(拉一片)"
+                        } else {
+                            failureReason =
+                                "单分片AVPlayer取帧失败(\(result.reason))"
+                        }
+                    } else {
+                        failureReason = "单分片预览代理起不来"
+                    }
+                } else {
+                    failureReason = "无分片登记(未套代理/清单未到)"
+                }
             }
             if cgImage == nil, !isHLS,
                let segment = await SparseMediaCache.shared
@@ -1678,10 +1707,8 @@ final class AetherPlayerSessionController: ObservableObject {
                 if cgImage == nil {
                     failureReason = "已缓存段本地抽帧失败(MKV/无关键帧)"
                 }
-            } else if cached {
-                failureReason = isHLS
-                    ? "已缓存分片本地抽帧失败"
-                    : "已缓存段物化失败(头块缺失)"
+            } else if cached, !isHLS {
+                failureReason = "已缓存段物化失败(头块缺失)"
             }
         }
         // 缓存帧未覆盖（未播远段/阶梯未爬到）：FrameExtractor
@@ -1802,32 +1829,92 @@ final class AetherPlayerSessionController: ObservableObject {
         return image
     }
 
-    /// 已落盘 HLS 分片本地抽帧：独立 TS 文件 AVAsset
-    /// 不读，包一层只含该分片的本地 playlist（HLS
-    /// 形态）再抽片内偏移。无第二连接、不抢上游、
-    /// 不受抽帧器饥饿让路影响；失败回 nil 走抽帧器。
-    private static func localHLSSegmentThumbnail(
-        fileURL: URL, offsetSeconds: Double) async -> CGImage? {
-        let duration = max(offsetSeconds + 5, 10)
-        let playlist = """
-        #EXTM3U
-        #EXT-X-VERSION:3
-        #EXT-X-TARGETDURATION:\(Int(duration.rounded(.up)))
-        #EXT-X-MEDIA-SEQUENCE:0
-        #EXTINF:\(String(format: "%.3f", duration)),
-        \(fileURL.absoluteString)
-        #EXT-X-ENDLIST
-        """
-        let playlistURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent(
-                "ymbox-seg-preview-"
-                + fileURL.deletingPathExtension()
-                    .lastPathComponent + ".m3u8")
-        guard (try? playlist.write(
-            to: playlistURL, atomically: true,
-            encoding: .utf8)) != nil else { return nil }
-        return await localFileThumbnail(
-            fileURL: playlistURL, seconds: offsetSeconds)
+    /// 单分片 AVPlayer 取帧：静音暂停的 AVPlayer +
+    /// VideoOutput，seek 到片内偏移后轮询像素缓冲；
+    /// 暂停态帧迟迟不交付时静音短播兜底（音量 0+
+    /// isMuted，不动音频会话/NowPlaying，正式播放
+    /// 声音不受扰——真机验）。总预算 5 秒（未落盘
+    /// 拉一片含在内），取消即拆。失败原因回调用方
+    /// 进诊断定性，不静默。
+    private static func singleSegmentPlayerThumbnail(
+        playlistURL: URL, offsetSeconds: Double
+    ) async -> (image: CGImage?, reason: String) {
+        let item = AVPlayerItem(url: playlistURL)
+        let output = AVPlayerItemVideoOutput(
+            pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String:
+                    kCVPixelFormatType_32BGRA,
+            ])
+        output.suppressesPlayerRendering = true
+        item.add(output)
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = true
+        player.volume = 0
+        player.automaticallyWaitsToMinimizeStalling = false
+        defer {
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while item.status == .unknown, Date() < deadline,
+              !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard item.status == .readyToPlay else {
+            let detail = item.error.map {
+                " \(($0 as NSError).domain) \(($0 as NSError).code)"
+            } ?? ""
+            return (nil, Task.isCancelled
+                ? "已取消" : "状态\(item.status.rawValue)\(detail)")
+        }
+        let target = CMTime(
+            seconds: max(offsetSeconds, 0), preferredTimescale: 600)
+        _ = await player.seek(
+            to: target,
+            toleranceBefore: CMTime(seconds: 1,
+                                    preferredTimescale: 600),
+            toleranceAfter: CMTime(seconds: 1,
+                                   preferredTimescale: 600))
+        func grab() -> CGImage? {
+            let time = item.currentTime()
+            guard let buffer = output.copyPixelBuffer(
+                forItemTime: time, itemTimeForDisplay: nil)
+            else { return nil }
+            return Self.previewCGImage(from: buffer)
+        }
+        // 暂停态先轮询 1.5 秒（seek 落点帧交付）。
+        let pausedDeadline = min(
+            deadline, Date().addingTimeInterval(1.5))
+        while Date() < pausedDeadline, !Task.isCancelled {
+            if let frame = grab() { return (frame, "") }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        if Task.isCancelled { return (nil, "已取消") }
+        // 帧未交付：静音短播到出帧或预算耗尽。
+        player.play()
+        while Date() < deadline, !Task.isCancelled {
+            if let frame = grab() { return (frame, "") }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return (nil, Task.isCancelled ? "已取消" : "5秒无帧交付")
+    }
+
+    private static let previewCIContext = CIContext(
+        options: [.cacheIntermediates: false])
+
+    /// 像素缓冲转 320 宽 CGImage（预览窗 160×90，
+    /// 2x 足够；4K 分片整帧进桶缓存太吃内存）。
+    private static func previewCGImage(
+        from buffer: CVPixelBuffer) -> CGImage? {
+        var image = CIImage(cvPixelBuffer: buffer)
+        let width = image.extent.width
+        if width > 320 {
+            let scale = 320 / width
+            image = image.transformed(
+                by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+        return previewCIContext.createCGImage(
+            image, from: image.extent)
     }
 
     /// 本地物化文件抽帧（AVAsset，MP4/MOV；MKV 返回 nil
@@ -3497,9 +3584,9 @@ struct AetherPlayerContentView: View {
         // 时露出（scrubPreviewImage ?? fallback.image）。
         // HLS 不跑 AVAsset playlist 兜底：AVAssetImageGenerator
         // 对 HLS 只认 I-frame playlist，采集源没有，恒失败；
-        // 并行开 playlist+拉分片还与正式播放/抽帧器抢上游，
-        // 抽帧器饥饿让路更出不了图。HLS 只靠 AE 缓存帧+
-        // FrameExtractor。
+        // 并行开 playlist+拉分片还与正式播放/抽帧器抢上游。
+        // HLS 靠 AE 缓存帧+单分片 AVPlayer 取帧（控制器内
+        // 串行单飞）+FrameExtractor 兜底。
         let fallbackOK = SeekPreviewThumbnailProvider
             .fallbackEligible(urlString: urlString)
             && !PrebufferCacheService.isHLSContent(urlString)

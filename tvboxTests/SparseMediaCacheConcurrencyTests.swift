@@ -108,16 +108,17 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
     }
 
     func testDemandMissExclusiveHoldOnlyInsideFrontier() {
-        // 100 块文件，前沿 14%：前沿内洞未命中武装
-        // 独占让路；前沿前方未命中（预缓存没追上/
-        // 引擎探索引远读）不武装，防独占窗自锁把
-        // 预缓存整轮停掉（2026-12-20 23:24 诊断）。
+        // 100 块文件，前沿 14%：播放点未知退回旧口径
+        // 只看真洞；前沿前方未命中不武装。旧 +2 块
+        // 容差已删：正式读点贴前沿时把「没追上」误
+        // 判成洞，独占窗连环刷新自锁预缓存
+        // （2026-12-21 16:15 诊断前沿 5%→6% 块
+        // 50/53/56 连环独占、均速 3.9MB/s）。
         let total: Int64 = 100 * SparseMediaCache.blockSize
         XCTAssertTrue(
             SparseMediaCache.demandMissArmsExclusiveHold(
                 missIndex: 10, total: total, frontier: 0.14))
-        // 前沿后紧邻 2 块容差内仍武装。
-        XCTAssertTrue(
+        XCTAssertFalse(
             SparseMediaCache.demandMissArmsExclusiveHold(
                 missIndex: 15, total: total, frontier: 0.14))
         XCTAssertFalse(
@@ -129,6 +130,49 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
         XCTAssertFalse(
             SparseMediaCache.demandMissArmsExclusiveHold(
                 missIndex: 0, total: 0, frontier: 0.14))
+    }
+
+    func testDemandMissExclusiveHoldNeedsDemandAndUnhealthy() {
+        // 前沿 94%、播放点 86%、缓冲领先分数 2%：
+        // scrub 探索远读落在 67% 的洞里，离需求窗
+        // 远，不武装（同诊断块 585/490/418 连环独
+        // 占掐停预缓存）。
+        let total: Int64 = 100 * SparseMediaCache.blockSize
+        XCTAssertFalse(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 67, total: total, frontier: 0.94,
+                playheadFraction: 0.86,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 3))
+        // 需求窗内真洞但领先健康 25 秒：不武装，预
+        // 缓存全速追赶填洞。
+        XCTAssertFalse(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 87, total: total, frontier: 0.94,
+                playheadFraction: 0.86,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 25))
+        // 需求窗内真洞且领先跌破 8 秒：武装。
+        XCTAssertTrue(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 87, total: total, frontier: 0.94,
+                playheadFraction: 0.86,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 3))
+        // 真卡顿：需求窗内真洞领先再高也武装。
+        XCTAssertTrue(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 87, total: total, frontier: 0.94,
+                playheadFraction: 0.86,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 25, struggling: true))
+        // 领先未知：需求窗内真洞武装防饿死。
+        XCTAssertTrue(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 87, total: total, frontier: 0.94,
+                playheadFraction: 0.86,
+                bufferAheadFraction: nil,
+                aheadSeconds: nil))
     }
 
     func testPreloadYieldWaitCapInitialSegmentShort() {

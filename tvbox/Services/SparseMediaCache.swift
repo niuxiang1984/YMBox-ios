@@ -81,6 +81,10 @@ final class SparseMediaCache: @unchecked Sendable {
     }
     private var hlsSegments: [String: [String]] = [:]
     private var hlsDurations: [String: [Double]] = [:]
+    /// 每片生效的 EXT-X-KEY/EXT-X-MAP 头行（URI 已
+    /// 绝对化，与 hlsSegments 平行）：单分片预览
+    /// playlist 必须带上，加密/fMP4 分片才解得开。
+    private var hlsPreviewHeaderLines: [String: [[String]]] = [:]
     private var materializedBlocks: [String: Set<Int64>] = [:]
     private var currentKey: String?
     private var approxTotalBytes: Int64 = -1
@@ -635,6 +639,7 @@ final class SparseMediaCache: @unchecked Sendable {
            existing.upstream != upstream {
             hlsSegments.removeValue(forKey: key)
             hlsDurations.removeValue(forKey: key)
+            hlsPreviewHeaderLines.removeValue(forKey: key)
         }
         contexts[key] = Context(key: key, identity: identity,
                                 upstream: upstream, headers: headers,
@@ -684,12 +689,16 @@ final class SparseMediaCache: @unchecked Sendable {
     }
 
     func noteHLSPlaylist(key: String, segmentUpstreams: [String],
-                         durations: [Double] = []) {
+                         durations: [Double] = [],
+                         previewHeaderLines: [[String]] = []) {
         guard !segmentUpstreams.isEmpty else { return }
         lock.lock()
         hlsSegments[key] = segmentUpstreams
         if durations.count == segmentUpstreams.count {
             hlsDurations[key] = durations
+        }
+        if previewHeaderLines.count == segmentUpstreams.count {
+            hlsPreviewHeaderLines[key] = previewHeaderLines
         }
         lock.unlock()
     }
@@ -1065,21 +1074,53 @@ final class SparseMediaCache: @unchecked Sendable {
 
     private var demandMissLogAt = Date.distantPast
 
-    /// 未命中是否武装独占窗口：只有未命中点在连续
-    /// 前沿内（区间有洞、正式在已缓存区饿死）才独占
-    /// 让路。未命中在前沿前方是预缓存还没追上（拖动
-    /// 一次后大文件 2 倍速播放点跑在前沿前、引擎探
-    /// 索引远读同理），此时停预缓存只会让前沿永远追
-    /// 不上、未命中不断刷新独占窗自锁（2026-12-20
-    /// 23:24 诊断：前沿 3%→14% 全程正式未命中让路、
-    /// 每轮拉取 0MB）。容差 2 块与紧邻保留口径一致。
+    /// 未命中是否武装独占窗口：三条件全满足才独占
+    /// 让路（停远端预缓存+派发排到窗后+1 路
+    /// 256KB/s）：
+    /// 1. 真洞：未命中整块在连续前沿内。旧版前沿后
+    ///    +2 块容差，正式读点贴着前沿时（起播预缓存
+    ///    刚从片头起拉、播放点就在前沿边）把「前沿
+    ///    没追上」误判成洞，独占窗每 10 秒被新未
+    ///    命中刷新、预缓存派发排到窗后，前沿永远追
+    ///    不上自锁（2026-12-21 16:15 诊断：第 4 集
+    ///    前沿 5%→6% 正式未命中块 50/53/56 连环
+    ///    独占、领先 20-27 秒预缓存仍 1 路让路，
+    ///    本轮均速 3.9MB/s 拉不上去）。
+    /// 2. 贴近正式需求：未命中在播放点到缓冲位附近
+    ///    （±1% 容差）。scrub 关键帧爬帧/引擎探索引
+    ///    的探索远读落在已跳过区间的洞里，离播放点
+    ///    很远，武装独占只会反复掐停预缓存（同诊断
+    ///    第 3 集拖动后块 665/617/585/490… 递减远
+    ///    读连环独占，前沿 86%→94% 爬了两分钟）。
+    /// 3. 正式不健康：真卡顿、领先未知或领先 <8
+    ///    墙钟秒。领先健康时正式块单飞现拉、预缓存
+    ///    全速追赶填洞即可，停预缓存反而让洞留得
+    ///    更久；领先真被吃掉跌破 8 秒后下一次未命
+    ///    中自然武装，自纠正。
+    /// 播放点未知（无轮询申报）时退回旧口径只看真
+    /// 洞，防漏让路饿死正式。
     static func demandMissArmsExclusiveHold(
-        missIndex: Int64, total: Int64, frontier: Double
+        missIndex: Int64, total: Int64, frontier: Double,
+        playheadFraction: Double? = nil,
+        bufferAheadFraction: Double? = nil,
+        aheadSeconds: Double? = nil,
+        struggling: Bool = false
     ) -> Bool {
         guard total > 0 else { return false }
         let missEnd = Double((missIndex + 1) * blockSize)
-        return missEnd <= frontier * Double(total)
-            + Double(2 * blockSize)
+        guard missEnd <= frontier * Double(total)
+        else { return false }
+        guard let playheadFraction else { return true }
+        let missFraction = Double(missIndex * blockSize)
+            / Double(total)
+        let demandUpper = playheadFraction
+            + max(bufferAheadFraction ?? 0, 0) + 0.01
+        guard missFraction >= playheadFraction - 0.01,
+              missFraction <= demandUpper
+        else { return false }
+        if struggling { return true }
+        guard let aheadSeconds else { return true }
+        return aheadSeconds < 8
     }
 
     /// 正式播放 demand 未命中（诊断 10 秒节流）：
@@ -1111,10 +1152,23 @@ final class SparseMediaCache: @unchecked Sendable {
         // 97.9%、领先 41.7 秒预载照拉）。
         let isFormalMiss = prefetchPlaying && formalKey == key
             && key != promotedPreloadKey
+        // 缓冲位分数：领先墙钟秒×倍速=媒体秒领先，
+        // 除时长得分数；时长未知时 nil，需求窗只剩
+        // 播放点+1% 容差。
+        let bufferAheadFraction: Double? =
+            if let ahead = playbackBufferAheadSeconds,
+               prefetchDurationSeconds > 0 {
+                ahead * max(playbackRate, 0.25)
+                    / prefetchDurationSeconds
+            } else { nil }
         let armsExclusive = isFormalMiss
             && Self.demandMissArmsExclusiveHold(
                 missIndex: index, total: total,
-                frontier: frontier)
+                frontier: frontier,
+                playheadFraction: lastPrefetchRequest?.fraction,
+                bufferAheadFraction: bufferAheadFraction,
+                aheadSeconds: playbackBufferAheadSeconds,
+                struggling: playbackStruggling)
         if isFormalMiss {
             lastDemandMissAt = Date()
             preloadMissHoldUntil = Date().addingTimeInterval(
@@ -1137,7 +1191,7 @@ final class SparseMediaCache: @unchecked Sendable {
         if isFormalMiss, !armsExclusive {
             let stopped = cancelPreloadOwnedFlights()
             if stopped > 0 {
-                log("正式未命中 前沿前方 预载让路真停\(stopped)块 块\(index)")
+                log("正式未命中 非独占 预载让路真停\(stopped)块 块\(index)")
             }
         }
         if armsExclusive {
@@ -1163,7 +1217,8 @@ final class SparseMediaCache: @unchecked Sendable {
             ? Double(index * Self.blockSize) / Double(total) * 100 : 0
         log("正式播放未命中块 块\(index) 字节位置"
             + "\(String(format: "%.1f", percent))% 预缓存前沿"
-            + "\(Int(frontier * 100))% 同集\(isPrefetchKey)")
+            + "\(Int(frontier * 100))% 同集\(isPrefetchKey)"
+            + " 独占\(armsExclusive)")
     }
 
     /// 洞填排队：正式未命中且前沿已越过未命中点
@@ -2627,6 +2682,7 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.lock()
         let segments = hlsSegments.removeValue(forKey: key) ?? []
         hlsDurations.removeValue(forKey: key)
+        hlsPreviewHeaderLines.removeValue(forKey: key)
         uncacheableUpstream.removeValue(forKey: key)
         let ctx = contexts.removeValue(forKey: key)
         contextOrder.removeAll { $0 == key }
@@ -2683,6 +2739,7 @@ final class SparseMediaCache: @unchecked Sendable {
         uncacheableUpstream.removeAll()
         hlsSegments.removeAll()
         hlsDurations.removeAll()
+        hlsPreviewHeaderLines.removeAll()
         contexts.removeAll()
         contextOrder.removeAll()
         materializedBlocks.removeAll()
@@ -2762,6 +2819,7 @@ final class SparseMediaCache: @unchecked Sendable {
         uncacheableUpstream.removeAll()
         hlsSegments.removeAll()
         hlsDurations.removeAll()
+        hlsPreviewHeaderLines.removeAll()
         contexts.removeAll()
         contextOrder.removeAll()
         materializedBlocks.removeAll()
@@ -4622,9 +4680,11 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 分片预览定位：目标分片上游/落盘文件/片内偏移。
     private func segmentPreviewTarget(proxyURL: String?,
                                       fraction: Double)
-        -> (upstream: String, file: URL,
-            offsetSeconds: Double)? {
-        guard let key = Self.cacheKey(fromProxyURL: proxyURL),
+        -> (upstream: String, file: URL, index: Int,
+            offsetSeconds: Double, durationSeconds: Double)? {
+        // 绕代理直连无 k 时按上游原址找回集键（与
+        // 预缓存/缓存条同口径），登记清单还在就能预览。
+        guard let key = resolvedKey(forPlaybackURL: proxyURL),
               let ctx = context(forKey: key), ctx.isHLS else {
             return nil
         }
@@ -4645,8 +4705,8 @@ final class SparseMediaCache: @unchecked Sendable {
                     .appendingPathComponent(
                         PrebufferCacheService.cacheKey(
                             for: segments[index]) + ".seg")
-                return (segments[index], file,
-                        max(target - cursor, 0))
+                return (segments[index], file, index,
+                        max(target - cursor, 0), duration)
             }
             cursor += duration
         }
@@ -4684,6 +4744,62 @@ final class SparseMediaCache: @unchecked Sendable {
         } catch {
             return file
         }
+    }
+
+    /// 单分片预览计划：目标片上游/序号/片内偏移/
+    /// 片时长/生效 KEY·MAP 头行/会话头/是否已落盘。
+    /// 调用方拼单分片 playlist 经自家代理 serve，
+    /// 分片 URI 改写到 /seg（落盘命中读盘、未落盘
+    /// 单飞拉一片落盘复用），AVPlayer 取帧——
+    /// AVAssetImageGenerator 对非 I-frame HLS 恒
+    /// 失败（2026-12-21 采集预览无画面定性），
+    /// AVPlayer 播 HLS 不受此限。
+    func hlsSegmentPreviewPlan(proxyURL: String?,
+                               fraction: Double)
+        -> (upstream: String, index: Int,
+            offsetSeconds: Double, durationSeconds: Double,
+            headerLines: [String],
+            headers: [String: String], landed: Bool)? {
+        guard let target = segmentPreviewTarget(
+                proxyURL: proxyURL, fraction: fraction),
+              let key = resolvedKey(forPlaybackURL: proxyURL),
+              let ctx = context(forKey: key) else { return nil }
+        lock.lock()
+        let headerLines = hlsPreviewHeaderLines[key]
+            .flatMap { $0.indices.contains(target.index)
+                ? $0[target.index] : nil } ?? []
+        lock.unlock()
+        return (target.upstream, target.index,
+                target.offsetSeconds, target.durationSeconds,
+                headerLines, ctx.headers,
+                FileManager.default.fileExists(
+                    atPath: target.file.path))
+    }
+
+    /// 单分片预览 playlist 文本（纯函数供单测）：
+    /// MEDIA-SEQUENCE 用原片序号——AES-128 无显式
+    /// IV 时 IV 由序号派生，写 0 会解出乱码；KEY/MAP
+    /// 头行原样带（URI 已绝对化，代理 serve 时改写
+    /// 到 /seg）。fMP4（MAP）需 VERSION 7。
+    static func singleSegmentPreviewPlaylist(
+        upstream: String, index: Int, durationSeconds: Double,
+        headerLines: [String]) -> String {
+        let duration = max(durationSeconds, 1)
+        let version = headerLines.contains {
+            $0.hasPrefix("#EXT-X-MAP:")
+        } ? 7 : 3
+        var lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:\(version)",
+            "#EXT-X-TARGETDURATION:\(Int(duration.rounded(.up)))",
+            "#EXT-X-MEDIA-SEQUENCE:\(max(index, 0))",
+        ]
+        lines += headerLines
+        lines.append(
+            "#EXTINF:\(String(format: "%.3f", duration)),")
+        lines.append(upstream)
+        lines.append("#EXT-X-ENDLIST")
+        return lines.joined(separator: "\n") + "\n"
     }
 
     /// HLS 已落盘分片预览：返回分片文件与片内偏移秒，

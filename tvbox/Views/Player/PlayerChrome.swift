@@ -466,6 +466,13 @@ enum SkipMarkMath {
 }
 
 enum PreloadProgressMath {
+    /// 首段预拉目标（2026-12-21 用户定退回提示
+    /// 时代形态）：只拉首段约 16MB 就停，不再续拉
+    /// 到 50MB——续拉持续几十秒+备机长待命正是
+    /// 预载一加速就卡的负荷来源。百分比
+    /// 分母即此目标，100%=首段落盘+备机就绪。
+    static let headTargetBytes = 16 * 1024 * 1024
+
     static func fraction(fetchedBytes: Int, targetBytes: Int,
                          totalBytes: Int64) -> Double {
         let denominator = totalBytes > 0
@@ -538,7 +545,9 @@ enum StandbyBufferPolicy {
 /// preloadOwned、让路真停取消不到，与正式生产者
 /// （领先上限约 20 墙钟秒）抢代理喂数/CPU，预载
 /// 一开始就卡约 10 秒。剩余还长时只解析+预拉
-/// 50MB 落盘、百分比封顶 99.99%，备机等剩余到
+/// 16MB 首段落盘、百分比内部封顶 99.99% 且
+/// 不显示（用户 2026-12-21：百分比等离片尾
+/// 5 分钟再开始显示），备机等剩余到
 /// 片尾+300 秒（与预缓冲关预载触发阈值同口径）
 /// 再起：备机 load 数秒就绪，临近切集仍秒切，
 /// 百分比 100% 只是晚到。短集/临近片尾触发
@@ -570,8 +579,15 @@ enum StandbyDeferPolicy {
 final class PreloadProgressModel: ObservableObject {
     static let shared = PreloadProgressModel()
     @Published private(set) var fraction: Double?
-    /// UI 可见百分比：正常显示推进，100% 变绿。
-    var visibleFraction: Double? { fraction }
+    /// 百分比是否已到显示窗（剩余≤片尾+300 秒，
+    /// 与备机起机同阈值）：窗外内部照常跟踪供
+    /// 100% 判定/诊断，底栏不露（用户
+    /// 2026-12-21：离片尾 5 分钟再开始显示）。
+    @Published private(set) var isVisible = false
+    /// UI 可见百分比：显示窗内推进，100% 变绿。
+    var visibleFraction: Double? {
+        isVisible ? fraction : nil
+    }
     private var activeKey: String?
     /// 真实数据诊断：目标/已拉/总长/起止时刻，百分比
     /// 停滞时与缓存段片头预拉状态对账。
@@ -583,7 +599,16 @@ final class PreloadProgressModel: ObservableObject {
     private(set) var lastClearedNote = "未清除"
     private init() {}
 
-    func begin(key: String, targetBytes: Int = 0) {
+    /// visible=nil 时同 key 重 begin（prepare 内）
+    /// 保留既有显隐、新 key 默认显示；下一集
+    /// 调度按剩余显式传 false/true。
+    func begin(key: String, targetBytes: Int = 0,
+               visible: Bool? = nil) {
+        if let visible {
+            isVisible = visible
+        } else if activeKey != key {
+            isVisible = true
+        }
         activeKey = key
         fraction = 0
         fetchedBytes = 0
@@ -610,6 +635,12 @@ final class PreloadProgressModel: ObservableObject {
         fraction = clamped
     }
 
+    /// 到显示窗露出百分比（进度 tick 调，幂等）。
+    func reveal(key: String) {
+        guard activeKey == key, !isVisible else { return }
+        isVisible = true
+    }
+
     func finish(key: String) {
         guard activeKey == key else { return }
         fraction = 1
@@ -626,6 +657,7 @@ final class PreloadProgressModel: ObservableObject {
         }
         activeKey = nil
         fraction = nil
+        isVisible = false
     }
 
     func isActive(key: String) -> Bool { activeKey == key }
@@ -638,6 +670,7 @@ final class PreloadProgressModel: ObservableObject {
             ? min(Int64(targetBytes), totalBytes)
             : Int64(targetBytes)
         return "百分比模型 "
+            + (isVisible ? "显示中 " : "未到显示窗隐藏 ")
             + PreloadProgressMath.text(fraction: fraction ?? 0)
             + " 已拉\(fetchedBytes / 1024)KB"
             + "/分母\(denominator / 1024 / 1024)MB"

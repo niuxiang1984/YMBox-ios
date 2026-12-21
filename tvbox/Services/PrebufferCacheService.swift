@@ -289,6 +289,20 @@ final class PrebufferCacheService {
         return proxied
     }
 
+    /// 拖动预览单分片 playlist 经自家代理 serve：
+    /// 分片/key/map URI 改写到 /seg（落盘命中读盘、
+    /// 未落盘单飞拉一片落盘复用），AVPlayer 取帧用。
+    /// 故意不带 cacheKey——带了 serve 时会把单片
+    /// 清单登记覆盖整集分片表，预缓存/缓存条全乱；
+    /// 会话头照带，/seg 拉上游防盗链口径不变。
+    func previewPlaylistURL(content: String,
+                            headers: [String: String]) async -> String? {
+        guard let proxied = await proxy.localPlaylistURL(
+            content: content, headers: headers, cacheKey: nil),
+              Self.isValidProxyURL(proxied) else { return nil }
+        return proxied
+    }
+
     /// 直链文件本地代理转发（百度 dlink 探活全拒时）：AE 只连
     /// 127.0.0.1，代理带胜出/默认头 + Range 透传 + 重定向跟随
     /// （重定向保留头）流式转发，不落盘、不受预缓冲开关限制
@@ -1183,7 +1197,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 let parsed = Self.playlistSegments(content, base: base)
                 SparseMediaCache.shared.noteHLSPlaylist(
                     key: key, segmentUpstreams: parsed.upstreams,
-                    durations: parsed.durations)
+                    durations: parsed.durations,
+                    previewHeaderLines: parsed.headerLines)
             }
             let rewritten = Self.rewritePlaylist(
                 content, base: base, port: portSnapshot, token: token)
@@ -1254,7 +1269,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 let parsed = Self.playlistSegments(text, base: baseURL)
                 SparseMediaCache.shared.noteHLSPlaylist(
                     key: key, segmentUpstreams: parsed.upstreams,
-                    durations: parsed.durations)
+                    durations: parsed.durations,
+                    previewHeaderLines: parsed.headerLines)
             }
             let rewritten = Self.rewritePlaylist(
                 text, base: baseURL, port: portSnapshot,
@@ -1342,13 +1358,23 @@ final class PrebufferProxyServer: @unchecked Sendable {
             .replacingOccurrences(of: "\"", with: "%22")
     }
 
-    /// playlist 分片清单（绝对上游地址 + EXTINF 时长）：
-    /// 供缓存条按分片时长映射区间、退出删除定位分片文件。
+    /// playlist 分片清单（绝对上游地址 + EXTINF 时长
+    /// + 每片生效的 KEY/MAP 头行）：供缓存条按分片
+    /// 时长映射区间、退出删除定位分片文件、单分片
+    /// 预览 playlist 带加密/init 头。头行 URI 绝对化，
+    /// KEY 轮换/MAP 变更按片记录当时生效行。
     static func playlistSegments(_ text: String, base: URL)
-        -> (upstreams: [String], durations: [Double]) {
+        -> (upstreams: [String], durations: [Double],
+            headerLines: [[String]]) {
         var upstreams: [String] = []
         var durations: [Double] = []
+        var headerLines: [[String]] = []
         var pendingDuration = 0.0
+        var currentKeyLine: String?
+        var currentMapLine: String?
+        func currentHeaders() -> [String] {
+            [currentKeyLine, currentMapLine].compactMap { $0 }
+        }
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -1359,6 +1385,30 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 pendingDuration = Double(
                     line.dropFirst(8).split(separator: ",").first
                         ?? "") ?? 0
+            } else if line.hasPrefix("#EXT-X-KEY:") {
+                // METHOD=NONE 后续片不加密，摘掉旧 key 行。
+                currentKeyLine = line.contains("METHOD=NONE")
+                    ? nil
+                    : Self.absolutizedHeaderLine(line, base: base)
+            } else if line.hasPrefix("#EXT-X-MAP:") {
+                currentMapLine = Self.absolutizedHeaderLine(
+                    line, base: base)
+                // MAP 本身仍按分片登记（init 落盘/淘汰
+                // 口径不变），在此一并登记不走下方分支。
+                if let uri = SparseMediaCache
+                    .playlistURIAttribute(line),
+                   let absolute = URL(
+                    string: encodedSegmentURI(uri),
+                    relativeTo: base)?.absoluteURL.absoluteString,
+                   PrebufferCacheService.validatedHTTPURL(absolute)
+                    != nil,
+                   !PrebufferCacheService.isOwnProxyURL(absolute),
+                   !PrebufferCacheService.isHLSContent(absolute) {
+                    upstreams.append(absolute)
+                    durations.append(SparseMediaCache
+                        .playlistDurationAttribute(line))
+                    headerLines.append(currentHeaders())
+                }
             } else if line.hasPrefix("#EXT-X-PART:")
                 || line.hasPrefix("#EXT-X-MAP:"),
                       let uri = SparseMediaCache
@@ -1374,6 +1424,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 upstreams.append(absolute)
                 durations.append(SparseMediaCache
                     .playlistDurationAttribute(line))
+                headerLines.append(currentHeaders())
             } else if !line.isEmpty, !line.hasPrefix("#"),
                       let absolute = URL(
                         string: encodedSegmentURI(line),
@@ -1385,10 +1436,35 @@ final class PrebufferProxyServer: @unchecked Sendable {
                       !PrebufferCacheService.isHLSContent(absolute) {
                 upstreams.append(absolute)
                 durations.append(pendingDuration)
+                headerLines.append(currentHeaders())
                 pendingDuration = 0
             }
         }
-        return (upstreams, durations)
+        return (upstreams, durations, headerLines)
+    }
+
+    /// KEY/MAP 头行 URI 绝对化（单分片预览 playlist
+    /// serve 时再由 rewritePlaylist 改写到 /seg）；
+    /// data: 内嵌 key 原样保留；解析不出/自家代理
+    /// 返回 nil 摘行（预览失败回落抽帧器，不连累
+    /// 正式播放——正式走整表改写不经此函数）。
+    static func absolutizedHeaderLine(_ line: String,
+                                      base: URL) -> String? {
+        guard let uri = SparseMediaCache
+                .playlistURIAttribute(line) else { return line }
+        let lower = uri.lowercased()
+        if lower.hasPrefix("data:") { return line }
+        guard let absolute = URL(
+                string: encodedSegmentURI(uri), relativeTo: base)?
+                .absoluteURL.absoluteString,
+              PrebufferCacheService.validatedHTTPURL(absolute)
+                != nil,
+              !PrebufferCacheService.isOwnProxyURL(absolute),
+              let range = line.range(of: "URI=\""),
+              let end = line[range.upperBound...]
+                .firstIndex(of: "\"") else { return nil }
+        return String(line[..<range.upperBound]) + absolute
+            + String(line[end...])
     }
 
     /// playlist 改写：URI 行与 URI="..." 属性补全绝对地址后

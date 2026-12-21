@@ -104,6 +104,66 @@ final class PrebufferCacheTests: XCTestCase {
             rewritten.components(separatedBy: "/seg?u=").count - 1, 3)
     }
 
+    func testPlaylistSegmentsHeaderLinesFollowKeyRotation() {
+        // 单分片预览要带当时生效的 KEY/MAP：key 轮换
+        // 后旧片仍记旧 key 行，URI 绝对化。
+        let base = URL(string: "https://cdn.example.com/vod/index.m3u8")!
+        let content = """
+        #EXTM3U
+        #EXT-X-MAP:URI="init.mp4"
+        #EXT-X-KEY:METHOD=AES-128,URI="key1.bin"
+        #EXTINF:6,
+        seg1.m4s
+        #EXT-X-KEY:METHOD=AES-128,URI="key2.bin",IV=0x1234
+        #EXTINF:6,
+        seg2.m4s
+        #EXT-X-KEY:METHOD=NONE
+        #EXTINF:6,
+        seg3.m4s
+        #EXT-X-ENDLIST
+        """
+        let parsed = PrebufferProxyServer.playlistSegments(
+            content, base: base)
+        XCTAssertEqual(parsed.upstreams.count, 4)
+        XCTAssertEqual(parsed.headerLines.count, 4)
+        // init 登记行带 MAP；seg1 带 key1+MAP
+        XCTAssertTrue(parsed.headerLines[1].contains {
+            $0.contains("key1.bin") && $0.contains("https://") })
+        XCTAssertTrue(parsed.headerLines[1].contains {
+            $0.hasPrefix("#EXT-X-MAP:") })
+        // seg2 换 key2（带显式 IV 原样保留）
+        XCTAssertTrue(parsed.headerLines[2].contains {
+            $0.contains("key2.bin") && $0.contains("IV=0x1234") })
+        // METHOD=NONE 后只剩 MAP
+        XCTAssertEqual(parsed.headerLines[3].count, 1)
+        XCTAssertTrue(parsed.headerLines[3][0]
+            .hasPrefix("#EXT-X-MAP:"))
+    }
+
+    func testSingleSegmentPreviewPlaylistKeepsSequence() {
+        // MEDIA-SEQUENCE 必须原片序号（AES IV 派生），
+        // fMP4 带 MAP 时 VERSION 7。
+        let playlist = SparseMediaCache
+            .singleSegmentPreviewPlaylist(
+                upstream: "https://cdn.example.com/vod/seg9.ts",
+                index: 9, durationSeconds: 6.006,
+                headerLines: [
+                    "#EXT-X-KEY:METHOD=AES-128,"
+                        + "URI=\"https://cdn.example.com/vod/key.bin\"",
+                ])
+        XCTAssertTrue(playlist.contains("#EXT-X-MEDIA-SEQUENCE:9"))
+        XCTAssertTrue(playlist.contains("#EXT-X-TARGETDURATION:7"))
+        XCTAssertTrue(playlist.contains("#EXT-X-VERSION:3"))
+        XCTAssertTrue(playlist.contains("seg9.ts"))
+        let fmp4 = SparseMediaCache.singleSegmentPreviewPlaylist(
+            upstream: "https://cdn.example.com/vod/seg1.m4s",
+            index: 1, durationSeconds: 6,
+            headerLines: [
+                "#EXT-X-MAP:URI=\"https://cdn.example.com/vod/init.mp4\"",
+            ])
+        XCTAssertTrue(fmp4.contains("#EXT-X-VERSION:7"))
+    }
+
     func testHeadSegmentStartIndexAlignsIntroPoint() {
         let durations = [Double](repeating: 6, count: 432)
         // 无片头从 0；片头 147s 落在第 24 片（144-150s）

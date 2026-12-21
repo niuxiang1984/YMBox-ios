@@ -33,30 +33,18 @@ final class SeekPreviewThumbnailProvider: ObservableObject {
     private static let bucketSeconds = 5.0
     private static let cacheLimit = 60
 
-    /// AVAsset 抽帧兜底适用范围：本地文件、回环代理
-    /// （网盘/净化/预缓冲，地址可复用）、HLS、MP4/MOV。
-    /// 远程直链 MKV 等不兜底：系统解不了且第二连接可能
-    /// 消费一次性地址；那类只靠 AE 缓存帧（已播段）。
+    /// AVAsset 抽帧兜底适用范围：只剩 MP4/MOV/M4V
+    /// 文件形态（本地/回环 direct.mp4/远程直链）。
+    /// HLS 一律不放行——AVAssetImageGenerator 对非
+    /// I-frame HLS 恒失败（2026-12-21 定性，旧版
+    /// 放行 playlist/spider HLS 白跑还抢代理连接）；
+    /// 采集 HLS 预览走单分片 AVPlayer 取帧
+    /// （AetherPlayerSessionController），MKV 靠
+    /// AE 缓存帧/FrameExtractor。
     static func fallbackEligible(urlString: String) -> Bool {
         guard let url = URL(string: urlString) else { return false }
-        if url.isFileURL { return true }
-        let ext = url.pathExtension.lowercased()
-        // 回环 spider 代理无扩展名（网盘 MKV 常态）：AVAsset
-        // 解不了 MKV 容器，旧版按回环放行恒抽帧失败还抢
-        // 带宽；只放行可解形态：自家 playlist/direct.mp4，
-        // 以及 spider 回环 HLS（localhost:9988/spider/…/*.m3u8，
-        // AVAsset 可解 HLS，旧版漏放行连兜底都不试），
-        // 其余靠 AE 缓存帧。
-        if url.host == "127.0.0.1" || url.host == "localhost" {
-            return ["/playlist.m3u8", "/localplaylist.m3u8"]
-                .contains(url.path)
-                || url.path.hasSuffix("/m3u8")
-                || ["m3u8", "m3u", "mp4", "mov", "m4v"].contains(ext)
-        }
-        if ["m3u8", "m3u", "mp4", "mov", "m4v"].contains(ext) {
-            return true
-        }
-        return urlString.lowercased().contains(".m3u8")
+        return ["mp4", "mov", "m4v"].contains(
+            url.pathExtension.lowercased())
     }
 
     /// 切集/换线时调用：地址变化清缓存与在途请求。
