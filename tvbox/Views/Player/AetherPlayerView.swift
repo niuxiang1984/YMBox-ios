@@ -431,7 +431,7 @@ final class AetherPlayerSessionController: ObservableObject {
             // 诊断云初令三集备机全灭）。只预热无
             // 落盘兜底后不回退即整集无预热。身份
             // 地址保持代理登记地址，接管照常命中。
-            func retryDirectFallback(reason: String) -> Bool {
+            @MainActor func retryDirectFallback(reason: String) -> Bool {
                 guard let fallbackURLString,
                       fallbackURLString != url.absoluteString,
                       let fallback = URL(string: fallbackURLString),
