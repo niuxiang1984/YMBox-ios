@@ -610,6 +610,49 @@ final class SparseMediaCache: @unchecked Sendable {
                       durationSeconds: duration)
     }
 
+    /// 预载已备字节跟踪：完成块字节+在途块已收
+    /// 前缀（部分块），百分比随涓流推进。块完成
+    /// 时摘掉其部分计数防重复计。上报节流
+    /// 256KB 一次防逐 chunk 刷 UI/诊断。
+    final class PreloadPartialTracker: @unchecked Sendable {
+        private let trackerLock = NSLock()
+        private var completedBytes: Int64 = 0
+        private var partialBytes: [Int64: Int64] = [:]
+        private var lastReported: Int64 = 0
+
+        var total: Int64 {
+            trackerLock.lock(); defer { trackerLock.unlock() }
+            return completedBytes
+                + partialBytes.values.reduce(0, +)
+        }
+
+        /// 在途块已收更新；返回应上报总量（增长
+        /// 不足 256KB 返回 nil 节流）。
+        func notePartial(index: Int64, bytes: Int64) -> Int64? {
+            trackerLock.lock(); defer { trackerLock.unlock() }
+            if bytes > (partialBytes[index] ?? 0) {
+                partialBytes[index] = bytes
+            }
+            let current = completedBytes
+                + partialBytes.values.reduce(0, +)
+            guard current - lastReported >= 256 * 1024
+            else { return nil }
+            lastReported = current
+            return current
+        }
+
+        /// 块收尾：bytes 为完成字节（断块/取消为
+        /// 已存部分字节，仍计入已备可续拉）。
+        func noteFinished(index: Int64, bytes: Int64) -> Int64 {
+            trackerLock.lock(); defer { trackerLock.unlock() }
+            partialBytes.removeValue(forKey: index)
+            completedBytes += bytes
+            let current = completedBytes
+            lastReported = max(lastReported, current)
+            return current
+        }
+    }
+
     // MARK: - 目录
 
     nonisolated static var sparseDirectory: URL {
@@ -624,6 +667,106 @@ final class SparseMediaCache: @unchecked Sendable {
     private func blockURL(_ key: String, _ index: Int64) -> URL {
         episodeDirectory(key)
             .appendingPathComponent("block-\(index).bin")
+    }
+
+    /// 部分块文件：拉取被让路取消/断流/超时时已收
+    /// 前缀存这里，下次拉同一块从前缀末尾续拉，
+    /// 不再整块重拉（2026-12-21 20:35 诊断：百度
+    /// 限速涓流 118 秒没凑满整块、部分字节取消
+    /// 即丢弃，预载百分比恒 0%、切集 0KB 不消费）。
+    /// 后缀 .part 不进块索引（只认 .bin），代理
+    /// 不会把半块当整块喂引擎；整块落盘后删除。
+    private func partialBlockURL(_ key: String,
+                                 _ index: Int64) -> URL {
+        episodeDirectory(key)
+            .appendingPathComponent("block-\(index).part")
+    }
+
+    /// 部分块可续拉偏移：0<已存<整块才续；已存
+    /// >=整块视为坏文件（整块应已转 .bin），丢弃
+    /// 整块重拉防拼错数据。
+    static func partialResumeOffset(partialBytes: Int64,
+                                    expected: Int64) -> Int64 {
+        guard partialBytes > 0, partialBytes < expected
+        else { return 0 }
+        return partialBytes
+    }
+
+    /// Content-Range 起点解析（"bytes 123-456/789"）：
+    /// 续拉校验上游真从请求偏移给数据，起点不符
+    /// 说明上游忽略了续拉偏移，拼上去必错位。
+    static func contentRangeStart(_ header: String?) -> Int64? {
+        guard let header,
+              header.lowercased().hasPrefix("bytes ") else {
+            return nil
+        }
+        let rest = header.dropFirst(6)
+        guard let dash = rest.firstIndex(of: "-") else {
+            return nil
+        }
+        return Int64(rest[..<dash])
+    }
+
+    /// 读部分块前缀（无/坏/越界返回空并清坏文件）。
+    private func loadPartialBlock(key: String, index: Int64,
+                                  expected: Int64) -> Data {
+        let url = partialBlockURL(key, index)
+        guard let data = try? Data(contentsOf: url),
+              !data.isEmpty else { return Data() }
+        guard Self.partialResumeOffset(
+            partialBytes: Int64(data.count),
+            expected: expected) > 0 else {
+            try? FileManager.default.removeItem(at: url)
+            return Data()
+        }
+        return data
+    }
+
+    /// 存部分块前缀（只增不减：新前缀不比已存长
+    /// 不覆盖，防并发/重试短数据冲掉长前缀）。
+    private func savePartialBlock(key: String, index: Int64,
+                                  data: Data, expected: Int64) {
+        guard Self.partialResumeOffset(
+            partialBytes: Int64(data.count),
+            expected: expected) > 0 else { return }
+        let url = partialBlockURL(key, index)
+        let existing = Int64((try? url.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        guard Int64(data.count) > existing else { return }
+        let dir = episodeDirectory(key)
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        let tmp = dir.appendingPathComponent(
+            "block-\(index).part.tmp")
+        do {
+            try? FileManager.default.removeItem(at: tmp)
+            try data.write(to: tmp)
+            try? FileManager.default.removeItem(at: url)
+            try FileManager.default.moveItem(at: tmp, to: url)
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+            return
+        }
+        lock.lock()
+        if approxTotalBytes >= 0 {
+            approxTotalBytes += Int64(data.count) - existing
+        }
+        lock.unlock()
+    }
+
+    /// 整块落盘后清部分块并回扣占用账（.part 字节
+    /// 已计入 approx，整块写入又计一遍）。
+    private func removePartialBlock(key: String, index: Int64) {
+        let url = partialBlockURL(key, index)
+        let size = Int64((try? url.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        guard size > 0 else { return }
+        try? FileManager.default.removeItem(at: url)
+        lock.lock()
+        if approxTotalBytes >= 0 {
+            approxTotalBytes = max(approxTotalBytes - size, 0)
+        }
+        lock.unlock()
     }
 
     // MARK: - 上下文登记（代理改写时由 PrebufferCacheService 调）
@@ -1027,6 +1170,7 @@ final class SparseMediaCache: @unchecked Sendable {
                     expected: Int64, countTowardLimit: Bool = true) -> Bool {
         guard Int64(data.count) == expected else { return false }
         if hasBlock(key: key, index: index, expected: expected) {
+            removePartialBlock(key: key, index: index)
             return true
         }
         if countTowardLimit, !canWrite(bytes: Int64(data.count), key: key) {
@@ -1061,6 +1205,7 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.lock()
         if approxTotalBytes >= 0 { approxTotalBytes += Int64(data.count) }
         lock.unlock()
+        removePartialBlock(key: key, index: index)
         return true
     }
 
@@ -1263,20 +1408,30 @@ final class SparseMediaCache: @unchecked Sendable {
             + " 独占\(armsExclusive) 预载让路\(yieldsPreload)")
     }
 
+    /// 探索远读延后上限：20:35 诊断延后 6 秒
+    /// 后探索照样拉块，每约 8 秒一块抢限速后
+    /// 的百度上游，首段 118 秒无一整块落盘。
+    /// 延后到预载优先期结束或封顶 30 秒；期间
+    /// 每 0.5 秒复判，领先跌破/卡顿/落点进需
+    /// 求窗（真 seek）立即放行。
+    static let explorationDeferCapSeconds: TimeInterval = 30
+
     /// 探索远读延后：预载优先期（下一集首段/
     /// 续拉在途）正式健康时，scrub 关键帧爬帧的
-    /// 远端未命中先等至多 6 秒给预载让上游。
+    /// 远端未命中先等给预载让上游。
     /// 2026-12-21 20:00 诊断第 3 集：预载触发后
     /// 解析约 18 秒，首段 5 块并行 76 秒无一
     /// 落盘（0KB 切集），期间正式探索远读每约
     /// 10 秒拉一块抢同一百度上游；退出后详情
-    /// 预载立刻拉到 8MB，竞争是主因。贴近正式
+    /// 预载立刻拉到 8MB，竞争是主因。20:35
+    /// 第 4 集延后 6 秒仍 0KB（见上）。贴近正式
     /// 需求/领先不足/卡顿的未命中不延后。
     func waitExplorationMissForPreload(
         key: String, index: Int64, total: Int64) async {
         var waited: TimeInterval = 0
         var logged = false
-        while waited < 6, !Task.isCancelled {
+        while waited < Self.explorationDeferCapSeconds,
+              !Task.isCancelled {
             lock.lock()
             let formalKey = prefetchKey
                 ?? lastPrefetchRequest.flatMap {
@@ -1299,13 +1454,17 @@ final class SparseMediaCache: @unchecked Sendable {
                     aheadSeconds: playbackBufferAheadSeconds,
                     struggling: playbackStruggling)
             lock.unlock()
-            guard shouldWait else { return }
+            guard shouldWait else { break }
             if !logged {
                 logged = true
                 log("探索远读延后让预载 块\(index)")
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
             waited += 0.5
+        }
+        if logged, waited >= 6 {
+            log("探索远读延后结束 块\(index) "
+                + "等了\(Int(waited))s")
         }
     }
 
@@ -1897,7 +2056,7 @@ final class SparseMediaCache: @unchecked Sendable {
     /// streamed=true 表示已边收边喂，调用方只补缺口。
     /// 真失败重试 1 次；取消类错误
     /// （引擎断开/切集）不记失败、不重试。诊断只汇总计数，
-    /// 不逐块刷屏。成功整块落盘（只存完整块）。
+    /// 不逐块刷屏。成功整块落盘；取消/断流已收前缀存部分块续拉。
     func fetchBlock(key: String, index: Int64, expected: Int64,
                     upstream: URL, headers: [String: String],
                     prefetchOwned: Bool = false,
@@ -1995,12 +2154,23 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.unlock()
         var last = BlockFetchOutcome(http: nil, data: Data(),
                                      errorCode: nil, cancelled: false)
+        // 部分块续拉：已存前缀直接续，涓流饿死/让路
+        // 取消不再整块重拉。首拉先把前缀喂等待者
+        // （正式播放等这块时先有数据），再续拉尾部。
+        var prefix = loadPartialBlock(key: key, index: index,
+                                      expected: expected)
+        if !prefix.isEmpty {
+            log("部分块续拉 块\(index) 已存\(prefix.count)/\(expected)字节")
+            onChunk?(prefix, 0)
+        }
         for attempt in 0..<2 {
             if attempt > 0 {
                 lock.lock(); blockRetryCount += 1; lock.unlock()
                 // 重试不重复喂流：首拉已喂的部分由调用方按
                 // 整块数据补齐缺口（forwarded 计数对账）。
+                // 重试从首拉已收前缀续拉，不整块重拉。
             }
+            let resumeOffset = Int64(prefix.count)
             var request = URLRequest(url: upstream)
             request.timeoutInterval = requestTimeout
             request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -2008,9 +2178,9 @@ final class SparseMediaCache: @unchecked Sendable {
                 request.setValue(value, forHTTPHeaderField: name)
             }
             request.setValue(
-                "bytes=\(blockStart)-\(blockStart + expected - 1)",
+                "bytes=\(blockStart + resumeOffset)-\(blockStart + expected - 1)",
                 forHTTPHeaderField: "Range")
-            var received: Int64 = 0
+            var received: Int64 = resumeOffset
             let chunkCallback: ((Data) -> Void)? = attempt == 0
                 ? { chunk in
                     onChunk?(chunk, received)
@@ -2026,13 +2196,46 @@ final class SparseMediaCache: @unchecked Sendable {
                         flightKey: "\(key)|\(index)")
                 } : nil
             let result = await RangeBlockFetcher.fetchDetailed(
-                request: request, cap: Int(expected), require206: true,
+                request: request,
+                cap: Int(expected - resumeOffset),
+                require206: true,
+                expectedRangeStart: blockStart + resumeOffset,
                 onChunk: chunkCallback, paceRate: paceRate)
+            // 续拉起点校验：上游 206 但 Content-Range
+            // 起点不是请求偏移（忽略续拉偏移从块头
+            // 给），拼前缀必错位。丢弃前缀整块重拉；
+            // 拉取器在响应头阶段已取消，正文未喂出。
+            if result.http?.statusCode == 206,
+               let rangeStart = Self.contentRangeStart(
+                   result.http?.value(
+                       forHTTPHeaderField: "Content-Range")),
+               rangeStart != blockStart + resumeOffset {
+                log("部分块续拉起点不符 块\(index) "
+                    + "请求\(blockStart + resumeOffset) "
+                    + "上游\(rangeStart) 丢弃前缀整块重拉")
+                prefix = Data()
+                removePartialBlock(key: key, index: index)
+                last = BlockFetchOutcome(
+                    http: result.http, data: Data(),
+                    errorCode: result.errorCode,
+                    cancelled: false)
+                continue
+            }
+            // 已收口径含续拉前缀：调用方已收/百分比
+            // 按整块累计，不因续拉清零。
+            var merged = prefix
+            if result.http?.statusCode == 206 {
+                merged.append(result.data)
+            }
             last = BlockFetchOutcome(
-                http: result.http, data: result.data,
+                http: result.http, data: merged,
                 errorCode: result.errorCode,
                 cancelled: result.errorCode == NSURLErrorCancelled)
             if last.cancelled {
+                // 让路真停/切集取消：已收前缀存盘，
+                // 恢复后从断点续拉不整块重来。
+                savePartialBlock(key: key, index: index,
+                                 data: merged, expected: expected)
                 lock.lock(); blockCancelCount += 1; lock.unlock()
                 return last
             }
@@ -2044,6 +2247,12 @@ final class SparseMediaCache: @unchecked Sendable {
                 blockFailureCircuit.removeValue(forKey: key)
                 lock.unlock()
                 return last
+            }
+            // 断流/超时收到部分：存盘+本轮重试续拉。
+            if last.http?.statusCode == 206, !merged.isEmpty {
+                prefix = merged
+                savePartialBlock(key: key, index: index,
+                                 data: merged, expected: expected)
             }
             // 403/429 是上游拒绝（签名失效/并发风控）：
             // 同地址立即重试只会再撞一次、并发下放大
@@ -2208,6 +2417,12 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 连头连续拉，落点在 150MB 内必然命中；
     /// 首段 16MB 同样从头连续，续拉补齐到
     /// 150MB（已落盘块复用计数不重拉）。
+    /// 预载拉块路数：首段单路（限速线多连接瓜分
+    /// 带宽、整块凑不满），续拉 4 路冲总量。
+    static func preloadLanes(initialSegment: Bool) -> Int {
+        initialSegment ? 1 : 4
+    }
+
     static func preloadBlockIndices(
         total: Int64, byteLimit: Int) -> [Int64] {
         guard total > 0, byteLimit > 0 else { return [] }
@@ -2260,33 +2475,67 @@ final class SparseMediaCache: @unchecked Sendable {
         var work = plan
         let lastIndex = (total - 1) / Self.blockSize
         if !work.contains(lastIndex) { work.append(lastIndex) }
-        log("预载并行拉块 路数4 计划块\(work.count) 目标\(byteLimit / 1024 / 1024)MB 首段\(initialSegment)")
+        // 首段单路串行（20:35 诊断后用户定）：百度
+        // 限速总带宽被多连接瓜分，118 秒无一整块
+        // 落盘记 0KB。单路把全部带宽给块 0，首块
+        // 最早凑满可消费；部分块存盘续拉+百分比
+        // 计部分字节，涓流也不再恒 0%。续拉仍 4
+        // 路冲 150MB 总量（带宽够时并行更快）。
+        let lanes = Self.preloadLanes(
+            initialSegment: initialSegment)
+        log("预载并行拉块 路数\(lanes) 计划块\(work.count) 目标\(byteLimit / 1024 / 1024)MB 首段\(initialSegment)")
+        // 已备字节含部分块：完成块+在途块已收前缀，
+        // 百分比随涓流推进不再等整块落盘才动。
+        let tracker = PreloadPartialTracker()
         var prepared: Int64 = 0
         var completed = 0
         var breakState: String?
         var nextPosition = 0
         await withTaskGroup(
-            of: (Int64, String?, Bool).self
+            of: (Int64, Int64, String?, Bool).self
         ) { group in
             var inFlight = 0
-            while nextPosition < work.count, inFlight < 4,
-                  breakState == nil, !Task.isCancelled {
-                let index = work[nextPosition]
-                nextPosition += 1
-                inFlight += 1
-                group.addTask {
-                    await self.fetchPreloadBlock(
-                        key: key, index: index, total: total,
-                        upstream: upstream, headers: headers,
-                        yieldToFormalPlayback:
-                            yieldToFormalPlayback,
-                        paceContinuation: paceContinuation,
-                        initialSegment: initialSegment)
+            // 派发下一块：在途部分字节经 tracker
+            // 节流上报，百分比不等整块落盘。
+            func dispatch() {
+                while nextPosition < work.count,
+                      inFlight < lanes,
+                      breakState == nil, !Task.isCancelled {
+                    let index = work[nextPosition]
+                    nextPosition += 1
+                    inFlight += 1
+                    group.addTask {
+                        let (bytes, state, cancelled) =
+                            await self.fetchPreloadBlock(
+                                key: key, index: index,
+                                total: total,
+                                upstream: upstream,
+                                headers: headers,
+                                yieldToFormalPlayback:
+                                    yieldToFormalPlayback,
+                                paceContinuation:
+                                    paceContinuation,
+                                initialSegment:
+                                    initialSegment,
+                                onPartial: { received in
+                                    if let report = tracker
+                                        .notePartial(
+                                            index: index,
+                                            bytes: received) {
+                                        onProgress?(
+                                            Int(report), total)
+                                    }
+                                })
+                        return (index, bytes, state, cancelled)
+                    }
                 }
             }
-            while let (bytes, state, cancelled) = await group.next() {
+            dispatch()
+            while let (index, bytes, state, cancelled)
+                = await group.next() {
                 inFlight -= 1
-                prepared += bytes
+                prepared = tracker.noteFinished(
+                    index: index, bytes: bytes)
                 completed += 1
                 if let state, breakState == nil {
                     breakState = state
@@ -2299,23 +2548,10 @@ final class SparseMediaCache: @unchecked Sendable {
                     prepared: Int(prepared), total: total,
                     state: "进行中 块\(completed)/\(work.count)")
                 onProgress?(Int(prepared), total)
-                while nextPosition < work.count, inFlight < 4,
-                      breakState == nil, !Task.isCancelled {
-                    let index = work[nextPosition]
-                    nextPosition += 1
-                    inFlight += 1
-                    group.addTask {
-                        await self.fetchPreloadBlock(
-                            key: key, index: index, total: total,
-                            upstream: upstream, headers: headers,
-                            yieldToFormalPlayback:
-                                yieldToFormalPlayback,
-                            paceContinuation: paceContinuation,
-                            initialSegment: initialSegment)
-                    }
-                }
+                dispatch()
             }
         }
+        prepared = tracker.total
         noteHeadPrefetch(
             key: key, target: byteLimit, prepared: Int(prepared),
             total: total,
@@ -2332,13 +2568,26 @@ final class SparseMediaCache: @unchecked Sendable {
         upstream: URL, headers: [String: String],
         yieldToFormalPlayback: Bool,
         paceContinuation: Bool,
-        initialSegment: Bool
+        initialSegment: Bool,
+        onPartial: (@Sendable (Int64) -> Void)? = nil
     ) async -> (Int64, String?, Bool) {
         let expected = min(Self.blockSize,
                            total - index * Self.blockSize)
         guard expected > 0 else { return (0, nil, false) }
         if hasBlock(key: key, index: index, expected: expected) {
             return (expected, nil, false)
+        }
+        // 已存部分字节（取消/断块收尾计数）：部分块
+        // 存盘可续拉，已备口径含它不再记 0。
+        func storedPartialBytes() -> Int64 {
+            let size = Int64((try? partialBlockURL(key, index)
+                .resourceValues(forKeys: [.fileSizeKey]))?
+                .fileSize ?? 0)
+            return Self.partialResumeOffset(
+                partialBytes: size, expected: expected)
+        }
+        if storedPartialBytes() > 0 {
+            onPartial?(storedPartialBytes())
         }
         var blockRounds = 0
         while true {
@@ -2358,7 +2607,7 @@ final class SparseMediaCache: @unchecked Sendable {
                 }
             }
             if Task.isCancelled {
-                return (0, nil, true)
+                return (storedPartialBytes(), nil, true)
             }
             let blockStartedAt = Date()
             let (outcome, _) = await fetchBlock(
@@ -2371,13 +2620,19 @@ final class SparseMediaCache: @unchecked Sendable {
                 // 首段块 15 秒超时（正式/预缓存 30）：
                 // 慢线单块挂满 30 秒×2 次重试，首段
                 // 76 秒 0KB 无日志（2026-12-21 20:00
-                // 第 3 集），早失败早补拉/定性。
-                requestTimeout: initialSegment ? 15 : 30)
+                // 第 3 集），早失败早补拉/定性。超时
+                // 已收前缀存部分块，补拉从断点续。
+                requestTimeout: initialSegment ? 15 : 30,
+                onChunk: { chunk, start in
+                    onPartial?(start + Int64(chunk.count))
+                })
             if outcome.cancelled {
                 if Task.isCancelled || !yieldToFormalPlayback {
-                    return (0, nil, true)
+                    return (storedPartialBytes(), nil, true)
                 }
-                log("预载在途块被卡顿让路取消 块\(index) 恢复后重拉")
+                log("预载在途块被卡顿让路取消 块\(index) "
+                    + "已收\(outcome.data.count)/\(expected)字节 "
+                    + "部分块已存恢复后续拉")
                 continue
             }
             if Int64(outcome.data.count) == expected {
@@ -2407,7 +2662,7 @@ final class SparseMediaCache: @unchecked Sendable {
             blockRounds += 1
             let state = "断块\(index) status=\(outcome.http?.statusCode ?? 0) error=\(outcome.errorCode.map(String.init) ?? "无") 已收\(outcome.data.count)/\(expected)"
             guard blockRounds <= 3 else {
-                return (0, state, false)
+                return (storedPartialBytes(), state, false)
             }
             let backoff = [2.0, 5.0, 10.0][blockRounds - 1]
             log("预载断块补拉 块\(index) 第\(blockRounds)轮 退避\(Int(backoff))s")
@@ -5196,6 +5451,10 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
         (http: HTTPURLResponse?, data: Data, errorCode: Int?), Never>?
     private let cap: Int
     private let require206: Bool
+    /// 续拉期望 Content-Range 起点：上游忽略续拉
+    /// 偏移从块头给数据时响应头阶段取消，正文
+    /// 不喂出防拼错位。无此头时信任 206。
+    private let expectedRangeStart: Int64?
     private let onChunk: ((Data) -> Void)?
     /// 块内真限速速率复评（字节/秒，nil=不限速）：
     /// 预载块专用，正式/预缓存不传。
@@ -5212,11 +5471,13 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
     private var errorCode: Int?
 
     private init(cap: Int, require206: Bool,
+                 expectedRangeStart: Int64? = nil,
                  onChunk: ((Data) -> Void)?,
                  paceRate: (() -> Double?)? = nil,
                  countUpstream: Bool = true) {
         self.cap = cap
         self.require206 = require206
+        self.expectedRangeStart = expectedRangeStart
         self.onChunk = onChunk
         self.paceRate = paceRate
         self.countUpstream = countUpstream
@@ -5259,14 +5520,17 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
 
     static func fetchDetailed(request: URLRequest, cap: Int,
                               require206: Bool = false,
+                              expectedRangeStart: Int64? = nil,
                               onChunk: ((Data) -> Void)?,
                               paceRate: (() -> Double?)? = nil,
                               countUpstream: Bool = true) async
         -> (http: HTTPURLResponse?, data: Data, errorCode: Int?) {
-        let fetcher = RangeBlockFetcher(cap: cap, require206: require206,
-                                        onChunk: onChunk,
-                                        paceRate: paceRate,
-                                        countUpstream: countUpstream)
+        let fetcher = RangeBlockFetcher(
+            cap: cap, require206: require206,
+            expectedRangeStart: expectedRangeStart,
+            onChunk: onChunk,
+            paceRate: paceRate,
+            countUpstream: countUpstream)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 fetcher.continuation = continuation
@@ -5347,6 +5611,14 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
         // 在响应头阶段就取消，绝不把文件头字节当区间数据
         // 喂给引擎/落盘。
         if require206, http?.statusCode != 206 {
+            completionHandler(.cancel)
+            finish()
+            return
+        }
+        if let expectedRangeStart,
+           let rangeStart = SparseMediaCache.contentRangeStart(
+               http?.value(forHTTPHeaderField: "Content-Range")),
+           rangeStart != expectedRangeStart {
             completionHandler(.cancel)
             finish()
             return
@@ -5648,7 +5920,7 @@ final class CachedDirectStream: @unchecked Sendable {
             }
             // 未命中：块级单飞拉取。首拉者与同块等待者
             // 都边收边喂（等待者先回放已收前缀），不重复
-            // 拉上游、不互相断流。收满整块落盘（部分块不存）。
+            // 拉上游、不互相断流。收满整块落盘，未满存部分块续拉。
             cache.noteDemandMiss(key: key, index: index, total: total)
             await cache.waitExplorationMissForPreload(
                 key: key, index: index, total: total)

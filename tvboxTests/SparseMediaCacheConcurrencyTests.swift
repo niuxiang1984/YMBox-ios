@@ -175,6 +175,84 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
                 aheadSeconds: nil))
     }
 
+    func testExplorationDeferCapCoversPreloadHead() {
+        // 20:35 诊断延后 6 秒后探索照样拉块抢
+        // 上游，首段 118 秒 0KB；封顶须盖住首段
+        // 落盘窗口（健康复判放行不在此纯函数）。
+        XCTAssertEqual(
+            SparseMediaCache.explorationDeferCapSeconds, 30)
+    }
+
+    func testPreloadInitialSegmentSingleLane() {
+        // 首段单路：限速线多连接瓜分带宽整块凑
+        // 不满记 0KB；续拉 4 路冲 150MB 总量。
+        XCTAssertEqual(
+            SparseMediaCache.preloadLanes(
+                initialSegment: true), 1)
+        XCTAssertEqual(
+            SparseMediaCache.preloadLanes(
+                initialSegment: false), 4)
+    }
+
+    func testPartialBlockResumeOffset() {
+        let expected = SparseMediaCache.blockSize
+        XCTAssertEqual(
+            SparseMediaCache.partialResumeOffset(
+                partialBytes: 0, expected: expected), 0)
+        XCTAssertEqual(
+            SparseMediaCache.partialResumeOffset(
+                partialBytes: 1_500_000,
+                expected: expected), 1_500_000)
+        // 已存满/越界是坏文件，整块重拉不拼数据。
+        XCTAssertEqual(
+            SparseMediaCache.partialResumeOffset(
+                partialBytes: expected,
+                expected: expected), 0)
+        XCTAssertEqual(
+            SparseMediaCache.partialResumeOffset(
+                partialBytes: expected + 1,
+                expected: expected), 0)
+    }
+
+    func testContentRangeStartParsing() {
+        XCTAssertEqual(
+            SparseMediaCache.contentRangeStart(
+                "bytes 1500000-4194303/5727000000"),
+            1_500_000)
+        XCTAssertEqual(
+            SparseMediaCache.contentRangeStart(
+                "bytes 0-4194303/5727000000"), 0)
+        XCTAssertNil(
+            SparseMediaCache.contentRangeStart(nil))
+        XCTAssertNil(
+            SparseMediaCache.contentRangeStart("bytes */123"))
+    }
+
+    func testPreloadPartialTrackerCountsPartialBytes() {
+        // 百分比计部分字节：涓流未凑满整块也推进，
+        // 块完成摘部分计数不重复计。
+        let tracker =
+            SparseMediaCache.PreloadPartialTracker()
+        XCTAssertNil(tracker.notePartial(
+            index: 0, bytes: 100_000))
+        XCTAssertEqual(
+            tracker.notePartial(index: 0, bytes: 300_000),
+            300_000)
+        XCTAssertEqual(tracker.total, 300_000)
+        XCTAssertEqual(
+            tracker.noteFinished(
+                index: 0,
+                bytes: SparseMediaCache.blockSize),
+            SparseMediaCache.blockSize)
+        XCTAssertEqual(
+            tracker.total, SparseMediaCache.blockSize)
+        // 断块收尾部分字节仍计入已备（可续拉）。
+        _ = tracker.notePartial(index: 1, bytes: 500_000)
+        XCTAssertEqual(
+            tracker.noteFinished(index: 1, bytes: 500_000),
+            SparseMediaCache.blockSize + 500_000)
+    }
+
     func testDemandMissYieldsPreloadOnlyDemandOrUnhealthy() {
         // 播放点 80%、缓冲领先分数 2%、领先健康
         // 20 秒：scrub 探索远读 65% 不让预载让路

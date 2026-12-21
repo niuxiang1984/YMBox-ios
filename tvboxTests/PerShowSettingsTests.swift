@@ -126,9 +126,9 @@ final class PerShowSettingsTests: XCTestCase {
         XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: true,
             duration: 2700, remaining: 2000, outroSeconds: 120))
-        // 晚触发：预缓存真完成但剩余还长（窗外）
-        // 不放行，不提前解析/预拉挤正式播放。
-        XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
+        // Arcane式提前预热：预缓存真完成即放行，
+        // 不等片尾窗，有整集时间解析+引擎缓冲。
+        XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: true, prebufferEnabled: true,
             duration: 2700, remaining: 2000, outroSeconds: 120))
         // 剩余到片尾+600 秒窗内且预缓存真完成放行
@@ -136,7 +136,7 @@ final class PerShowSettingsTests: XCTestCase {
         XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: true, prebufferEnabled: true,
             duration: 2700, remaining: 743, outroSeconds: 143))
-        XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
+        XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: true, prebufferEnabled: true,
             duration: 2700, remaining: 744, outroSeconds: 143))
         // 窗内预缓存没完成仍不放行（串行口径不变，
