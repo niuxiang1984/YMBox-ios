@@ -16,19 +16,35 @@ enum HomeGrid {
     }
     static let horizontalPadding: CGFloat = 16
     static let rowSpacing: CGFloat = 16
-    /// 首页普通模式网格：竖卡同沉浸模式货架尺寸
-    /// （手机 110×165、iPad 144×216，用户 2026-12-21 选定），
-    /// 列数按屏宽自适应（横竖屏/分屏都保持卡宽不变，间距 12）；
+    /// 首页普通模式网格（用户 2026-12-21 选定）：
+    /// 手机竖屏固定四列均分，卡宽随屏宽推导
+    /// （440pt 屏：(440-32 边距-36 间距)/4 = 93，海报 93×139.5）；
+    /// 手机横屏（宽 ≥600）保持货架 110 固定宽自适应列，
+    /// 防四列均分把卡片撑得过大； iPad 144×216 固定宽
+    /// 自适应列不变。间距 12、边距 16。
     /// macOS 保持原自适应列宽。分类列表页仍用 `columns`，
     /// 不在此口径内。
-    static func normalModeColumns(isPad: Bool) -> [GridItem] {
+    static func normalModeColumns(isPad: Bool,
+                                  availableWidth: CGFloat = 0) -> [GridItem] {
         #if os(iOS)
-        let width = shelfCardWidth(isPad: isPad)
-        return [GridItem(.adaptive(minimum: width, maximum: width),
-                         spacing: 12)]
+        if isPad || availableWidth >= 600 {
+            let width = shelfCardWidth(isPad: isPad)
+            return [GridItem(.adaptive(minimum: width, maximum: width),
+                             spacing: 12)]
+        }
+        return Array(repeating: GridItem(.flexible(), spacing: 12),
+                     count: 4)
         #else
         return columns
         #endif
+    }
+    /// 普通模式竖卡宽（与 `normalModeColumns` 同口径，供单测对账）：
+    /// 手机竖屏四列均分推导，横屏 110，iPad 144。
+    static func normalModeCardWidth(isPad: Bool,
+                                    availableWidth: CGFloat) -> CGFloat {
+        if isPad { return shelfCardWidth(isPad: true) }
+        if availableWidth >= 600 { return shelfCardWidth(isPad: false) }
+        return (availableWidth - horizontalPadding * 2 - 12 * 3) / 4
     }
     static var normalModeColumns: [GridItem] {
         normalModeColumns(isPad: isPadDevice)

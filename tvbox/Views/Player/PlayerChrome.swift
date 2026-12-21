@@ -531,6 +531,34 @@ enum StandbyBufferPolicy {
     static let watchdogSeconds: TimeInterval = 150
 }
 
+/// 备机推迟起机（2026-12-21 预载仍卡）：预缓存
+/// 早完成时下一集预载在剩余 2000+ 秒就触发，解析+
+/// 预拉有让路/限速管得住，备机引擎 load+待命缓冲
+/// 是第二引擎 demux/探尾/缓冲 demand，非
+/// preloadOwned、让路真停取消不到，与正式生产者
+/// （领先上限约 20 墙钟秒）抢代理喂数/CPU，预载
+/// 一开始就卡约 10 秒。剩余还长时只解析+预拉
+/// 50MB 落盘、百分比封顶 99.99%，备机等剩余到
+/// 片尾+300 秒（与预缓冲关预载触发阈值同口径）
+/// 再起：备机 load 数秒就绪，临近切集仍秒切，
+/// 百分比 100% 只是晚到。短集/临近片尾触发
+/// 剩余已在阈值内，不推迟。
+enum StandbyDeferPolicy {
+    /// 备机起机剩余阈值（媒体秒）：片尾标记前
+    /// 300 秒起备机，2 倍速约 150 墙钟秒余量，
+    /// 慢线备机 load+继续缓冲窗也够。
+    static func standbyStartRemaining(
+        outroSeconds: Int) -> Double {
+        300 + Double(max(outroSeconds, 0))
+    }
+
+    static func shouldDefer(remaining: Double,
+                            outroSeconds: Int) -> Bool {
+        remaining > standbyStartRemaining(
+            outroSeconds: outroSeconds)
+    }
+}
+
 /// 预载百分比独立模型（2026-12-20 用户定：预载与
 /// 预缓存串行排队，百分比正常显示推进、100% 时在
 /// 网速前绿色闪电；内部 fraction 仍逐块跟踪供

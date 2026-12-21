@@ -815,12 +815,22 @@ struct HomeView: View {
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
-    @ViewBuilder
+    /// 普通模式网格按实测宽度定列：手机竖屏四列均分，
+    /// 横屏/iPad 固定宽自适应列（见 `HomeGrid.normalModeColumns`）。
     private var normalGrid: some View {
+        GeometryReader { proxy in
+            normalGridContent(columns: HomeGrid.normalModeColumns(
+                isPad: Self.isPadDevice,
+                availableWidth: proxy.size.width))
+        }
+    }
+
+    @ViewBuilder
+    private func normalGridContent(columns: [GridItem]) -> some View {
         if viewModel.categorySorts.isEmpty {
             if viewModel.isLoadingHome || viewModel.isLoading {
                 ScrollView {
-                    HomeGridSkeleton(columns: HomeGrid.normalModeColumns)
+                    HomeGridSkeleton(columns: columns)
                         .padding(.top, 14)
                 }
             } else if let error = viewModel.errorMessage {
@@ -834,7 +844,7 @@ struct HomeView: View {
                     if let first = viewModel.browseFilters.first {
                         inlineFilterRow(first)
                     }
-                    HomeGridSkeleton(columns: HomeGrid.normalModeColumns)
+                    HomeGridSkeleton(columns: columns)
                 }
                 .padding(.vertical, 12)
             }
@@ -851,7 +861,7 @@ struct HomeView: View {
                                    ? "该分类暂无内容" : "暂无符合筛选条件的影片")
                             .padding(.top, 40)
                     } else {
-                        LazyVGrid(columns: HomeGrid.normalModeColumns, spacing: HomeGrid.rowSpacing) {
+                        LazyVGrid(columns: columns, spacing: HomeGrid.rowSpacing) {
                             ForEach(viewModel.categoryVideos, id: \.resourceID) { video in
                                 HomeVideoCardLink(
                                     video: video,

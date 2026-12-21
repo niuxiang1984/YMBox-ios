@@ -207,6 +207,11 @@ class DetailViewModel: ObservableObject {
     /// 百分比 100% 判定在途 key：已预备但百分比模型被清
     /// 时可重起 watch 恢复显示，不重复起多个轮询。
     private var preloadWatchKeys: Set<String> = []
+    /// 推迟起备机的下一集预备 key（StandbyDeferPolicy）：
+    /// 已解析+预拉登记、备机未起，进度 tick 到剩余
+    /// 阈值再起；watch 期间不重试备机、不报缓存就绪
+    /// 100%，切集消费/取消清掉。
+    private var deferredStandbyKeys: Set<String> = []
     /// 在途预备任务（key 与 preparedPlaybacks 同口径）：
     /// 点播撞上在途预载时等待复用同一解析，不取消重解析。
     private var prepareTasks: [String: Task<Bool, Never>] = [:]
@@ -1135,8 +1140,12 @@ class DetailViewModel: ObservableObject {
             // 无限重备整集轮转抢上游（2026-12-20）。
             // 预算耗尽放弃本集预载，清百分比与死预备，
             // 到片尾自动切集正式解析。
+            // 推迟起备机的预备不是死预备：备机没起
+            // 是有意推迟，0KB 也不删重备，等 tick
+            // 到阈值起备机后 watch 再判。
             if prepared.fetchedBytes == 0, !standbyReady,
-               !standbyInFlight {
+               !standbyInFlight,
+               !deferredStandbyKeys.contains(key) {
                 if ZeroKBPreloadRetryPolicy.shouldGiveUp(
                     repreparesDone: nextPreloadZeroKBReprepares) {
                     preparedPlaybacks.removeValue(forKey: key)
@@ -1189,6 +1198,54 @@ class DetailViewModel: ObservableObject {
                     AppDiagnosticStore.shared.appendPreloadNote(
                         "预载下一集进度跟踪恢复 第\(nextIndex + 1)集 预拉\(prepared.fetchedBytes / 1024)KB 备机就绪\(standbyReady)")
                 }
+                // 推迟的备机到剩余阈值起机：先摘推迟
+                // 标记防 tick 重复起，等正式健康（封顶
+                // 30 秒）再 load，预备时刻刷新防 30
+                // 分钟过期消费被拒（早触发+1 倍速时
+                // 预备年龄可超 30 分钟，备机 load 即
+                // 地址复验）。
+                if deferredStandbyKeys.contains(key),
+                   !StandbyDeferPolicy.shouldDefer(
+                       remaining: remaining,
+                       outroSeconds: outroSeconds),
+                   !standbyReady, !standbyInFlight,
+                   let url = URL(string: prepared.playURL) {
+                    deferredStandbyKeys.remove(key)
+                    preparedPlaybacks[key]?.preparedAt = Date()
+                    let rawName = vodInfo?.name ?? ""
+                    let headers = prepared.headers
+                    let subtitles = prepared.subtitles
+                    let startPosition =
+                        prepared.standbyStartPosition
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "预载下一集推迟备机起机 第\(nextIndex + 1)集 剩余\(Int(remaining))s 预拉\(prepared.fetchedBytes / 1024)KB "
+                        + SparseMediaCache.shared
+                            .formalHealthNote)
+                    startWatchPreloadReady(
+                        key: key, index: nextIndex,
+                        source: "预载下一集",
+                        requirePlayingPrevious: true)
+                    Task { [weak self] in
+                        await SparseMediaCache.shared
+                            .waitFormalHealthy(timeout: 30)
+                        guard let self,
+                              self.selectedEpisodeIndex
+                                  == nextIndex - 1,
+                              self.preparedPlaybacks[key] != nil
+                        else { return }
+                        AetherPlayerSessionController
+                            .preloadStandby(
+                                url: url, headers: headers,
+                                subtitles: subtitles,
+                                source: "预载下一集",
+                                startPosition: startPosition,
+                                showKeys: [
+                                    rawName,
+                                    TmdbService.cleanTitle(
+                                        rawName),
+                                    self.tmdbTitleForSkipMarks])
+                    }
+                }
                 return
             }
         }
@@ -1232,8 +1289,13 @@ class DetailViewModel: ObservableObject {
             return
         }
         nextPreloadArmedKey = key
+        // 剩余还长只预拉不起备机（StandbyDeferPolicy）：
+        // 备机第二引擎是预载卡的主竞争者，临近片尾
+        // tick 再起，秒切不受影响、百分比晚到 100%。
+        let deferStandby = StandbyDeferPolicy.shouldDefer(
+            remaining: remaining, outroSeconds: outroSeconds)
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限50MB 预缓存已完成=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集同档一并预载" : "") 串行队列 "
+            "预载下一集触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预拉上限50MB 预缓存已完成=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集同档一并预载" : "")\(deferStandby ? " 备机推迟临近片尾再起" : "") 串行队列 "
             + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
         let byteLimit = 50 * 1024 * 1024
@@ -1256,7 +1318,8 @@ class DetailViewModel: ObservableObject {
                 initialLimit: 8 * 1024 * 1024,
                 // 串行队列：预载期间新一轮预缓存挂起
                 // 排队，预载完再恢复，不并行抢上游。
-                prioritizeOverPrefetch: true)
+                prioritizeOverPrefetch: true,
+                deferStandby: deferStandby)
                 ?? false
             // 失败清 armed 允许重试（30 秒节流）；旧版 armed
             // 永不清，一次失败整集不再预载且无日志。
@@ -1299,7 +1362,7 @@ class DetailViewModel: ObservableObject {
     private func watchPreloadReady(
         key: String, index: Int, source: String,
         requirePlayingPrevious: Bool) async {
-        let deadline = Date().addingTimeInterval(600)
+        var deadline = Date().addingTimeInterval(600)
         var sawActive = false
         var standbyRetries = 0
         var lastStandbyRetryAt = Date.distantPast
@@ -1319,6 +1382,14 @@ class DetailViewModel: ObservableObject {
                 sawActive = true
             } else if sawActive {
                 return
+            }
+            // 推迟起备机期间 watch 不超时退出：剩余
+            // 2000+ 秒/1 倍速推迟可超 600 秒等待窗，
+            // 备机起机后仍要有人置 100%。
+            if deferredStandbyKeys.contains(key) {
+                deadline = max(
+                    deadline,
+                    Date().addingTimeInterval(120))
             }
             if let prepared = preparedPlaybacks[key],
                PreloadProgressModel.shared.isActive(key: key) {
@@ -1355,7 +1426,12 @@ class DetailViewModel: ObservableObject {
                 // 拒绝时同址重试多半同结果， fresh 地址
                 // 靠调度限次重备；有数据 99.99% 保持 2 次。
                 let standbyRetryLimit = prepared.fetchedBytes == 0 ? 1 : 2
+                // 推迟起备机：不重试备机、不按缓存就绪
+                // 报 100%，等 tick 起机后正常判定。
+                let standbyDeferred =
+                    deferredStandbyKeys.contains(key)
                 if (fraction >= 0.999 || prepared.fetchedBytes == 0),
+                   !standbyDeferred,
                    !standbyReady,
                    !AetherPlayerSessionController.standbyInFlight(
                        for: prepared.playURL) {
@@ -1394,6 +1470,7 @@ class DetailViewModel: ObservableObject {
                 // 记失败时刻供调度退避后限次删死预备
                 // 重新解析（预算耗尽则放弃）；详情清掉。
                 if prepared.fetchedBytes == 0, !standbyReady,
+                   !standbyDeferred,
                    standbyRetries >= standbyRetryLimit,
                    !AetherPlayerSessionController.standbyInFlight(
                        for: prepared.playURL) {
@@ -1428,7 +1505,8 @@ class DetailViewModel: ObservableObject {
                                 episodeID: String, byteLimit: Int,
                                 source: String,
                                 initialLimit: Int = 20 * 1024 * 1024,
-                                prioritizeOverPrefetch: Bool = false)
+                                prioritizeOverPrefetch: Bool = false,
+                                deferStandby: Bool = false)
         async -> Bool {
         if let existing = prepareTasks[key] {
             return await existing.value
@@ -1438,7 +1516,8 @@ class DetailViewModel: ObservableObject {
                 flag: flag, index: index, episodeID: episodeID,
                 byteLimit: byteLimit, source: source,
                 initialLimit: initialLimit,
-                prioritizeOverPrefetch: prioritizeOverPrefetch)
+                prioritizeOverPrefetch: prioritizeOverPrefetch,
+                deferStandby: deferStandby)
                 ?? false
         }
         prepareTasks[key] = task
@@ -1456,7 +1535,8 @@ class DetailViewModel: ObservableObject {
                                  episodeID: String, byteLimit: Int,
                                  source: String = "预载",
                                  initialLimit: Int = 20 * 1024 * 1024,
-                                 prioritizeOverPrefetch: Bool = false)
+                                 prioritizeOverPrefetch: Bool = false,
+                                 deferStandby: Bool = false)
         async -> Bool {
         let startedAt = Date()
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
@@ -1604,7 +1684,9 @@ class DetailViewModel: ObservableObject {
                             tmdbTitleForSkipMarks]
             .map { AppSettings.skipMarks(show: $0).intro }
             .max() ?? 0
-        if isHLS, let url = URL(string: finalURL) {
+        // 推迟起备机时 HLS 首轮备机也跳过，只预拉
+        // 分片落盘，tick 到阈值再起（StandbyDeferPolicy）。
+        if isHLS, !deferStandby, let url = URL(string: finalURL) {
             let rawName = vodInfo?.name ?? ""
             if source == "预载下一集" {
                 await SparseMediaCache.shared
@@ -1635,10 +1717,12 @@ class DetailViewModel: ObservableObject {
             fetched = await SparseMediaCache.shared.prefetchHeadBlocks(
                 identity: preparedIdentity, upstreamString: resolvedURL,
                 headers: headers, byteLimit: initialLimit,
-                // 首段也让路+限速：旧版首段不限速串行
-                // 拉与正式播放抢上游照样卡几秒。
+                // 首段也让路+块内真限速：旧版首段不限速
+                // 串行拉与正式播放抢上游照样卡几秒。
+                // 详情预载同开限速：无正式播放时速率
+                // 为 nil 不限速，播放期残留才受限。
                 yieldToFormalPlayback: true,
-                paceContinuation: source == "预载下一集",
+                paceContinuation: true,
                 // 首段短让路：触发门领先>=8 与让路门
                 // <15 之间触发即暂停 30 秒，短集下集
                 // 整集没预载（2026-12-20 22:44）。
@@ -1689,7 +1773,14 @@ class DetailViewModel: ObservableObject {
             preparedPlaybacks.removeValue(
                 forKey: preparedPlaybacks.keys.sorted().first ?? key)
         }
-        if let url = URL(string: finalURL) {
+        if deferStandby {
+            // 只登记预备+记推迟标记，备机 tick 到
+            // 剩余阈值再起；续拉照常补满 50MB，
+            // 百分比封顶 99.99% 等备机就绪置 100%。
+            deferredStandbyKeys.insert(key)
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "\(source)备机推迟 第\(index + 1)集 已预拉\(fetched / 1024)KB 剩余到片尾+300秒再起备机")
+        } else if let url = URL(string: finalURL) {
             let rawName = vodInfo?.name ?? ""
             // 备机 load+scrub 爬帧最重：正式领先不足
             // 推迟起备机（封顶 30 秒）。直链首段已
@@ -1781,7 +1872,7 @@ class DetailViewModel: ObservableObject {
                         upstreamString: resolvedURL,
                         headers: headers, byteLimit: byteLimit,
                         yieldToFormalPlayback: true,
-                        paceContinuation: source == "预载下一集",
+                        paceContinuation: true,
                         onProgress: reportProgress)
             } else if isHLS {
                 continuationPath = "HLS续拉"
@@ -1887,6 +1978,7 @@ class DetailViewModel: ObservableObject {
         nextPreloadArmedKey = nil
         if clearPrepared {
             preparedPlaybacks = [:]
+            deferredStandbyKeys = []
             nextPreloadZeroKBKey = nil
             nextPreloadZeroKBReprepares = 0
             nextPreloadZeroKBGaveUpKey = nil
@@ -1984,6 +2076,9 @@ class DetailViewModel: ObservableObject {
     /// 直接起播不重复解析。过期（>30 分钟）不消费返回 false。
     private func consumePreparedIfFresh(key: String,
                                         reason: String) -> Bool {
+        // 消费尝试即摘推迟标记：命中走正式 load、
+        // 未备成走重新解析，都不再等 tick 起备机。
+        deferredStandbyKeys.remove(key)
         if let prepared = preparedPlaybacks[key],
            Date().timeIntervalSince(prepared.preparedAt) >= 1800 {
             AppDiagnosticStore.shared.appendPreloadNote(

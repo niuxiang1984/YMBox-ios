@@ -376,29 +376,42 @@ final class PrebufferCacheService {
         // 32MB，200MB 预拉量只走稀疏块落盘路径，
         // 兜底不为大预拉量吃 200MB 内存。
         let byteLimit = min(byteLimit, 32 * 1024 * 1024)
-        let config = URLSessionConfiguration.ephemeral
         // spider 回环片头预拉封顶 8 秒：与探活 8 秒叠加也
         // 不再拖成 41 秒预拉 0KB；远程直链保留 20 秒。
         let headTimeout: TimeInterval =
             Self.isLoopbackHost(url.host) ? 8 : 20
-        config.timeoutIntervalForRequest = headTimeout
-        config.timeoutIntervalForResource = headTimeout + 40
-        let session = URLSession(configuration: config,
-                                 delegate: ProxyTrustDelegate.shared,
-                                 delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
         // 流式限量拉取：spider/网盘代理可能忽略 Range 回
-        // 200 整文件（5GB），session.data 会整包进内存。
-        // delegate 逐块收满上限即取消，200 也只截片头。
+        // 200 整文件（5GB），整包进内存不可。RangeBlockFetcher
+        // 逐块收满上限即取消，200 也只截片头。
         func fetchRange(_ range: String, cap: Int) async -> (Data, HTTPURLResponse)? {
             var request = URLRequest(url: url)
-            request.timeoutInterval = headTimeout
+            // 播放期块内真限速拉满 32MB 最低档约 43
+            // 秒，超时须放宽防限速中途被掐；无播放
+            // 不限速保持原封顶快失败。
+            request.timeoutInterval = yieldToFormalPlayback
+                ? max(headTimeout, 60) : headTimeout
             request.setValue(range, forHTTPHeaderField: "Range")
             for (key, value) in headers {
                 request.setValue(value, forHTTPHeaderField: key)
             }
-            return await PreloadRangeFetcher.fetch(
-                request: request, cap: cap, session: session)
+            // heads 兜底整段最高 32MB 旧版全速突发，
+            // 播放期同走块内真限速（无播放速率 nil）。
+            let paceRate: (() -> Double?)? =
+                yieldToFormalPlayback
+                ? { SparseMediaCache.shared
+                        .preloadPaceRateBytesPerSecond(
+                            initialSegment: initialSegment) }
+                : nil
+            guard let (http, data) = await RangeBlockFetcher
+                .fetch(request: request, cap: cap,
+                       require206: false, onChunk: nil,
+                       paceRate: paceRate),
+                  !data.isEmpty,
+                  http.statusCode == 206
+                    || http.statusCode == 200 else {
+                return nil
+            }
+            return (data, http)
         }
         guard let (data, http) = await fetchRange(
             "bytes=0-\(max(byteLimit - 1, 0))", cap: byteLimit) else { return 0 }
@@ -558,11 +571,15 @@ final class PrebufferCacheService {
         if index >= endIndex { index = 0 }
         var consecutiveZeroWindows = 0
         var firstZeroStatuses: [Int] = []
-        // HLS 预载让路+限速（旧版 4 路并行无限速，
-        // 采集线预载与正式分片同抢上游照样卡）：
-        // 窗口间查让路，窗口后按直链同档封顶延迟。
+        // HLS 预载让路+块内真限速（旧版 4 路并行
+        // 整片突发、窗口后睡摊平均，采集线预载与
+        // 正式分片同抢上游照样卡）：播放期让路时
+        // 收 1 路逐片拉、连接内按直链同档挂起节流；
+        // 无正式播放（详情预载）保持 4 路全速。
+        // 窗口间查让路，窗口后限速延迟兜底。
         let preloadKey = SparseMediaCache.cacheKey(
             fromProxyURL: playlistURL.absoluteString) ?? ""
+        let windowSize = yieldToFormalPlayback ? 1 : 4
         while index < endIndex, fetched < byteLimit,
               !Task.isCancelled {
             if yieldToFormalPlayback {
@@ -572,7 +589,8 @@ final class PrebufferCacheService {
                 if Task.isCancelled { break }
             }
             let windowStartedAt = Date()
-            let window = Array(segmentURLs[index..<min(index + 4, endIndex)])
+            let window = Array(segmentURLs[
+                index..<min(index + windowSize, endIndex)])
             index += window.count
             let windowResult = await withTaskGroup(
                 of: (bytes: Int, status: Int).self
@@ -582,6 +600,28 @@ final class PrebufferCacheService {
                         // 只计 2xx 非空分片：代理转上游拒绝
                         // 回 502 空体旧版计 0 尚可，带错误体
                         // 时会把错误页字节算成预拉进度。
+                        if yieldToFormalPlayback {
+                            var request = URLRequest(url: url)
+                            request.timeoutInterval = 30
+                            let result = await RangeBlockFetcher
+                                .fetchDetailed(
+                                    request: request,
+                                    cap: 64 * 1024 * 1024,
+                                    require206: false,
+                                    onChunk: nil,
+                                    paceRate: {
+                                        SparseMediaCache.shared
+                                            .preloadPaceRateBytesPerSecond(
+                                                initialSegment:
+                                                    initialSegment)
+                                    },
+                                    countUpstream: false)
+                            let status = result.http?
+                                .statusCode ?? 0
+                            return (200..<300).contains(status)
+                                ? (result.data.count, status)
+                                : (0, status)
+                        }
                         guard let (data, response) =
                                 try? await session.data(from: url),
                               let http = response
@@ -627,9 +667,12 @@ final class PrebufferCacheService {
                 consecutiveZeroWindows += 1
                 // 首窗全失败不再整轮放弃：死片/广告片
                 // 跳窗续扫（同连续预缓存留洞口径），
-                // 连续 8 窗（32 片）全零才判定上游
-                // 不可用放弃，防夸克极速类整表空扫。
-                if consecutiveZeroWindows >= 8 { break }
+                // 连续 32 片全零才判定上游不可用放弃
+                // （4 路窗=8 窗、真限速单路=32 窗），
+                // 防夸克极速类整表空扫。
+                if consecutiveZeroWindows * windowSize >= 32 {
+                    break
+                }
 
                 continue
             }
@@ -650,88 +693,6 @@ final class PrebufferCacheService {
 }
 
 // MARK: - 本地 HTTP 缓存代理
-
-/// 预拉限量拉取：delegate 收块满 cap 即取消任务，
-/// 防忽略 Range 的上游把整文件灌进内存。
-private final class PreloadRangeFetcher: NSObject,
-    URLSessionDataDelegate, @unchecked Sendable {
-    private var data = Data()
-    private var http: HTTPURLResponse?
-    private var continuation: CheckedContinuation<(Data, HTTPURLResponse)?, Never>?
-    private let cap: Int
-    private var task: URLSessionDataTask?
-    private init(cap: Int) { self.cap = cap }
-
-    static func fetch(request: URLRequest, cap: Int,
-                      session: URLSession) async -> (Data, HTTPURLResponse)? {
-        let fetcher = PreloadRangeFetcher(cap: cap)
-        return await withCheckedContinuation { continuation in
-            fetcher.continuation = continuation
-            // session 的 delegate 是 ProxyTrustDelegate（证书），
-            // 这里用独立 session 挂自己并转发 trust 接受。
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 20
-            config.timeoutIntervalForResource = 60
-            let own = URLSession(configuration: config,
-                                 delegate: fetcher, delegateQueue: nil)
-            let task = own.dataTask(with: request)
-            fetcher.task = task
-            task.resume()
-            _ = session
-        }
-    }
-
-    private func finish() {
-        guard let continuation else { return }
-        self.continuation = nil
-        if let http, !data.isEmpty,
-           http.statusCode == 206 || http.statusCode == 200 {
-            continuation.resume(returning: (data, http))
-        } else {
-            continuation.resume(returning: nil)
-        }
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                    didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        http = response as? HTTPURLResponse
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                    didReceive data: Data) {
-        let room = cap - self.data.count
-        if room > 0 {
-            let accepted = data.prefix(room)
-            self.data.append(accepted)
-            SparseMediaCache.shared
-                .noteUpstreamReceived(bytes: Int64(accepted.count))
-        }
-        if self.data.count >= cap {
-            task?.cancel()
-            finish()
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    didCompleteWithError error: Error?) {
-        finish()
-        session.invalidateAndCancel()
-    }
-
-    func urlSession(_ session: URLSession,
-                    didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        if challenge.protectionSpace.authenticationMethod
-            == NSURLAuthenticationMethodServerTrust,
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
-        }
-    }
-}
 
 /// 续体一次性回值盒：超时与迟到回调竞速时只许首个 claim
 /// 者 resume，防 withCheckedContinuation 重复 resume 崩溃。

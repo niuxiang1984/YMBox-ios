@@ -1759,6 +1759,8 @@ final class SparseMediaCache: @unchecked Sendable {
                     upstream: URL, headers: [String: String],
                     prefetchOwned: Bool = false,
                     preloadOwned: Bool = false,
+                    pacePreload: Bool = false,
+                    paceInitialSegment: Bool = false,
                     onChunk: ((Data, Int64) -> Void)? = nil) async
         -> (outcome: BlockFetchOutcome, streamed: Bool) {
         if hasBlock(key: key, index: index, expected: expected),
@@ -1807,7 +1809,10 @@ final class SparseMediaCache: @unchecked Sendable {
             }
             return await self.fetchBlockWithRetry(
                 key: key, index: index, expected: expected,
-                upstream: upstream, headers: headers) { chunk, start in
+                upstream: upstream, headers: headers,
+                pacePreload: pacePreload,
+                paceInitialSegment: paceInitialSegment
+            ) { chunk, start in
                 hub.publish(chunk, start: start)
             }
         }
@@ -1826,6 +1831,8 @@ final class SparseMediaCache: @unchecked Sendable {
     private func fetchBlockWithRetry(
         key: String, index: Int64, expected: Int64,
         upstream: URL, headers: [String: String],
+        pacePreload: Bool = false,
+        paceInitialSegment: Bool = false,
         onChunk: ((Data, Int64) -> Void)?) async -> BlockFetchOutcome {
         let blockStart = index * Self.blockSize
         lock.lock()
@@ -1863,9 +1870,18 @@ final class SparseMediaCache: @unchecked Sendable {
                     onChunk?(chunk, received)
                     received += Int64(chunk.count)
                 } : nil
+            // 预载块块内真限速：连接收数据逐片按当前
+            // 档挂起/恢复，速率复评含提升/正式等待
+            // 解除；正式/预缓存块不传 paceRate 全速。
+            let paceRate: (() -> Double?)? = pacePreload
+                ? { [weak self] in
+                    self?.preloadPaceRateBytesPerSecond(
+                        initialSegment: paceInitialSegment,
+                        flightKey: "\(key)|\(index)")
+                } : nil
             let result = await RangeBlockFetcher.fetchDetailed(
                 request: request, cap: Int(expected), require206: true,
-                onChunk: chunkCallback)
+                onChunk: chunkCallback, paceRate: paceRate)
             last = BlockFetchOutcome(
                 http: result.http, data: result.data,
                 errorCode: result.errorCode,
@@ -1989,37 +2005,83 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 预载限速延迟：首段与续拉同口径自适应封顶，
     /// <15 秒领先由让路暂停处理。
     private var preloadPaceLogAt = Date.distantPast
-    /// 预载限速延迟（直链块/HLS 分片窗口共用）：
-    /// 无正式播放（详情页预载）不限速，领先值是
-    /// 上一会话残留、按它封顶只会拖慢详情预载。
-    func preloadPaceDelay(bytes: Int64,
-                          elapsed: TimeInterval,
-                          initialSegment: Bool = false)
-        -> TimeInterval {
+
+    /// 块内真限速当前速率（字节/秒）：拉取中逐块
+    /// 复评，领先/未命中变化即时改档。无正式播放
+    /// （详情页预载、未播）不限速，领先值是上一
+    /// 会话残留、按它封顶只会拖慢详情预载；播放期
+    /// 残留的详情预载同受限速。正式已提升本集
+    /// （切集消费）或正式在等同一块时解除限速，
+    /// 不拖正式起播。真卡顿中让路真停在途块，
+    /// 等待封顶后硬推也只按最低档 0.75MB/s，
+    /// 不再旧版不限速突发。
+    func preloadPaceRateBytesPerSecond(
+        initialSegment: Bool = false,
+        flightKey: String? = nil) -> Double? {
         lock.lock()
         let ahead = playbackBufferAheadSeconds
         let struggling = playbackStruggling
         let playing = prefetchPlaying
         let recentMiss = Date().timeIntervalSince(
             lastDemandMissAt) < 10
+        let promoted = flightKey.map {
+            promotedPreloadKey != nil
+                && $0.hasPrefix(promotedPreloadKey! + "|")
+        } ?? false
+        let formalWaiting = flightKey.flatMap {
+            inflightBlocks[$0]?.externalWaiters
+        }.map { $0 > 0 } ?? false
         let shouldLog = Date().timeIntervalSince(
             preloadPaceLogAt) >= 30
         if shouldLog { preloadPaceLogAt = Date() }
         lock.unlock()
-        guard playing, !struggling else { return 0 }
-        let aheadValue = ahead ?? 0
-        let capMBps = Self.preloadPaceCapMBps(
-            aheadSeconds: ahead,
-            initialSegment: initialSegment,
-            recentFormalMiss: recentMiss)
-        let delay = max(0, Double(bytes) / 1048576 / capMBps
-                        - elapsed)
-        if delay > 0, shouldLog {
-            log("预载限速 领先"
-                + String(format: "%.1f", aheadValue)
+        guard playing, !promoted, !formalWaiting else {
+            return nil
+        }
+        let capMBps = struggling ? 0.75
+            : Self.preloadPaceCapMBps(
+                aheadSeconds: ahead,
+                initialSegment: initialSegment,
+                recentFormalMiss: recentMiss)
+        if shouldLog {
+            log("预载块内真限速 领先"
+                + String(format: "%.1f", ahead ?? 0)
                 + "s 封顶\(capMBps)MB/s")
         }
-        return delay
+        return capMBps * 1048576
+    }
+
+    /// 块内真限速挂起时长纯函数：已收字节按速率
+    /// 应耗时减实际耗时，差额即连接挂起时长。
+    /// 头 256KB 免限速额度（小分片/起步不延迟，
+    /// 突发上限也压在 256KB 量级）；旧版整 4MB
+    /// 块全速拉完再睡摊平均，0.22 秒全速突发抢
+    /// spider/网盘/代理通道，正式领先一升档预载
+    /// 就卡（2026-12-21 15:45 诊断，用户定改
+    /// 块内真限速）。
+    static let preloadPaceBurstAllowanceBytes: Int64 =
+        256 * 1024
+    static func paceSuspendDelay(
+        receivedBytes: Int64, elapsed: TimeInterval,
+        rateBytesPerSecond: Double) -> TimeInterval {
+        guard rateBytesPerSecond > 0 else { return 0 }
+        let paced = max(
+            receivedBytes - preloadPaceBurstAllowanceBytes, 0)
+        return max(0, Double(paced) / rateBytesPerSecond
+                   - elapsed)
+    }
+
+    /// 预载限速延迟（直链块/HLS 分片窗口共用）：
+    /// 块内真限速生效后此为兜底——连接挂起若被
+    /// 上游/系统缓冲吞掉仍突发，拉完后按平均补睡；
+    /// 真限速正常时 elapsed 已含挂起，延迟约 0。
+    func preloadPaceDelay(bytes: Int64,
+                          elapsed: TimeInterval,
+                          initialSegment: Bool = false)
+        -> TimeInterval {
+        guard let rate = preloadPaceRateBytesPerSecond(
+            initialSegment: initialSegment) else { return 0 }
+        return max(0, Double(bytes) / rate - elapsed)
     }
 
     /// 预载片头走稀疏缓存块：已落盘块直接复用计数，
@@ -2097,15 +2159,19 @@ final class SparseMediaCache: @unchecked Sendable {
                             state: "取消 块\(index)")
                         return Int(prepared)
                     }
-                    // 预载全速+健康门：不限速，领先不足/
-                    // 卡顿已在上方暂停让路，恢复后直接
-                    // 全速续拉。preloadOwned 使卡顿真停
-                    // 能取消在途块，不等整块拉完。
+                    // 预载块内真限速+健康门：领先不足/
+                    // 卡顿已在上方暂停让路，拉取中连接
+                    // 按档均匀收数据不再整块突发。
+                    // preloadOwned 使卡顿真停能取消在途
+                    // 块，不等整块拉完。
                     let blockStartedAt = Date()
                     let (outcome, _) = await fetchBlock(
                         key: key, index: index, expected: expected,
                         upstream: upstream, headers: headers,
-                        preloadOwned: yieldToFormalPlayback)
+                        preloadOwned: yieldToFormalPlayback,
+                        pacePreload: paceContinuation
+                            && yieldToFormalPlayback,
+                        paceInitialSegment: initialSegment)
                     if outcome.cancelled {
                         if Task.isCancelled || !yieldToFormalPlayback {
                             noteHeadPrefetch(
@@ -2204,7 +2270,10 @@ final class SparseMediaCache: @unchecked Sendable {
                 let (outcome, _) = await fetchBlock(
                     key: key, index: lastIndex, expected: expected,
                     upstream: upstream, headers: headers,
-                    preloadOwned: yieldToFormalPlayback)
+                    preloadOwned: yieldToFormalPlayback,
+                    pacePreload: paceContinuation
+                        && yieldToFormalPlayback,
+                    paceInitialSegment: initialSegment)
                 if Int64(outcome.data.count) == expected {
                     prepared += expected
                 }
@@ -4911,6 +4980,14 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
     private let cap: Int
     private let require206: Bool
     private let onChunk: ((Data) -> Void)?
+    /// 块内真限速速率复评（字节/秒，nil=不限速）：
+    /// 预载块专用，正式/预缓存不传。
+    private let paceRate: (() -> Double?)?
+    /// 经自家代理拉分片时代理侧已计上游流量，
+    /// 本地回环字节不再重复计（网速显示翻倍）。
+    private let countUpstream: Bool
+    private var paceStartedAt: Date?
+    private var paceSuspended = false
     private var task: URLSessionDataTask?
     private var session: URLSession?
     private let lock = NSLock()
@@ -4918,19 +4995,26 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
     private var errorCode: Int?
 
     private init(cap: Int, require206: Bool,
-                 onChunk: ((Data) -> Void)?) {
+                 onChunk: ((Data) -> Void)?,
+                 paceRate: (() -> Double?)? = nil,
+                 countUpstream: Bool = true) {
         self.cap = cap
         self.require206 = require206
         self.onChunk = onChunk
+        self.paceRate = paceRate
+        self.countUpstream = countUpstream
     }
 
     static func fetch(request: URLRequest, cap: Int,
                       require206: Bool = false,
-                      onChunk: ((Data) -> Void)?) async
+                      onChunk: ((Data) -> Void)?,
+                      paceRate: (() -> Double?)? = nil,
+                      countUpstream: Bool = true) async
         -> (HTTPURLResponse, Data)? {
         let result = await fetchDetailed(
             request: request, cap: cap, require206: require206,
-            onChunk: onChunk)
+            onChunk: onChunk, paceRate: paceRate,
+            countUpstream: countUpstream)
         guard let http = result.http else { return nil }
         return (http, result.data)
     }
@@ -4958,10 +5042,14 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
 
     static func fetchDetailed(request: URLRequest, cap: Int,
                               require206: Bool = false,
-                              onChunk: ((Data) -> Void)?) async
+                              onChunk: ((Data) -> Void)?,
+                              paceRate: (() -> Double?)? = nil,
+                              countUpstream: Bool = true) async
         -> (http: HTTPURLResponse?, data: Data, errorCode: Int?) {
         let fetcher = RangeBlockFetcher(cap: cap, require206: require206,
-                                        onChunk: onChunk)
+                                        onChunk: onChunk,
+                                        paceRate: paceRate,
+                                        countUpstream: countUpstream)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 fetcher.continuation = continuation
@@ -4971,6 +5059,9 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
                 task.resume()
             }
         } onCancel: {
+            // 限速挂起中取消：先恢复再取消，确保完成
+            // 回调能送达不挂死续体。
+            fetcher.resumeIfPaceSuspended()
             fetcher.task?.cancel()
         }
     }
@@ -4982,8 +5073,52 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
         let continuation = self.continuation
         self.continuation = nil
         lock.unlock()
+        resumeIfPaceSuspended()
         if let task { RangeBlockRouter.shared.unregister(task) }
         continuation?.resume(returning: (http, data, errorCode))
+    }
+
+    private func resumeIfPaceSuspended() {
+        lock.lock()
+        let wasSuspended = paceSuspended
+        paceSuspended = false
+        lock.unlock()
+        if wasSuspended { task?.resume() }
+    }
+
+    /// 块内真限速：已收字节跑在速率前面就挂起连接，
+    /// 到点恢复；单次挂起封顶 0.5 秒复评速率（领先
+    /// 升档/切集提升/正式等待解除不被长挂起拖住，
+    /// 恢复后新数据再触发下一次判定）。挂起停收
+    /// 数据、接收窗关闭，上游随之慢下来，不再整块
+    /// 全速突发后睡摊平均。
+    private func paceIfNeeded() {
+        guard let paceRate, data.count < cap else { return }
+        lock.lock()
+        if paceStartedAt == nil { paceStartedAt = Date() }
+        let startedAt = paceStartedAt!
+        let alreadySuspended = paceSuspended
+        lock.unlock()
+        guard !alreadySuspended, let rate = paceRate() else {
+            return
+        }
+        let delay = SparseMediaCache.paceSuspendDelay(
+            receivedBytes: Int64(data.count),
+            elapsed: Date().timeIntervalSince(startedAt),
+            rateBytesPerSecond: rate)
+        guard delay > 0.02 else { return }
+        lock.lock()
+        guard !finished, !paceSuspended else {
+            lock.unlock()
+            return
+        }
+        paceSuspended = true
+        lock.unlock()
+        task?.suspend()
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + min(delay, 0.5)) { [weak self] in
+            self?.resumeIfPaceSuspended()
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
@@ -5015,14 +5150,20 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
         // Data(slice) 多拷一遍；截断时才切。
         if data.count <= room {
             self.data.append(data)
-            SparseMediaCache.shared
-                .noteUpstreamReceived(bytes: Int64(data.count))
+            if countUpstream {
+                SparseMediaCache.shared
+                    .noteUpstreamReceived(
+                        bytes: Int64(data.count))
+            }
             onChunk?(data)
         } else {
             let slice = data.prefix(room)
             self.data.append(slice)
-            SparseMediaCache.shared
-                .noteUpstreamReceived(bytes: Int64(slice.count))
+            if countUpstream {
+                SparseMediaCache.shared
+                    .noteUpstreamReceived(
+                        bytes: Int64(slice.count))
+            }
             onChunk?(Data(slice))
         }
         if self.data.count >= cap, data.count > room {
@@ -5030,7 +5171,9 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
             // 取消，调用方按状态码/字节数判不可缓存。
             task?.cancel()
             finish()
+            return
         }
+        paceIfNeeded()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,

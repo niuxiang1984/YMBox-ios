@@ -72,6 +72,41 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
             1)
     }
 
+    func testPaceSuspendDelayInBlockTrueThrottling() {
+        let mb = 1048576.0
+        // 头 256KB 免限速额度内不挂起。
+        XCTAssertEqual(
+            SparseMediaCache.paceSuspendDelay(
+                receivedBytes: 256 * 1024, elapsed: 0,
+                rateBytesPerSecond: 4 * mb), 0)
+        // 4MB 块 0.22 秒全速拉完、封顶 4MB/s：
+        // 应挂起约 (4MB-256KB)/4MBps-0.22 ≈ 0.72 秒，
+        // 不再整块突发后睡摊平均。
+        XCTAssertEqual(
+            SparseMediaCache.paceSuspendDelay(
+                receivedBytes: 4 * 1024 * 1024,
+                elapsed: 0.22,
+                rateBytesPerSecond: 4 * mb),
+            0.7175, accuracy: 0.001)
+        // 已按速率匀速到达不挂起；速率 0 不挂起。
+        XCTAssertEqual(
+            SparseMediaCache.paceSuspendDelay(
+                receivedBytes: 4 * 1024 * 1024,
+                elapsed: 2,
+                rateBytesPerSecond: 4 * mb), 0)
+        XCTAssertEqual(
+            SparseMediaCache.paceSuspendDelay(
+                receivedBytes: 4 * 1024 * 1024,
+                elapsed: 0,
+                rateBytesPerSecond: 0), 0)
+        // 最低档 0.75MB/s 收 1MB 应挂起约 1 秒。
+        XCTAssertEqual(
+            SparseMediaCache.paceSuspendDelay(
+                receivedBytes: 1024 * 1024, elapsed: 0,
+                rateBytesPerSecond: 0.75 * mb),
+            1.0, accuracy: 0.001)
+    }
+
     func testDemandMissExclusiveHoldOnlyInsideFrontier() {
         // 100 块文件，前沿 14%：前沿内洞未命中武装
         // 独占让路；前沿前方未命中（预缓存没追上/

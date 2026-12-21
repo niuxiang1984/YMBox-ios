@@ -177,20 +177,37 @@ final class HeroLayoutTests: XCTestCase {
         XCTAssertEqual(HomeGrid.shelfCardHeight(isPad: false), 165)
     }
 
-    func testNormalModeGridMatchesShelfCardWidth() {
-        // 首页普通模式竖卡同沉浸模式货架：iPad 144、手机 110，
-        // 均为固定宽自适应列（列数随屏宽走）。
-        let padColumns = HomeGrid.normalModeColumns(isPad: true)
+    func testNormalModeGridPhonePortraitFourColumns() {
+        // 首页普通模式：手机竖屏固定四列均分（440pt 屏卡宽 93），
+        // 手机横屏保持 110 固定宽自适应列，iPad 144 不变。
+        let padColumns = HomeGrid.normalModeColumns(isPad: true,
+                                                    availableWidth: 834)
         XCTAssertEqual(padColumns.count, 1)
         guard case .adaptive(minimum: 144, maximum: 144) = padColumns[0].size else {
             XCTFail("iPad 普通模式应为 144 固定宽自适应列")
             return
         }
+        XCTAssertEqual(HomeGrid.normalModeCardWidth(isPad: true,
+                                                    availableWidth: 834), 144)
         #if os(iOS)
-        let phoneColumns = HomeGrid.normalModeColumns(isPad: false)
-        XCTAssertEqual(phoneColumns.count, 1)
-        guard case .adaptive(minimum: 110, maximum: 110) = phoneColumns[0].size else {
-            XCTFail("手机普通模式应为 110 固定宽自适应列")
+        let phoneColumns = HomeGrid.normalModeColumns(isPad: false,
+                                                      availableWidth: 440)
+        XCTAssertEqual(phoneColumns.count, 4)
+        for column in phoneColumns {
+            guard case .flexible(_, _) = column.size else {
+                XCTFail("手机竖屏普通模式应为四列均分")
+                return
+            }
+        }
+        XCTAssertEqual(HomeGrid.normalModeCardWidth(isPad: false,
+                                                    availableWidth: 440), 93)
+        XCTAssertEqual(HomeGrid.normalModeCardWidth(isPad: false,
+                                                    availableWidth: 390), 80.5)
+        let landscapeColumns = HomeGrid.normalModeColumns(isPad: false,
+                                                          availableWidth: 956)
+        XCTAssertEqual(landscapeColumns.count, 1)
+        guard case .adaptive(minimum: 110, maximum: 110) = landscapeColumns[0].size else {
+            XCTFail("手机横屏普通模式应为 110 固定宽自适应列")
             return
         }
         #endif

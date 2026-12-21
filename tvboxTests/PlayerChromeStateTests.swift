@@ -128,6 +128,25 @@ final class PlayerChromeStateTests: XCTestCase {
             ZeroKBPreloadRetryPolicy.shouldGiveUp(repreparesDone: 3))
     }
 
+    func testStandbyDeferPolicyDefersEarlyPreload() {
+        // 预缓存早完成、剩余 2088 秒触发预载：备机
+        // 推迟，只预拉不起第二引擎；剩余到片尾+300
+        // 秒起机，短集剩余 60 秒不推迟。
+        XCTAssertEqual(
+            StandbyDeferPolicy.standbyStartRemaining(
+                outroSeconds: 143), 443)
+        XCTAssertTrue(StandbyDeferPolicy.shouldDefer(
+            remaining: 2088, outroSeconds: 143))
+        XCTAssertFalse(StandbyDeferPolicy.shouldDefer(
+            remaining: 443, outroSeconds: 143))
+        XCTAssertFalse(StandbyDeferPolicy.shouldDefer(
+            remaining: 200, outroSeconds: 143))
+        XCTAssertFalse(StandbyDeferPolicy.shouldDefer(
+            remaining: 60, outroSeconds: 0))
+        XCTAssertTrue(StandbyDeferPolicy.shouldDefer(
+            remaining: 301, outroSeconds: 0))
+    }
+
     func testStandbyBufferPolicyKeepsEngineBuffering() {
         // 备机不拆：6 秒首查无缓冲不判失败，
         // 同引擎继续缓冲到 120 秒，watchdog 盖住

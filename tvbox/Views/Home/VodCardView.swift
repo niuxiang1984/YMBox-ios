@@ -21,7 +21,8 @@ struct VodCardPressStyle: ButtonStyle {
 /// - 站点图垫底直转 TMDB 高清图，匹配不到/高清失败保持站点图；
 ///   站点图也没有时中性骨架占位，禁止首字图（2026-12-19）。
 /// - 标题居中、14pt、单行，与海报间距 6。
-/// 卡片宽度由外部布局决定（货架与首页普通模式手机 110 / iPad 144，见 `HomeGrid`）。
+/// 卡片宽度由外部布局决定（货架手机 110 / iPad 144；
+/// 首页普通模式手机竖屏四列均分、横屏 110、iPad 144，见 `HomeGrid`）。
 struct VodCardView: View {
     @Environment(\.homeHeroTextColor) private var heroTextColor
     /// 卡片对应的视频数据。
