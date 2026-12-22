@@ -474,7 +474,9 @@ final class PrebufferCacheService {
                 to: dir.appendingPathComponent(key + ".tail"))
             fetched += min(tailData.count, Int(tailLimit))
         }
-        evictIfNeeded()
+        // 首段完成不触发淘汰扫盘：淘汰由写盘守卫/
+        // 地址发布触发，首段收尾与正式读片并发
+        // 扫盘删除是延后期崩嫌疑（2026-12-22）。
         onProgress?(fetched)
         return fetched
     }
@@ -718,7 +720,7 @@ final class PrebufferCacheService {
             AppDiagnosticStore.shared.appendCacheNote(
                 "HLS片头预拉0KB 首窗分片全失败 清单\(segmentURLs.count)片 状态\(firstZeroStatuses) 扫到片\(index)")
         }
-        evictIfNeeded()
+        // 同上：首段完成不淘汰扫盘。
         return fetched
     }
 
@@ -1316,15 +1318,52 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     range: request.range,
                     headOnly: request.method == "HEAD")
             }
+            let segKey = queue.sync(execute: {
+                sessionCacheKeys[request.query["t"] ?? ""]
+            })
             let fetchTask: Task<Data?, Never> = queue.sync {
                 if let existing = segInFlight[upstream] {
                     return existing
                 }
+                // 落盘并入单飞任务：旧版先摘单飞回
+                // 响应、再 detached 异步写盘，写盘
+                // 落地前同片请求二次拉上游、二次写、
+                // 双记账，写盘守卫还可能再触发淘汰
+                // 与正式读片相撞（2026-12-22 延后期
+                // 崩审计）。单飞保持到写盘落地，
+                // 后到者等同一结果或直接命中落盘。
                 let task = Task<Data?, Never> {
                     let result = await Self.fetch(
                         url: upstreamURL, headers: headers,
                         route: "seg")
-                    return (result?.0.isEmpty == false) ? result?.0 : nil
+                    guard let data = result?.0,
+                          !data.isEmpty else { return nil }
+                    // 落盘受设置上限守卫：超上限淘汰后
+                    // 仍装不下只转发不写（播放不受
+                    // 影响），防片尾引擎缓冲分片顶爆
+                    // 上限堵死连续预缓存。
+                    if SparseMediaCache.shared
+                        .shouldCacheExternalWrite(
+                            bytes: Int64(data.count),
+                            key: segKey) {
+                        try? FileManager.default
+                            .createDirectory(
+                                at: PrebufferCacheService
+                                    .segmentsDirectory,
+                                withIntermediateDirectories: true)
+                        let existed = FileManager.default
+                            .fileExists(atPath: cacheFile.path)
+                        // 原子写防撕裂分片喂 demuxer。
+                        if (try? data.write(
+                            to: cacheFile,
+                            options: .atomic)) != nil,
+                           !existed {
+                            SparseMediaCache.shared
+                                .noteExternalWrite(
+                                    bytes: Int64(data.count))
+                        }
+                    }
+                    return data
                 }
                 segInFlight[upstream] = task
                 return task
@@ -1338,32 +1377,6 @@ final class PrebufferProxyServer: @unchecked Sendable {
             guard let data = fetchedData else {
                 return response(status: 502, body: Data(),
                                          contentType: "text/plain")
-            }
-            let segKey = queue.sync(execute: {
-                sessionCacheKeys[request.query["t"] ?? ""]
-            })
-            Task.detached(priority: .utility) {
-                // 落盘受设置上限守卫：超上限淘汰后仍装
-                // 不下只转发不写（播放不受影响），防片尾
-                // 引擎缓冲分片顶爆上限堵死连续预缓存。
-                guard SparseMediaCache.shared
-                    .shouldCacheExternalWrite(
-                        bytes: Int64(data.count), key: segKey)
-                else { return }
-                try? FileManager.default.createDirectory(
-                    at: PrebufferCacheService.segmentsDirectory,
-                    withIntermediateDirectories: true)
-                let existed = FileManager.default.fileExists(
-                    atPath: cacheFile.path)
-                // 原子写：非原子覆写与 /seg 命中读/
-                // 淘汰删除并发，正式引擎可能读到写
-                // 一半的撕裂分片喂 demuxer abort
-                // （2026-12-22 预载 100% 崩嫌疑二）。
-                try? data.write(to: cacheFile, options: .atomic)
-                if !existed {
-                    SparseMediaCache.shared.noteExternalWrite(
-                        bytes: Int64(data.count))
-                }
             }
             return response(
                 status: 200, body: data,
@@ -1649,11 +1662,21 @@ final class PrebufferProxyServer: @unchecked Sendable {
         var payload = body
         var statusLine = "\(status) \(status == 200 ? "OK" : "Error")"
         var extraHeaders = ""
-        if let range, status == 200,
-           let parsed = parseRange(range, total: body.count) {
-            payload = body.subdata(in: parsed)
-            statusLine = "206 Partial Content"
-            extraHeaders = "Content-Range: bytes \(parsed.lowerBound)-\(parsed.upperBound - 1)/\(body.count)\r\n"
+        if let range, status == 200 {
+            if let parsed = parseRange(range, total: body.count) {
+                payload = body.subdata(in: parsed)
+                statusLine = "206 Partial Content"
+                extraHeaders = "Content-Range: bytes \(parsed.lowerBound)-\(parsed.upperBound - 1)/\(body.count)\r\n"
+            } else if range.hasPrefix("bytes=") {
+                // Range 起点超出分片（淘汰后重拉到更短
+                // 错误体/引擎按旧长度请求尾部）：回
+                // 416 明示不可满足，旧版回 200 整片
+                // 与请求不符喂 demuxer 可 abort
+                // （2026-12-22 延后期崩审计）。
+                payload = Data()
+                statusLine = "416 Range Not Satisfiable"
+                extraHeaders = "Content-Range: bytes */\(body.count)\r\n"
+            }
         }
         let header = "HTTP/1.1 \(statusLine)\r\n"
             + "Content-Type: \(contentType)\r\n"

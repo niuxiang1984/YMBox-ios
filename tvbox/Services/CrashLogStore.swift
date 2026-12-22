@@ -13,6 +13,16 @@ private func crashSignalHandler(_ received: Int32) {
         line.withUnsafeMutableBufferPointer { buffer in
             _ = write(fd, buffer.baseAddress, buffer.count)
         }
+        // 信号栈：此前崩溃文件只有信号行，SIGABRT
+        // 根因全靠面包屑猜（2026-12-22 预载首段
+        // 完成延后期崩五次）。backtrace_symbols_fd
+        // 直接写预开 fd 不分配内存，handler 内可用；
+        // 帧地址+符号进诊断尾部定性崩点线程/库。
+        var frames = [UnsafeMutableRawPointer?](repeating: nil, count: 64)
+        let count = backtrace(&frames, 64)
+        if count > 0 {
+            backtrace_symbols_fd(&frames, count, fd)
+        }
         fsync(fd)
     }
     signal(received, SIG_DFL)
@@ -183,7 +193,9 @@ enum CrashLogStore {
            let handle = try? FileHandle(forReadingFrom: crashFileURL) {
             defer { try? handle.close() }
             let size = (try? handle.seekToEnd()) ?? 0
-            try? handle.seek(toOffset: size > 4096 ? size - 4096 : 0)
+            // 尾部须盖住最近一次信号栈（64 帧约
+            // 6-10KB），旧版 4KB 只剩信号行。
+            try? handle.seek(toOffset: size > 16384 ? size - 16384 : 0)
             if let data = try? handle.readToEnd(), !data.isEmpty,
                let text = String(data: data, encoding: .utf8) {
                 parts.append(text)

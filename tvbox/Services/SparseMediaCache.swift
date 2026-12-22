@@ -1869,17 +1869,29 @@ final class SparseMediaCache: @unchecked Sendable {
             log(pauses
                 ? "预载开始 串行队列暂停本集连续预缓存"
                 : "预载开始 不暂停本集连续预缓存")
-            preloadPriorityWatchdog?.cancel()
             // 串行队列封顶 180 秒（解析+首段+续拉150MB
             // 自适应限速+备机），普通闸门 20 秒防挂死；
             // 超时恢复预缓存，预载靠正式未命中独占/
             // 自适应限速继续让路。
             let cap: UInt64 = pauses
                 ? 180_000_000_000 : 20_000_000_000
-            preloadPriorityWatchdog = Task { [weak self] in
+            let watchdog = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: cap)
                 guard let self, !Task.isCancelled else { return }
                 self.forceReleasePreloadPriority(generation: generation)
+            }
+            // watchdog 赋值须持锁：end/forceRelease 在
+            // 锁内取消置 nil，锁外赋值与之并发写同一
+            // 引用是数据竞争（2026-12-22 延后期崩审计）。
+            lock.lock()
+            if preloadPriorityGeneration == generation,
+               preloadPriorityCount > 0 {
+                preloadPriorityWatchdog?.cancel()
+                preloadPriorityWatchdog = watchdog
+                lock.unlock()
+            } else {
+                lock.unlock()
+                watchdog.cancel()
             }
         }
         return generation
@@ -2910,6 +2922,10 @@ final class SparseMediaCache: @unchecked Sendable {
             lock.unlock()
             return
         }
+        // 真删轮次面包屑：延后期崩窗内淘汰是否真
+        // 在删此前无记录，只能靠时序猜。
+        CrashLogStore.breadcrumb(
+            "缓存淘汰开始 总量\(total / 1024 / 1024)MB 目标\(target / 1024 / 1024)MB")
         let fm = FileManager.default
         // 整集按 meta 最近使用升序（保护集除外）。
         let sparse = Self.sparseDirectory
@@ -3785,7 +3801,7 @@ final class SparseMediaCache: @unchecked Sendable {
         let rangeNote = range == 0...1 ? ""
             : " 范围\(Int(range.lowerBound * 100))-\(Int(range.upperBound * 100))%"
         log("连续预缓存启动 \(ctx.isHLS ? "HLS" : "直链") 起点\(Int(fraction * 100))%\(rangeNote) \(playing ? "播放" : "暂停") 档位\(startMode)\(forceRestart ? " seek宽限15s" : "") 并发\(startConcurrency)路 上限\(ctx.limitBytes / 1024 / 1024)MB")
-        prefetchTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
             if ctx.isHLS {
                 await self.prefetchHLS(ctx: ctx,
@@ -3797,6 +3813,20 @@ final class SparseMediaCache: @unchecked Sendable {
                                           range: range)
             }
             self.finishPrefetch(key: key, generation: generation)
+        }
+        // prefetchTask 赋值须持锁+代次复查：cancel/
+        // finish 在锁内读写它，旧版锁外赋值与 5 秒
+        // 轮询重启/收尾并发写同一引用，引用计数
+        // 竞态可 abort（2026-12-22 延后期崩审计）。
+        // 代次已变（期间被取消/重启）新任务直接取消，
+        // 不覆盖新一轮引用。
+        lock.lock()
+        if prefetchGeneration == generation, prefetchKey == key {
+            prefetchTask = task
+            lock.unlock()
+        } else {
+            lock.unlock()
+            task.cancel()
         }
     }
 
@@ -5624,11 +5654,19 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
             countUpstream: countUpstream)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                fetcher.continuation = continuation
                 let task = sharedSession.dataTask(with: request)
+                // continuation/task 赋值持锁：cancelFromOutside
+                // 持锁读 task，旧版锁外赋值取消先到时
+                // 取消丢失、拉取照跑且引用并发写
+                // （2026-12-22 延后期崩审计）。
+                fetcher.lock.lock()
+                fetcher.continuation = continuation
                 fetcher.task = task
+                let cancelAlready = fetcher.cancelRequested
+                fetcher.lock.unlock()
                 RangeBlockRouter.shared.register(fetcher, for: task)
                 task.resume()
+                if cancelAlready { fetcher.cancelFromOutside() }
             }
         } onCancel: {
             // 限速挂起中取消：先恢复再取消，确保完成
