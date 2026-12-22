@@ -506,7 +506,7 @@ class ApiConfig: ObservableObject {
         return fixedScheme
     }
     
-    private static func fixMalformedSchemeIfNeeded(_ urlString: String) -> String {
+    private nonisolated static func fixMalformedSchemeIfNeeded(_ urlString: String) -> String {
         let fixedHttps = urlString.replacingOccurrences(
             of: #"^https:/(?!/)"#,
             with: "https://",
@@ -519,7 +519,7 @@ class ApiConfig: ObservableObject {
         )
     }
     
-    private static func normalizeGhProxyWrappedUrl(_ urlString: String) -> String? {
+    private nonisolated static func normalizeGhProxyWrappedUrl(_ urlString: String) -> String? {
         guard let components = URLComponents(string: urlString),
               let host = components.host?.lowercased(),
               host.contains("gh-proxy") else {
@@ -549,7 +549,7 @@ class ApiConfig: ObservableObject {
         return rebuilt
     }
     
-    private static func convertGitHubBlobUrlToRaw(_ urlString: String) -> String? {
+    private nonisolated static func convertGitHubBlobUrlToRaw(_ urlString: String) -> String? {
         guard let components = URLComponents(string: urlString),
               let host = components.host?.lowercased(),
               host == "github.com" || host == "www.github.com" else {
