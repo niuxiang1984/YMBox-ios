@@ -157,7 +157,14 @@ enum CloudDriveCredentialStore {
             let scanned = engine[provider.gatewayKey]
             guard let value = merged[provider.gatewayKey],
                   !value.isEmpty else {
-                return "\(provider.title)=无"
+                // =无带层级信息判层：原生桶键数/扫描候选/
+                // 旧池待认领数/超限跳过数，不含任何值。
+                let stats = engineScanStats
+                return "\(provider.title)=无(原生桶键\(stored.count)"
+                    + ",扫描候选\(stats.candidates)"
+                    + ",旧池\(stats.legacyPool)"
+                    + ",超限跳过\(stats.oversized)"
+                    + ",committed\(currentConfigId == ApiConfig.mirroredCommittedConfigId ? "合" : "未合"))"
             }
             // 报实际选用来源（按完整度评分选出的那个），不是
             // 「原生有值就报原生」；两候选长度一并报，便于与
@@ -209,7 +216,17 @@ enum CloudDriveCredentialStore {
 
     /// 扫描缓存：按候选文件路径+大小+修改时间签名失效，
     /// 避免每次 invoke 全量解析 db.json（可达数 MB）。
-    private static var scanCache: (signature: String, values: [String: String])?
+    struct EngineScanStats {
+        var candidates = 0
+        var legacyPool = 0
+        var oversized = 0
+    }
+
+    private static var scanCache: (signature: String,
+                                   values: [String: String],
+                                   stats: EngineScanStats)?
+    /// 最近一次引擎扫描层级统计（诊断判层用，无值）。
+    private(set) static var engineScanStats = EngineScanStats()
     private static let scanLock = NSLock()
 
     /// 扫描引擎配置目录。真实结构（catvod-manager/mobile-entry）：
@@ -222,7 +239,7 @@ enum CloudDriveCredentialStore {
     /// 旧扫描三处硬伤：db.json 上限 2MB（首页缓存+配置常
     /// 超过，整文件跳过）、200 文件上限按枚举序可能先耗在
     /// 缓存文件上、多 digest 目录旧文件先命中顶替新配置。
-    /// 现口径：db.json/config* 优先、db.json 上限 16MB、
+    /// 现口径：db.json/config* 优先、db.json 上限 64MB（与网关认领同口径）、
     /// 同键取修改时间最新文件的值。
     static func engineConfigValues() -> [String: String] {
         engineConfigValues(configId: currentConfigId)
@@ -240,6 +257,7 @@ enum CloudDriveCredentialStore {
                 .first?.appendingPathComponent("TVBox/SpiderGateway/runtime")
         ].compactMap { $0 }
         var candidates: [(url: URL, size: Int, modified: Date, priority: Int)] = []
+        var stats = EngineScanStats()
         for root in roots {
             guard let enumerator = fm.enumerator(
                 at: root,
@@ -248,9 +266,24 @@ enum CloudDriveCredentialStore {
                                             .isDirectoryKey],
                 options: [.skipsHiddenFiles]) else { continue }
             for case let file as URL in enumerator {
+                let rawName = file.lastPathComponent.lowercased()
+                // 诊断层级：无主旧池（digest 目录下无接口子
+                // 目录的 db.json/旧封存）待网关认领计数；
+                // 接口子目录名是 32 位 hex，digest 是 64 位。
+                if rawName == "db.json"
+                    || rawName == "db.json.legacy-claimed" {
+                    let parent = file.deletingLastPathComponent()
+                        .lastPathComponent
+                    let isHex = parent.allSatisfy {
+                        $0.isHexDigit && !$0.isUppercase }
+                    if parent == ".config-backup"
+                        || (isHex && parent.count == 64) {
+                        stats.legacyPool += 1
+                    }
+                }
                 // 接口隔离：路径必须含当前接口子目录段。
                 guard file.pathComponents.contains(configId) else { continue }
-                let name = file.lastPathComponent.lowercased()
+                let name = rawName
                 let ext = file.pathExtension.lowercased()
                 let isDB = name == "db.json"
                 guard isDB || name.hasPrefix("config")
@@ -260,9 +293,12 @@ enum CloudDriveCredentialStore {
                                     .contentModificationDateKey,
                                     .isDirectoryKey]),
                       values.isDirectory != true,
-                      let size = values.fileSize, size > 0,
-                      size <= (isDB ? 16 : 2) * 1024 * 1024
+                      let size = values.fileSize, size > 0
                 else { continue }
+                if size > (isDB ? 64 : 2) * 1024 * 1024 {
+                    if isDB { stats.oversized += 1 }
+                    continue
+                }
                 candidates.append((file, size,
                                    values.contentModificationDate ?? .distantPast,
                                    isDB ? 0 : (name.hasPrefix("config") ? 1 : 2)))
@@ -274,12 +310,15 @@ enum CloudDriveCredentialStore {
                 < ($1.priority, -$1.modified.timeIntervalSince1970)
         }
         candidates = Array(candidates.prefix(60))
-        let signature = configId + "|" + candidates.map {
+        stats.candidates = candidates.count
+        let signature = configId + "|池\(stats.legacyPool)超\(stats.oversized)|"
+            + candidates.map {
             "\($0.url.path)|\($0.size)|\($0.modified.timeIntervalSince1970)"
         }.joined(separator: ";")
         scanLock.lock()
         if let cache = scanCache, cache.signature == signature {
             let values = cache.values
+            engineScanStats = cache.stats
             scanLock.unlock()
             return values
         }
@@ -293,7 +332,8 @@ enum CloudDriveCredentialStore {
             collectEngineValues(from: text, into: &found)
         }
         scanLock.lock()
-        scanCache = (signature, found)
+        scanCache = (signature, found, stats)
+        engineScanStats = stats
         scanLock.unlock()
         return found
     }

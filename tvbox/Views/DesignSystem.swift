@@ -23,9 +23,10 @@ import UIKit
 ///   单层底色为海报取色深色版，随上滑连续渐变（浅色到近白、
 ///   深色到深蓝黑，即 Yimi Music 原色），文字同步变色
 ///   （浅色白→黑、深色一直白），进度由
-///   `HeroCarouselView.scrollTransitionProgress` 统一驱动；
-///   叠三团同色柔光（alpha 0.22/0.16/0.12，深色全量、
-///   浅色 0.55 倍，随上滑淡出，90 秒线性漂移）。
+///   `HeroCarouselView.scrollTransitionProgress` 统一驱动。
+///   原叠三团同色柔光 2026-12-22 删除（用户拍板）：停顶
+///   与取色底同色叠同色零像素差，Rex 亦无此层；上滑
+///   红绿雾（scrollMists）保留。
 /// - 开启「减弱动态效果」时红雾静止。
 /// keep-alive 页是否当前选中：未选中页 opacity 0 仍在
 /// 视图树，雾效 CA 动画与 TimelineView 不会自动停，
@@ -49,9 +50,9 @@ struct AnimatedMistBackground: View, Equatable {
     /// 首页/详情（用户 2026-12-12）：上滑后的终点背景上叠
     /// YMMusic 红绿两团雾，随上滑进度淡入，停顶海报区不出现。
     var scrollMists: Bool = false
-    /// 暂停雾气漂移（首页下拉/刷新/回弹期间）：三团大半径径向
-    /// 渐变 20fps 重栅格与回弹逐帧重绘抢主线程/ GPU，90 秒
-    /// 漂移周期暂停一两秒肉眼无感，恢复时相位只前进暂停时长。
+    /// 暂停雾气漂移（首页下拉/刷新/回弹期间）：大半径径向
+    /// 渐变重栅格与回弹逐帧重绘抢主线程/GPU，暂停一两秒
+    /// 肉眼无感，恢复时相位只前进暂停时长。
     var mistPaused: Bool = false
     /// Hero 底色切换动画时长：跟手逐帧插值回传时为 0
     /// （颜色已按滑动进度算好，不再叠时间动画滞后）；
@@ -87,8 +88,6 @@ struct AnimatedMistBackground: View, Equatable {
 
     /// 红雾游走周期（秒，Android GradientCycleMs）。
     private static let mistPeriod: Double = 18
-    /// Hero 柔光漂移周期（秒，Android HeroBackdropGlow 90 秒）。
-    private static let heroGlowPeriod: Double = 90
 
     init(heroColor: Color? = nil, heroProgress: Double = 0,
          scrollMists: Bool = false, mistPaused: Bool = false,
@@ -209,7 +208,7 @@ struct AnimatedMistBackground: View, Equatable {
         heroColor.map { String(describing: $0) } ?? ""
     }
 
-    // MARK: 红雾 / Hero 柔光
+    // MARK: 红雾（Hero 取色底无柔光层）
 
     @ViewBuilder
     private func mistLayer(size: CGSize) -> some View {
@@ -218,15 +217,11 @@ struct AnimatedMistBackground: View, Equatable {
         // 轨迹采样成 CAKeyframeAnimation 交合成器逐帧，
         // 主线程不再 20fps 重建渐变层。轨迹/周期/alpha
         // 与旧 TimelineView 公式逐项一致。
-        if let heroColor {
-            let rgb = Self.components(of: heroColor)
-            NativeMistView(
-                kind: .hero(red: rgb.0, green: rgb.1, blue: rgb.2,
-                            dark: colorScheme == .dark),
-                alphaScale: (colorScheme == .dark ? 1.0 : 0.55)
-                    * (1 - heroProgress),
-                paused: animationPaused, reduceMotion: reduceMotion)
-                .frame(width: size.width, height: size.height)
+        if heroColor != nil {
+            // 取色底之上不再叠三团同色柔光（2026-12-22
+            // 删除）：停顶同色叠同色零差，上滑微光晕
+            // 一并去掉；红绿雾在 body 的 scrollMists 层。
+            EmptyView()
         } else {
             NativeMistView(kind: .theme(dark: colorScheme == .dark),
                            alphaScale: 1, paused: animationPaused,
@@ -234,14 +229,16 @@ struct AnimatedMistBackground: View, Equatable {
                 .frame(width: size.width, height: size.height)
         }
         #else
-        let period = heroColor == nil ? Self.mistPeriod : Self.heroGlowPeriod
-        if reduceMotion {
+        if heroColor != nil {
+            EmptyView()
+        } else if reduceMotion {
             mistContent(size: size, phase: 0.18)
         } else {
             TimelineView(.animation(minimumInterval: 1.0 / 20.0,
                                     paused: animationPaused)) { timeline in
                 let elapsed = timeline.date.timeIntervalSinceReferenceDate
-                let phase = elapsed.truncatingRemainder(dividingBy: period) / period
+                let phase = elapsed.truncatingRemainder(
+                    dividingBy: Self.mistPeriod) / Self.mistPeriod
                 mistContent(size: size, phase: phase)
             }
         }
@@ -250,11 +247,7 @@ struct AnimatedMistBackground: View, Equatable {
 
     @ViewBuilder
     private func mistContent(size: CGSize, phase: Double) -> some View {
-        if let heroColor {
-            heroGlow(size: size, phase: phase, color: heroColor)
-        } else {
-            themeMist(size: size, phase: phase)
-        }
+        themeMist(size: size, phase: phase)
     }
 
     /// 普通页红雾：单团、多档羽化、整数倍频率正弦轨迹（Android drawThemeFlow 原式）。
@@ -280,33 +273,6 @@ struct AnimatedMistBackground: View, Equatable {
                       y: size.height * (0.5 + 0.30 * ny))
     }
 
-    /// Hero 柔光：三团同色（取色本身，不加白/压黑），线性漂移，
-    /// alpha 随上滑淡出（Android HeroBackdropGlow 原式）。
-    private func heroGlow(size: CGSize, phase: Double, color: Color) -> some View {
-        let alphaScale = (colorScheme == .dark ? 1.0 : 0.55) * (1 - heroProgress)
-        let d = max(size.width, size.height)
-        return ZStack {
-            glowBlob(color: color, alpha: 0.22 * alphaScale, radius: d * 0.62)
-                .position(x: size.width * (0.22 + 0.18 * phase),
-                          y: size.height * (0.06 + 0.10 * phase))
-            glowBlob(color: color, alpha: 0.16 * alphaScale, radius: d * 0.55)
-                .position(x: size.width * (0.86 - 0.16 * phase),
-                          y: size.height * (0.28 + 0.14 * phase))
-            glowBlob(color: color, alpha: 0.12 * alphaScale, radius: d * 0.45)
-                .position(x: size.width * (0.50 + 0.10 * phase),
-                          y: size.height * (0.55 - 0.08 * phase))
-        }
-    }
-
-    private func glowBlob(color: Color, alpha: Double, radius: CGFloat) -> some View {
-        RadialGradient(
-            colors: [color.opacity(alpha), color.opacity(0)],
-            center: .center,
-            startRadius: 0,
-            endRadius: radius
-        )
-        .frame(width: radius * 2, height: radius * 2)
-    }
 }
 
 // MARK: - YMMusic 流光背景（其它页）
@@ -1052,10 +1018,9 @@ struct YimiPetalLoadingView: View {
 
 #if os(iOS)
 
-/// 雾效种类：普通页单团红雾 / Hero 三团柔光 / 红绿两团雾。
+/// 雾效种类：普通页单团红雾 / 红绿两团雾。
 enum NativeMistKind: Equatable {
     case theme(dark: Bool)
-    case hero(red: Double, green: Double, blue: Double, dark: Bool)
     case flowing(dark: Bool)
 }
 
@@ -1280,44 +1245,6 @@ final class NativeMistUIView: UIView {
                 blobLayers.first?.layer.position = positions[idx]
                 blobLayers.first?.layer.transform = CATransform3DMakeScale(
                     scales[idx], scales[idx], 1)
-            }
-
-        case .hero(let red, let green, let blue, _):
-            // 三团柔光：90s 线性漂移，alpha 随上滑由
-            // alphaScale 外部改 opacity（不重组装）。
-            let period = 90.0
-            let texture = Self.mistTexture(
-                red: red, green: green, blue: blue,
-                stops: [(0, 1), (1, 0)])
-            let d = max(size.width, size.height)
-            let blobs: [(alpha: Float, radius: CGFloat,
-                         from: CGPoint, to: CGPoint)] = [
-                (0.22, d * 0.62,
-                 CGPoint(x: size.width * 0.22, y: size.height * 0.06),
-                 CGPoint(x: size.width * 0.40, y: size.height * 0.16)),
-                (0.16, d * 0.55,
-                 CGPoint(x: size.width * 0.86, y: size.height * 0.28),
-                 CGPoint(x: size.width * 0.70, y: size.height * 0.42)),
-                (0.12, d * 0.45,
-                 CGPoint(x: size.width * 0.50, y: size.height * 0.55),
-                 CGPoint(x: size.width * 0.60, y: size.height * 0.47)),
-            ]
-            let offset = cfg.reduceMotion
-                ? period * 0.18
-                : now.truncatingRemainder(dividingBy: period)
-            for blob in blobs {
-                addBlob(diameter: blob.radius * 2, texture: texture,
-                        positions: [blob.from, blob.to], scales: nil,
-                        opacities: nil, baseOpacity: blob.alpha,
-                        duration: period, phaseOffset: offset,
-                        cubic: false)
-                if cfg.reduceMotion {
-                    let layer = blobLayers.last?.layer
-                    layer?.removeAllAnimations()
-                    layer?.position = CGPoint(
-                        x: blob.from.x + (blob.to.x - blob.from.x) * 0.18,
-                        y: blob.from.y + (blob.to.y - blob.from.y) * 0.18)
-                }
             }
 
         case .flowing(let dark):

@@ -72,6 +72,7 @@ export function validateInvokeRequest(body) {
   validateArguments(body.action, args);
   return { action: body.action, site, arguments: args,
     configId: validateConfigId(body.configId),
+    committedConfigId: validateConfigId(body.committedConfigId),
     cloudConfig: validateCloudConfig(body.cloudConfig) };
 }
 
@@ -81,6 +82,7 @@ export function validateCatalogRequest(body) {
   }
   return { bundle: requiredString(body.bundle, "bundle", 8192),
     configId: validateConfigId(body.configId),
+    committedConfigId: validateConfigId(body.committedConfigId),
     cloudConfig: validateCloudConfig(body.cloudConfig) };
 }
 

@@ -193,6 +193,90 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
                 aheadSeconds: nil))
     }
 
+    func testDemandMissExclusiveHoldWidensLowerBoundWhenUnhealthy() {
+        // 2026-12-22 百度长集：前沿 94%、播放点时间
+        // 约 80%、未命中字节 72%（变码率时间/字节错
+        // 位 8 个百分点），领先掉 0。旧 ±1% 窗挡住
+        // 武装；不健康时下界放宽 -15% 后真洞武装。
+        let total: Int64 = 100 * SparseMediaCache.blockSize
+        XCTAssertTrue(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 72, total: total, frontier: 0.94,
+                playheadFraction: 0.80,
+                bufferAheadFraction: 0,
+                aheadSeconds: 0))
+        // 真卡顿领先虚高也放宽。
+        XCTAssertTrue(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 72, total: total, frontier: 0.94,
+                playheadFraction: 0.80,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 25, struggling: true))
+        // 领先健康不放宽：同位置不武装，不误掐预缓存。
+        XCTAssertFalse(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 72, total: total, frontier: 0.94,
+                playheadFraction: 0.80,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 25))
+        // 放宽下界封顶 -15%：播放点 86% 时 71% 刚
+        // 好武装，67% 探索远读（差 19 个百分点）仍
+        // 不武装。
+        XCTAssertTrue(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 71, total: total, frontier: 0.94,
+                playheadFraction: 0.86,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 3))
+        XCTAssertFalse(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 67, total: total, frontier: 0.94,
+                playheadFraction: 0.86,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 3))
+        // 领先未知算不健康，同几何放宽武装。
+        XCTAssertTrue(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 72, total: total, frontier: 0.94,
+                playheadFraction: 0.80,
+                bufferAheadFraction: nil,
+                aheadSeconds: nil))
+        // 放宽不越真洞条件：前沿前方未命中仍不武装。
+        XCTAssertFalse(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 95, total: total, frontier: 0.94,
+                playheadFraction: 0.80,
+                bufferAheadFraction: 0,
+                aheadSeconds: 0, struggling: true))
+    }
+
+    func testHoleFillExtensionOnlyInsideSegment() {
+        // 首排目标 miss+2=615：段内新未命中 614 延
+        // 长到 618、622 段内再延长到 626，连续缺段
+        // 洞填跑在播放点前方不被逐块取消。
+        XCTAssertEqual(
+            SparseMediaCache.holeFillExtendedEnd(
+                currentEnd: 615, segmentStart: 613, missIndex: 614), 618)
+        XCTAssertEqual(
+            SparseMediaCache.holeFillExtendedEnd(
+                currentEnd: 618, segmentStart: 613, missIndex: 615), 619)
+        XCTAssertEqual(
+            SparseMediaCache.holeFillExtendedEnd(
+                currentEnd: 622, segmentStart: 613, missIndex: 622), 626)
+        // 段外未命中不延长，调用方取消重排。
+        XCTAssertNil(
+            SparseMediaCache.holeFillExtendedEnd(
+                currentEnd: 615, segmentStart: 613, missIndex: 616))
+        XCTAssertNil(
+            SparseMediaCache.holeFillExtendedEnd(
+                currentEnd: 615, segmentStart: 613, missIndex: 700))
+        // 向后 seek 到段起点之前不延长，取消重排，
+        // 不保住旧段与新播放点抢上游。
+        XCTAssertNil(
+            SparseMediaCache.holeFillExtendedEnd(
+                currentEnd: 700, segmentStart: 613, missIndex: 500))
+    }
+
     func testExplorationDeferCapCoversPreloadHead() {
         // 20:35 诊断延后 6 秒后探索照样拉块抢
         // 上游，首段 118 秒 0KB；封顶须盖住首段

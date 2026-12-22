@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CatVodManager, migrateEngineConfig } from '../src/catvod-manager.mjs';
+import { CatVodManager, migrateEngineConfig, sealLegacyEngineConfig } from '../src/catvod-manager.mjs';
 
 const artifact = {
   path: fileURLToPath(new URL('../fixtures/fake-catvod-home-cache.js', import.meta.url)),
@@ -99,7 +99,7 @@ test('config isolation: legacy db claimed by first interface only', async (t) =>
   await mkdir(bDir, { recursive: true });
   await writeFile(path.join(digestDir, 'db.json'),
     JSON.stringify({ quarkCookie: 'legacy-login' }));
-  const first = await migrateEngineConfig(root, aDir, { configId: 'aaaa1111' });
+  const first = await migrateEngineConfig(root, aDir, { configId: 'aaaa1111', claimConfirmed: true });
   assert.equal(first.migrated, true);
   assert.deepEqual(JSON.parse(await readFile(path.join(aDir, 'db.json'), 'utf8')),
     { quarkCookie: 'legacy-login' });
@@ -126,4 +126,172 @@ test('config isolation: other interface db never merges, same interface migrates
   assert.equal(forA.migrated, true);
   assert.deepEqual(JSON.parse(await readFile(path.join(newA, 'db.json'), 'utf8')),
     { quarkCookie: 'a-login' });
+});
+
+
+test('claim: legacy db in old digest dir migrates across digest and seals', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-claim-xdigest-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const oldDigest = path.join(root, 'old-digest');
+  const aDir = path.join(root, 'new-digest', 'aaaa1111');
+  const bDir = path.join(root, 'new-digest', 'bbbb2222');
+  await mkdir(oldDigest, { recursive: true });
+  await mkdir(aDir, { recursive: true });
+  await mkdir(bDir, { recursive: true });
+  // 接口 JS 更新换 digest 后旧无子目录 db 搁浅在旧目录。
+  await writeFile(path.join(oldDigest, 'db.json'),
+    JSON.stringify({ quarkCookie: 'legacy-login', nested: { webdav: 'dav' } }));
+  const result = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true });
+  assert.equal(result.migrated, true);
+  assert.equal(result.sealed, 1);
+  assert.deepEqual(JSON.parse(await readFile(path.join(aDir, 'db.json'), 'utf8')),
+    { quarkCookie: 'legacy-login', nested: { webdav: 'dav' } });
+  // 封存带归属后缀，旧池不再被别的接口扫到。
+  await assert.rejects(readFile(path.join(oldDigest, 'db.json'), 'utf8'));
+  assert.ok(await readFile(
+    path.join(oldDigest, 'db.json.legacy-claimed-aaaa1111'), 'utf8'));
+  const forB = await migrateEngineConfig(root, bDir,
+    { configId: 'bbbb2222', claimConfirmed: true });
+  assert.equal(forB.migrated, false);
+  await assert.rejects(readFile(path.join(bDir, 'db.json'), 'utf8'));
+  // 幂等：重复认领无新增。
+  const again = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true });
+  assert.equal(again.migrated, false);
+  assert.equal(again.sealed, 0);
+});
+
+test('claim: old .legacy-claimed seal recovers missing keys, then terminal', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-claim-sealed-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const digestDir = path.join(root, 'digest1');
+  const aDir = path.join(digestDir, 'aaaa1111');
+  const cDir = path.join(digestDir, 'cccc3333');
+  await mkdir(aDir, { recursive: true });
+  await mkdir(cDir, { recursive: true });
+  // 旧版合并丢键后封存：目标仓只有部分键。
+  await writeFile(path.join(aDir, 'db.json'),
+    JSON.stringify({ quarkCookie: 'kept' }));
+  await writeFile(path.join(digestDir, 'db.json.legacy-claimed'),
+    JSON.stringify({ quarkCookie: 'kept', baiduCookie: 'lost-key' }));
+  const result = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true });
+  assert.equal(result.migrated, true);
+  assert.deepEqual(JSON.parse(await readFile(path.join(aDir, 'db.json'), 'utf8')),
+    { quarkCookie: 'kept', baiduCookie: 'lost-key' });
+  // 恢复后终局封存，第三个接口扫不到。
+  await assert.rejects(readFile(
+    path.join(digestDir, 'db.json.legacy-claimed'), 'utf8'));
+  const forC = await migrateEngineConfig(root, cDir,
+    { configId: 'cccc3333', claimConfirmed: true });
+  assert.equal(forC.migrated, false);
+  await assert.rejects(readFile(path.join(cDir, 'db.json'), 'utf8'));
+});
+
+test('claim: wrong-warehouse claim then switch back recovers owner', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-claim-wrong-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const digestDir = path.join(root, 'digest1');
+  const aDir = path.join(digestDir, 'aaaa1111');
+  const bDir = path.join(digestDir, 'bbbb2222');
+  await mkdir(aDir, { recursive: true });
+  await mkdir(bDir, { recursive: true });
+  // 交付批已发生的错仓：B 仓拿到了 cookie，旧池被无后缀封存，
+  // A 仓为空。切回 A（已确认）应从封存恢复。
+  await writeFile(path.join(bDir, 'db.json'),
+    JSON.stringify({ quarkCookie: 'a-login' }));
+  await writeFile(path.join(digestDir, 'db.json.legacy-claimed'),
+    JSON.stringify({ quarkCookie: 'a-login' }));
+  const back = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true });
+  assert.equal(back.migrated, true);
+  assert.deepEqual(JSON.parse(await readFile(path.join(aDir, 'db.json'), 'utf8')),
+    { quarkCookie: 'a-login' });
+  assert.equal(back.sealed, 1);
+});
+
+test('claim: unconfirmed interface merges read-only, catalog seal after', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-claim-gate-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const digestDir = path.join(root, 'digest1');
+  const aDir = path.join(digestDir, 'aaaa1111');
+  await mkdir(aDir, { recursive: true });
+  await writeFile(path.join(digestDir, 'db.json'),
+    JSON.stringify({ quarkCookie: 'legacy-login' }));
+  // 未确认（路过/加载未成功）：合并读取可用，但不封存。
+  const unconfirmed = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111' });
+  assert.equal(unconfirmed.migrated, true);
+  assert.equal(unconfirmed.sealed, 0);
+  assert.ok(await readFile(path.join(digestDir, 'db.json'), 'utf8'));
+  // catalog 成功确认后补封存。
+  const sealed = await sealLegacyEngineConfig(root, aDir,
+    { configId: 'aaaa1111' });
+  assert.equal(sealed.sealed, 1);
+  await assert.rejects(readFile(path.join(digestDir, 'db.json'), 'utf8'));
+  assert.ok(await readFile(
+    path.join(digestDir, 'db.json.legacy-claimed-aaaa1111'), 'utf8'));
+});
+
+test('claim: no-added merge seals when confirmed, not when unconfirmed', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-claim-noadd-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const digestDir = path.join(root, 'digest1');
+  const aDir = path.join(digestDir, 'aaaa1111');
+  await mkdir(aDir, { recursive: true });
+  await writeFile(path.join(aDir, 'db.json'),
+    JSON.stringify({ quarkCookie: 'same' }));
+  await writeFile(path.join(digestDir, 'db.json'),
+    JSON.stringify({ quarkCookie: 'same' }));
+  const unconfirmed = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111' });
+  assert.equal(unconfirmed.migrated, false);
+  assert.equal(unconfirmed.sealed, 0);
+  assert.ok(await readFile(path.join(digestDir, 'db.json'), 'utf8'));
+  // 已确认且键已全在目标仓：封存防之后接口串号认领。
+  const confirmed = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true });
+  assert.equal(confirmed.migrated, false);
+  assert.equal(confirmed.sealed, 1);
+  await assert.rejects(readFile(path.join(digestDir, 'db.json'), 'utf8'));
+});
+
+test('claim: merge write failure seals nothing and keeps legacy pool', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-claim-fail-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const digestDir = path.join(root, 'digest1');
+  const aDir = path.join(digestDir, 'aaaa1111');
+  await mkdir(path.join(aDir, 'db.json'), { recursive: true });
+  await writeFile(path.join(digestDir, 'db.json'),
+    JSON.stringify({ quarkCookie: 'legacy-login' }));
+  await writeFile(path.join(root, '.config-backup', 'db.json'),
+    JSON.stringify({ baiduCookie: 'backup-login' })).catch(async () => {
+    await mkdir(path.join(root, '.config-backup'), { recursive: true });
+    await writeFile(path.join(root, '.config-backup', 'db.json'),
+      JSON.stringify({ baiduCookie: 'backup-login' }));
+  });
+  // 目标 db.json 是目录，rename 必失败：旧版会只复制最高分
+  // 候选却封存全部；现口径失败不封存任何旧池文件。
+  const result = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true });
+  assert.equal(result.migrated, false);
+  assert.ok(result.failure);
+  assert.equal(result.sealed, 0);
+  assert.ok(await readFile(path.join(digestDir, 'db.json'), 'utf8'));
+  assert.ok(await readFile(
+    path.join(root, '.config-backup', 'db.json'), 'utf8'));
+});
+
+test('claim: rejected legacy files reported with reason', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-claim-reject-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const digestDir = path.join(root, 'digest1');
+  const aDir = path.join(digestDir, 'aaaa1111');
+  await mkdir(aDir, { recursive: true });
+  await writeFile(path.join(digestDir, 'db.json'), '{broken json');
+  const result = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true });
+  assert.equal(result.migrated, false);
+  assert.ok(result.rejected.some(r => r.includes('parse-failed')));
 });

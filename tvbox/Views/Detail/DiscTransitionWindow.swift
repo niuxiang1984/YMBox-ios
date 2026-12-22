@@ -194,12 +194,14 @@ final class DiscTransitionWindowController {
     /// 详情页（用户 2026-12-22 拍板此修法）。调用点
     /// 在 finishDiscExit 的保持段：播放层已撤、清理/
     /// 钉位/恢复预备已跑完，真页在转场窗下是终帧
-    /// 状态；重拍后先把转场窗内全幅旧快照交叉淡到
-    /// 新快照，再交棒盖层淡出，全程无瞬时交换。
-    /// 重拍失败（近纯黑/方向不一致/无主窗）保留旧
-    /// 快照走原路径，不阻塞退场。
+    /// 状态；重拍终帧直接作为退场盖层交棒（学 Rex
+    /// dismissal overlay 生来终帧）：新图不透明盖住
+    /// 旧图后旧图硬撤，不再旧→新 crossfade——双段
+    /// 淡出串联的整屏明暗呼吸是残留轻闪来源（用户
+    /// 2026-12-22 拍板去 crossfade），只保留最后
+    /// 盖层淡出一段。重拍失败（近纯黑/方向不一致/
+    /// 无主窗）保留旧快照走原路径，不阻塞退场。
     func refreshDetailSnapshotForExit(
-        crossfadeDuration: TimeInterval = 0.18,
         completion: @escaping () -> Void
     ) {
         guard mainWindowSnapshotCover == nil,
@@ -227,15 +229,12 @@ final class DiscTransitionWindowController {
         DispatchQueue.main.async { [weak self] in
             guard let self else { completion(); return }
             self.captureRefreshedSnapshot(
-                main: main,
-                crossfadeDuration: crossfadeDuration,
-                completion: completion)
+                main: main, completion: completion)
         }
     }
 
     private func captureRefreshedSnapshot(
         main: UIWindow,
-        crossfadeDuration: TimeInterval,
         completion: @escaping () -> Void
     ) {
         // 盖层若在等待的一帧里被交棒（异常路径），
@@ -282,20 +281,17 @@ final class DiscTransitionWindowController {
         detailSnapshot = captured
         CrashLogStore.breadcrumb(
             "退场快照重拍 亮度\(luminance) 尺寸\(Int(captured.size.width))x\(Int(captured.size.height))")
-        // 转场窗内旧快照已全幅展开：交叉淡到新快照
-        // 再交棒，交换差异被淡化吞掉；无展开图（音频
+        // 转场窗内旧快照已全幅展开：新终帧不透明直换
+        // 盖住旧图、旧图硬撤（去 crossfade，见上），
+        // 随后交棒盖层只淡最后一段；无展开图（音频
         // 返回等）直接交棒，盖层用新快照与真页一致。
         if let root = window?.rootViewController
             as? DiscTransitionViewController,
-           root.crossfadeSnapshotImage(
-               captured, duration: crossfadeDuration) {
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + crossfadeDuration) {
-                completion()
-            }
-        } else {
-            completion()
+           root.replaceSnapshotImage(captured) {
+            CrashLogStore.breadcrumb(
+                "退场快照终帧直换 去crossfade")
         }
+        completion()
     }
 
     /// 呈现/更新转场层。phase 相同不重建内容（进场覆盖层
@@ -529,11 +525,24 @@ final class DiscTransitionWindowController {
         var ticks = 0
         let link = DiscRevealDisplayLink()
         fadeWaitLink = link
+        var fadeStartFired = false
+        let fireFadeStart = {
+            guard !fadeStartFired else { return }
+            fadeStartFired = true
+            onFadeStart?()
+        }
+        // 状态栏恢复提前到盖层不透明期（D 项）：盖层
+        // 已交棒盖满主窗、转场窗已撤，系统状态栏淡入
+        // 在等帧期完成，不与盖层淡出同帧叠闪。无盖层
+        // 路径仍在淡出起步回调（转场窗在途恢复无效）。
+        if cover != nil {
+            fireFadeStart()
+            CrashLogStore.breadcrumb(
+                "状态栏恢复提前 盖层不透明期")
+        }
         let finishFade = { [weak self] in
             guard let self else { return }
-            // 淡出起步回调：状态栏恢复与盖层淡出同帧，
-            // 系统淡入与交叉淡出重叠，不在动画后单独闪。
-            onFadeStart?()
+            fireFadeStart()
             if let cover {
                 UIView.animate(withDuration: duration,
                                animations: { cover.alpha = 0 },
@@ -791,16 +800,14 @@ private final class DiscTransitionViewController: UIViewController {
         iv.layer.add(radiusAnim, forKey: "revealR")
     }
 
-    /// 退场重拍后旧快照全幅交叉淡到新快照：新图同
-    /// frame 叠在旧图上 alpha 0→1，旧图垫底不露黑，
-    /// 进度文字/选集钉位/雾效相位的交换差异被淡化
-    /// 吞掉，不瞬时跳帧。返回 false = 无展开中的
-    /// 快照图（音频返回/方向不一致弃快照等），调用方
-    /// 直接交棒盖层，盖层用新快照与真页一致。
-    func crossfadeSnapshotImage(
-        _ image: UIImage,
-        duration: TimeInterval
-    ) -> Bool {
+    /// 退场重拍终帧直换：新图同 frame 不透明叠在旧
+    /// 图上完全盖住，旧图随即硬撤，只保留随后盖层
+    /// 淡出一段（去 crossfade 学 Rex dismissal
+    /// overlay；双段淡出明暗呼吸是残留轻闪来源）。
+    /// 返回 false = 无展开中的快照图（音频返回/方向
+    /// 不一致弃快照等），调用方直接交棒盖层，盖层
+    /// 用新快照与真页一致。
+    func replaceSnapshotImage(_ image: UIImage) -> Bool {
         guard let old = snapshotView,
               old.superview === container else { return false }
         let iv = UIImageView(image: image)
@@ -810,24 +817,12 @@ private final class DiscTransitionViewController: UIViewController {
         iv.isOpaque = true
         iv.frame = old.frame
         iv.center = old.center
-        iv.alpha = 0
+        iv.alpha = 1
         container.addSubview(iv)
         container.bringSubviewToFront(iv)
         snapshotView = iv
-        UIView.animate(
-            withDuration: duration,
-            delay: 0,
-            options: [.curveEaseInOut, .beginFromCurrentState]
-        ) {
-            iv.alpha = 1
-        } completion: { [weak self] _ in
-            // 淡完撤旧图；期间若又换了快照图（异常
-            // 重入），只撤自己这张旧图不误伤新图。
-            old.removeFromSuperview()
-            if self?.snapshotView === old {
-                self?.snapshotView = iv
-            }
-        }
+        // 新图已不透明全盖旧图，硬撤旧图无露底。
+        old.removeFromSuperview()
         return true
     }
 

@@ -673,6 +673,7 @@ final class SpiderGatewayService {
             ),
             arguments: .dict(arguments),
             configId: capturedConfigId,
+            committedConfigId: ApiConfig.mirroredCommittedConfigId,
             cloudConfig: CloudDriveCredentialStore.gatewayValues(
                 for: capturedConfigId)
         )
@@ -1046,20 +1047,27 @@ private struct SpiderInvokeRequest: Encodable {
     let site: Site
     let arguments: AnyCodableValue
     /// 接口隔离标识 + 当前接口凭据（随请求刷新，换接口
-    /// 内置网盘不吃上一接口 cookie）。
+    /// 内置网盘不吃上一接口 cookie）。committedConfigId
+    /// 是此前成功加载的接口标识，网关认领封存旧池的门：
+    /// 与 configId 相等才封存，未确认只合并读取。
     let configId: String
+    let committedConfigId: String
     let cloudConfig: [String: String]
 }
 
 private struct CatVodCatalogRequest: Encodable {
     let bundle: String
     let configId: String
+    /// 此前成功加载的接口标识（网关认领封存门，见
+    /// SpiderInvokeRequest 同名字段）。
+    let committedConfigId: String
     let cloudConfig: [String: String]
 
     init(bundle: String) {
         self.bundle = bundle
         let captured = ApiConfig.mirroredCurrentConfigId
         self.configId = captured
+        self.committedConfigId = ApiConfig.mirroredCommittedConfigId
         self.cloudConfig = CloudDriveCredentialStore.gatewayValues(
             for: captured)
     }

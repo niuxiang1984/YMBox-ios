@@ -522,6 +522,7 @@ final class SparseMediaCache: @unchecked Sendable {
     private var inflightBlocks: [String: (token: UUID,
         task: Task<BlockFetchOutcome, Never>,
         prefetchOwned: Bool, preloadOwned: Bool,
+        holeFillOwned: Bool,
         externalWaiters: Int, hub: BlockChunkHub)] = [:]
     private var blockFailureCount = 0
     private var blockCancelCount = 0
@@ -1273,6 +1274,15 @@ final class SparseMediaCache: @unchecked Sendable {
     ///    很远，武装独占只会反复掐停预缓存（同诊断
     ///    第 3 集拖动后块 665/617/585/490… 递减远
     ///    读连环独占，前沿 86%→94% 爬了两分钟）。
+    ///    但播放点是时间分数、未命中是字节分数，变
+    ///    码率下两者可差 8 个百分点以上（2026-12-22
+    ///    百度长集：时间约 80%、未命中字节 72-73%、
+    ///    前沿 94%，±1% 窗把真洞挡在窗外，领先掉
+    ///    0 四次卡顿独占/洞填永不武装）。正式不健
+    ///    康（真卡顿或领先 <8 秒）时下界放宽到播放
+    ///    点 -15%：真洞条件仍挡前沿前方现拉，15%
+    ///    下界挡几十个百分点的探索远读；领先健康
+    ///    时仍 ±1%，不误掐预缓存。
     /// 3. 正式不健康：真卡顿、领先未知或领先 <8
     ///    墙钟秒。领先健康时正式块单飞现拉、预缓存
     ///    全速追赶填洞即可，停预缓存反而让洞留得
@@ -1296,7 +1306,14 @@ final class SparseMediaCache: @unchecked Sendable {
             / Double(total)
         let demandUpper = playheadFraction
             + max(bufferAheadFraction ?? 0, 0) + 0.01
-        guard missFraction >= playheadFraction - 0.01,
+        // 不健康时下界放宽 -15% 吃时间/字节分数错位
+        // （见上）；健康时保持 -1% 防探索远读误武装。
+        // 领先未知同条件 3 算不健康，一并放宽。
+        let unhealthy = struggling
+            || (aheadSeconds.map { $0 < 8 } ?? true)
+        let demandLower = playheadFraction
+            - (unhealthy ? 0.15 : 0.01)
+        guard missFraction >= demandLower,
               missFraction <= demandUpper
         else { return false }
         if struggling { return true }
@@ -1410,7 +1427,13 @@ final class SparseMediaCache: @unchecked Sendable {
         let shouldLog = Date().timeIntervalSince(
             demandMissLogAt) >= 10
         if shouldLog { demandMissLogAt = Date() }
-        let isPrefetchKey = prefetchKey == key
+        // 同集记正式集口径 formalKey==key：旧口径
+        // prefetchKey==key 在预缓存任务结束置 nil 后
+        // 恒 false，误导定性成集键不匹配（2026-12-22
+        // 百度洞诊断）。另记播放点时间分数与未命中
+        // 字节分数差，变码率错位一眼可见。
+        let isFormalKey = formalKey == key
+        let playheadFraction = lastPrefetchRequest?.fraction
         lock.unlock()
         if yieldsPreload, !armsExclusive {
             let stopped = cancelPreloadOwnedFlights()
@@ -1425,7 +1448,15 @@ final class SparseMediaCache: @unchecked Sendable {
             // 6 块与预缓存 4 路仍和当前正式块并行抢同一
             // spider/网盘上游（2026-12-20 20:01 诊断
             // 前沿 94-100% 仍连续未命中/花瓣）。
-            cancelHoleFill()
+            // 连续缺段：新未命中落在洞填目标段内不
+            // 取消旧洞填，延长目标到未命中+4 让它跑
+            // 在播放点前方；段外未命中才取消重排。
+            // 旧版每块未命中都取消重排+等 2 秒安静，
+            // 连续缺段逐块未命中时洞填一块都填不出
+            // （2026-12-22 百度块 613→622）。
+            let extended = extendHoleFillIfNeeded(
+                key: key, missIndex: index)
+            if !extended { cancelHoleFill() }
             let stopped = cancelPreloadOwnedFlights()
             let farStopped = cancelFarPrefetchFlights(
                 formalKey: key, missIndex: index)
@@ -1433,15 +1464,24 @@ final class SparseMediaCache: @unchecked Sendable {
                 log("正式未命中 独占上游 预载真停\(stopped)块"
                     + " 远端预缓存真停\(farStopped)块 块\(index)")
             }
-            startHoleFillIfNeeded(key: key, missIndex: index,
-                                  total: total, frontier: frontier)
+            if !extended {
+                startHoleFillIfNeeded(key: key, missIndex: index,
+                                      total: total, frontier: frontier)
+            }
         }
         guard shouldLog else { return }
         let percent = total > 0
             ? Double(index * Self.blockSize) / Double(total) * 100 : 0
+        let playheadText = playheadFraction.map {
+            String(format: "%.1f", $0 * 100) + "%"
+        } ?? "未知"
+        let gapText = playheadFraction.map {
+            String(format: "%.1f", $0 * 100 - percent)
+        } ?? "未知"
         log("正式播放未命中块 块\(index) 字节位置"
             + "\(String(format: "%.1f", percent))% 预缓存前沿"
-            + "\(Int(frontier * 100))% 同集\(isPrefetchKey)"
+            + "\(Int(frontier * 100))% 同集\(isFormalKey)"
+            + " 播放点时间\(playheadText) 时间字节差\(gapText)个百分点"
             + " 独占\(armsExclusive) 预载让路\(yieldsPreload)")
     }
 
@@ -1505,11 +1545,53 @@ final class SparseMediaCache: @unchecked Sendable {
         }
     }
 
+    /// 洞填目标延长（纯函数）：新未命中落在当前
+    /// 目标段内（missIndex <= currentEnd）时延长到
+    /// missIndex+4 跑在播放点前方；段外返回 nil，
+    /// 调用方取消旧洞填重排。连续缺段逐块未命中
+    /// 时旧版每块取消重排，洞填一块都填不出
+    /// （2026-12-22 百度块 613→622、领先掉 0）。
+    static func holeFillExtendedEnd(currentEnd: Int64,
+                                    segmentStart: Int64,
+                                    missIndex: Int64) -> Int64? {
+        // 下界防向后 seek/段后方探索远读误判段内：
+        // 未命中远低于段起点时旧洞填与新播放点无关，
+        // 必须取消重排，不能保住旧段继续填。
+        guard missIndex >= segmentStart,
+              missIndex <= currentEnd else { return nil }
+        return max(currentEnd, missIndex + 4)
+    }
+
+    /// 新未命中尝试延长在途洞填：同集且落在目标
+    /// 段内才延长，返回是否已延长（已延长则调用
+    /// 方不取消、不重排）。与洞填任务完成清理同
+    /// 持 lock 原子判定：延长先到则任务完成前复查
+    /// 续填，清理先到则状态已空、返回 false 走重
+    /// 排，不丢延长。
+    private func extendHoleFillIfNeeded(key: String,
+                                        missIndex: Int64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard holeFillToken != nil, holeFillKey == key,
+              let end = holeFillEndIndex,
+              let start = holeFillStartIndex,
+              let extended = Self.holeFillExtendedEnd(
+                currentEnd: end, segmentStart: start,
+                missIndex: missIndex)
+        else { return false }
+        holeFillEndIndex = extended
+        return true
+    }
+
     /// 洞填排队：正式未命中且前沿已越过未命中点
-    /// （区间有洞/淘汰散块）时，等当前正式块落盘且
-    /// 2 秒无新未命中后，单路补紧邻 2 块。旧版未
-    /// 命中同刻并行补 6 块，洞填本身与当前正式块
-    /// 抢上游，越填越卡。新未命中取消旧洞填重排。
+    /// （区间有洞/淘汰散块）时，等当前正式块落盘
+    /// 后单路补紧邻 2 块；连续缺段新未命中落在目
+    /// 标段内时延长到未命中+4（见上），洞填动态
+    /// 读目标段续填。旧版等 2 秒无新未命中才开填，
+    /// 连续缺段每块未命中都重置安静期，洞填永远
+    /// 等不到开填；改只等首个未命中块落盘（正式
+    /// 已在推进），同块单飞合并、填的都是正式马
+    /// 上要播的块。封顶 15 秒防正式块失败时洞填
+    /// 永久挂起占位。
     private func startHoleFillIfNeeded(key: String,
                                        missIndex: Int64,
                                        total: Int64,
@@ -1519,8 +1601,12 @@ final class SparseMediaCache: @unchecked Sendable {
                 > Double((missIndex + 1) * Self.blockSize)
         else { return }
         lock.lock()
-        guard holeFillTask == nil else { lock.unlock(); return }
+        // token 非空即已有洞填在排队/在途（task 赋值
+        // 在建任务后，只看 task 会漏并发重排双任务）。
+        guard holeFillToken == nil else { lock.unlock(); return }
         holeFillKey = key
+        holeFillStartIndex = missIndex
+        holeFillEndIndex = missIndex + 2
         let token = UUID()
         holeFillToken = token
         lock.unlock()
@@ -1529,55 +1615,79 @@ final class SparseMediaCache: @unchecked Sendable {
             lock.lock()
             if holeFillToken == token {
                 holeFillKey = nil; holeFillToken = nil
+                holeFillEndIndex = nil
+                holeFillStartIndex = nil
             }
             lock.unlock()
             return
         }
         let task = Task { [weak self] in
             guard let self else { return }
-            // 先等当前正式块落盘，再等 2 秒无新未命中；
-            // 期间新未命中会取消本任务。封顶 15 秒防
-            // 正式块失败时洞填永久挂起占位。
             let missExpected = min(
                 Self.blockSize,
                 total - missIndex * Self.blockSize)
             let deadline = Date().addingTimeInterval(15)
             while !Task.isCancelled, Date() < deadline {
-                lock.lock()
-                let quiet = Date().timeIntervalSince(
-                    lastDemandMissAt) >= 2
-                lock.unlock()
-                if quiet,
-                   hasBlock(key: key, index: missIndex,
+                if hasBlock(key: key, index: missIndex,
                             expected: missExpected) {
                     break
                 }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             var filled = 0
-            for offset in 1...2 {
-                if Task.isCancelled { break }
-                let index = missIndex + Int64(offset)
+            var index = missIndex + 1
+            // 外层复查：填到目标段尾与清理之间若有段
+            // 内未命中延长目标（extend 持 lock 更新
+            // end），清理前复查 end>=index 则续填，
+            // 延长不丢；清理先持 lock 则 extend 看到
+            // 空状态返回 false、调用方重排。
+            fillLoop: while !Task.isCancelled {
+                // 动态读目标段：段内新未命中已延长到
+                // 未命中+4，续填到新目标；读不到（已
+                // 被取消清理）或越过目标即收尾复查。
+                lock.lock()
+                let end = holeFillToken == token
+                    ? holeFillEndIndex : nil
+                lock.unlock()
+                guard let end, index <= end else { break }
                 let expected = min(Self.blockSize,
                                    total - index * Self.blockSize)
                 guard expected > 0 else { break }
                 if hasBlock(key: key, index: index,
-                            expected: expected) { continue }
-                // 标记 preloadOwned：新正式未命中/卡顿
-                // 真停时洞填同停，不与正式块并行抢上游。
+                            expected: expected) {
+                    index += 1
+                    continue
+                }
+                // 不标 preloadOwned：洞填是正式马上要
+                // 播的块，卡顿/领先见底的预载真停若连
+                // 它一起停，连续缺段永远填不出（旧版
+                // 标了，每次未命中真停先杀洞填在途块）。
+                // 段外新未命中/切集/删集经 cancelHoleFill
+                // 取消本任务并真停在途洞填块（holeFillOwned
+                // 标记，无正式等待者才杀）；同块单飞合并。
                 let (outcome, _) = await fetchBlock(
                     key: key, index: index, expected: expected,
                     upstream: upstream, headers: ctx.headers,
-                    preloadOwned: true)
+                    holeFillOwned: true)
                 if Int64(outcome.data.count) == expected {
                     filled += 1
                 }
+                index += 1
             }
             lock.lock()
+            if holeFillToken == token,
+               let end = holeFillEndIndex, end >= index,
+               index * Self.blockSize < total,
+               !Task.isCancelled {
+                lock.unlock()
+                continue fillLoop
+            }
             if holeFillToken == token {
                 holeFillTask = nil
                 holeFillKey = nil
                 holeFillToken = nil
+                holeFillEndIndex = nil
+                holeFillStartIndex = nil
             }
             lock.unlock()
             if filled > 0 {
@@ -1587,6 +1697,10 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.lock()
         if holeFillToken == token, holeFillKey == key {
             holeFillTask = task
+        } else {
+            // 排队期间已被取消/换段：任务自查 token
+            // 读不到目标段会直接收尾，这里再取消兜底。
+            task.cancel()
         }
         lock.unlock()
     }
@@ -1624,6 +1738,11 @@ final class SparseMediaCache: @unchecked Sendable {
     private var holeFillTask: Task<Void, Never>?
     private var holeFillKey: String?
     private var holeFillToken: UUID?
+    /// 洞填目标段尾（含）：首排未命中+2，段内新
+    /// 未命中延长到未命中+4，任务动态读续填。
+    private var holeFillEndIndex: Int64?
+    /// 洞填段起点（首个未命中块）：延长下界。
+    private var holeFillStartIndex: Int64?
 
     /// 已切集提升为正式目标的预载集键：用户切到该集
     /// 后它就是正式播放，不再让路/被卡顿真停。旧版
@@ -2103,16 +2222,31 @@ final class SparseMediaCache: @unchecked Sendable {
         return tasks.count
     }
 
-    /// 取消旧洞填：新正式未命中到来时旧洞填目标已
-    /// 过时，继续拉只抢当前正式块上游。
+    /// 取消旧洞填：段外新正式未命中到来时旧洞填目
+    /// 标已过时，继续拉只抢当前正式块上游。段内未
+    /// 命中走 extendHoleFillIfNeeded 延长不取消。
     private func cancelHoleFill() {
         lock.lock()
+        // 在途洞填块一并真停：只取消外层任务杀不掉
+        // fetchBlock 内层单飞 flight，旧块会拉满整块
+        // 与新正式块并行、删集后还会把目录写回来。
+        // 有正式等待者的块不杀（正式正在等它）。
+        var flightTasks: [Task<BlockFetchOutcome, Never>] = []
+        for (flightKey, flight) in inflightBlocks
+        where flight.holeFillOwned
+            && flight.externalWaiters == 0 {
+            flightTasks.append(flight.task)
+            inflightBlocks.removeValue(forKey: flightKey)
+        }
         let task = holeFillTask
         holeFillTask = nil
         holeFillKey = nil
         holeFillToken = nil
+        holeFillEndIndex = nil
+        holeFillStartIndex = nil
         lock.unlock()
         task?.cancel()
+        flightTasks.forEach { $0.cancel() }
     }
 
     /// 正式未命中独占上游：真停远端预缓存块（正式
@@ -2160,6 +2294,7 @@ final class SparseMediaCache: @unchecked Sendable {
                     upstream: URL, headers: [String: String],
                     prefetchOwned: Bool = false,
                     preloadOwned: Bool = false,
+                    holeFillOwned: Bool = false,
                     pacePreload: Bool = false,
                     paceInitialSegment: Bool = false,
                     requestTimeout: TimeInterval = 30,
@@ -2177,7 +2312,7 @@ final class SparseMediaCache: @unchecked Sendable {
         if var existing = inflightBlocks[flightKey] {
             // 正式播放/预拉等同一块：记外部等待者，
             // 卡顿真停时不取消这块断正式播放。
-            if !prefetchOwned, !preloadOwned {
+            if !prefetchOwned, !preloadOwned, !holeFillOwned {
                 existing.externalWaiters += 1
                 inflightBlocks[flightKey] = existing
             }
@@ -2189,7 +2324,7 @@ final class SparseMediaCache: @unchecked Sendable {
             // 等整块拉完（正式播放等预缓存首拉块的卡顿源）。
             if let onChunk { existingHub.subscribe(onChunk) }
             let outcome = await existingTask.value
-            if !prefetchOwned, !preloadOwned {
+            if !prefetchOwned, !preloadOwned, !holeFillOwned {
                 lock.lock()
                 if var current = inflightBlocks[flightKey],
                    current.token == existingToken {
@@ -2220,7 +2355,7 @@ final class SparseMediaCache: @unchecked Sendable {
             }
         }
         inflightBlocks[flightKey] = (token, task, prefetchOwned,
-            preloadOwned, 0, hub)
+            preloadOwned, holeFillOwned, 0, hub)
         lock.unlock()
         let outcome = await task.value
         lock.lock()
@@ -3184,6 +3319,11 @@ final class SparseMediaCache: @unchecked Sendable {
             prefetchCompletedKey = nil
         }
         lock.unlock()
+        // 删集先停洞填，防删后洞填把缓存目录写回来。
+        lock.lock()
+        let ownHoleFill = holeFillKey == key
+        lock.unlock()
+        if ownHoleFill { cancelHoleFill() }
         if ownPrefetch { cancelPrefetch(reason: reason) }
         var removed = Self.directorySize(episodeDirectory(key))
         purgeEpisodeFiles(key)
@@ -3305,6 +3445,7 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 物化临时文件。TMDB 海报/Logo/匹配、弹幕、图片、
     /// 详情缓存不在此目录，不受影响；下载文件亦然。
     func clearAll(reason: String) {
+        cancelHoleFill()
         cancelPrefetch(reason: reason)
         let size = Self.directorySize(PrebufferCacheService.cacheDirectory)
         lock.lock()
@@ -3961,6 +4102,8 @@ final class SparseMediaCache: @unchecked Sendable {
         if had { prefetchState = "已停（\(reason)）" }
         prefetchCompletedKey = nil
         lock.unlock()
+        // 退出播放器洞填同停，不与详情预载抢上游。
+        if formalPlaybackEnded { cancelHoleFill() }
         // 真停在途预缓存块（无正式播放等待者才取消），
         // 不让 4MB 块在停后继续抢上游。
         let cancelledFlights = cancelPrefetchOwnedFlights()

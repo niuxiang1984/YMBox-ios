@@ -98,6 +98,58 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 自动选轨触发记录（字幕诊断）：偏好语言是否下发、
     /// 容器默认选轨是否被拦截、手动选择。
     private var subtitleAutoNote = "自动选轨 未起播"
+    /// 字幕诊断补层（2026-12-22）：轨首次发布时间（相对
+    /// 本集 load 起点）、选轨结果。native 轨数/字体附件数
+    /// 在 updateSubtitleDiagnostic 现读引擎。AE 7.82 未
+    /// 暴露 isLoadingSubtitles/isSubtitleActive（7.81 包
+    /// 符号串无此二名），active 由当前轨推导、loading
+    /// 记未暴露，不编造。
+    private var subtitleTracksPublishedAt: Date?
+    private var subtitleSelectNote = "选轨结果 未选"
+    /// native 轨/字体附件计数：sink 传值存下再写诊断。
+    /// @Published willSet 发射时回读引擎是旧值，诊断会
+    /// 恒滞后一拍、最后一次发布可能永显 0。
+    private var nativeSubtitleTrackCount = 0
+    private var fontAttachmentCount = 0
+
+    /// 字幕 load 参数策略（正式/备机共用，纯函数可测）。
+    /// 2026-12-22 对照 UZN/ReelFlow：两家 prepareNative-
+    /// Subtitles 均开（ReelFlow 构造实证 true、native
+    /// 偏好传空），迫使引擎 load 期枚举文本轨；我们备机
+    /// 此前提前量 0+恒跳附件+偏好条件发，会话在错参数
+    /// 下出生、接管后改回未必重新发布轨，轨恒 0 嫌疑。
+    /// 提前量取与正式路径一致的 30/10，不学 UZN 恒
+    /// 默认 60：第二 demuxer 领先减半，用户担心备机
+    /// 卡顿，接入时机/续拉/让路一概不动。native 偏好
+    /// 仅开字幕/有外挂时下发：它决定 DEFAULT=YES
+    /// rendition，未开字幕也下发可能被 AVKit 自动渲染
+    /// 破默认关、与宿主 overlay 双字幕；未开时传空学
+    /// ReelFlow，prepare 本身仍开作轨枚举刺激。eager
+    /// 恒 false 学 ReelFlow，rendition 首次选中才填充，
+    /// load 期不预拉全部字幕 reader。直播不开 prepare：
+    /// 直播 HLS rendition 形态未验，不动直播链。
+    struct SubtitleLoadPolicy: Equatable {
+        var advanceSeconds: Double
+        var skipsContainerAttachments: Bool
+        var preferredLanguages: [String]
+        var nativePreferredLanguages: [String]
+        var prepareNativeSubtitles: Bool
+        var eagerNativeSubtitleReaders: Bool
+    }
+
+    nonisolated static func subtitleLoadPolicy(
+        wanted: Bool, hasExternal: Bool, isLive: Bool
+    ) -> SubtitleLoadPolicy {
+        let active = wanted || hasExternal
+        let languages = ["zh-Hans", "zh", "chi", "en"]
+        return SubtitleLoadPolicy(
+            advanceSeconds: active ? 30 : 10,
+            skipsContainerAttachments: !active,
+            preferredLanguages: languages,
+            nativePreferredLanguages: active ? languages : [],
+            prepareNativeSubtitles: !isLive,
+            eagerNativeSubtitleReaders: false)
+    }
 
     /// 字幕诊断段汇总：按剧记忆/当前轨/来源/语言/偏移/
     /// 自动选轨。轨名来自引擎（语言多在轨名内），外挂
@@ -140,6 +192,29 @@ final class AetherPlayerSessionController: ObservableObject {
             + " 主字幕偏移 0s(无偏移UI,提前量\(subtitleWanted || !currentSubtitles.isEmpty ? 30 : 10)s)"
             + " 当前cue \(subtitleCues.count)条"
             + " \(subtitleAutoNote)"
+            + " native轨\(nativeSubtitleTrackCount)条"
+            + " 字体附件\(fontAttachmentCount)个"
+            + " 轨发布\(subtitleTracksPublishedText())"
+            + " \(subtitleSelectNote)"
+            + " active\(selectedSubtitleTrackID != nil)"
+            + " loading未暴露(7.82)"
+    }
+
+    /// 轨首次发布相对本集 load 起点的耗时；未发布记未发布，
+    /// 与 native 轨数/字体附件合看分「没发布/发布未选中/
+    /// 选中无 cue」三层。
+    private func subtitleTracksPublishedText() -> String {
+        guard let publishedAt = subtitleTracksPublishedAt else {
+            return "未发布"
+        }
+        guard let loadStartedAt else { return "已发布(起点未知)" }
+        if switchPath == "备机接管" || switchPath == "等备机接管" {
+            return "接管时已发布"
+        }
+        let delta = publishedAt.timeIntervalSince(loadStartedAt)
+        return delta >= 0
+            ? "load后\(String(format: "%.1f", delta))s"
+            : "load前已发布(备机)"
     }
     private var currentIsLive = false
     private var wantsPlay = false
@@ -535,12 +610,35 @@ final class AetherPlayerSessionController: ObservableObject {
                         httpHeaders: subtitle.headers.isEmpty
                             ? nil : subtitle.headers)
                 }
-                // 未手动开过字幕的剧不给偏好语言，备机不
-                // 自动选轨（每集自动开字幕即此）。
-                if AppSettings.subtitleEnabled(anyOf: showKeys) == true {
-                    options.preferredSubtitleLanguages =
-                        ["zh-Hans", "zh", "chi", "en"]
-                }
+                // 字幕参数与正式 load 对齐（见
+                // subtitleLoadPolicy）：备机此前提前量恒 0
+                // （configureBackgroundRetention）、恒跳容器
+                // 附件、偏好语言条件发，会话在错参数下出生，
+                // 接管后恢复未必重新发布轨（轨恒 0 嫌疑，
+                // 2026-12-22 对照 UZN/ReelFlow）。偏好恒
+                // 下发只为出轨列表，未开字幕的剧自动选上
+                // 由 activeSubtitleTrackIndex sink 拦截清除，
+                // 默认关不变。只改 load 参数，不动备机接入
+                // 时机/续拉/让路；但提前量 >0 会开字幕前向
+                // 预取第二 reader（远程容器按字节读、集群
+                // 含视频数据），备机期与正式播放+续拉并发
+                // 是新增一份读，真机盯 petal/续拉速率；
+                // 提前量 30/10 不取 60 即为压这份领先。
+                let subtitlePolicy = Self.subtitleLoadPolicy(
+                    wanted: AppSettings.subtitleEnabled(
+                        anyOf: showKeys) == true,
+                    hasExternal: !subtitles.isEmpty,
+                    isLive: false)
+                engine.maximumSubtitleOffsetSeconds =
+                    subtitlePolicy.advanceSeconds
+                options.preferredSubtitleLanguages =
+                    subtitlePolicy.preferredLanguages
+                options.prepareNativeSubtitles =
+                    subtitlePolicy.prepareNativeSubtitles
+                options.nativeSubtitlePreferredLanguages =
+                    subtitlePolicy.nativePreferredLanguages
+                options.eagerNativeSubtitleReaders =
+                    subtitlePolicy.eagerNativeSubtitleReaders
                 let profile = startupProfile(url: url, isLive: false)
                 if let probesize = profile.probesize {
                     options.probesize = probesize
@@ -602,7 +700,8 @@ final class AetherPlayerSessionController: ObservableObject {
                 options.generatesBackgroundScrubPreviews =
                     AppSettings.seekPreviewThumbnail
                     && source != "预载下一集"
-                options.skipsContainerAttachments = true
+                options.skipsContainerAttachments =
+                    subtitlePolicy.skipsContainerAttachments
                 let startedAt = Date()
                 CrashLogStore.breadcrumb(
                     "备机load调用 \(source) 窗\(options.forwardBufferSegments) secondary\(source == "预载下一集")")
@@ -890,11 +989,21 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 切集仍缓冲约 3 秒带花瓣即此。
     private func finishAdoptedStandby() {
         CrashLogStore.breadcrumb("备机接管收尾开始")
-        // 备机创建时字幕提前量恒 0（configureBackground-
-        // Retention），接管成主机后按正式 load 口径
-        // 恢复 30/10，否则整集内嵌字幕轨发现受影响。
+        // 备机 load 前已按 subtitleLoadPolicy 设提前量
+        // 30/10（不再恒 0 出生）；接管后再按正式口径
+        // 重申一次，防备机期 showKeys 与本集记忆不一致。
         engine?.maximumSubtitleOffsetSeconds =
-            (subtitleWanted || !currentSubtitles.isEmpty) ? 30 : 10
+            Self.subtitleLoadPolicy(
+                wanted: subtitleWanted,
+                hasExternal: !currentSubtitles.isEmpty,
+                isLive: false).advanceSeconds
+        subtitleTracksPublishedAt = nil
+        // 选轨结论不覆盖：adopt 时 subscribe 回放 active
+        // sink 已写好选轨/拦截结论，这里冲成待确认后
+        // active 不再变化就永不更新。未开字幕清 cues：
+        // 备机待命期自动选轨 drain 的 cues 回放可能灌进
+        // controller，overlay 无条件渲染会闪一帧字幕。
+        if !subtitleWanted { subtitleCues = [] }
         loadGeneration += 1
         didReportFailure = false
         didReportEnded = false
@@ -1020,6 +1129,10 @@ final class AetherPlayerSessionController: ObservableObject {
         subtitleTracks = []
         selectedSubtitleTrackID = nil
         subtitleCues = []
+        subtitleTracksPublishedAt = nil
+        subtitleSelectNote = "选轨结果 未选"
+        nativeSubtitleTrackCount = 0
+        fontAttachmentCount = 0
         isAudioOnly = false
         videoSize = .zero
         netSpeedText = "0B/s"
@@ -1044,18 +1157,33 @@ final class AetherPlayerSessionController: ObservableObject {
                 language: subtitle.language,
                 httpHeaders: subtitle.headers.isEmpty ? nil : subtitle.headers)
         }
-        // 偏好语言恒下发：不下发时引擎可能不 demux/不
-        // 发布字幕轨，菜单恒空、用户无从手动开（字幕
-        // 没用）。未开字幕的剧引擎自动选上后由
-        // activeSubtitleTrackIndex sink 立即 clear 拦截，
-        // 默认关口径不变，只借下发让轨列表出来。
+        // 字幕参数走共用策略（见 subtitleLoadPolicy）：
+        // 偏好语言恒下发只为出轨列表，未开字幕的剧引擎
+        // 自动选上后由 activeSubtitleTrackIndex sink
+        // 立即 clear 拦截，默认关不变。prepareNative-
+        // Subtitles 开（直播除外）学 UZN/ReelFlow，迫使
+        // 引擎 load 期枚举文本轨；native 偏好仅开字幕/
+        // 有外挂时下发，防 DEFAULT rendition 自动渲染
+        // 破默认关/与 overlay 双字幕（PiP 时 DEFAULT
+        // rendition 供 AVKit 渲染，宿主 overlay 不进
+        // PiP；中途手动开字幕的集 native 偏好 load 时
+        // 为空，PiP 可能无字幕，内联 overlay 不受影响）。
+        // 提前量开字幕/有外挂 30s、未开 10s，恒 0 真机
+        // 引擎轨 0 条；不取默认 60 减第二 demuxer 领先。
+        let subtitlePolicy = Self.subtitleLoadPolicy(
+            wanted: subtitleWanted,
+            hasExternal: !currentSubtitles.isEmpty,
+            isLive: currentIsLive)
         options.preferredSubtitleLanguages =
-            ["zh-Hans", "zh", "chi", "en"]
-        // 提前量恢复：开字幕/有外挂 30s，未开 10s 只为
-        // 轨发现；恒 0 真机引擎轨 0 条。代价第二 demuxer
-        // 提前读，30/10 远小于默认 60。
+            subtitlePolicy.preferredLanguages
+        options.prepareNativeSubtitles =
+            subtitlePolicy.prepareNativeSubtitles
+        options.nativeSubtitlePreferredLanguages =
+            subtitlePolicy.nativePreferredLanguages
+        options.eagerNativeSubtitleReaders =
+            subtitlePolicy.eagerNativeSubtitleReaders
         engine.maximumSubtitleOffsetSeconds =
-            (subtitleWanted || !currentSubtitles.isEmpty) ? 30 : 10
+            subtitlePolicy.advanceSeconds
         subtitleAutoNote = subtitleWanted
             ? "自动选轨 已触发(按剧记忆开,下发偏好语言)"
             : "自动选轨 未开(偏好已下发只为出轨列表,自动选上即拦截)"
@@ -1116,7 +1244,7 @@ final class AetherPlayerSessionController: ObservableObject {
         // 开字幕/有外挂时不跳容器附件：ASS 字体在附件里，
         // 跳过可能连字幕轨一起不发布；未开保持跳过省首帧。
         options.skipsContainerAttachments =
-            !subtitleWanted && currentSubtitles.isEmpty
+            subtitlePolicy.skipsContainerAttachments
         if profile.audioOnly { options.audioOnly = true }
         startupProfileNote = profile.note
             + (forceIngest ? " · 回退摄取nativeRemoteHLS=关" : "")
@@ -1802,6 +1930,10 @@ final class AetherPlayerSessionController: ObservableObject {
         AppSettings.setSubtitleEnabled(
             show: subtitleShowKey, enabled: id != nil)
         subtitleAutoNote = id == nil ? "手动关闭" : "手动选轨#\(id!)"
+        subtitleSelectNote = id.map {
+            "选轨结果 手动选#\($0) 引擎active"
+                + "\(engine.activeSubtitleTrackIndex.map(String.init) ?? "无")"
+        } ?? "选轨结果 手动关闭"
         updateSubtitleDiagnostic()
     }
 
@@ -2628,10 +2760,15 @@ final class AetherPlayerSessionController: ObservableObject {
                     self.subtitleCues = []
                     self.subtitleAutoNote =
                         "自动选轨 容器默认选轨#\(index!)已被拦截清除"
+                    self.subtitleSelectNote =
+                        "选轨结果 容器默认#\(index!)已拦截"
                     self.updateSubtitleDiagnostic()
                     return
                 }
                 self.selectedSubtitleTrackID = index
+                self.subtitleSelectNote = index.map {
+                    "选轨结果 引擎active#\($0)"
+                } ?? "选轨结果 无当前轨"
                 self.updateSubtitleDiagnostic()
             }
             .store(in: &cancellables)
@@ -2639,6 +2776,22 @@ final class AetherPlayerSessionController: ObservableObject {
             .sink { [weak self] cues in
                 guard let self, self.isOwner else { return }
                 self.subtitleCues = cues
+            }
+            .store(in: &cancellables)
+        // native rendition/字体附件迟到发布时刷新字幕诊断
+        // 段（只写诊断字符串，不驱动 UI）。
+        engine.$nativeSubtitleTracks
+            .sink { [weak self] tracks in
+                guard let self, self.isOwner else { return }
+                self.nativeSubtitleTrackCount = tracks.count
+                self.updateSubtitleDiagnostic()
+            }
+            .store(in: &cancellables)
+        engine.$fontAttachments
+            .sink { [weak self] attachments in
+                guard let self, self.isOwner else { return }
+                self.fontAttachmentCount = attachments.count
+                self.updateSubtitleDiagnostic()
             }
             .store(in: &cancellables)
         engine.$sourceVideoWidth
@@ -2765,6 +2918,10 @@ final class AetherPlayerSessionController: ObservableObject {
         subtitleTracks = engine.subtitleTracks.map {
             PlayerTrackChoice(id: $0.id, name: Self.trackName($0))
         }
+        if !subtitleTracks.isEmpty,
+           subtitleTracksPublishedAt == nil {
+            subtitleTracksPublishedAt = Date()
+        }
         selectedSubtitleTrackID = subtitleWanted
             ? engine.activeSubtitleTrackIndex : nil
         // 偏好语言没匹配上（轨语言 und/轨名 Track 2 (ass)
@@ -2782,6 +2939,9 @@ final class AetherPlayerSessionController: ObservableObject {
             engine.selectSubtitleTrack(index: preferred.id)
             selectedSubtitleTrackID = preferred.id
             subtitleAutoNote = "自动选轨 偏好未匹配兜底选#\(preferred.id)"
+            subtitleSelectNote =
+                "选轨结果 兜底选#\(preferred.id) 引擎active"
+                + "\(engine.activeSubtitleTrackIndex.map(String.init) ?? "无")"
         }
         if engine.sourceVideoWidth == 0, !engine.audioTracks.isEmpty,
            isPlaying || !isPreparing {

@@ -201,15 +201,20 @@ struct HomeView: View {
             #endif
         }
         .task(id: apiConfig.configUrl) {
-            // 接口隔离迁移：旧全局历史/收藏/追剧归当前接口
-            // （configId 为空时内部跳过，接口加载后再认领）。
-            CacheStore.shared.migrateLegacyToCurrentConfig(
-                context: modelContext)
-            FollowStore.shared.migrateLegacyToCurrentConfig()
             await viewModel.refreshIfNeeded()
             syncSelectionWithLayout()
             // 不做站源检测（自动/手动均已去掉，费电占网关）；
             // 搜索排序只认实际播放成功记录。
+        }
+        // 接口隔离迁移挂 committed/isLoaded 变化：旧版挂
+        // configUrl 时 committed 未跟上被内部守卫挡掉，加载
+        // 成功不重触发，旧记录长期停在空 configId 被过滤。
+        // 认领幂等，重复触发无副作用。
+        .task(id: "\(apiConfig.committedConfigId)|\(apiConfig.isLoaded)") {
+            guard apiConfig.isLoaded else { return }
+            CacheStore.shared.migrateLegacyToCurrentConfig(
+                context: modelContext)
+            FollowStore.shared.migrateLegacyToCurrentConfig()
         }
         .onChange(of: layoutMode) { _, _ in syncSelectionWithLayout() }
         .onChange(of: dockStore.sitePickerRequest) { _, _ in

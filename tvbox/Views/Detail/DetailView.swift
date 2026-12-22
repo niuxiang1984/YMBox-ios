@@ -3525,7 +3525,8 @@ struct DetailView: View {
             // overlay 同一 hosting 视图，整窗重拍必纯黑；
             // 故在保持段——播放层已撤、teardown/钉位/
             // 恢复预备跑完、旧快照仍不透明盖满——按真页
-            // 终帧重拍，交叉淡到新快照再交棒淡出。重拍
+            // 终帧重拍直换盖层（去 crossfade）再交棒
+            // 只淡最后一段。重拍
             // 失败保留旧快照走原路径，不阻塞退场（见
             // DiscTransitionWindow.refreshDetailSnapshotForExit）。
             DiscTransitionWindowController.shared
@@ -3585,7 +3586,8 @@ struct DetailView: View {
             // overlay 同一 hosting 视图，整窗重拍必纯黑；
             // 故在保持段——播放层已撤、teardown/钉位/
             // 恢复预备跑完、旧快照仍不透明盖满——按真页
-            // 终帧重拍，交叉淡到新快照再交棒淡出。重拍
+            // 终帧重拍直换盖层（去 crossfade）再交棒
+            // 只淡最后一段。重拍
             // 失败保留旧快照走原路径，不阻塞退场（见
             // DiscTransitionWindow.refreshDetailSnapshotForExit）。
             DiscTransitionWindowController.shared

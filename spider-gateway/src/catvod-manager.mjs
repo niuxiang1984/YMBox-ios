@@ -17,34 +17,172 @@ const runnerPath = fileURLToPath(new URL("./catvod-runner.mjs", import.meta.url)
 // newest valid db.json from sibling digest dirs / the rolling backup
 // into the current dir when it has none, and keep a rolling backup of
 // the current db so a later digest change or truncation can recover.
+//
+// 接口隔离认领（2026-12-22 修复批）：runtime/<digest>/<configId>/db.json
+// 是隔离仓；无 configId 子目录的旧 db.json（任意 digest 目录、滚动
+// 备份根）与旧版封存的 db.json.legacy-claimed 是「无主旧池」。
+// 旧版三处缺陷：只扫当前 digest 的无子目录 db（接口 JS 更新换
+// digest 即搁浅）、首个建会话接口无条件认领+封存（路过/加载失败
+// 接口认领错仓且封存后无人再扫）、合并抛错时只复制最高分候选却
+// 封存全部（缺键实际丢失）。现口径：
+// - 旧池全扫（含跨 digest 与 .legacy-claimed 恢复），深合并缺项到
+//   当前仓，幂等：当前非空值永远优先，重复跑无新增。
+// - 合并读取与封存分离：未确认接口（committed 门未过）只合并
+//   读取不封存，旧池原样保留给真正归属接口；确认后才封存。
+//   确认信号两条：请求带 committedConfigId 且与 configId 相等
+//   （此前已成功加载过的接口），或本会话 catalog 成功后由
+//   sealLegacyEngineConfig 补封存。封存改名带归属后缀
+//   .legacy-claimed-<configId>，终局不再被任何接口扫描——与旧版
+//   无后缀封存区分，旧封存才进恢复扫描，防恢复扫描串号到第三
+//   个接口。残余风险：归属接口回来前，别的已确认接口先建会话
+//   仍会认领封存（无主数据无法判归属），但未确认/路过接口不再
+//   能拿走，且封存可审计（后缀即认领者）。
+// - 封存逐文件核验：该文件全部键已在目标仓（合并成功或本就
+//   含）才封存；合并/写入失败的文件不封存，下次会话重试。
+// - 合并无新增也照常封存（旧池键已全在目标仓，留着会被之后
+//   接口认领串号）；未确认时无新增同样不封存。
 const CONFIG_BACKUP_DIR = ".config-backup";
+const CONFIG_DB_MAX_BYTES = 64 * 1024 * 1024;
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function countKeys(value) {
+  if (!isPlainObject(value)) return 0;
+  let total = 0;
+  for (const entry of Object.values(value)) {
+    total += 1 + (isPlainObject(entry) ? countKeys(entry) : 0);
+  }
+  return total;
+}
+
+// 失败原因分级进面包屑：此前 >64MB/解析失败/空壳一律当不存在，
+// 诊断「凭据=无」无从判层。只报原因与字节数，不报内容。
+async function inspectConfigDB(file) {
+  let info;
+  try {
+    info = await stat(file);
+  } catch {
+    return { file, ok: false, reason: "missing" };
+  }
+  if (!info.isFile()) return { file, ok: false, reason: "not-file" };
+  if (info.size <= 2) {
+    return { file, ok: false, reason: "empty", size: info.size };
+  }
+  if (info.size > CONFIG_DB_MAX_BYTES) {
+    return { file, ok: false, reason: "too-large", size: info.size };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile(file, "utf8"));
+  } catch {
+    return { file, ok: false, reason: "parse-failed", size: info.size };
+  }
+  if (!isPlainObject(parsed) || !Object.keys(parsed).length) {
+    return { file, ok: false, reason: "no-keys", size: info.size };
+  }
+  // 内容分：凭据/WebDAV 都在 db.json 里，空壳 db
+  // （新包崩溃会话刚建、只有默认键）分数低，不能
+  // 覆盖好备份、也不能挡住迁移（用户 2026-12-16
+  // 网盘 cookie+WebDAV 全没）。
+  return { file, ok: true, size: info.size, mtimeMs: info.mtimeMs,
+    score: JSON.stringify(parsed).length, keys: countKeys(parsed),
+    parsed };
+}
 
 async function validConfigDB(file) {
-  try {
-    const info = await stat(file);
-    if (!info.isFile() || info.size <= 2 || info.size > 64 * 1024 * 1024) return null;
-    const parsed = JSON.parse(await readFile(file, "utf8"));
-    if (!parsed || typeof parsed !== "object" || !Object.keys(parsed).length) return null;
-    // 内容分：凭据/WebDAV 都在 db.json 里，空壳 db
-    // （新包崩溃会话刚建、只有默认键）分数低，不能
-    // 覆盖好备份、也不能挡住迁移（用户 2026-12-16
-    // 网盘 cookie+WebDAV 全没）。
-    const text = JSON.stringify(parsed);
-    const score = text.length;
-    return { file, size: info.size, mtimeMs: info.mtimeMs, score };
-  } catch { return null; }
+  const inspected = await inspectConfigDB(file);
+  return inspected.ok ? inspected : null;
+}
+
+// 深合并缺项：当前非空值优先，缺/空从候选递归补。
+function fillMissing(dst, src) {
+  for (const [k, v] of Object.entries(src)) {
+    const cur = dst[k];
+    if (isPlainObject(v) && isPlainObject(cur)) {
+      fillMissing(cur, v);
+    } else if (cur === undefined || cur === null || cur === ""
+               || (Array.isArray(cur) && !cur.length)) {
+      dst[k] = v;
+    }
+  }
+  return dst;
+}
+
+// 该旧池文件的键是否已全部落进目标（值非空处不要求相等，
+// 当前值优先；只判缺键，避免封存后丢键）。
+function isContainedIn(target, src) {
+  for (const [k, v] of Object.entries(src)) {
+    const cur = target[k];
+    if (isPlainObject(v) && isPlainObject(cur)) {
+      if (!isContainedIn(cur, v)) return false;
+    } else if (cur === undefined || cur === null || cur === ""
+               || (Array.isArray(cur) && !cur.length)) {
+      // 源本身为空值时不算缺键。
+      if (!(v === undefined || v === null || v === ""
+            || (Array.isArray(v) && !v.length))) return false;
+    }
+  }
+  return true;
+}
+
+// 无主旧池候选：所有 digest 目录的无子目录 db.json、其旧版
+// 无后缀封存 db.json.legacy-claimed、滚动备份根同名两文件。
+// 带归属后缀的封存（.legacy-claimed-<configId>）是终局，不扫。
+async function legacyPoolFiles(runtimeRoot) {
+  const files = [];
+  const entries = await readdir(runtimeRoot, { withFileTypes: true })
+    .catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(runtimeRoot, entry.name);
+    files.push(path.join(dir, "db.json"));
+    files.push(path.join(dir, "db.json.legacy-claimed"));
+  }
+  return [...new Set(files)];
+}
+
+function claimBreadcrumb(message) {
+  recordStage(`凭据认领 ${message}`);
+  console.error(`CatVod config claim: ${message}`);
+}
+
+// 逐文件封存：目标已含该文件全部键才改名带归属后缀；
+// 未含（合并失败/写入失败）保留原文件下次重试。
+async function sealLegacyFiles(files, targetParsed, configId) {
+  let sealed = 0;
+  const unsealed = [];
+  for (const candidate of files) {
+    if (!isContainedIn(targetParsed, candidate.parsed)) {
+      unsealed.push(path.basename(path.dirname(candidate.file)));
+      continue;
+    }
+    try {
+      await rename(candidate.file,
+        `${candidate.file}.legacy-claimed-${configId}`);
+      sealed += 1;
+    } catch {
+      unsealed.push(path.basename(path.dirname(candidate.file)));
+    }
+  }
+  return { sealed, unsealed };
 }
 
 export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
   const configId = /^[a-f0-9]{8,64}$/.test(scope.configId || "")
     ? scope.configId : "";
+  // committed 门：此前已成功加载（Swift 持久化 committed 与
+  // 当前 configId 相等）才许封存；未确认只合并读取。
+  const claimConfirmed = Boolean(configId) && scope.claimConfirmed === true;
   const target = path.join(runtimeDir, "db.json");
   const backupDir = configId
     ? path.join(runtimeRoot, CONFIG_BACKUP_DIR, configId)
     : path.join(runtimeRoot, CONFIG_BACKUP_DIR);
   const current = await validConfigDB(target);
   const candidates = [];
-  const claimFiles = [];
+  const legacyCandidates = [];
+  const rejected = [];
   const entries = await readdir(runtimeRoot, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name === CONFIG_BACKUP_DIR) continue;
@@ -63,81 +201,127 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
     }
   }
   if (configId) {
-    // 旧版无接口子目录的 db.json 归首个接口会话一次性
-    // 认领并改名封存：目标已有 db 也合并缺项后封存，
-    // 否则旧文件留着会被之后无 db 的接口认领走。
-    const legacyFiles = [
-      path.join(path.dirname(runtimeDir), "db.json"),
-      path.join(runtimeRoot, CONFIG_BACKUP_DIR, "db.json")
-    ];
-    for (const file of legacyFiles) {
-      const candidate = await validConfigDB(file);
-      if (candidate) { candidates.push(candidate); claimFiles.push(file); }
+    // 无主旧池全扫：跨 digest 无子目录 db + 旧版封存恢复。
+    for (const file of await legacyPoolFiles(runtimeRoot)) {
+      if (file === target) continue;
+      const inspected = await inspectConfigDB(file);
+      if (inspected.ok) {
+        candidates.push(inspected);
+        legacyCandidates.push(inspected);
+      } else if (inspected.reason !== "missing") {
+        rejected.push(`${path.basename(path.dirname(file))}:`
+          + `${path.basename(file)}=${inspected.reason}`
+          + (inspected.size ? `(${inspected.size}B)` : ""));
+      }
     }
   }
   // 候选按内容分优先、时间次之：空壳新 db 不能赢
   // 过有凭据的旧 db。
   candidates.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
   const source = candidates[0];
+  const backupCurrent = async (fromFile) => {
+    await mkdir(backupDir, { recursive: true, mode: 0o700 }).catch(() => {});
+    await copyFile(fromFile, path.join(backupDir, "db.json")).catch(() => {});
+  };
   if (!source) {
     // 无候选但当前 db 有效：滚动备份当前 db（按接口分仓）。
-    if (current) {
-      await mkdir(backupDir, { recursive: true, mode: 0o700 }).catch(() => {});
-      await copyFile(target, path.join(backupDir, "db.json")).catch(() => {});
+    if (current) await backupCurrent(target);
+    if (configId) {
+      claimBreadcrumb(`目标仓${configId.slice(0, 8)} 候选0 `
+        + `当前键${current?.keys ?? 0} 确认${claimConfirmed ? 1 : 0}`
+        + (rejected.length ? ` 拒收[${rejected.join(",")}]` : ""));
     }
-    return { migrated: false, backedUp: Boolean(current) };
+    return { migrated: false, backedUp: Boolean(current),
+      candidates: 0, legacyCandidates: 0, sealed: 0,
+      claimConfirmed, rejected };
   }
-  const tmp = `${target}.migrate-${process.pid}`;
   // 无条件深合并所有候选：当前 db 可能比候选大
   // （默认键+历史）但缺凭据键，分数门槛挡住
   // 迁移、配置还是没回来（用户 2026-12-16）。
-  // 当前非空值优先，缺/空从候选递归补。
-  const fillMissing = (dst, src) => {
-    for (const [k, v] of Object.entries(src)) {
-      const cur = dst[k];
-      if (v && typeof v === "object" && !Array.isArray(v)
-          && cur && typeof cur === "object"
-          && !Array.isArray(cur)) {
-        fillMissing(cur, v);
-      } else if (cur === undefined || cur === null
-                 || cur === ""
-                 || (Array.isArray(cur) && !cur.length)) {
-        dst[k] = v;
-      }
+  const merged = current ? structuredClone(current.parsed) : {};
+  const beforeKeys = countKeys(merged);
+  const before = JSON.stringify(merged);
+  for (const candidate of candidates) fillMissing(merged, candidate.parsed);
+  const added = JSON.stringify(merged) !== before;
+  let wrote = false;
+  let failure = "";
+  if (added) {
+    const tmp = `${target}.migrate-${process.pid}`;
+    try {
+      await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+      await writeFile(tmp, JSON.stringify(merged));
+      await rename(tmp, target);
+      wrote = true;
+    } catch (error) {
+      failure = error?.code || error?.message || "write-failed";
+      await rm(tmp, { force: true }).catch(() => {});
+      // 写失败绝不封存、绝不拿单候选覆盖当前仓（旧版
+      // catch 只复制最高分候选却封存全部，缺键丢失）。
+      claimBreadcrumb(`目标仓${configId.slice(0, 8)} 合并写失败`
+        + `(${failure}) 候选${candidates.length} 旧池${legacyCandidates.length}`
+        + ` 未封存下次重试`);
+      return { migrated: false, backedUp: false, failure,
+        candidates: candidates.length,
+        legacyCandidates: legacyCandidates.length, sealed: 0,
+        claimConfirmed, rejected };
     }
-    return dst;
-  };
-  try {
-    const merged = current
-      ? JSON.parse(await readFile(target, "utf8")) : {};
-    const before = JSON.stringify(merged);
-    for (const candidate of candidates) {
-      fillMissing(merged,
-        JSON.parse(await readFile(candidate.file, "utf8")));
-    }
-    if (current && JSON.stringify(merged) === before) {
-      // 合并无新增：不算迁移，只滚动备份当前 db。
-      await mkdir(backupDir, { recursive: true, mode: 0o700 })
-        .catch(() => {});
-      await copyFile(target, path.join(backupDir, "db.json"))
-        .catch(() => {});
-      return { migrated: false, backedUp: true };
-    }
-    await writeFile(tmp, JSON.stringify(merged));
-    await mkdir(backupDir, { recursive: true, mode: 0o700 })
-      .catch(() => {});
-    await copyFile(tmp, path.join(backupDir, "db.json"))
-      .catch(() => {});
-  } catch {
-    await copyFile(source.file, tmp);
+    await backupCurrent(target);
+  } else if (current) {
+    await backupCurrent(target);
   }
-  await rename(tmp, target);
-  // 认领封存：旧全局 db 改名保留备份，不再被别的接口迁走。
-  for (const file of claimFiles) {
-    await rename(file, `${file}.legacy-claimed`).catch(() => {});
+  // 封存：确认接口才封；无新增也封（键已全在目标仓，
+  // 留着会被之后接口认领串号）。逐文件核验含键才封。
+  let sealed = 0;
+  let unsealed = [];
+  if (claimConfirmed && legacyCandidates.length) {
+    ({ sealed, unsealed } = await sealLegacyFiles(
+      legacyCandidates, merged, configId));
   }
-  console.error(`CatVod config migrated from ${path.basename(path.dirname(source.file))} (${source.size} bytes)`);
-  return { migrated: true, from: source.file, size: source.size };
+  if (configId) {
+    const from = candidates.map(c =>
+      `${path.basename(path.dirname(c.file))}/${path.basename(c.file)}`
+      + `:键${c.keys}`).join(",");
+    claimBreadcrumb(`目标仓${configId.slice(0, 8)} 来源[${from}] `
+      + `键${beforeKeys}->${countKeys(merged)} 新增${added ? 1 : 0} `
+      + `确认${claimConfirmed ? 1 : 0} 封存${sealed}/${legacyCandidates.length}`
+      + (unsealed.length ? ` 未封[${unsealed.join(",")}]` : "")
+      + (rejected.length ? ` 拒收[${rejected.join(",")}]` : ""));
+  }
+  return { migrated: wrote, from: source.file, size: source.size,
+    candidates: candidates.length,
+    legacyCandidates: legacyCandidates.length, sealed, unsealed,
+    claimConfirmed, rejected,
+    keysBefore: beforeKeys, keysAfter: countKeys(merged) };
+}
+
+// catalog 成功 = 接口加载成功确认：补封存此前只合并读取的
+// 旧池。引擎已在跑、db 可能已进内存，此处只做含键核验后
+// 改名封存，不再改写目标 db（防与引擎落盘竞态）；目标缺键
+// 的文件不封存，留待下次会话合并重试。
+export async function sealLegacyEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
+  const configId = /^[a-f0-9]{8,64}$/.test(scope.configId || "")
+    ? scope.configId : "";
+  if (!configId) return { sealed: 0, unsealed: [] };
+  const target = path.join(runtimeDir, "db.json");
+  const current = await validConfigDB(target);
+  if (!current) {
+    claimBreadcrumb(`目标仓${configId.slice(0, 8)} 目录成功后封存`
+      + `跳过:目标仓无有效db`);
+    return { sealed: 0, unsealed: [], skipped: "no-target-db" };
+  }
+  const legacyCandidates = [];
+  for (const file of await legacyPoolFiles(runtimeRoot)) {
+    if (file === target) continue;
+    const candidate = await validConfigDB(file);
+    if (candidate) legacyCandidates.push(candidate);
+  }
+  if (!legacyCandidates.length) return { sealed: 0, unsealed: [] };
+  const { sealed, unsealed } = await sealLegacyFiles(
+    legacyCandidates, current.parsed, configId);
+  claimBreadcrumb(`目标仓${configId.slice(0, 8)} 目录成功后封存`
+    + `${sealed}/${legacyCandidates.length}`
+    + (unsealed.length ? ` 未封[${unsealed.join(",")}]` : ""));
+  return { sealed, unsealed };
 }
 
 export function safeProxyEnvironment(environment = process.env) {
@@ -622,6 +806,7 @@ export class CatVodManager {
       const result = await session.request({ type: "catalog" },
         { timeoutMs: this.catalogTimeoutMs });
       if (result?.listen) session.listenStatus = result.listen;
+      await this.#sealLegacyAfterCatalog(artifact);
       return result;
     } catch (error) {
       // Connect errors to the bundle's own 9988 listener are
@@ -652,6 +837,7 @@ export class CatVodManager {
       const result = await session.request({ type: "catalog" },
         { timeoutMs: this.catalogTimeoutMs });
       if (result?.listen) session.listenStatus = result.listen;
+      await this.#sealLegacyAfterCatalog(artifact);
       return result;
     }
   }
@@ -1061,6 +1247,19 @@ export class CatVodManager {
     }
   }
 
+  // catalog 成功后补封存旧池（接口加载成功确认）。
+  // 失败只留面包屑，绝不拖垮目录本身。
+  async #sealLegacyAfterCatalog(artifact) {
+    if (!this.persistentRuntime || !artifact.configId) return;
+    const runtimeDir = path.join(
+      this.runtimeRoot, artifact.digest, artifact.configId);
+    await sealLegacyEngineConfig(this.runtimeRoot, runtimeDir,
+      { configId: artifact.configId }).catch(error => {
+      claimBreadcrumb(`目标仓${artifact.configId.slice(0, 8)} `
+        + `目录后封存异常(${error?.code || error?.message || "unknown"})`);
+    });
+  }
+
   #createAttempt(artifact, options) {
     const attempt = this.attemptTail
       .catch(() => {})
@@ -1091,9 +1290,16 @@ export class CatVodManager {
       // Interface update = new digest = new dir: carry the netdisk
       // logins (db.json) over instead of starting with an empty
       // config center.
-      await migrateEngineConfig(runtimeRoot, runtimeDir,
-        { configId: artifact.configId || "" }).catch(error =>
-        console.error("CatVod config migration failed:", error?.message || error));
+      await migrateEngineConfig(runtimeRoot, runtimeDir, {
+        configId: artifact.configId || "",
+        // committed 门：此前成功加载过的接口才封存旧池；
+        // 未确认只合并读取，catalog 成功后补封存。
+        claimConfirmed: Boolean(artifact.configId)
+          && artifact.configId === artifact.committedConfigId
+      }).catch(error => {
+        claimBreadcrumb(`目标仓${(artifact.configId || "").slice(0, 8)} `
+          + `迁移异常(${error?.code || error?.message || "unknown"})未封存`);
+      });
     }
     if (this.closed) {
       // Never delete a persistent runtime dir: it holds db.json.
@@ -1120,6 +1326,7 @@ export class CatVodManager {
         const catalog = await session.request({ type: "catalog" },
           { timeoutMs: this.catalogTimeoutMs });
         if (catalog?.listen) session.listenStatus = catalog.listen;
+        if (persistent) await this.#sealLegacyAfterCatalog(artifact);
         if (this.closed) {
           throw new GatewayError("CATVOD_STOPPED",
             "CatVod manager is stopped", 503);
@@ -1182,6 +1389,7 @@ export class CatVodManager {
       const catalog = await session.request({ type: "catalog" },
         { timeoutMs: this.catalogTimeoutMs });
       if (catalog?.listen) session.listenStatus = catalog.listen;
+      if (persistent) await this.#sealLegacyAfterCatalog(artifact);
       if (this.closed) {
         throw new GatewayError("CATVOD_STOPPED", "CatVod manager is stopped", 503);
       }
