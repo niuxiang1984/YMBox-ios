@@ -1355,7 +1355,11 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     withIntermediateDirectories: true)
                 let existed = FileManager.default.fileExists(
                     atPath: cacheFile.path)
-                try? data.write(to: cacheFile)
+                // 原子写：非原子覆写与 /seg 命中读/
+                // 淘汰删除并发，正式引擎可能读到写
+                // 一半的撕裂分片喂 demuxer abort
+                // （2026-12-22 预载 100% 崩嫌疑二）。
+                try? data.write(to: cacheFile, options: .atomic)
                 if !existed {
                     SparseMediaCache.shared.noteExternalWrite(
                         bytes: Int64(data.count))

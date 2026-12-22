@@ -1713,6 +1713,12 @@ class DetailViewModel: ObservableObject {
             CrashLogStore.breadcrumb(
                 "预载下一集慢速首段完成 第\(index + 1)集 "
                 + "已拉\(fetched / 1024)KB")
+            // 延后面包屑紧跟首段完成：此前它排在
+            // 登记更新/诊断字符串之后，三次崩溃都
+            // 没等到它，分不清崩在同步段还是并发
+            // 线程；前移后末条即定性。
+            CrashLogStore.breadcrumb(
+                "首段完成挂备机延后5秒隔离 第\(index + 1)集")
             if preparedPlaybacks[key] != nil {
                 preparedPlaybacks[key]?.prewarmed = false
                 preparedPlaybacks[key]?.fetchedBytes =
@@ -1743,8 +1749,12 @@ class DetailViewModel: ObservableObject {
             // 5 秒，崩在延后期=与备机无关（查
             // watch 置绿/预缓存恢复/正式引擎），
             // 崩在挂载后=AE load 本体再摘选项。
-            CrashLogStore.breadcrumb(
-                "首段完成挂备机延后5秒隔离 第\(index + 1)集")
+            // 2026-12-22 12:22 短集诊断仍崩且延后
+            // 面包屑未写：根因嫌疑转 RangeBlockFetcher
+            // 并发 delegate 队列回调乱序（尾片
+            // append 与 finish 快照并发写同一 Data），
+            // 已在 SparseMediaCache 按 fetcher 串行
+            // 回调+状态锁修复；延后保留作隔离证据。
             try? await Task.sleep(
                 nanoseconds: 5_000_000_000)
             guard !Task.isCancelled else { return false }

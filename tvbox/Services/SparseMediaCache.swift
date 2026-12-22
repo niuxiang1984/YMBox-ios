@@ -2870,6 +2870,13 @@ final class SparseMediaCache: @unchecked Sendable {
                fromProxyURL: suspended.proxyURL) {
             protected.insert(suspendedKey)
         }
+        // 最近登记两集（正式集+预载下一集）一并
+        // 保护：首段拉满触发 evictIfNeeded 时预载
+        // 集分片/块不在保护集会被扫盘删掉，与正式
+        // 引擎读片并发（2026-12-22 100% 崩嫌疑二）。
+        for recent in contextOrder.suffix(2) {
+            protected.insert(recent)
+        }
         let reported = lastReportedFraction
         let anchors = continuousAnchor
         let protectedSegments: Set<String> = Set(
@@ -5534,7 +5541,25 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
     private var session: URLSession?
     private let lock = NSLock()
     private var finished = false
+    private var cancelRequested = false
     private var errorCode: Int?
+    /// 本 fetcher 回调串行队列：共享 session 的
+    /// delegate 队列是并发的（12 路），Apple 要求
+    /// delegateQueue 串行以保证回调顺序；并发下
+    /// 同一 task 的 didReceive(data) 与
+    /// didComplete 可乱序/并行，finish 快照 data
+    /// 与 append 并发写同一 Data 堆损坏 abort
+    /// （2026-12-22 预载首段 100% 后 SIGABRT
+    /// 三次复现，限速挂起/恢复后尾片与完成回调
+    /// 同到最易撞）。路由层把每个 fetcher 的回调
+    /// 收进各自串行队列恢复单 task 顺序，不同
+    /// task 仍并行，sendBlocking 背压只堵本块。
+    private let callbackQueue = DispatchQueue(
+        label: "com.tvbox.range-fetcher.callback")
+
+    func serialized(_ work: () -> Void) {
+        callbackQueue.sync(execute: work)
+    }
 
     private init(cap: Int, require206: Bool,
                  expectedRangeStart: Int64? = nil,
@@ -5607,9 +5632,10 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
             }
         } onCancel: {
             // 限速挂起中取消：先恢复再取消，确保完成
-            // 回调能送达不挂死续体。
-            fetcher.resumeIfPaceSuspended()
-            fetcher.task?.cancel()
+            // 回调能送达不挂死续体；与 pace 挂起同锁
+            // 配平，防 resume 先于 suspend 执行后任务
+            // 被挂起且 flag 已清、永不恢复。
+            fetcher.cancelFromOutside()
         }
     }
 
@@ -5619,18 +5645,37 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
         finished = true
         let continuation = self.continuation
         self.continuation = nil
+        // 快照与 didReceive 的 append 同锁：并发
+        // delegate 队列下完成回调可能与尾片回调
+        // 并行，无锁读 data/http 是堆损坏源。
+        let snapshot = (http: http, data: data,
+                        errorCode: errorCode)
         lock.unlock()
         resumeIfPaceSuspended()
         if let task { RangeBlockRouter.shared.unregister(task) }
-        continuation?.resume(returning: (http, data, errorCode))
+        continuation?.resume(returning: snapshot)
     }
 
     private func resumeIfPaceSuspended() {
         lock.lock()
-        let wasSuspended = paceSuspended
-        paceSuspended = false
+        if paceSuspended {
+            paceSuspended = false
+            // resume 与 pace 的 suspend 同锁执行，
+            // 保证挂起/恢复严格配平不交错。
+            task?.resume()
+        }
         lock.unlock()
-        if wasSuspended { task?.resume() }
+    }
+
+    func cancelFromOutside() {
+        lock.lock()
+        cancelRequested = true
+        if paceSuspended {
+            paceSuspended = false
+            task?.resume()
+        }
+        lock.unlock()
+        task?.cancel()
     }
 
     /// 块内真限速：已收字节跑在速率前面就挂起连接，
@@ -5640,28 +5685,34 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
     /// 数据、接收窗关闭，上游随之慢下来，不再整块
     /// 全速突发后睡摊平均。
     private func paceIfNeeded() {
-        guard let paceRate, data.count < cap else { return }
+        guard let paceRate else { return }
         lock.lock()
+        guard !finished, data.count < cap else {
+            lock.unlock()
+            return
+        }
         if paceStartedAt == nil { paceStartedAt = Date() }
         let startedAt = paceStartedAt!
         let alreadySuspended = paceSuspended
+        let received = data.count
         lock.unlock()
         guard !alreadySuspended, let rate = paceRate() else {
             return
         }
         let delay = SparseMediaCache.paceSuspendDelay(
-            receivedBytes: Int64(data.count),
+            receivedBytes: Int64(received),
             elapsed: Date().timeIntervalSince(startedAt),
             rateBytesPerSecond: rate)
         guard delay > 0.02 else { return }
         lock.lock()
-        guard !finished, !paceSuspended else {
+        guard !finished, !cancelRequested, !paceSuspended else {
             lock.unlock()
             return
         }
         paceSuspended = true
-        lock.unlock()
+        // suspend 与 cancel/resume 同锁配平。
         task?.suspend()
+        lock.unlock()
         DispatchQueue.global(qos: .utility).asyncAfter(
             deadline: .now() + min(delay, 0.5)) { [weak self] in
             self?.resumeIfPaceSuspended()
@@ -5672,7 +5723,9 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
                     didReceive response: URLResponse,
                     completionHandler:
                         @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
         http = response as? HTTPURLResponse
+        lock.unlock()
         // 块拉取要求 206：上游忽略 Range 回 200 整文件时
         // 在响应头阶段就取消，绝不把文件头字节当区间数据
         // 喂给引擎/落盘。
@@ -5694,8 +5747,15 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive data: Data) {
+        // append 与 finish 快照同锁；已 finish 的
+        // 迟到尾片直接丢弃，不再写已交付的 data
+        // （并发 delegate 队列乱序时完成回调可能
+        // 先于尾片执行）。
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
         let room = cap - self.data.count
         guard room > 0 else {
+            lock.unlock()
             task?.cancel()
             finish()
             return
@@ -5703,25 +5763,24 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
         // 零拷贝转发：整块未截断时直接把 URLSession 的
         // Data 交给下游（append 保留一份落盘用），不再
         // Data(slice) 多拷一遍；截断时才切。
+        let forwarded: Data
         if data.count <= room {
             self.data.append(data)
-            if countUpstream {
-                SparseMediaCache.shared
-                    .noteUpstreamReceived(
-                        bytes: Int64(data.count))
-            }
-            onChunk?(data)
+            forwarded = data
         } else {
             let slice = data.prefix(room)
             self.data.append(slice)
-            if countUpstream {
-                SparseMediaCache.shared
-                    .noteUpstreamReceived(
-                        bytes: Int64(slice.count))
-            }
-            onChunk?(Data(slice))
+            forwarded = Data(slice)
         }
-        if self.data.count >= cap, data.count > room {
+        let totalReceived = self.data.count
+        lock.unlock()
+        if countUpstream {
+            SparseMediaCache.shared
+                .noteUpstreamReceived(
+                    bytes: Int64(forwarded.count))
+        }
+        onChunk?(forwarded)
+        if totalReceived >= cap, data.count > room {
             // 上游给的比 cap 多（忽略 Range 整文件）：截断
             // 取消，调用方按状态码/字节数判不可缓存。
             task?.cancel()
@@ -5734,7 +5793,9 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
         if let error {
+            lock.lock()
             errorCode = (error as NSError).code
+            lock.unlock()
         }
         finish()
     }
@@ -5789,16 +5850,28 @@ final class RangeBlockRouter: NSObject, URLSessionDataDelegate,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let f = fetcher(for: dataTask) else { completionHandler(.cancel); return }
-        f.urlSession(session, dataTask: dataTask, didReceive: response,
-                     completionHandler: completionHandler)
+        // 回调收进各 fetcher 串行队列：共享 session
+        // delegate 队列并发 12 路，Apple 要求串行
+        // 保顺序；单 task 回调乱序/并行会让 finish
+        // 快照与尾片 append 并发写同一 Data。
+        f.serialized {
+            f.urlSession(session, dataTask: dataTask, didReceive: response,
+                         completionHandler: completionHandler)
+        }
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive data: Data) {
-        fetcher(for: dataTask)?.urlSession(session, dataTask: dataTask, didReceive: data)
+        guard let f = fetcher(for: dataTask) else { return }
+        f.serialized {
+            f.urlSession(session, dataTask: dataTask, didReceive: data)
+        }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
-        fetcher(for: task)?.urlSession(session, task: task, didCompleteWithError: error)
+        guard let f = fetcher(for: task) else { return }
+        f.serialized {
+            f.urlSession(session, task: task, didCompleteWithError: error)
+        }
     }
     func urlSession(_ session: URLSession,
                     didReceive challenge: URLAuthenticationChallenge,
