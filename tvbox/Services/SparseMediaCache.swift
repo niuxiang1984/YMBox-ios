@@ -1641,7 +1641,10 @@ final class SparseMediaCache: @unchecked Sendable {
             // end），清理前复查 end>=index 则续填，
             // 延长不丢；清理先持 lock 则 extend 看到
             // 空状态返回 false、调用方重排。
-            fillLoop: while !Task.isCancelled {
+            var resumeFill = true
+            while resumeFill, !Task.isCancelled {
+                resumeFill = false
+                while !Task.isCancelled {
                 // 动态读目标段：段内新未命中已延长到
                 // 未命中+4，续填到新目标；读不到（已
                 // 被取消清理）或越过目标即收尾复查。
@@ -1672,24 +1675,26 @@ final class SparseMediaCache: @unchecked Sendable {
                 if Int64(outcome.data.count) == expected {
                     filled += 1
                 }
-                index += 1
-            }
-            lock.lock()
-            if holeFillToken == token,
-               let end = holeFillEndIndex, end >= index,
-               index * Self.blockSize < total,
-               !Task.isCancelled {
+                    index += 1
+                }
+                lock.lock()
+                if holeFillToken == token,
+                   let end = holeFillEndIndex, end >= index,
+                   index * Self.blockSize < total,
+                   !Task.isCancelled {
+                    resumeFill = true
+                    lock.unlock()
+                    continue
+                }
+                if holeFillToken == token {
+                    holeFillTask = nil
+                    holeFillKey = nil
+                    holeFillToken = nil
+                    holeFillEndIndex = nil
+                    holeFillStartIndex = nil
+                }
                 lock.unlock()
-                continue fillLoop
             }
-            if holeFillToken == token {
-                holeFillTask = nil
-                holeFillKey = nil
-                holeFillToken = nil
-                holeFillEndIndex = nil
-                holeFillStartIndex = nil
-            }
-            lock.unlock()
             if filled > 0 {
                 log("洞填优先完成 块\(missIndex)后补\(filled)块")
             }
