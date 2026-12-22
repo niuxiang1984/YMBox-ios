@@ -54,7 +54,7 @@ class SearchViewModel: ObservableObject {
     /// 靠最终 outcome 补齐，整轮卡住时尾批结果永远不上屏）。
     private static let partialThrottle: TimeInterval = 0.25
     private var lastPartialAt: Date?
-    /// 进度上屏节流：93 站并发提到 10 路后站点返回更密，每站都
+    /// 进度上屏节流：全站搜站点返回密，每站都
     /// 写 @Published 会整页重渲染与结果列表 diff 抢主线程；计数
     /// 至多 4 次/秒上屏，末站必达。停滞判定仍按每次返回刷新。
     private var lastProgressPublishAt: Date?

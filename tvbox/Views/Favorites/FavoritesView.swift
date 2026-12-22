@@ -21,7 +21,13 @@ struct FavoritesView: View {
 
     /// 按更新时间倒序展示收藏，最近收藏/更新的内容靠前。
     @Query(sort: \VodCollect.updateTime, order: .reverse)
-    private var favorites: [VodCollect]
+    private var allFavorites: [VodCollect]
+    /// 接口隔离：只显示当前接口的收藏（旧全局记录迁移认领后同口径）。
+    private var favorites: [VodCollect] {
+        allFavorites.filter {
+            $0.configId == apiConfig.currentConfigId
+        }
+    }
     /// SwiftData 上下文，用于删除收藏并持久化。
     @Environment(\.modelContext) private var modelContext
     /// 当前接口配置，用于判断收藏站源是否还存在（源不可用角标）。
@@ -256,14 +262,15 @@ struct FavoritesView: View {
 
     // MARK: - 数据与动作
 
-    /// 收藏业务键（旧数据 bizKey 为空时按站源+影片拼）。
+    /// 收藏业务键（旧数据 bizKey 为空时按接口+站源+影片拼）。
     private func key(of item: VodCollect) -> String {
-        item.bizKey.isEmpty ? "\(item.sourceKey)::\(item.vodId)" : item.bizKey
+        item.bizKey.isEmpty
+            ? "\(item.configId)::\(item.sourceKey)::\(item.vodId)"
+            : item.bizKey
     }
 
-    /// 当前配置已加载且站源不存在 → 源不可用。
-    /// iOS 收藏模型无订阅 cid 字段，跨订阅收藏无法像 Android 那样
-    /// 切订阅重开或回退搜索，点开仍进详情由详情页换源处理。
+    /// 当前配置已加载且站源不存在 → 源不可用（收藏已按
+    /// 接口隔离，站源不存在多为接口更新删站）。
     private func isSourceUnavailable(_ item: VodCollect) -> Bool {
         apiConfig.isLoaded && apiConfig.getSource(key: item.sourceKey) == nil
     }

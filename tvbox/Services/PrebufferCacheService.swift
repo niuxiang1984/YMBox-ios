@@ -343,6 +343,7 @@ final class PrebufferCacheService {
         initialSegment: Bool = false,
         pacePreload: Bool = true,
         stopAtCacheLimit: Bool = false,
+        yieldUntilHealthy: Bool = false,
         onProgress: (@Sendable (Int) -> Void)? = nil
     ) async -> Int {
         // 已是自家代理 playlist（预载先改写再预拉的
@@ -361,6 +362,7 @@ final class PrebufferCacheService {
                 initialSegment: initialSegment,
                 pacePreload: pacePreload,
                 stopAtCacheLimit: stopAtCacheLimit,
+                yieldUntilHealthy: yieldUntilHealthy,
                 onProgress: onProgress)
         }
         if Self.isHLS(urlString),
@@ -374,6 +376,7 @@ final class PrebufferCacheService {
                 initialSegment: initialSegment,
                 pacePreload: pacePreload,
                 stopAtCacheLimit: stopAtCacheLimit,
+                yieldUntilHealthy: yieldUntilHealthy,
                 onProgress: onProgress)
         }
         // 直链 heads 兜底同让路：整段 Range 一拉最高
@@ -501,15 +504,21 @@ final class PrebufferCacheService {
     /// 预载让路等待（HLS 分片/heads 兜底共用，
     /// 与直链块同口径）：正式卡顿/领先不足/未命中
     /// 保持期暂停，单轮封顶防健康状态 stale 挂死。
-    static func waitPreloadYield(key: String,
-                                 initialSegment: Bool) async {
+    static func waitPreloadYield(
+        key: String, initialSegment: Bool,
+        yieldUntilHealthy: Bool = false) async {
         var waited: TimeInterval = 0
+        // 宿主续拉不设单轮封顶硬推（同直链块口径）：
+        // 等正式健康/本集预缓存完成/切集取消。
+        let waitCap = yieldUntilHealthy
+            ? TimeInterval.infinity
+            : SparseMediaCache.preloadYieldWaitCap(
+                initialSegment: initialSegment,
+                struggling: SparseMediaCache.shared
+                    .formalStruggling)
         while SparseMediaCache.shared
                 .shouldYieldPreloadContinuation(key: key),
-              waited < SparseMediaCache.preloadYieldWaitCap(
-                  initialSegment: initialSegment,
-                  struggling: SparseMediaCache.shared
-                      .formalStruggling),
+              waited < waitCap,
               !Task.isCancelled {
             if waited == 0 {
                 AppDiagnosticStore.shared.appendCacheNote(
@@ -527,6 +536,7 @@ final class PrebufferCacheService {
         initialSegment: Bool = false,
         pacePreload: Bool = true,
         stopAtCacheLimit: Bool = false,
+        yieldUntilHealthy: Bool = false,
         onProgress: (@Sendable (Int) -> Void)? = nil
     ) async -> Int {
         let config = URLSessionConfiguration.ephemeral
@@ -568,6 +578,7 @@ final class PrebufferCacheService {
                 initialSegment: initialSegment,
                 pacePreload: pacePreload,
                 stopAtCacheLimit: stopAtCacheLimit,
+                yieldUntilHealthy: yieldUntilHealthy,
                 onProgress: onProgress)
         }
         // 并行分片预取（4 路）：旧版串行逐片拉，采集源
@@ -622,7 +633,8 @@ final class PrebufferCacheService {
             if yieldToFormalPlayback {
                 await Self.waitPreloadYield(
                     key: preloadKey,
-                    initialSegment: initialSegment)
+                    initialSegment: initialSegment,
+                    yieldUntilHealthy: yieldUntilHealthy)
                 if Task.isCancelled { break }
             }
             let windowStartedAt = Date()

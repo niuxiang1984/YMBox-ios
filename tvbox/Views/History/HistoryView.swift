@@ -5,7 +5,14 @@ import SwiftData
 struct HistoryView: View {
     /// 按最近播放时间倒序展示历史记录。
     @Query(sort: \VodRecord.updateTime, order: .reverse)
-    private var records: [VodRecord]
+    private var allRecords: [VodRecord]
+    @StateObject private var apiConfig = ApiConfig.shared
+    /// 接口隔离：只显示当前接口的历史（旧全局记录迁移认领后同口径）。
+    private var records: [VodRecord] {
+        allRecords.filter {
+            $0.configId == apiConfig.currentConfigId
+        }
+    }
     /// SwiftData 上下文，用于删除单条记录或清空历史。
     @Environment(\.modelContext) private var modelContext
     

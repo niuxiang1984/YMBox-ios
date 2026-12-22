@@ -17,8 +17,11 @@ struct FollowCalendarDay: Hashable {
     var through: Int
 }
 
-/// 追剧条目：以「站源 key + 影片标识」为唯一键，与收藏/历史的业务键口径一致。
+/// 追剧条目：以「接口 + 站源 key + 影片标识」为唯一键，
+/// 与收藏/历史的业务键口径一致（接口隔离）。
 struct FollowItem: Codable, Identifiable, Hashable {
+    /// 所属接口隔离标识；旧存档无此字段，迁移时归当前接口。
+    var configId: String? = nil
     /// 影片标识（站源内唯一）。
     var vodId: String
     /// 站源 key。
@@ -43,7 +46,9 @@ struct FollowItem: Codable, Identifiable, Hashable {
     var watchedEpisode: Int?
     var syncedAt: Date?
 
-    var id: String { "\(sourceKey.utf8.count):\(sourceKey)\(vodId)" }
+    var id: String {
+        "\(configId ?? "")|\(sourceKey.utf8.count):\(sourceKey)\(vodId)"
+    }
 
     /// 检查到的最新备注与上次确认备注不一致时标记有更新。
     var hasUpdate: Bool {
@@ -120,10 +125,41 @@ final class FollowStore: ObservableObject {
         load()
     }
 
+    // MARK: - 接口隔离
+
+    /// 当前接口的追剧条目（换接口互不可见，切回恢复）。
+    var currentItems: [FollowItem] {
+        let configId = ApiConfig.shared.currentConfigId
+        return items.filter { ($0.configId ?? "") == configId }
+    }
+
+    /// 旧全局追剧（无 configId）归当前接口一次性认领；
+    /// 当前接口为空时跳过，等接口加载后再调。
+    func migrateLegacyToCurrentConfig() {
+        let configId = ApiConfig.shared.currentConfigId
+        guard !configId.isEmpty,
+              configId == ApiConfig.shared.committedConfigId,
+              items.contains(where: { ($0.configId ?? "").isEmpty })
+        else { return }
+        var seen: Set<String> = []
+        var migrated: [FollowItem] = []
+        for var item in items {
+            if (item.configId ?? "").isEmpty { item.configId = configId }
+            if seen.insert(item.id).inserted { migrated.append(item) }
+        }
+        items = migrated
+        save()
+    }
+
     // MARK: - 查询
 
     func isFollowing(vodId: String, sourceKey: String) -> Bool {
-        items.contains { $0.vodId == vodId && $0.sourceKey == sourceKey }
+        migrateLegacyToCurrentConfig()
+        let configId = ApiConfig.shared.currentConfigId
+        return items.contains {
+            ($0.configId ?? "") == configId
+                && $0.vodId == vodId && $0.sourceKey == sourceKey
+        }
     }
 
     func isFollowing(_ video: Movie.Video) -> Bool {
@@ -134,13 +170,18 @@ final class FollowStore: ObservableObject {
 
     /// 加入追剧；已存在时只刷新片名/海报，不重置备注基线与加入时间。
     func add(vodId: String, sourceKey: String, name: String, pic: String, note: String = "", year: String = "") {
-        if let index = items.firstIndex(where: { $0.vodId == vodId && $0.sourceKey == sourceKey }) {
+        migrateLegacyToCurrentConfig()
+        let configId = ApiConfig.shared.currentConfigId
+        if let index = items.firstIndex(where: {
+            ($0.configId ?? "") == configId
+                && $0.vodId == vodId && $0.sourceKey == sourceKey
+        }) {
             items[index].name = name
             if !pic.isEmpty { items[index].pic = pic }
             if !year.isEmpty { items[index].year = year }
         } else {
             items.insert(
-                FollowItem(vodId: vodId, sourceKey: sourceKey, name: name, pic: pic,
+                FollowItem(configId: configId, vodId: vodId, sourceKey: sourceKey, name: name, pic: pic,
                            latestNote: note, lastCheckedNote: note, addedAt: Date(), lastCheckedAt: nil,
                            year: year.isEmpty ? nil : year),
                 at: 0
@@ -177,7 +218,12 @@ final class FollowStore: ObservableObject {
     }
 
     func remove(vodId: String, sourceKey: String) {
-        items.removeAll { $0.vodId == vodId && $0.sourceKey == sourceKey }
+        migrateLegacyToCurrentConfig()
+        let configId = ApiConfig.shared.currentConfigId
+        items.removeAll {
+            ($0.configId ?? "") == configId
+                && $0.vodId == vodId && $0.sourceKey == sourceKey
+        }
         save()
     }
 

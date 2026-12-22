@@ -149,6 +149,17 @@ final class SparseMediaCache: @unchecked Sendable {
     private var lastPrefetchRequest: (proxyURL: String?, fraction: Double,
                                       playing: Bool,
                                       range: ClosedRange<Double>)?
+    /// 最近一次 startPrefetch 成功解析出的集键。
+    /// 绕代理直连地址无 k 参数，事后从地址反推
+    /// 集键必 nil（2026-12-22 百度直链预缓存拉满
+    /// 后预载闸门取键 nil、永不放行）；启动时
+    /// resolvedKey 已算出键，直接存下供完成判定/
+    /// 正式集识别用，不再反推。判定函数持非递归
+    /// 锁也不能调 resolvedKey（其内部再取锁自锁）。
+    private var lastPrefetchKey: String?
+    /// 预载闸门判定 false 且已有完成记录时的节流
+    /// 诊断时刻：静默 guard 卡住一眼定性，不刷屏。
+    private var lastPreloadGateNoteAt = Date.distantPast
     /// 本集连续预缓存范围（片头结束→片尾开始，分数口径，
     /// 播放器按本剧片头片尾标记+时长换算传入）：范围外
     /// 不预缓存（Rex 口径，片头前/片尾后播不到、缓存
@@ -339,18 +350,43 @@ final class SparseMediaCache: @unchecked Sendable {
 
     /// 本集预缓存是否已真完成、可接着预载下一集。
     func currentPrefetchFinishedForPreload() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        guard let key = prefetchKey ?? lastPrefetchRequest
-            .flatMap({ Self.cacheKey(fromProxyURL: $0.proxyURL) })
-        else { return false }
-        return Self.prefetchFinishedForPreload(
-            completed: prefetchCompletedKey == key,
-            frontier: continuousFrontier,
-            upper: prefetchRanges[key]?.upperBound ?? 1,
-            taskRunning: prefetchTask != nil,
-            unavailable: prefetchUnavailableKey == key,
-            capStopped: capStoppedKey == key,
-            playheadFraction: lastPrefetchRequest?.fraction)
+        lock.lock()
+        // 取键认启动时存下的 lastPrefetchKey：绕代理
+        // 直连地址无 k，从地址反推必 nil，预缓存拉满
+        // 后 prefetchKey 已清、completedKey 对不上，
+        // 闸门永不放行（2026-12-22 百度直链两集没
+        // 拉预载）。地址反推只作旧路径兜底。
+        let key = prefetchKey ?? lastPrefetchKey
+            ?? lastPrefetchRequest.flatMap {
+                Self.cacheKey(fromProxyURL: $0.proxyURL)
+            }
+        let finished = key.map {
+            Self.prefetchFinishedForPreload(
+                completed: prefetchCompletedKey == $0,
+                frontier: continuousFrontier,
+                upper: prefetchRanges[$0]?.upperBound ?? 1,
+                taskRunning: prefetchTask != nil,
+                unavailable: prefetchUnavailableKey == $0,
+                capStopped: capStoppedKey == $0,
+                playheadFraction: lastPrefetchRequest?.fraction)
+        } ?? false
+        // 节流诊断：已有完成记录却判定未完成（取键
+        // 失败/对不上/任务未收尾）每 30 秒记一行，
+        // 静默 guard 卡住时诊断一眼定性。正常未拉满
+        // （无完成记录）不记，不刷屏。
+        var note: String?
+        if !finished, prefetchCompletedKey != nil,
+           Date().timeIntervalSince(lastPreloadGateNoteAt) >= 30 {
+            lastPreloadGateNoteAt = Date()
+            note = "预载闸门未放行 precacheFinished=false"
+                + " 取键\(key.map { String($0.prefix(8)) } ?? "nil")"
+                + " completed键\(prefetchCompletedKey.map { String($0.prefix(8)) } ?? "nil")"
+                + " 任务在途\(prefetchTask != nil)"
+                + " 前沿\(String(format: "%.3f", continuousFrontier))"
+        }
+        lock.unlock()
+        if let note { log(note) }
+        return finished
     }
     /// 恢复冷却判定纯函数：播放中非 seek 重启才延后；
     /// seek 换锚点不被冷却挡（拖动后缓存要跟上），
@@ -1316,9 +1352,10 @@ final class SparseMediaCache: @unchecked Sendable {
     func noteDemandMiss(key: String, index: Int64, total: Int64) {
         lock.lock()
         let frontier = continuousFrontier
-        let formalKey = prefetchKey ?? lastPrefetchRequest.flatMap {
-            Self.cacheKey(fromProxyURL: $0.proxyURL)
-        }
+        let formalKey = prefetchKey ?? lastPrefetchKey
+            ?? lastPrefetchRequest.flatMap {
+                Self.cacheKey(fromProxyURL: $0.proxyURL)
+            }
         // 正式集未命中分两档：洞内未命中武装独占窗
         // （停远端预缓存+洞填）；前沿前方未命中不武装
         // 独占（防预缓存自锁），但预载是第三优先级，
@@ -1433,7 +1470,7 @@ final class SparseMediaCache: @unchecked Sendable {
         while waited < Self.explorationDeferCapSeconds,
               !Task.isCancelled {
             lock.lock()
-            let formalKey = prefetchKey
+            let formalKey = prefetchKey ?? lastPrefetchKey
                 ?? lastPrefetchRequest.flatMap {
                     Self.cacheKey(fromProxyURL: $0.proxyURL)
                 }
@@ -1616,9 +1653,10 @@ final class SparseMediaCache: @unchecked Sendable {
             preloadYielding = false
             return false
         }
-        let formalKey = prefetchKey ?? lastPrefetchRequest.flatMap {
-            Self.cacheKey(fromProxyURL: $0.proxyURL)
-        }
+        let formalKey = prefetchKey ?? lastPrefetchKey
+            ?? lastPrefetchRequest.flatMap {
+                Self.cacheKey(fromProxyURL: $0.proxyURL)
+            }
         guard let formalKey, formalKey != key else {
             preloadYielding = false
             return false
@@ -1630,6 +1668,27 @@ final class SparseMediaCache: @unchecked Sendable {
             || Date() < preloadMissHoldUntil {
             preloadYielding = true
             return true
+        }
+        // 本集预缓存已真完成时正式播放读落盘、上游
+        // 空闲，领先小/未知多是引擎前向窗上限而非
+        // 竞争（与 canStartNextPreload 健康门同口径）：
+        // 续拉不再只因领先 <15/未知被让路门长期挡住，
+        // 否则 2 倍速领先墙钟秒常够不到 18 恢复线，
+        // 500MB 续拉只能靠等待封顶硬推一轮。真卡顿
+        // 与正式未命中保持期仍在上方/下方让路，洞内
+        // miss 一出现即真停在途块并进入保持期。
+        let formalPrecacheFinished =
+            Self.prefetchFinishedForPreload(
+                completed: prefetchCompletedKey == formalKey,
+                frontier: continuousFrontier,
+                upper: prefetchRanges[formalKey]?.upperBound ?? 1,
+                taskRunning: prefetchTask != nil,
+                unavailable: prefetchUnavailableKey == formalKey,
+                capStopped: capStoppedKey == formalKey,
+                playheadFraction: lastPrefetchRequest?.fraction)
+        if formalPrecacheFinished, !playbackStruggling {
+            preloadYielding = false
+            return false
         }
         // 领先未知（seek 后 buffered 清零/首帧未报）按
         // 不健康让路：旧版未知放行，预载正好在 seek
@@ -2494,6 +2553,7 @@ final class SparseMediaCache: @unchecked Sendable {
         initialSegment: Bool = false,
         endFraction: Double = 1,
         stopAtCacheLimit: Bool = false,
+        yieldUntilHealthy: Bool = false,
         onProgress: (@Sendable (Int, Int64) -> Void)? = nil
     ) async -> Int {
         guard let upstream = URL(string: upstreamString) else { return 0 }
@@ -2595,6 +2655,8 @@ final class SparseMediaCache: @unchecked Sendable {
                                     paceContinuation,
                                 initialSegment:
                                     initialSegment,
+                                yieldUntilHealthy:
+                                    yieldUntilHealthy,
                                 onPartial: { received in
                                     if let report = tracker
                                         .notePartial(
@@ -2647,6 +2709,7 @@ final class SparseMediaCache: @unchecked Sendable {
         yieldToFormalPlayback: Bool,
         paceContinuation: Bool,
         initialSegment: Bool,
+        yieldUntilHealthy: Bool = false,
         onPartial: (@Sendable (Int64) -> Void)? = nil
     ) async -> (Int64, String?, Bool) {
         let expected = min(Self.blockSize,
@@ -2671,10 +2734,21 @@ final class SparseMediaCache: @unchecked Sendable {
         while true {
             if yieldToFormalPlayback {
                 var waited: TimeInterval = 0
+                // 宿主续拉（yieldUntilHealthy）不设
+                // 单轮等待封顶：旧口径等满 30 秒照样
+                // 4 路不限速硬推一轮，短集本集预缓存
+                // 未完时正与正式 precache 同抢上游。
+                // 续拉等到正式健康/本集预缓存完成/
+                // 切集取消为止；正常集预缓存已完成时
+                // shouldYield 不因领先小挡续拉，不会
+                // 因此拉不到 500MB。
+                let waitCap = yieldUntilHealthy
+                    ? TimeInterval.infinity
+                    : Self.preloadYieldWaitCap(
+                        initialSegment: initialSegment,
+                        struggling: formalStruggling)
                 while shouldYieldPreloadContinuation(key: key),
-                      waited < Self.preloadYieldWaitCap(
-                          initialSegment: initialSegment,
-                          struggling: formalStruggling),
+                      waited < waitCap,
                       !Task.isCancelled {
                     if waited == 0 {
                         log("预载续拉让路正式播放 暂停续拉")
@@ -2873,6 +2947,9 @@ final class SparseMediaCache: @unchecked Sendable {
         if let key { protected.insert(key) }
         if let currentKey { protected.insert(currentKey) }
         if let prefetchKey { protected.insert(prefetchKey) }
+        if let lastPrefetchKey {
+            protected.insert(lastPrefetchKey)
+        }
         if let last = lastPrefetchRequest,
            let lastKey = Self.cacheKey(fromProxyURL: last.proxyURL) {
             protected.insert(lastKey)
@@ -3096,6 +3173,16 @@ final class SparseMediaCache: @unchecked Sendable {
            Self.cacheKey(fromProxyURL: last.proxyURL) == key {
             lastPrefetchRequest = nil
         }
+        if lastPrefetchKey == key {
+            lastPrefetchKey = nil
+            // 直链地址无 k，上面按 k 匹配清不掉挂起/
+            // 最近请求，认存键一并清，防残留错位。
+            suspendedPrefetch = nil
+            lastPrefetchRequest = nil
+        }
+        if prefetchCompletedKey == key {
+            prefetchCompletedKey = nil
+        }
         lock.unlock()
         if ownPrefetch { cancelPrefetch(reason: reason) }
         var removed = Self.directorySize(episodeDirectory(key))
@@ -3171,6 +3258,7 @@ final class SparseMediaCache: @unchecked Sendable {
         prefetchCompletedKey = nil
         suspendedPrefetch = nil
         lastPrefetchRequest = nil
+        lastPrefetchKey = nil
         currentKey = nil
         lock.unlock()
         dropAllFeedCache()
@@ -3251,6 +3339,7 @@ final class SparseMediaCache: @unchecked Sendable {
         prefetchCompletedKey = nil
         suspendedPrefetch = nil
         lastPrefetchRequest = nil
+        lastPrefetchKey = nil
         currentKey = nil
         lock.unlock()
         dropAllFeedCache()
@@ -3505,12 +3594,29 @@ final class SparseMediaCache: @unchecked Sendable {
             let changed = prefetchState != reason
             prefetchState = reason
             lastPrefetchGuardNote = reason
+            // 换集后新集守卫失败（ctx 未登记/预缓冲
+            // 关）：旧集存键/最近请求不清，完成判定
+            // 可能凭旧 completedKey 误放行、让路判定
+            // formalKey 指向旧集。地址已换即清存键与
+            // 最近请求；同地址 transient 失败保留。
+            if let proxyURL,
+               lastPrefetchRequest?.proxyURL != proxyURL {
+                lastPrefetchKey = nil
+                lastPrefetchRequest = nil
+            }
             lock.unlock()
             if changed { log(reason) }
             return
         }
         lock.lock()
         lastPrefetchGuardNote = "守卫通过 集键\(String(key.prefix(8))) HLS\(ctx.isHLS) 上限\(ctx.limitBytes / 1024 / 1024)MB"
+        // 存集键供完成判定/正式集识别：绕代理直连
+        // 地址无 k，事后反推必 nil（见 lastPrefetchKey）。
+        if lastPrefetchKey != key {
+            // 换集重置闸门诊断节流，新集卡住首行不延迟。
+            lastPreloadGateNoteAt = .distantPast
+        }
+        lastPrefetchKey = key
         lock.unlock()
         let rawFraction = min(max(positionFraction, 0), 1)
         let rangeLo = min(max(range.lowerBound, 0), 1)

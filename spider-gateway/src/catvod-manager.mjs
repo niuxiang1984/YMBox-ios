@@ -35,24 +35,58 @@ async function validConfigDB(file) {
   } catch { return null; }
 }
 
-export async function migrateEngineConfig(runtimeRoot, runtimeDir) {
+export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
+  const configId = /^[a-f0-9]{8,64}$/.test(scope.configId || "")
+    ? scope.configId : "";
   const target = path.join(runtimeDir, "db.json");
-  const backupDir = path.join(runtimeRoot, CONFIG_BACKUP_DIR);
+  const backupDir = configId
+    ? path.join(runtimeRoot, CONFIG_BACKUP_DIR, configId)
+    : path.join(runtimeRoot, CONFIG_BACKUP_DIR);
   const current = await validConfigDB(target);
   const candidates = [];
+  const claimFiles = [];
   const entries = await readdir(runtimeRoot, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory() || entry.name === CONFIG_BACKUP_DIR) continue;
     const dir = path.join(runtimeRoot, entry.name);
-    if (dir === runtimeDir) continue;
-    const candidate = await validConfigDB(path.join(dir, "db.json"));
-    if (candidate) candidates.push(candidate);
+    if (configId) {
+      // 接口隔离：只认同接口子目录（接口更新换 digest 时
+      // 同 configId 的旧 db 可迁），别的接口 db 绝不合并。
+      const scoped = path.join(dir, configId, "db.json");
+      if (scoped === target) continue;
+      const candidate = await validConfigDB(scoped);
+      if (candidate) candidates.push(candidate);
+    } else {
+      if (dir === runtimeDir) continue;
+      const candidate = await validConfigDB(path.join(dir, "db.json"));
+      if (candidate) candidates.push(candidate);
+    }
+  }
+  if (configId) {
+    // 旧版无接口子目录的 db.json 归首个接口会话一次性
+    // 认领并改名封存：目标已有 db 也合并缺项后封存，
+    // 否则旧文件留着会被之后无 db 的接口认领走。
+    const legacyFiles = [
+      path.join(path.dirname(runtimeDir), "db.json"),
+      path.join(runtimeRoot, CONFIG_BACKUP_DIR, "db.json")
+    ];
+    for (const file of legacyFiles) {
+      const candidate = await validConfigDB(file);
+      if (candidate) { candidates.push(candidate); claimFiles.push(file); }
+    }
   }
   // 候选按内容分优先、时间次之：空壳新 db 不能赢
   // 过有凭据的旧 db。
   candidates.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
   const source = candidates[0];
-  if (!source) return { migrated: false, backedUp: false };
+  if (!source) {
+    // 无候选但当前 db 有效：滚动备份当前 db（按接口分仓）。
+    if (current) {
+      await mkdir(backupDir, { recursive: true, mode: 0o700 }).catch(() => {});
+      await copyFile(target, path.join(backupDir, "db.json")).catch(() => {});
+    }
+    return { migrated: false, backedUp: Boolean(current) };
+  }
   const tmp = `${target}.migrate-${process.pid}`;
   // 无条件深合并所有候选：当前 db 可能比候选大
   // （默认键+历史）但缺凭据键，分数门槛挡住
@@ -76,9 +110,18 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir) {
   try {
     const merged = current
       ? JSON.parse(await readFile(target, "utf8")) : {};
+    const before = JSON.stringify(merged);
     for (const candidate of candidates) {
       fillMissing(merged,
         JSON.parse(await readFile(candidate.file, "utf8")));
+    }
+    if (current && JSON.stringify(merged) === before) {
+      // 合并无新增：不算迁移，只滚动备份当前 db。
+      await mkdir(backupDir, { recursive: true, mode: 0o700 })
+        .catch(() => {});
+      await copyFile(target, path.join(backupDir, "db.json"))
+        .catch(() => {});
+      return { migrated: false, backedUp: true };
     }
     await writeFile(tmp, JSON.stringify(merged));
     await mkdir(backupDir, { recursive: true, mode: 0o700 })
@@ -89,6 +132,10 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir) {
     await copyFile(source.file, tmp);
   }
   await rename(tmp, target);
+  // 认领封存：旧全局 db 改名保留备份，不再被别的接口迁走。
+  for (const file of claimFiles) {
+    await rename(file, `${file}.legacy-claimed`).catch(() => {});
+  }
   console.error(`CatVod config migrated from ${path.basename(path.dirname(source.file))} (${source.size} bytes)`);
   return { migrated: true, from: source.file, size: source.size };
 }
@@ -128,14 +175,31 @@ export function searchInvokeCapForHeap(heapUsedBytes, baseCap) {
   const heapMB = heapUsedBytes / 1048576;
   if (heapMB > 500) return 1;
   if (heapMB > 350) return Math.min(baseCap, 2);
+  // 中间档：8 路基线下堆一过 280MB 先收窄到 4 路，
+  // 不等冲到 350MB 才急刹——2026-12-20 顶爆正是首波
+  // 8 路全放行后扇出叠加残留。放行时查堆，堆已高
+  // 的首波只放 4 路，其余排队等堆回落再补。
+  if (heapMB > 280) return Math.min(baseCap, 4);
   return baseCap;
 }
 
-// config 成对拉取后聚合站真扇出（玩偶一站 11 二级），
-// 8 路搜索在任一单站回包前就把堆顶爆（58c6e87 防御
-// 只在放行时查堆，首波 8 路已全放行）。搜索基线收
-// 到 3 路，聚合扇出叠加后仍有界；详情/播放车道不变。
-export const SEARCH_INVOKE_BASE_CAP = 3;
+// 基线取 8 路（用户 2026-12-22 拍板）：真机视频实证
+// UZN 约 6 站/秒、约 12 秒基本搜完，反推有效并发
+// 8–10 路；我们 3 路整轮 45 秒+，6 路估算仍约 23 秒。
+// 8 路风险有前科：config 成对拉取后聚合站真扇出
+// （玩偶一站 11 二级），2026-12-20 luyett 首波 8 路
+// 全放行后在任一单站回包前顶爆同 isolate 堆
+// SIGABRT。对策是堆看护加中间档（searchInvokeCapForHeap：
+// >280MB 降 4 路、>350MB 降 2 路、>500MB 降 1 路），
+// 放行时查堆，堆已高时首波只放 4 路。97 站 8 路约
+// 13 波（3 路约 33 波）；与 Swift Spider 车道同为 8 路
+// 对齐，Swift 放行的站进网关即执行、不在网关排队吃
+// Swift 单站 40 秒预算（排队超时与执行超时本就分开计：
+// 队列 timer 见 #acquireInvoke，执行 timer 在放行后
+// session.request 才起算）。降档期新站才会在网关排队。
+// 详情/播放车道不变，maxConcurrentInvokes 10 路给
+// 它们留 2 路（#searchInvokeCap 取 min(8, 10-2)=8）。
+export const SEARCH_INVOKE_BASE_CAP = 8;
 
 export function isCatVodSessionIdle(session, now, idleMs) {
   return session.closed || (session.pending.size === 0 && now - session.lastUsedAt >= idleMs);
@@ -465,11 +529,9 @@ export class CatVodManager {
     // Single resident worker serves every site: cap in-flight invokes
     // so a 93-site search cannot flood it (memory/event-loop overload),
     // and let detail/player jump queued searches.
-    // 与 Swift 侧 Spider 搜索车道（10 路）对齐：旧值 3/5 让搜索
-    // 在网关内排队，93 站接口整轮明显慢于 Arcane/UZN（2026-12-19
-    // 同接口对比），排队时间还算进 Swift 单站预算。蜘蛛 invoke
-    // 绝大部分时间等上游网络，10 路并发等待不压事件循环；详情/
-    // 播放仍靠 priority 插队。队列上限与排队超时不变兜底。
+    // 总 invoke 上限 10 路：搜索基线 8 路（与 Swift Spider
+    // 车道对齐，见 SEARCH_INVOKE_BASE_CAP），其余给详情/
+    // 播放留位并靠 priority 插队。队列上限与排队超时不变兜底。
     this.maxConcurrentInvokes = options.catVodMaxConcurrentInvokes ?? 10;
     this.memoryUsage = options.memoryUsage || (() => process.memoryUsage());
     this.lastMemoryStageAt = 0;
@@ -708,13 +770,13 @@ export class CatVodManager {
   }
 
   // 限流定性进诊断阶段日志（10 秒节流）：下次搜索崩/慢时
-  // 能区分堆压力限流与上游慢。堆 >800MB 顺手 gc 一次。
+  // 能区分堆压力限流与上游慢。堆 >500MB 顺手 gc 一次。
   #noteMemoryPressure() {
     const now = Date.now();
     if (now - this.lastMemoryStageAt < 10_000) return;
     let heapMB = 0;
     try { heapMB = Math.round((this.memoryUsage().heapUsed || 0) / 1048576); } catch {}
-    if (heapMB <= 350) return;
+    if (heapMB <= 280) return;
     this.lastMemoryStageAt = now;
     recordStage(`搜索内存限流 heap${heapMB}MB 活跃搜索${this.activeSearchInvokes} 上限${this.#searchInvokeCap()}`);
     if (heapMB > 500) { try { globalThis.gc?.(); } catch {} }
@@ -921,8 +983,18 @@ export class CatVodManager {
       throw new GatewayError("CATVOD_STOPPED", "CatVod manager is stopped", 503);
     }
     const existing = this.sessions.get(artifact.digest);
-    if (existing && !existing.closed) return existing;
-    const inflight = this.creating.get(artifact.digest);
+    if (existing && !existing.closed) {
+      // 接口隔离：同 bundle 被两个接口引用时会话内存里的
+      // db/cookie 属于旧接口，必须关掉按新接口 runtime
+      // 重建，不能复用。configId 缺失（旧客户端）不触发。
+      if (existing.configId === (artifact.configId || "")) {
+        return existing;
+      }
+      this.sessions.delete(artifact.digest);
+      await existing.close();
+    }
+    const creatingKey = `${artifact.digest}|${artifact.configId || ""}`;
+    const inflight = this.creating.get(creatingKey);
     if (inflight) return inflight;
     const generation = ++this.creationGeneration;
     // Abort a still-starting previous interface right away so the
@@ -933,9 +1005,9 @@ export class CatVodManager {
     const creation = this.creationTail
       .catch(() => {})
       .then(() => this.#create(artifact, generation))
-      .finally(() => this.creating.delete(artifact.digest));
+      .finally(() => this.creating.delete(creatingKey));
     this.creationTail = creation.catch(() => {});
-    this.creating.set(artifact.digest, creation);
+    this.creating.set(creatingKey, creation);
     return creation;
   }
 
@@ -1007,15 +1079,20 @@ export class CatVodManager {
     // mobile the runtime dir is persistent per bundle: the engine's
     // /website config center stores netdisk credentials in its local
     // config file there, which must survive session restarts.
+    // 接口隔离：持久 runtime 按接口分子目录，同 bundle
+    // 两接口各一份 db.json，配置中心 cookie 不共享。
     const runtimeDir = persistent
-      ? path.join(runtimeRoot, artifact.digest)
+      ? (artifact.configId
+          ? path.join(runtimeRoot, artifact.digest, artifact.configId)
+          : path.join(runtimeRoot, artifact.digest))
       : await mkdtemp(path.join(runtimeRoot, `${artifact.digest}-`));
     if (persistent) {
       await mkdir(runtimeDir, { recursive: true, mode: 0o700 });
       // Interface update = new digest = new dir: carry the netdisk
       // logins (db.json) over instead of starting with an empty
       // config center.
-      await migrateEngineConfig(runtimeRoot, runtimeDir).catch(error =>
+      await migrateEngineConfig(runtimeRoot, runtimeDir,
+        { configId: artifact.configId || "" }).catch(error =>
         console.error("CatVod config migration failed:", error?.message || error));
     }
     if (this.closed) {
@@ -1034,6 +1111,7 @@ export class CatVodManager {
       const session = this.#trackSession(new InProcessCatVodSession(engine,
         { timeoutMs: this.timeoutMs, maxLineBytes: this.maxLineBytes }));
       session.artifact = artifact;
+      session.configId = artifact.configId || "";
       this.startingSessions.add(session);
       // Register before catalog: a catalog timeout must leave
       // the warm session resident for the retry, not destroy it.
@@ -1097,6 +1175,7 @@ export class CatVodManager {
     const session = this.#trackSession(new CatVodSession(child,
       { timeoutMs: this.timeoutMs, maxLineBytes: this.maxLineBytes }));
     session.artifact = artifact;
+    session.configId = artifact.configId || "";
     this.startingSessions.add(session);
     this.sessions.set(artifact.digest, session);
     try {
@@ -1212,6 +1291,9 @@ export class CatVodManager {
     this.explicitInFlightDigest = null;
     this.activeInvokeDigests.clear();
     this.activeInvokes = 0;
+    // 搜索计数同清：reset 时在途搜索的 finally 靠 max(0)
+    // 兜底，不清则陈旧计数（8 路下至多 8）会假限流新搜索。
+    this.activeSearchInvokes = 0;
     this.suspended = false;
     this.closed = false;
   }

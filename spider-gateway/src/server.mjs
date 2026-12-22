@@ -63,26 +63,30 @@ export function createGateway(config, dependencies = {}) {
   // trusted parent process.
   const catVod = dependencies.catVod || new CatVodManager({ ...config, cloudConfig: {} });
   const trustedFetch = dependencies.fetchValue || fetch;
-  const cloudCredentials = {};
-  for (const key of ["quarkCookie", "baiduCookie", "ucCookie", "pan115Cookie",
-                     "tianyiCookie", "xunleiToken", "aliToken", "pan123Cookie"]) {
-    // Providers rotate session cookies via Set-Cookie (Quark __puus on
-    // nearly every drive API response; the reference spider persists the
-    // rotated value and reuses it). A getter-only property made that
-    // write throw TypeError in strict-mode modules, failing playback
-    // after the first API call. Keep the rotated value as an override
-    // until the host supplies a different base credential.
-    let override = null;
-    Object.defineProperty(cloudCredentials, key, {
-      get() {
-        const base = String(config.cloudConfig?.[key] || "");
-        return override && override.base === base ? override.value : base;
-      },
-      set(value) {
-        override = { base: String(config.cloudConfig?.[key] || ""),
-                     value: String(value || "") };
-      }
-    });
+  // 接口隔离：凭据按请求快照，不再用全局可变 cloudConfig
+  // （并发两接口请求会串 cookie）。旋转 override 按
+  // configId+key 分仓，base 变化即失效。
+  const rotationOverrides = new Map();
+  function credentialsSnapshot(configId, cloudConfig) {
+    const base = cloudConfig || {};
+    const snapshot = {};
+    for (const key of ["quarkCookie", "baiduCookie", "ucCookie", "pan115Cookie",
+                       "tianyiCookie", "xunleiToken", "aliToken", "pan123Cookie"]) {
+      const baseValue = String(base[key] || "");
+      const overrideKey = `${configId || ""}|${key}`;
+      Object.defineProperty(snapshot, key, {
+        get() {
+          const override = rotationOverrides.get(overrideKey);
+          return override && override.base === baseValue
+            ? override.value : baseValue;
+        },
+        set(value) {
+          rotationOverrides.set(overrideKey,
+            { base: baseValue, value: String(value || "") });
+        }
+      });
+    }
+    return snapshot;
   }
   const server = http.createServer(async (request, response) => {
     // Client disconnect (Swift watchdog/search cancel/background
@@ -115,20 +119,23 @@ export function createGateway(config, dependencies = {}) {
       const body = await readJSON(request, config.requestBodyMaxBytes);
       if (url.pathname === "/v1/catvod/config-center") {
         const catalog = validateCatalogRequest(body);
-        const artifact = await nodeBundleCache.resolve(catalog.bundle);
+        const artifact = { ...await nodeBundleCache.resolve(catalog.bundle),
+          configId: catalog.configId };
         sendJSON(response, 200, await catVod.ensureListen(artifact));
         return;
       }
       if (url.pathname === "/v1/catvod/restart") {
         const catalog = validateCatalogRequest(body);
-        const artifact = await nodeBundleCache.resolve(catalog.bundle);
+        const artifact = { ...await nodeBundleCache.resolve(catalog.bundle),
+          configId: catalog.configId };
         sendJSON(response, 200, await catVod.restart(artifact));
         return;
       }
       if (url.pathname === "/v1/catvod/catalog") {
         recordStage("目录请求到达网关");
         const catalog = validateCatalogRequest(body);
-        const artifact = await nodeBundleCache.resolve(catalog.bundle);
+        const artifact = { ...await nodeBundleCache.resolve(catalog.bundle),
+          configId: catalog.configId };
         recordStage("目录bundle已解析");
         const result = await catVod.catalog(artifact);
         recordStage(`目录完成 站数${Array.isArray(result?.sites) ? result.sites.length : 0}`);
@@ -148,6 +155,10 @@ export function createGateway(config, dependencies = {}) {
       }
 
       const invoke = validateInvokeRequest(body);
+      // 接口隔离：cloudConfig 随请求刷新为当前接口凭据，
+      // 换接口后内置网盘不再吃上一接口的 cookie。
+      const requestCredentials = credentialsSnapshot(
+        invoke.configId, invoke.cloudConfig);
       if (invoke.action === "player" && invoke.arguments.verifyResource === true
         && requiresPlaybackConfirmation(invoke.site, invoke.arguments)) {
         sendJSON(response, 200, { verification: "needs-playback", parse: 1, url: "" });
@@ -159,7 +170,7 @@ export function createGateway(config, dependencies = {}) {
             action: invoke.action,
             argumentsValue: invoke.arguments,
             site: invoke.site,
-            credentials: cloudCredentials,
+            credentials: requestCredentials,
             fetchValue: trustedFetch,
             searchEndpoint: config.panSouEndpoint
           };
@@ -169,7 +180,8 @@ export function createGateway(config, dependencies = {}) {
           sendJSON(response, 200, result);
           return;
         }
-        const artifact = await nodeBundleCache.resolve(invoke.site.jar);
+        const artifact = { ...await nodeBundleCache.resolve(invoke.site.jar),
+          configId: invoke.configId };
         if (invoke.action === "player" && isCatVodCloudEpisode(invoke.arguments.id)) {
           // The cat source parses cloud episodes itself, exactly as
           // in Arcane/ReelFlow: same interface, its own stored
@@ -200,7 +212,7 @@ export function createGateway(config, dependencies = {}) {
               .slice(0, 160)
             : "未返回播放地址";
           try {
-            const cloudPlayer = await resolveCatVodCloudPlayer(invoke.arguments, cloudCredentials, trustedFetch);
+            const cloudPlayer = await resolveCatVodCloudPlayer(invoke.arguments, requestCredentials, trustedFetch);
             if (cloudPlayer) {
               sendJSON(response, 200, {
                 ...cloudPlayer,

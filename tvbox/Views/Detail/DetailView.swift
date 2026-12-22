@@ -330,6 +330,13 @@ struct DetailView: View {
     /// 2026-12-21 手机音频返回报告；音频竖屏无转屏
     /// 黑等待盖住这段，最明显）。
     @State private var discExitAnimationHold = false
+    /// 状态栏保持与雾效保持分开：雾效在盖层淡出前恢复
+    /// （不透明盖层下相位跳变被盖住、淡出交叉），状态栏
+    /// 在盖层淡出起步同帧恢复，系统约 0.2 秒淡入与盖层
+    /// 淡出重叠。旧版两者同在淡出完成+0.25 秒恢复，
+    /// 动画结束后状态栏单独淡入+雾效跳相位，整页闪
+    /// 约 0.2 秒（用户 2026-12-21 报告，此前约 0.5 秒）。
+    @State private var discExitStatusBarHold = false
     /// 出场快照淡出完成前推迟重型退出清理（落历史/
     /// 停引擎/删影视缓存）：showFullScreen 翻 false 的
     /// onChange 同步删数 GB 缓存堵主线程，真详情帧
@@ -832,7 +839,7 @@ struct DetailView: View {
         // 与盖层淡出同帧成闪一下（用户 2026-12-21）。
         // 保持期满真页静止露出后系统再淡入。
         .statusBarHidden(discEntering || discExiting
-                         || discExitAnimationHold)
+                         || discExitStatusBarHold)
         #endif
     }
 
@@ -1474,6 +1481,7 @@ struct DetailView: View {
         discEnterBlackWait = false
         discExitBlackWait = false
         discExitAnimationHold = false
+        discExitStatusBarHold = false
         DiscTransitionWindowController.shared.dismiss()
         #endif
         sharedSystemController.stop()
@@ -3445,6 +3453,7 @@ struct DetailView: View {
         #if os(iOS)
         discExitBlackHold = true
         discExitAnimationHold = true
+        discExitStatusBarHold = true
         // 状态翻转前先立推迟清理标记，onChange 据此
         // 让路（见 discExitDeferTeardown）。音频模式
         // 返回详情常无快照 reveal（音乐键进场快照未
@@ -3506,23 +3515,35 @@ struct DetailView: View {
             }
             episodeScrollID = viewModel.selectedEpisodeIndex
             viewModel.restorePreparedAfterExit()
+            // 雾效先恢复：等帧+淡出期间盖层不透明到半透，
+            // 相位跳变被盖住并与快照交叉，不再淡完后跳。
+            discExitAnimationHold = false
+            // 退场快照重拍（用户 2026-12-22 拍板）：入场前
+            // 快照的继续播放进度/选集钉位/雾效相位已过期，
+            // 收尾交叉淡出露差异偶发闪详情。出碟段开始时
+            // 主窗顶层是播放层黑垫+黑盖层、详情与播放
+            // overlay 同一 hosting 视图，整窗重拍必纯黑；
+            // 故在保持段——播放层已撤、teardown/钉位/
+            // 恢复预备跑完、旧快照仍不透明盖满——按真页
+            // 终帧重拍，交叉淡到新快照再交棒淡出。重拍
+            // 失败保留旧快照走原路径，不阻塞退场（见
+            // DiscTransitionWindow.refreshDetailSnapshotForExit）。
             DiscTransitionWindowController.shared
-                .fadeOutAndDismissAfterRenderedFrames(
-                    frames: 16, duration: 0.12) {
-                    DiscTransitionWindowController.shared
-                        .restoreMainWindowBackgrounds()
-                    // 撤窗后界面若仍横屏（转屏被收尾撤层
-                    // 打断），自愈重申竖屏，不卡横屏。
-                    PlayerOrientation.reassertPortraitAfterExit()
-                    // 雾效恢复推迟到撤窗后 0.25 秒：先让
-                    // 与快照同相位的真页静止露出，再恢复
-                    // 漂移，不与快照消失同帧跳变。
-                    DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 0.25) {
+                .refreshDetailSnapshotForExit {
+                DiscTransitionWindowController.shared
+                    .fadeOutAndDismissAfterRenderedFrames(
+                        frames: 16, duration: 0.2,
+                        onFadeStart: { discExitStatusBarHold = false }) {
+                        DiscTransitionWindowController.shared
+                            .restoreMainWindowBackgrounds()
+                        // 撤窗后界面若仍横屏（转屏被收尾撤层
+                        // 打断），自愈重申竖屏，不卡横屏。
+                        PlayerOrientation.reassertPortraitAfterExit()
                         discExitBlackHold = false
                         discExitAnimationHold = false
+                        discExitStatusBarHold = false
                     }
-                }
+            }
             }
         } else {
             // 无快照路径（音频返回详情等）：同样等真页
@@ -3554,18 +3575,33 @@ struct DetailView: View {
             }
             episodeScrollID = viewModel.selectedEpisodeIndex
             viewModel.restorePreparedAfterExit()
+            // 雾效先恢复：等帧+淡出期间盖层不透明到半透，
+            // 相位跳变被盖住并与快照交叉，不再淡完后跳。
+            discExitAnimationHold = false
+            // 退场快照重拍（用户 2026-12-22 拍板）：入场前
+            // 快照的继续播放进度/选集钉位/雾效相位已过期，
+            // 收尾交叉淡出露差异偶发闪详情。出碟段开始时
+            // 主窗顶层是播放层黑垫+黑盖层、详情与播放
+            // overlay 同一 hosting 视图，整窗重拍必纯黑；
+            // 故在保持段——播放层已撤、teardown/钉位/
+            // 恢复预备跑完、旧快照仍不透明盖满——按真页
+            // 终帧重拍，交叉淡到新快照再交棒淡出。重拍
+            // 失败保留旧快照走原路径，不阻塞退场（见
+            // DiscTransitionWindow.refreshDetailSnapshotForExit）。
             DiscTransitionWindowController.shared
-                .fadeOutAndDismissAfterRenderedFrames(
-                    frames: 16, duration: 0.12) {
-                    DiscTransitionWindowController.shared
-                        .restoreMainWindowBackgrounds()
-                    PlayerOrientation.reassertPortraitAfterExit()
-                    DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 0.25) {
+                .refreshDetailSnapshotForExit {
+                DiscTransitionWindowController.shared
+                    .fadeOutAndDismissAfterRenderedFrames(
+                        frames: 16, duration: 0.2,
+                        onFadeStart: { discExitStatusBarHold = false }) {
+                        DiscTransitionWindowController.shared
+                            .restoreMainWindowBackgrounds()
+                        PlayerOrientation.reassertPortraitAfterExit()
                         discExitBlackHold = false
                         discExitAnimationHold = false
+                        discExitStatusBarHold = false
                     }
-                }
+            }
             }
         }
         #else

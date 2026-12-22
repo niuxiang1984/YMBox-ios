@@ -16,8 +16,13 @@ enum CloudDriveCredentialStore {
 
     private static let fileStore = CloudDriveCredentialFileStore(fileURL: defaultFileURL)
 
+    /// 当前接口隔离标识（cookie 不跨接口共享）。
+    static var currentConfigId: String {
+        ApiConfig.mirroredCurrentConfigId
+    }
+
     static func value(for credential: Credential) -> String {
-        fileStore.values()[credential.rawValue] ?? ""
+        fileStore.values(configId: currentConfigId)[credential.rawValue] ?? ""
     }
 
     static func save(_ value: String, for credential: Credential) throws {
@@ -26,7 +31,8 @@ enum CloudDriveCredentialStore {
             throw CloudDriveCredentialError.tooLarge(maximumCredentialBytes)
         }
         do {
-            try fileStore.save(normalized, forKey: credential.rawValue)
+            try fileStore.save(normalized, forKey: credential.rawValue,
+                               configId: currentConfigId)
         } catch {
             throw CloudDriveCredentialError.file(error.localizedDescription)
         }
@@ -46,8 +52,14 @@ enum CloudDriveCredentialStore {
     /// 过期复活」的来源）。仅当引擎缺项、占位或缺关键键而
     /// 原生值完整时，才用原生兜底（旧版本原生填的凭据不丢）。
     static var gatewayValues: [String: String] {
-        let storedValues = fileStore.values()
-        let scanned = engineConfigValues()
+        gatewayValues(for: currentConfigId)
+    }
+
+    /// 按指定接口取凭据：请求采样 configId 后用同一 id
+    /// 取值，切换瞬间不拼出混合包。
+    static func gatewayValues(for configId: String) -> [String: String] {
+        let storedValues = fileStore.values(configId: configId)
+        let scanned = engineConfigValues(configId: configId)
         var values: [String: String] = [:]
         for provider in CloudDriveProvider.allCases {
             let native = provider.credential
@@ -136,7 +148,7 @@ enum CloudDriveCredentialStore {
     /// 诊断用凭据有无+来源（不含值）：区分原生设置保存与
     /// 引擎配置页扫描补齐，定位「配了却读不到」卡在哪一层。
     static var presenceSummary: String {
-        let stored = fileStore.values()
+        let stored = fileStore.values(configId: currentConfigId)
         let engine = engineConfigValues()
         let merged = gatewayValues
         return CloudDriveProvider.allCases.map { provider in
@@ -202,14 +214,22 @@ enum CloudDriveCredentialStore {
 
     /// 扫描引擎配置目录。真实结构（catvod-manager/mobile-entry）：
     /// Application Support/TVBox/MobileSpiderConfig/runtime/
-    /// <bundle digest>/db.json（引擎 /website 凭据落盘处），
-    /// 旧版在 Caches/TVBox/MobileSpider/runtime/<digest>/。
+    /// <bundle digest>/<configId>/db.json（引擎 /website
+    /// 凭据落盘处，按接口隔离：只扫当前接口子目录，别的
+    /// 接口 db.json 绝不合并进来，cookie 不共享）。旧版
+    /// 无接口子目录的 db.json 由网关迁移认领到当前接口
+    /// 子目录后才会被扫到。
     /// 旧扫描三处硬伤：db.json 上限 2MB（首页缓存+配置常
     /// 超过，整文件跳过）、200 文件上限按枚举序可能先耗在
     /// 缓存文件上、多 digest 目录旧文件先命中顶替新配置。
     /// 现口径：db.json/config* 优先、db.json 上限 16MB、
     /// 同键取修改时间最新文件的值。
     static func engineConfigValues() -> [String: String] {
+        engineConfigValues(configId: currentConfigId)
+    }
+
+    static func engineConfigValues(configId: String) -> [String: String] {
+        guard !configId.isEmpty else { return [:] }
         let fm = FileManager.default
         let roots = [
             fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)
@@ -228,6 +248,8 @@ enum CloudDriveCredentialStore {
                                             .isDirectoryKey],
                 options: [.skipsHiddenFiles]) else { continue }
             for case let file as URL in enumerator {
+                // 接口隔离：路径必须含当前接口子目录段。
+                guard file.pathComponents.contains(configId) else { continue }
                 let name = file.lastPathComponent.lowercased()
                 let ext = file.pathExtension.lowercased()
                 let isDB = name == "db.json"
@@ -252,7 +274,7 @@ enum CloudDriveCredentialStore {
                 < ($1.priority, -$1.modified.timeIntervalSince1970)
         }
         candidates = Array(candidates.prefix(60))
-        let signature = candidates.map {
+        let signature = configId + "|" + candidates.map {
             "\($0.url.path)|\($0.size)|\($0.modified.timeIntervalSince1970)"
         }.joined(separator: ";")
         scanLock.lock()
@@ -433,23 +455,68 @@ enum CloudDriveCredentialStore {
 struct CloudDriveCredentialFileStore {
     let fileURL: URL
 
-    func values() -> [String: String] {
-        guard let data = try? Data(contentsOf: fileURL),
-              let values = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return [:]
+    /// 按接口分仓：文件结构 {configId: {key: value}}。
+    /// 旧版扁平 {key: value} 首次按接口读取时整体认领到
+    /// 当前接口（旧凭据归当前接口，不丢已配 cookie，
+    /// 认领后别的接口读不到）。
+    func values(configId: String) -> [String: String] {
+        guard !configId.isEmpty else { return [:] }
+        var all = loadAll()
+        // 旧扁平仓只在该接口已成功加载后认领，失败/路过
+        // 接口读不到也不拿走；认领时合并缺项不丢弃。
+        if configId == ApiConfig.mirroredCommittedConfigId,
+           let legacy = all.removeValue(forKey: Self.legacyBucket) {
+            var bucket = all[configId] ?? [:]
+            for (key, value) in legacy where bucket[key] == nil {
+                bucket[key] = value
+            }
+            all[configId] = bucket
+            try? persist(all)
         }
-        return values
+        return all[configId] ?? [:]
     }
 
-    func save(_ value: String, forKey key: String) throws {
-        var storedValues = values()
+    func save(_ value: String, forKey key: String,
+              configId: String) throws {
+        guard !configId.isEmpty else {
+            throw CloudDriveCredentialError.file("接口未加载")
+        }
+        var all = loadAll()
+        if configId == ApiConfig.mirroredCommittedConfigId,
+           let legacy = all.removeValue(forKey: Self.legacyBucket) {
+            var bucket = all[configId] ?? [:]
+            for (key, value) in legacy where bucket[key] == nil {
+                bucket[key] = value
+            }
+            all[configId] = bucket
+        }
+        var storedValues = all[configId] ?? [:]
         let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if normalized.isEmpty {
             storedValues.removeValue(forKey: key)
         } else {
             storedValues[key] = normalized
         }
+        all[configId] = storedValues
+        try persist(all)
+    }
 
+    private static let legacyBucket = "__legacy__"
+
+    private func loadAll() -> [String: [String: String]] {
+        guard let data = try? Data(contentsOf: fileURL) else { return [:] }
+        if let nested = try? JSONDecoder().decode(
+            [String: [String: String]].self, from: data) {
+            return nested
+        }
+        if let flat = try? JSONDecoder().decode(
+            [String: String].self, from: data), !flat.isEmpty {
+            return [Self.legacyBucket: flat]
+        }
+        return [:]
+    }
+
+    private func persist(_ all: [String: [String: String]]) throws {
         let directoryURL = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(
             at: directoryURL,
@@ -460,8 +527,7 @@ struct CloudDriveCredentialFileStore {
             [.posixPermissions: 0o700],
             ofItemAtPath: directoryURL.path
         )
-
-        let data = try JSONEncoder().encode(storedValues)
+        let data = try JSONEncoder().encode(all)
         try data.write(to: fileURL, options: .atomic)
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o600],

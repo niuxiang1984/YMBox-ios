@@ -23,7 +23,14 @@ struct ContinueWatchingRow: View {
     /// 容器高（首页传入），判横竖屏定一排张数。
     var containerHeight: CGFloat = 800
     @Query(sort: \VodRecord.updateTime, order: .reverse)
-    private var records: [VodRecord]
+    private var allRecords: [VodRecord]
+    @StateObject private var apiConfig = ApiConfig.shared
+    /// 接口隔离：只显示当前接口的历史（旧全局记录迁移认领后同口径）。
+    private var records: [VodRecord] {
+        allRecords.filter {
+            $0.configId == apiConfig.currentConfigId
+        }
+    }
     /// 当前集剧照（元数据）：vodId → still URL，缺失回退海报。
     @State private var stillURLs: [String: URL] = [:]
 

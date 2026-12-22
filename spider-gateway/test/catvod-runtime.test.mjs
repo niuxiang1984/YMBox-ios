@@ -88,3 +88,42 @@ test('config migrates across bundle digest change', async (t) => {
   assert.equal(again.migrated, false);
   assert.deepEqual(JSON.parse(await readFile(path.join(root, '.config-backup', 'db.json'), 'utf8')), { quark: 'newer' });
 });
+
+test('config isolation: legacy db claimed by first interface only', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-isolate-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const digestDir = path.join(root, 'digest1');
+  const aDir = path.join(digestDir, 'aaaa1111');
+  const bDir = path.join(digestDir, 'bbbb2222');
+  await mkdir(aDir, { recursive: true });
+  await mkdir(bDir, { recursive: true });
+  await writeFile(path.join(digestDir, 'db.json'),
+    JSON.stringify({ quarkCookie: 'legacy-login' }));
+  const first = await migrateEngineConfig(root, aDir, { configId: 'aaaa1111' });
+  assert.equal(first.migrated, true);
+  assert.deepEqual(JSON.parse(await readFile(path.join(aDir, 'db.json'), 'utf8')),
+    { quarkCookie: 'legacy-login' });
+  // Second interface same bundle must not inherit the legacy cookie.
+  const second = await migrateEngineConfig(root, bDir, { configId: 'bbbb2222' });
+  assert.equal(second.migrated, false);
+  await assert.rejects(readFile(path.join(bDir, 'db.json'), 'utf8'));
+});
+
+test('config isolation: other interface db never merges, same interface migrates across digest', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-isolate2-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const oldA = path.join(root, 'old-digest', 'aaaa1111');
+  const newA = path.join(root, 'new-digest', 'aaaa1111');
+  const newB = path.join(root, 'new-digest', 'bbbb2222');
+  await mkdir(oldA, { recursive: true });
+  await mkdir(newA, { recursive: true });
+  await mkdir(newB, { recursive: true });
+  await writeFile(path.join(oldA, 'db.json'),
+    JSON.stringify({ quarkCookie: 'a-login' }));
+  const forB = await migrateEngineConfig(root, newB, { configId: 'bbbb2222' });
+  assert.equal(forB.migrated, false);
+  const forA = await migrateEngineConfig(root, newA, { configId: 'aaaa1111' });
+  assert.equal(forA.migrated, true);
+  assert.deepEqual(JSON.parse(await readFile(path.join(newA, 'db.json'), 'utf8')),
+    { quarkCookie: 'a-login' });
+});

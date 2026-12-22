@@ -56,6 +56,34 @@ final class SourceVerificationTests: XCTestCase {
         XCTAssertEqual(store.searchRanks(configURL: url, sources: [one, two]), ["two": 0])
     }
 
+    func testSearchLatencyHistoryFeedsFirstWaveSignals() throws {
+        var persisted = ""
+        let store = SourceVerificationStore(persist: { persisted = $0 })
+        let one = source("one")
+        // hide 的搜索聚合站也登记：耗时要记、首波要用。
+        let aggregator = SourceBean(
+            key: "nodejs_tgsou", name: "TG搜", api: "/spider/tgsou/3",
+            quickSearch: 0, type: 3, jar: SourceBean.cloudPanBundleURL, hide: 1)
+        store.register(configURL: url, sources: [one, aggregator])
+        store.recordSearchLatencies(configURL: url, samples: [
+            (source: one, milliseconds: 2000),
+            (source: aggregator, milliseconds: 3000)
+        ])
+        // EMA α=0.4：2000 与 6000 合成 3600。
+        store.recordSearchLatencies(configURL: url, samples: [
+            (source: one, milliseconds: 6000)
+        ])
+        let signals = store.searchSignals(configURL: url, sources: [one, aggregator])
+        XCTAssertEqual(signals["one"]?.latencyMs ?? 0, 3600, accuracy: 0.001)
+        XCTAssertEqual(signals["one"]?.played, false)
+        XCTAssertEqual(signals["nodejs_tgsou"]?.latencyMs ?? 0, 3000, accuracy: 0.001)
+        // 落盘可恢复，旧存档（无耗时字段）解码不受影响。
+        let restored = SourceVerificationStore(persisted: persisted)
+        XCTAssertEqual(
+            restored.searchSignals(configURL: url, sources: [one])["one"]?.latencyMs ?? 0,
+            3600, accuracy: 0.001)
+    }
+
     func testEndpointChangeInvalidatesOldEvidenceAndLateResult() throws {
         let store = SourceVerificationStore()
         let old = source("same")

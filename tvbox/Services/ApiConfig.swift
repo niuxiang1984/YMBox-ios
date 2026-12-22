@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// 核心配置管理器 - 对应 Android 版 ApiConfig.java
 /// 负责加载和解析远程 JSON 配置，管理视频源列表
@@ -34,7 +35,42 @@ class ApiConfig: ObservableObject {
     @Published var liveSourceNames: [String] = []
     @Published var dohList: [(name: String, url: String)] = []
     @Published var isLoaded: Bool = false
-    @Published var configUrl: String = ""
+    @Published var configUrl: String = "" {
+        didSet {
+            // 接口隔离标识镜像到 UserDefaults：凭据扫描等
+            // nonisolated 路径读它，不跨 MainActor 取 configUrl。
+            UserDefaults.standard.set(
+                Self.configId(for: configUrl),
+                forKey: Self.currentConfigIdKey)
+        }
+    }
+    static let currentConfigIdKey = "ym_current_config_id"
+
+    /// 接口隔离标识：规范化接口地址的 SHA-256 前 32 位。
+    /// 本地包规范化后只剩文件名身份，更新包内容不分裂；
+    /// 地址本身可能带凭据，只存哈希不落明文。空地址为空串。
+    nonisolated static func configId(for rawUrl: String) -> String {
+        let normalized = normalizeConfigUrl(rawUrl)
+        guard !normalized.isEmpty else { return "" }
+        let digest = SHA256.hash(data: Data(normalized.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 当前接口隔离标识（MainActor 内取，与 configUrl 同步）。
+    var currentConfigId: String { Self.configId(for: configUrl) }
+
+    /// nonisolated 路径取当前接口标识（didSet 镜像）。
+    nonisolated static var mirroredCurrentConfigId: String {
+        UserDefaults.standard.string(forKey: currentConfigIdKey) ?? ""
+    }
+
+    /// 已成功加载的接口标识：旧全局数据认领只认它，
+    /// 加载失败/快速连切的路过接口不许认领。
+    @Published private(set) var committedConfigId: String = ""
+    static let committedConfigIdKey = "ym_committed_config_id"
+    nonisolated static var mirroredCommittedConfigId: String {
+        UserDefaults.standard.string(forKey: committedConfigIdKey) ?? ""
+    }
     @Published var liveConfigUrl: String = ""
     @Published var wallpaper: String = ""
     /// 配置顶层 danmaku 字段声明的弹幕 API 地址（空为未声明）。
@@ -139,6 +175,9 @@ class ApiConfig: ObservableObject {
         guard activeLoadToken == loadToken else { return }
         CrashLogStore.breadcrumb("配置加载完成 源数\(sourceBeanList.count)")
         self.isLoaded = true
+        committedConfigId = currentConfigId
+        UserDefaults.standard.set(
+            committedConfigId, forKey: Self.committedConfigIdKey)
     }
 
     /// 直播分组改为后台解析，避免阻塞首页首屏进入。
@@ -446,7 +485,7 @@ class ApiConfig: ObservableObject {
     /// 1) 修正 https:/xxx 之类的单斜杠写法；
     /// 2) 将 github.com/.../blob/... 转为 raw.githubusercontent.com/...；
     /// 3) 兼容 gh-proxy + github/blob 的嵌套代理地址。
-    static func normalizeConfigUrl(_ rawUrl: String) -> String {
+    nonisolated static func normalizeConfigUrl(_ rawUrl: String) -> String {
         let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
         // 本地包身份只看文件名：旧绝对路径与相对标识同源。

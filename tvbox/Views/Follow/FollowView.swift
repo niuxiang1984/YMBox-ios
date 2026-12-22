@@ -12,7 +12,14 @@ struct FollowView: View {
 
     @StateObject private var store = FollowStore.shared
     @Query(sort: \VodCollect.updateTime, order: .reverse)
-    private var favorites: [VodCollect]
+    private var allFavorites: [VodCollect]
+    @StateObject private var apiConfig = ApiConfig.shared
+    /// 接口隔离：只显示当前接口的收藏（旧全局记录迁移认领后同口径）。
+    private var favorites: [VodCollect] {
+        allFavorites.filter {
+            $0.configId == apiConfig.currentConfigId
+        }
+    }
     @State private var selectedItem: FollowItem?
     @State private var isChecking = false
     @State private var manageOpen = false
@@ -49,7 +56,7 @@ struct FollowView: View {
 
     private var byDate: [String: [Entry]] {
         var result: [String: [Entry]] = [:]
-        for item in store.items {
+        for item in store.currentItems {
             for day in item.calendarDays {
                 result[day.date, default: []].append(Entry(item: item, day: day))
             }
@@ -58,7 +65,7 @@ struct FollowView: View {
     }
 
     private var unscheduled: [FollowItem] {
-        store.items.filter { $0.calendarDays.isEmpty }
+        store.currentItems.filter { $0.calendarDays.isEmpty }
     }
 
     private var weekCount: Int {
@@ -92,7 +99,7 @@ struct FollowView: View {
                 .padding(.horizontal, 6)
                 .padding(.top, 8)
             sectionTitle
-            if store.items.isEmpty {
+            if store.currentItems.isEmpty {
                 EmptyStateView(
                     icon: "calendar.badge.clock",
                     title: "追剧日历还是空的",
@@ -425,10 +432,10 @@ struct FollowView: View {
                     }
                 }
                 Section("我的追剧") {
-                    if store.items.isEmpty {
+                    if store.currentItems.isEmpty {
                         Text("还没有追剧").foregroundStyle(.secondary)
                     }
-                    ForEach(store.items) { item in
+                    ForEach(store.currentItems) { item in
                         manageRow(name: item.name, pic: item.pic,
                                   icon: "trash", tint: .red) {
                             store.remove(id: item.id)
@@ -500,7 +507,7 @@ struct FollowView: View {
             }
         }
 
-        let targets = store.items
+        let targets = store.currentItems
         guard !targets.isEmpty else { return }
         var index = 0
         while index < targets.count {
@@ -519,9 +526,14 @@ struct FollowView: View {
 
     @MainActor
     private func refresh(item: FollowItem, force: Bool) async {
+        // 接口隔离：检查中途切接口，B 的站源数据不许写回
+        // A 的追剧条目。
+        let itemConfigId = item.configId ?? ""
+        guard ApiConfig.shared.currentConfigId == itemConfigId else { return }
         // 站源备注（有更新标记）。
         if let source = await ApiConfig.shared.getSource(key: item.sourceKey),
-           let info = try? await SourceService.shared.getDetail(sourceBean: source, vodId: item.vodId) {
+           let info = try? await SourceService.shared.getDetail(sourceBean: source, vodId: item.vodId),
+           ApiConfig.shared.currentConfigId == itemConfigId {
             store.applyCheck(id: item.id, newNote: info.note, newPic: info.pic)
         }
         // TMDB 排期：已有排期且 6 小时内同步过则跳过（非强制）。

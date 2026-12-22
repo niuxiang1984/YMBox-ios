@@ -22,6 +22,30 @@ function optionalString(value, name, maximum = 256 * 1024) {
   return value;
 }
 
+// 接口隔离标识（Swift 侧规范化接口地址哈希）：只认十六进制，
+// 防路径穿越；缺失为旧客户端/桌面形态，走 legacy 目录。
+export function validateConfigId(value) {
+  if (value === undefined || value === null || value === "") return "";
+  if (typeof value !== "string" || !/^[a-f0-9]{8,64}$/.test(value)) {
+    throw new GatewayError("INVALID_REQUEST", "configId must be hex", 400);
+  }
+  return value;
+}
+
+export function validateCloudConfig(value) {
+  if (value === undefined || value === null) return null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new GatewayError("INVALID_REQUEST", "cloudConfig must be an object", 400);
+  }
+  const result = {};
+  for (const [key, entry] of Object.entries(value).slice(0, 32)) {
+    if (typeof entry === "string" && entry.length <= 32768) {
+      result[key] = entry;
+    }
+  }
+  return result;
+}
+
 export function validateInvokeRequest(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new GatewayError("INVALID_REQUEST", "Request body must be a JSON object", 400);
@@ -46,14 +70,18 @@ export function validateInvokeRequest(body) {
     throw new GatewayError("INVALID_REQUEST", "arguments must be an object", 400);
   }
   validateArguments(body.action, args);
-  return { action: body.action, site, arguments: args };
+  return { action: body.action, site, arguments: args,
+    configId: validateConfigId(body.configId),
+    cloudConfig: validateCloudConfig(body.cloudConfig) };
 }
 
 export function validateCatalogRequest(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new GatewayError("INVALID_REQUEST", "Request body must be a JSON object", 400);
   }
-  return { bundle: requiredString(body.bundle, "bundle", 8192) };
+  return { bundle: requiredString(body.bundle, "bundle", 8192),
+    configId: validateConfigId(body.configId),
+    cloudConfig: validateCloudConfig(body.cloudConfig) };
 }
 
 function validateArguments(action, args) {

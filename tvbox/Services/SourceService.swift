@@ -614,14 +614,27 @@ class SourceService {
         case timedOut
     }
 
-    /// Spider（type=3）同时在途的搜索路数上限。93 站接口绝大多数
-    /// 是蜘蛛站，旧 5 路要跑约 19 波，同接口 Arcane/UZN 明显更快
-    /// （2026-12-19 对比）；蜘蛛搜索绝大部分时间在等上游网络，
-    /// 同 isolate 事件循环可承载 10 路并发等待。网关并发与 URLSession
-    /// 同 host 连接池同步放宽（见 catvod-manager / NetworkManager），
-    /// 不再出现车道放行、网关排队的隐藏串行。慢站仍只占自己一路，
-    /// 单站超时+流式 partial 不变。
-    static let searchMaxConcurrency = 10
+    /// Spider（type=3）同时在途的搜索路数上限，与网关搜索
+    /// 基线并发对齐（catvod-manager SEARCH_INVOKE_BASE_CAP
+    /// 同为 8 路，用户 2026-12-22 拍板）：Swift 放行的站进
+    /// 网关即执行，不在网关排队吃单站 40 秒预算（旧 Swift
+    /// 10 路/网关 3 路时 7 站在网关排队、预算照走）。8 路
+    /// 有顶爆前科（2026-12-20 luyett 首波 8 路全放行后
+    /// 同 isolate 堆 SIGABRT），靠网关堆看护中间档兜底：
+    /// >280MB 降 4 路、>350MB 降 2 路、>500MB 降 1 路，
+    /// 放行时查堆、堆已高时首波只放 4 路。8 路对 97 站
+    /// 约 13 波（3 路约 33 波），对齐 UZN 视频实证的约
+    /// 6 站/秒吞吐量级。降档期新站才会在网关排队，排队/
+    /// 执行超时在网关侧分开计。慢站仍只占自己一路，单站
+    /// 超时+流式 partial 不变。看门狗波次由本值推导。
+    static let searchMaxConcurrency = 8
+
+    /// 首波优先站数：全站搜先把最可能快出结果的 6–8 站
+    /// 排到队首开跑（UZN 两阶段优先站同理），其余站紧随
+    /// 后台继续搜——只改出结果顺序，不改全站口径、不减
+    /// 结果量。取 8：与 Spider 车道 8 路同宽（HTTP 车道并行），
+    /// 首波站基本同批开跑，首屏不必等慢站。
+    static let searchFirstWaveCount = 8
 
     /// 普通 HTTP 源（type 0/1/4，不走网关）单独车道上限：不与
     /// Spider 抢网关队列，CMS 配置全站搜不必被 4 路卡住；
@@ -674,30 +687,37 @@ class SourceService {
             candidateSources = await ApiConfig.shared.getSearchableSources()
         }
         let homeSource = await ApiConfig.shared.homeSourceBean
-        // 曾实际播放成功的站靠前（见 SourceVerificationStore.searchRanks）；
-        // 不做站源检测，其余站保持原调度次序。
+        // 首波选站信号：播放成功历史 + 单站搜索历史耗时
+        // （见 SourceVerificationStore.searchSignals）；不做
+        // 站源检测。旧 verificationRanks 只标成功站 0、沉底
+        // 阈值 ≥2 无站达标，排序实际空转，现由首波评分接管。
         let configURL = await ApiConfig.shared.configUrl
-        let verificationRanks = await MainActor.run {
-            SourceVerificationStore.shared.searchRanks(
+        let searchSignals = await MainActor.run {
+            SourceVerificationStore.shared.searchSignals(
                 configURL: configURL, sources: candidateSources)
         }
         let sources = Self.prioritizedSearchSources(
             candidateSources, homeSource: homeSource,
-            verificationRanks: verificationRanks)
+            searchSignals: searchSignals)
 
         var outcome = SearchOutcome(searchedSourceCount: sources.count)
         guard !sources.isEmpty, !Task.isCancelled else { return outcome }
 
-        // 队首站名一并记：TG搜是否进优先队、排第几位
-        // 一眼可见（2026-12-19 诊断只有单站成功0条刷屏，
-        // TG搜成功有结果反而不记、无法定性是否开跑）。
+        // 首波站与入选依据一并记：TG搜/播放成功站是否进
+        // 首波、靠什么进，一眼可见（2026-12-19 诊断只有
+        // 单站成功0条刷屏，无法定性谁先开跑）。
         CrashLogStore.breadcrumb(
-            "搜索开始 站数\(sources.count) 队首"
-                + sources.prefix(12).map(\.name)
-                    .joined(separator: ","))
+            "搜索开始 站数\(sources.count) 首波"
+                + Self.searchFirstWaveDescription(
+                    Array(sources.prefix(Self.searchFirstWaveCount)),
+                    homeKey: homeSource?.key, signals: searchSignals))
 
-        await withTaskGroup(of: (isSpider: Bool, result: SourceSearchResult).self) { group in
-            // 双车道滑动窗口：Spider 10 路 + HTTP 10 路
+        var latencySamples: [(source: SourceBean, milliseconds: Double)] = []
+        await withTaskGroup(
+            of: (isSpider: Bool, source: SourceBean,
+                 elapsedMs: Double, result: SourceSearchResult).self
+        ) { group in
+            // 双车道滑动窗口：Spider 8 路（与网关对齐）+ HTTP 10 路
             // （直连不经网关）。哪一路先空哪一路先补，排在前面的
             // Spider 慢站不会挡住后面的 HTTP 站，反之亦然；
             // 每站超时从进窗口开跑起算，排队不计入。
@@ -715,7 +735,11 @@ class SourceService {
                     let source = pending.remove(at: index)
                     spiderInFlight += 1
                     group.addTask { [self] in
-                        (isSpider: true, result: await self.searchWithTimeout(source: source, keyword: keyword))
+                        let startedAt = Date()
+                        let result = await self.searchWithTimeout(source: source, keyword: keyword)
+                        return (isSpider: true, source: source,
+                                elapsedMs: Date().timeIntervalSince(startedAt) * 1000,
+                                result: result)
                     }
                 }
                 while httpInFlight < Self.searchHTTPMaxConcurrency,
@@ -723,7 +747,11 @@ class SourceService {
                     let source = pending.remove(at: index)
                     httpInFlight += 1
                     group.addTask { [self] in
-                        (isSpider: false, result: await self.searchWithTimeout(source: source, keyword: keyword))
+                        let startedAt = Date()
+                        let result = await self.searchWithTimeout(source: source, keyword: keyword)
+                        return (isSpider: false, source: source,
+                                elapsedMs: Date().timeIntervalSince(startedAt) * 1000,
+                                result: result)
                     }
                 }
             }
@@ -732,7 +760,7 @@ class SourceService {
             // 主线程反复扫全表）。
             var seenResourceIDs = Set<String>()
             fillLanes()
-            for await (isSpider, result) in group {
+            for await (isSpider, source, elapsedMs, result) in group {
                 if isSpider { spiderInFlight -= 1 } else { httpInFlight -= 1 }
                 outcome.completedSourceCount += 1
                 await onProgress(outcome.completedSourceCount, sources.count)
@@ -742,6 +770,9 @@ class SourceService {
                 }
                 switch result {
                 case .success(let videos, let sourceName):
+                    // 成功耗时入历史（整轮结束批量落盘），供
+                    // 下一轮首波选站；失败/超时不记，防毒化。
+                    latencySamples.append((source: source, milliseconds: elapsedMs))
                     var appendedCount = 0
                     if videos.count > 2000 { outcome.truncated = true }
                     for video in videos.prefix(2000) {
@@ -781,6 +812,15 @@ class SourceService {
                 fillLanes()
             }
         }
+        // 本轮成功耗时批量入历史（取消/触顶提前收尾也记
+        // 已完成站的样本），下一轮首波据此选站。
+        if !latencySamples.isEmpty {
+            let samples = latencySamples
+            await MainActor.run {
+                SourceVerificationStore.shared.recordSearchLatencies(
+                    configURL: configURL, samples: samples)
+            }
+        }
         CrashLogStore.breadcrumb(
             "搜索结束 完成\(outcome.completedSourceCount)"
                 + "/\(sources.count) 有结果\(outcome.sourcesWithResults)站"
@@ -804,7 +844,8 @@ class SourceService {
         _ sources: [SourceBean],
         homeSource: SourceBean?,
         limit: Int? = nil,
-        verificationRanks: [String: Int] = [:]
+        verificationRanks: [String: Int] = [:],
+        searchSignals: [String: SourceSearchSignal] = [:]
     ) -> [SourceBean] {
         // 同 key 只搜一次：结果按 sourceKey 归属，重复 key 的第二站
         // 结果点开会落到第一站，搜了也是错位；保留首个合格站。
@@ -870,7 +911,11 @@ class SourceService {
                     panIndex += 1
                 }
             }
-            return deprioritizeUnverified(selected, ranks: verificationRanks)
+            // 首波优先站排队首，其余站保持交错原序紧随
+            // 后台继续搜：全站口径与结果量不变，只改顺序。
+            return promoteSearchFirstWave(
+                selected, homeKey: homeKey,
+                ranks: verificationRanks, signals: searchSignals)
         }
 
         let maximumCount = max(1, limit)
@@ -904,6 +949,90 @@ class SourceService {
             + rest.filter { (ranks[$0.key] ?? 1) >= 2 }
     }
 
+    /// 首波评分：播放成功历史最重，其次搜索聚合/主页，
+    /// 再 quickSearch 标记与历史耗时（越快越高，未知中性
+    /// 不奖不罚，免得新站永远进不了首波、也免得已知慢站
+    /// 靠未知加分插队）。旧等级 ≥2 仍沉底（现无生产者，
+    /// 保留语义）。同分按原交错顺序，保证网盘队内优先序。
+    static func searchFirstWaveScore(
+        _ source: SourceBean, homeKey: String?,
+        ranks: [String: Int],
+        signals: [String: SourceSearchSignal]
+    ) -> Double {
+        if (ranks[source.key] ?? 1) >= 2 { return -1000 }
+        var score = 0.0
+        let signal = signals[source.key]
+        if signal?.played == true || ranks[source.key] == 0 { score += 100 }
+        if source.isSearchOnly || source.isSearchAggregator { score += 50 }
+        // 主页源与播放成功同档：用户当前主站首波必在。
+        if source.key == homeKey { score += 100 }
+        if source.isQuickSearchEnabled { score += 30 }
+        if let latencyMs = signal?.latencyMs {
+            // 0 秒 +40、5 秒 +20、10 秒起 0。
+            score += max(0, 40 - latencyMs / 250)
+        } else {
+            score += 10
+        }
+        return score
+    }
+
+    /// 把首波站（评分前 `searchFirstWaveCount` 名）提到队首，
+    /// 其余站保持原序。网盘聚合/纯搜索站首波至多 3 站：
+    /// 它们结果量大但上游扇出慢，堵满首波会重演交错排序
+    /// 要防的「一类慢站占满窗口」。站数不超过首波数时
+    /// 全部同批开跑，保持原序不重排。
+    static func promoteSearchFirstWave(
+        _ sources: [SourceBean], homeKey: String?,
+        ranks: [String: Int] = [:],
+        signals: [String: SourceSearchSignal] = [:]
+    ) -> [SourceBean] {
+        guard sources.count > searchFirstWaveCount else {
+            return deprioritizeUnverified(sources, ranks: ranks)
+        }
+        let ranked = sources.enumerated().sorted { left, right in
+            let leftScore = searchFirstWaveScore(
+                left.element, homeKey: homeKey, ranks: ranks, signals: signals)
+            let rightScore = searchFirstWaveScore(
+                right.element, homeKey: homeKey, ranks: ranks, signals: signals)
+            if leftScore != rightScore { return leftScore > rightScore }
+            return left.offset < right.offset
+        }
+        var firstWave: [SourceBean] = []
+        var panCount = 0
+        for entry in ranked where firstWave.count < searchFirstWaveCount {
+            let source = entry.element
+            if source.isSearchOnly || source.isSearchAggregator {
+                if panCount >= 3 { continue }
+                panCount += 1
+            }
+            firstWave.append(source)
+        }
+        let firstWaveKeys = Set(firstWave.map(\.key))
+        return firstWave + sources.filter { !firstWaveKeys.contains($0.key) }
+    }
+
+    /// 首波诊断描述：站名[依据]，依据=播（播放成功）/聚合/
+    /// 主页/快（quickSearch）/耗时Xs 或 耗时未知。
+    static func searchFirstWaveDescription(
+        _ firstWave: [SourceBean], homeKey: String?,
+        signals: [String: SourceSearchSignal]
+    ) -> String {
+        firstWave.map { source in
+            var basis: [String] = []
+            let signal = signals[source.key]
+            if signal?.played == true { basis.append("播") }
+            if source.isSearchOnly || source.isSearchAggregator { basis.append("聚合") }
+            if source.key == homeKey { basis.append("主页") }
+            if source.isQuickSearchEnabled { basis.append("快") }
+            if let latencyMs = signal?.latencyMs {
+                basis.append(String(format: "耗时%.1fs", latencyMs / 1000))
+            } else {
+                basis.append("耗时未知")
+            }
+            return "\(source.name)[\(basis.joined(separator: "+"))]"
+        }.joined(separator: ",")
+    }
+
     private static func panSearchPriority(_ source: SourceBean) -> Int {
         if source.key == SourceBean.cloudPanKey { return 0 }
         if source.key == SourceBean.kkPanSearchKey { return 1 }
@@ -914,7 +1043,8 @@ class SourceService {
     }
 
     /// 单源搜索超时竞速：超时/失败都如实回传，不再一律吞成空结果。
-    /// 超时从该源真正开跑（进 4 路窗口）起算，排队等待不计入。
+    /// 超时从该源真正进车道开跑起算，Swift 侧排队等待不计入；
+    /// Spider 车道与网关并发同为 8 路对齐，进车道即进网关执行。
     /// 不用 withTaskGroup：其作用域会等被取消的子任务真正结束才返回，
     /// 子任务若卡在不响应取消的等待里（网关单会话队列/门控排队），
     /// 超时形同虚设，整轮搜索无限转圈（二次搜索卡死真机报告）。

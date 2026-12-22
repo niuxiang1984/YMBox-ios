@@ -108,7 +108,8 @@ final class SpiderGatewayService {
     private init() {}
 
     private func rememberBundle(_ bundleURL: String?) {
-        guard let bundleURL, !bundleURL.isEmpty else { return }
+        guard let bundleURL, !bundleURL.isEmpty,
+              bundleURL != SourceBean.cloudPanBundleURL else { return }
         bundleLock.lock()
         lastBundleURL = bundleURL
         bundleLock.unlock()
@@ -604,6 +605,9 @@ final class SpiderGatewayService {
         guard await isCurrentSource(source) else {
             throw SpiderGatewayError.remote("接口已切换，旧站点请求已取消")
         }
+        // 入口捕获接口身份：排队/自愈期间切接口时旧请求
+        // 不许带新 configId+新 cookie 跑旧站源。
+        let capturedConfigId = ApiConfig.mirroredCurrentConfigId
         // 搜索为低优先：有详情/播放/首页调用在途时，新搜索先在 Swift 侧排队，
         // 不再往单会话引擎里塞请求饿死详情；已发出的搜索无法抢占，只能等其超时/完成。
         let isHighPriority = action != "search"
@@ -654,6 +658,9 @@ final class SpiderGatewayService {
             }
         }
 
+        guard ApiConfig.mirroredCurrentConfigId == capturedConfigId else {
+            throw SpiderGatewayError.remote("接口已切换，旧站点请求已取消")
+        }
         let request = SpiderInvokeRequest(
             version: 1,
             action: action,
@@ -664,7 +671,10 @@ final class SpiderGatewayService {
                 ext: source.ext ?? "",
                 quickSearch: source.isQuickSearchEnabled
             ),
-            arguments: .dict(arguments)
+            arguments: .dict(arguments),
+            configId: capturedConfigId,
+            cloudConfig: CloudDriveCredentialStore.gatewayValues(
+                for: capturedConfigId)
         )
         // 预检重启可能换了监听端口，连接信息重读。
         let liveConnection = SpiderGatewaySettings.connection.baseURL.isEmpty
@@ -1035,10 +1045,24 @@ private struct SpiderInvokeRequest: Encodable {
     let action: String
     let site: Site
     let arguments: AnyCodableValue
+    /// 接口隔离标识 + 当前接口凭据（随请求刷新，换接口
+    /// 内置网盘不吃上一接口 cookie）。
+    let configId: String
+    let cloudConfig: [String: String]
 }
 
 private struct CatVodCatalogRequest: Encodable {
     let bundle: String
+    let configId: String
+    let cloudConfig: [String: String]
+
+    init(bundle: String) {
+        self.bundle = bundle
+        let captured = ApiConfig.mirroredCurrentConfigId
+        self.configId = captured
+        self.cloudConfig = CloudDriveCredentialStore.gatewayValues(
+            for: captured)
+    }
 }
 
 /// 引擎自愈门控：并发断连只跑一次自愈，其余等同一结果；

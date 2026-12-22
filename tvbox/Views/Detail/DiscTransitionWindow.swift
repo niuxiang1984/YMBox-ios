@@ -188,6 +188,116 @@ final class DiscTransitionWindowController {
         detailSnapshot = nil
     }
 
+    /// 退场收尾在不透明快照遮盖下按当前真页重拍：
+    /// 入场前快照的继续播放进度/选集钉位/雾效相位
+    /// 在播放期间已过期，收尾交叉淡出露差异偶发闪
+    /// 详情页（用户 2026-12-22 拍板此修法）。调用点
+    /// 在 finishDiscExit 的保持段：播放层已撤、清理/
+    /// 钉位/恢复预备已跑完，真页在转场窗下是终帧
+    /// 状态；重拍后先把转场窗内全幅旧快照交叉淡到
+    /// 新快照，再交棒盖层淡出，全程无瞬时交换。
+    /// 重拍失败（近纯黑/方向不一致/无主窗）保留旧
+    /// 快照走原路径，不阻塞退场。
+    func refreshDetailSnapshotForExit(
+        crossfadeDuration: TimeInterval = 0.18,
+        completion: @escaping () -> Void
+    ) {
+        guard mainWindowSnapshotCover == nil,
+              let scene = window?.windowScene
+                ?? UIApplication.shared.connectedScenes
+                    .compactMap({ $0 as? UIWindowScene })
+                    .first(where: {
+                        $0.activationState == .foregroundActive
+                    }),
+              let main = scene.windows.first(where: {
+                  $0 !== window && $0.windowLevel == .normal
+                      && !$0.isHidden
+              }) else {
+            CrashLogStore.breadcrumb(
+                "退场快照重拍跳过 无主窗或盖层在途")
+            completion()
+            return
+        }
+        // 推迟一轮 runloop 再拍：调用方刚跑完 teardown/
+        // 钉位/恢复预备并解冻雾效，SwiftUI 状态发布要
+        // 下一轮才落到视图层，同步拍会拍到落盘前进度/
+        // 钉位前选集行。保持段旧快照不透明盖满，多等
+        // 一帧不露真页；重活已在调用前跑完，捕获本身
+        // 不与卸载/落盘/删缓存抢主线程。
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { completion(); return }
+            self.captureRefreshedSnapshot(
+                main: main,
+                crossfadeDuration: crossfadeDuration,
+                completion: completion)
+        }
+    }
+
+    private func captureRefreshedSnapshot(
+        main: UIWindow,
+        crossfadeDuration: TimeInterval,
+        completion: @escaping () -> Void
+    ) {
+        // 盖层若在等待的一帧里被交棒（异常路径），
+        // 主窗顶层已是旧快照盖层，拍到的是盖层本身，
+        // 弃拍保留旧快照走原淡出。
+        guard mainWindowSnapshotCover == nil else {
+            CrashLogStore.breadcrumb(
+                "退场快照重拍跳过 盖层已交棒")
+            completion()
+            return
+        }
+        // 真页终帧几何先落定再拍，钉位滚动/状态发布
+        // 不进图一半。
+        main.layoutIfNeeded()
+        CATransaction.flush()
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = min(main.screen.scale, 2)
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(
+            size: main.bounds.size, format: format)
+        let captured = renderer.image { _ in
+            main.drawHierarchy(in: main.bounds,
+                               afterScreenUpdates: true)
+        }
+        let luminance = Self.meanLuminance(captured)
+        if luminance < 8 {
+            CrashLogStore.breadcrumb(
+                "退场快照重拍弃用 近纯黑亮度\(luminance) 保留旧快照")
+            completion()
+            return
+        }
+        if let old = detailSnapshot,
+           old.size.height > 0, captured.size.height > 0 {
+            let oldAspect = old.size.width / old.size.height
+            let newAspect = captured.size.width
+                / captured.size.height
+            if abs(newAspect - oldAspect) / oldAspect > 0.02 {
+                CrashLogStore.breadcrumb(
+                    "退场快照重拍弃用 方向不一致 新\(Int(captured.size.width))x\(Int(captured.size.height)) 旧\(Int(old.size.width))x\(Int(old.size.height))")
+                completion()
+                return
+            }
+        }
+        detailSnapshot = captured
+        CrashLogStore.breadcrumb(
+            "退场快照重拍 亮度\(luminance) 尺寸\(Int(captured.size.width))x\(Int(captured.size.height))")
+        // 转场窗内旧快照已全幅展开：交叉淡到新快照
+        // 再交棒，交换差异被淡化吞掉；无展开图（音频
+        // 返回等）直接交棒，盖层用新快照与真页一致。
+        if let root = window?.rootViewController
+            as? DiscTransitionViewController,
+           root.crossfadeSnapshotImage(
+               captured, duration: crossfadeDuration) {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + crossfadeDuration) {
+                completion()
+            }
+        } else {
+            completion()
+        }
+    }
+
     /// 呈现/更新转场层。phase 相同不重建内容（进场覆盖层
     /// 自身时钟不被父视图重渲染重置）；phase 变化只换
     /// SwiftUI 内容，窗口与钉住几何不变。
@@ -679,6 +789,46 @@ private final class DiscTransitionViewController: UIViewController {
         radiusAnim.timingFunction = timing
         iv.layer.add(transformAnim, forKey: "revealT")
         iv.layer.add(radiusAnim, forKey: "revealR")
+    }
+
+    /// 退场重拍后旧快照全幅交叉淡到新快照：新图同
+    /// frame 叠在旧图上 alpha 0→1，旧图垫底不露黑，
+    /// 进度文字/选集钉位/雾效相位的交换差异被淡化
+    /// 吞掉，不瞬时跳帧。返回 false = 无展开中的
+    /// 快照图（音频返回/方向不一致弃快照等），调用方
+    /// 直接交棒盖层，盖层用新快照与真页一致。
+    func crossfadeSnapshotImage(
+        _ image: UIImage,
+        duration: TimeInterval
+    ) -> Bool {
+        guard let old = snapshotView,
+              old.superview === container else { return false }
+        let iv = UIImageView(image: image)
+        iv.contentMode = .scaleToFill
+        iv.clipsToBounds = true
+        iv.backgroundColor = .black
+        iv.isOpaque = true
+        iv.frame = old.frame
+        iv.center = old.center
+        iv.alpha = 0
+        container.addSubview(iv)
+        container.bringSubviewToFront(iv)
+        snapshotView = iv
+        UIView.animate(
+            withDuration: duration,
+            delay: 0,
+            options: [.curveEaseInOut, .beginFromCurrentState]
+        ) {
+            iv.alpha = 1
+        } completion: { [weak self] _ in
+            // 淡完撤旧图；期间若又换了快照图（异常
+            // 重入），只撤自己这张旧图不误伤新图。
+            old.removeFromSuperview()
+            if self?.snapshotView === old {
+                self?.snapshotView = iv
+            }
+        }
+        return true
     }
 
     func setContent(_ content: AnyView) {

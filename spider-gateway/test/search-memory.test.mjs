@@ -7,11 +7,20 @@ import { CatVodResponseCache } from "../src/catvod-response-cache.mjs";
 const MB = 1048576;
 
 test("search concurrency shrinks only under heap pressure", () => {
-  assert.equal(SEARCH_INVOKE_BASE_CAP, 3);
-  assert.equal(searchInvokeCapForHeap(200 * MB, 3), 3);
-  assert.equal(searchInvokeCapForHeap(351 * MB, 3), 2);
-  assert.equal(searchInvokeCapForHeap(501 * MB, 3), 1);
-  assert.equal(searchInvokeCapForHeap(900 * MB, 3), 1);
+  // 基线 8 路（与 Swift Spider 车道对齐，用户拍板）；
+  // 堆看护三档：>280MB 降 4、>350MB 降 2、>500MB 降 1，
+  // 中间档防首波 8 路全放行顶爆（2026-12-20 前科）。
+  assert.equal(SEARCH_INVOKE_BASE_CAP, 8);
+  assert.equal(searchInvokeCapForHeap(200 * MB, 8), 8);
+  assert.equal(searchInvokeCapForHeap(280 * MB, 8), 8);
+  assert.equal(searchInvokeCapForHeap(281 * MB, 8), 4);
+  assert.equal(searchInvokeCapForHeap(350 * MB, 8), 4);
+  assert.equal(searchInvokeCapForHeap(351 * MB, 8), 2);
+  assert.equal(searchInvokeCapForHeap(500 * MB, 8), 2);
+  assert.equal(searchInvokeCapForHeap(501 * MB, 8), 1);
+  assert.equal(searchInvokeCapForHeap(900 * MB, 8), 1);
+  // 基线低于档位时不放大（min 语义）。
+  assert.equal(searchInvokeCapForHeap(300 * MB, 3), 3);
 });
 
 test("search result lists are capped in every known shape", () => {

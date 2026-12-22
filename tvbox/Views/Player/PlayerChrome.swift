@@ -482,22 +482,20 @@ enum PreloadProgressMath {
     /// 播放中下一集预载目标（2026-12-22 用户
     /// 定，对齐 UZN）：80% 晚触发后只慢速拉
     /// 首段，首段拉完即就绪 100%（闪电口径），
-    /// 百分比母即首段目标；随即挂备机持续拉
+    /// 百分比母即首段目标；随即挂备机秒切+宿主续拉
     /// 预缓存（500MB 封顶，见下），切集备机
     /// 接管秒切、缓存条可见已拉量。不用 AE
     /// prewarm（预载期 SIGABRT 两次复现嫌疑
     /// 停用）。
     static let nextEpisodeTargetBytes = headTargetBytes
 
-    /// 下一集备机预加载缓冲上限（2026-12-22
-    /// 用户截图 UZN 设置「预加载缓冲上限
-    /// 500MB」）：备机 producer 提前拉满
-    /// 500MB 即停，接管转主机后随播放推进、
-    /// 淘汰身后段腾出预算继续拉。落到 AE
-    /// `sessionCacheByteBudget`，且前向窗须
-    /// >150 段预算才成为真实边界（AE 文档：
-    /// ≤150 段硬窗不淘汰、预算只管窗外余量，
-    /// 单设预算封不住 4K 大窗拉取）。
+    /// 下一集预缓存上限（2026-12-22 用户截图
+    /// UZN 设置「预加载缓冲上限 500MB」）：
+    /// 宿主续拉落盘到 500MB 封顶即停（备机
+    /// pause 后 producer 不自拉满，真机定性
+    /// 见 DetailViewModel continuationPull）；
+    /// 同数值也落到备机 AE
+    /// `sessionCacheByteBudget` 作保留上限。
     static let nextEpisodeStandbyBufferByteLimit =
         500 * 1024 * 1024
 

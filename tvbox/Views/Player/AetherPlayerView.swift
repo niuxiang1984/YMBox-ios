@@ -294,6 +294,10 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 最近备机 load 失败的地址：正式 load 同地址时
     /// 跳过同地址缓存重试、直进绕代理直连档。
     private static var standbyFailedURLString: String?
+    /// 备机已回退直连的身份地址：直连绕过稀疏缓存，
+    /// 宿主续拉再拉同一文件即双路上游且不共享落盘，
+    /// 续拉监测到此标记即停（见 DetailViewModel）。
+    private static var standbyDirectFallbackURLString: String?
     private static var standbyGeneration = 0
     private static var standbyWatchdog: Task<Void, Never>?
 
@@ -319,6 +323,7 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyURLString = nil
         standbyReady = false
         standbyInFlight = false
+        standbyDirectFallbackURLString = nil
         standbyStartPosition = 0
         AppDiagnosticStore.shared.appendPreloadNote(
             "备机取消 \(reason)")
@@ -332,6 +337,13 @@ final class AetherPlayerSessionController: ObservableObject {
 
     static func standbyFailed(for urlString: String) -> Bool {
         standbyFailedURLString == urlString
+    }
+
+    /// 备机是否已回退直连该身份地址（宿主续拉停拉
+    /// 判定：直连备机与续拉双拉同一上游）。
+    static func standbyDirectFallback(
+        for urlString: String) -> Bool {
+        standbyDirectFallbackURLString == urlString
     }
 
     /// 备机是否仍在 load 该地址（预载百分比判定用：
@@ -444,6 +456,7 @@ final class AetherPlayerSessionController: ObservableObject {
            standbyReady || standbyInFlight { return }
         cancelStandby(reason: "换备机目标")
         standbyFailedURLString = nil
+        standbyDirectFallbackURLString = nil
         standbyGeneration += 1
         let generation = standbyGeneration
         standbyReady = false
@@ -496,6 +509,9 @@ final class AetherPlayerSessionController: ObservableObject {
                     showKeys: showKeys,
                     identityURLString: identity,
                     fallbackURLString: nil)
+                // 递归调用内 cancelStandby 会清标记，
+                // 返回后（同主线程、无交错）再置位。
+                Self.standbyDirectFallbackURLString = identity
                 return true
             }
             var gateReleased = false
@@ -542,15 +558,16 @@ final class AetherPlayerSessionController: ObservableObject {
                 // Int.max，首段拉完挂备机即 SIGABRT，
                 // 疑 AE 内部段数乘算溢出，2026-12-22
                 // 06:57 诊断）+
-                // sessionCacheByteBudget 500MB，
-                // producer 拉满 500MB 停（AE 文档：
-                // 前向窗 >150 段时真实边界是 session
-                // 磁盘预算；≤150 段硬窗不淘汰、预算
-                // 只管窗外余量，单设预算封不住）。
-                // 切集后缓存条约 500MB，接管转主机
-                // 后随播放推进淘汰身后段、预算腾出
-                // 继续拉，正式预缓存从已落盘
-                // frontier 继续。详情备机 4 段够点播
+                // sessionCacheByteBudget 500MB。
+                // 注意预算/大窗只是上限不是拉取
+                // 目标：备机 load 后 pause，producer
+                // 只缓冲到起播点附近就停，不会自己
+                // 拉满 500MB（2026-12-22 18:57 真机：
+                // 缓冲到 101s、切过去卡缓冲）。
+                // 500MB 预缓存由宿主续拉落盘
+                // （DetailViewModel continuationPull），
+                // 备机只管秒切；预算保留作接管后
+                // session 保留上限。详情备机 4 段够点播
                 // 秒切、不设预算。下一集备机
                 // secondary：不写显示准则、不抢
                 // Now Playing、跳过 play gate 准则
@@ -708,6 +725,7 @@ final class AetherPlayerSessionController: ObservableObject {
         Self.standbyURLString = nil
         Self.standbyReady = false
         Self.standbyInFlight = false
+        Self.standbyDirectFallbackURLString = nil
         Self.standbyStartPosition = 0
         engine = standby
         Self.sharedEngine = standby
@@ -872,6 +890,11 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 切集仍缓冲约 3 秒带花瓣即此。
     private func finishAdoptedStandby() {
         CrashLogStore.breadcrumb("备机接管收尾开始")
+        // 备机创建时字幕提前量恒 0（configureBackground-
+        // Retention），接管成主机后按正式 load 口径
+        // 恢复 30/10，否则整集内嵌字幕轨发现受影响。
+        engine?.maximumSubtitleOffsetSeconds =
+            (subtitleWanted || !currentSubtitles.isEmpty) ? 30 : 10
         loadGeneration += 1
         didReportFailure = false
         didReportEnded = false
@@ -3113,6 +3136,8 @@ final class AetherPlayerSessionController: ObservableObject {
     static func standbyReady(for urlString: String) -> Bool { false }
     static func standbyInFlight(for urlString: String) -> Bool { false }
     static func standbyFailed(for urlString: String) -> Bool { false }
+    static func standbyDirectFallback(
+        for urlString: String) -> Bool { false }
     static func cancelStandby(reason: String) {}
     static func releaseStandby() {}
     @discardableResult

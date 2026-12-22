@@ -16,7 +16,13 @@ struct HomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Query(sort: \VodCollect.updateTime, order: .reverse)
-    private var favorites: [VodCollect]
+    private var allFavorites: [VodCollect]
+    /// 接口隔离：只显示当前接口的收藏（旧全局记录迁移认领后同口径）。
+    private var favorites: [VodCollect] {
+        allFavorites.filter {
+            $0.configId == apiConfig.currentConfigId
+        }
+    }
 
     @AppStorage("home_layout_mode") private var layoutMode = "immersive"
     /// 仅绑定以便种子色变化时重绘（值本身不直接使用）。
@@ -195,6 +201,11 @@ struct HomeView: View {
             #endif
         }
         .task(id: apiConfig.configUrl) {
+            // 接口隔离迁移：旧全局历史/收藏/追剧归当前接口
+            // （configId 为空时内部跳过，接口加载后再认领）。
+            CacheStore.shared.migrateLegacyToCurrentConfig(
+                context: modelContext)
+            FollowStore.shared.migrateLegacyToCurrentConfig()
             await viewModel.refreshIfNeeded()
             syncSelectionWithLayout()
             // 不做站源检测（自动/手动均已去掉，费电占网关）；

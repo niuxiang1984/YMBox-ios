@@ -650,7 +650,7 @@ final class SpiderGatewayTests: XCTestCase {
             ),
             12_000_000_000
         )
-        XCTAssertEqual(SourceService.searchMaxConcurrency, 10)
+        XCTAssertEqual(SourceService.searchMaxConcurrency, 8)
         XCTAssertEqual(SourceService.searchHTTPMaxConcurrency, 10)
     }
 
@@ -671,10 +671,14 @@ final class SpiderGatewayTests: XCTestCase {
         XCTAssertEqual(sources.count, 53)
         XCTAssertEqual(Set(sources.map(\.key)).count, 53)
         XCTAssertEqual(sources.first?.key, "home")
-        // 网盘聚合靠前开跑（主页 + 2 在线之后），不被在线站淹没；
-        // 网盘队首按 cloudPan > kkPanSearch 优先。
-        XCTAssertEqual(sources[3].key, SourceBean.cloudPanKey)
-        XCTAssertEqual(sources[6].key, SourceBean.kkPanSearchKey)
+        // 首波 8 站：主页 + 网盘聚合至多 3 站（cloudPan >
+        // kkPanSearch > 配置盘搜）+ 快搜在线站，网盘慢站
+        // 不堵满首波；其余站原序后台继续，一个不落。
+        XCTAssertEqual(sources[1].key, SourceBean.cloudPanKey)
+        XCTAssertEqual(sources[2].key, SourceBean.kkPanSearchKey)
+        let firstWave = Array(sources.prefix(SourceService.searchFirstWaveCount))
+        XCTAssertLessThanOrEqual(
+            firstWave.filter { $0.isSearchOnly || $0.isSearchAggregator }.count, 3)
     }
 
     func testGlobalSearchDeduplicatesSameKeyAndDropsIneligible() {
@@ -694,8 +698,65 @@ final class SpiderGatewayTests: XCTestCase {
         // 小站数保留 60 秒下限；全站搜按波次推导，不被固定时限腰斩。
         XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 0), 60_000_000_000)
         XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 4), 60_000_000_000)
-        XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 12), 135_000_000_000)
-        XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 60), 495_000_000_000)
+        // Spider 车道 8 路：12 站 2 波、60 站 8 波。
+        XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 12), 95_000_000_000)
+        XCTAssertEqual(SourceService.searchWatchdogNanoseconds(sourceCount: 60), 335_000_000_000)
+    }
+
+    func testSearchFirstWavePromotesPlayedQuickAndFastSources() {
+        // 首波选站：播放成功 > 快搜+历史快 > 未知 > 已知慢；
+        // 其余站一个不落、保持原序后台继续（全站口径不变）。
+        let home = SourceBean(key: "home", api: "https://example.com/home", type: 1)
+        let played = SourceBean(key: "played", api: "/spider/played/3", type: 3,
+                                jar: SourceBean.cloudPanBundleURL)
+        let fast = SourceBean(key: "fast", api: "/spider/fast/3", quickSearch: 1,
+                              type: 3, jar: SourceBean.cloudPanBundleURL)
+        let slow = SourceBean(key: "slow", api: "/spider/slow/3", quickSearch: 1,
+                              type: 3, jar: SourceBean.cloudPanBundleURL)
+        let fillers = (0..<16).map {
+            SourceBean(key: "filler-\($0)", api: "/spider/filler\($0)/3",
+                       type: 3, jar: SourceBean.cloudPanBundleURL)
+        }
+        let signals: [String: SourceSearchSignal] = [
+            "played": .init(played: true, latencyMs: 4000),
+            "fast": .init(played: false, latencyMs: 1000),
+            "slow": .init(played: false, latencyMs: 20000)
+        ]
+        let ordered = SourceService.prioritizedSearchSources(
+            fillers + [slow, fast, played, home], homeSource: home,
+            searchSignals: signals)
+        XCTAssertEqual(ordered.count, 20)
+        XCTAssertEqual(Set(ordered.map(\.key)).count, 20)
+        let firstWaveKeys = ordered.prefix(SourceService.searchFirstWaveCount).map(\.key)
+        XCTAssertEqual(firstWaveKeys.first, "played")
+        XCTAssertTrue(firstWaveKeys.contains("home"))
+        XCTAssertTrue(firstWaveKeys.contains("fast"))
+        XCTAssertFalse(firstWaveKeys.contains("slow"))
+        // 首波依据可诊断：播放/快搜/耗时都记进描述。
+        let description = SourceService.searchFirstWaveDescription(
+            Array(ordered.prefix(3)), homeKey: home.key, signals: signals)
+        XCTAssertTrue(description.contains("播"))
+        XCTAssertTrue(description.contains("耗时"))
+    }
+
+    func testSearchFirstWaveCapsPanAggregators() {
+        // 网盘聚合再多也只占首波 3 席，在线站进得来首屏。
+        let home = SourceBean(key: "home", api: "https://example.com/home", type: 1)
+        let pan = (0..<10).map {
+            SourceBean(key: "pan-\($0)", api: SourceBean.panSearchAPI, quickSearch: 1,
+                       type: 3, ext: #"{"engine":"kuafu"}"#,
+                       jar: SourceBean.cloudPanBundleURL)
+        }
+        let online = (0..<10).map {
+            SourceBean(key: "online-\($0)", api: "https://example.com/\($0)",
+                       quickSearch: 1, type: 1)
+        }
+        let ordered = SourceService.prioritizedSearchSources(
+            pan + online + [home], homeSource: home)
+        XCTAssertEqual(ordered.count, 21)
+        let firstWave = Array(ordered.prefix(SourceService.searchFirstWaveCount))
+        XCTAssertEqual(firstWave.filter(\.isSearchOnly).count, 3)
+        XCTAssertGreaterThanOrEqual(firstWave.filter { !$0.isSearchOnly }.count, 5)
     }
 
     func testRecommendationAndUpdateCatalogsAreNotHomeEligible() {

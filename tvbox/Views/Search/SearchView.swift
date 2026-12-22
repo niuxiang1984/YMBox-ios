@@ -39,7 +39,14 @@ struct SearchView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Query(sort: \VodCollect.updateTime, order: .reverse)
-    private var favorites: [VodCollect]
+    private var allFavorites: [VodCollect]
+    @StateObject private var apiConfig = ApiConfig.shared
+    /// 接口隔离：只显示当前接口的收藏（旧全局记录迁移认领后同口径）。
+    private var favorites: [VodCollect] {
+        allFavorites.filter {
+            $0.configId == apiConfig.currentConfigId
+        }
+    }
 
     init(initialKeyword: String = "", searchOnAppear: Bool = false,
          embeddedInNavigationStack: Bool = false,

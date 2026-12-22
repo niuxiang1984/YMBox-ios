@@ -2,7 +2,14 @@ import Foundation
 import Combine
 import CryptoKit
 
-/// 实际播放成功记录：只记曾成功播放的站点，供搜索排序靠前。
+/// 首波选站信号：是否曾实际播放成功 + 历史搜索耗时。
+/// 顶层类型（非 @MainActor 嵌套），搜索调度可在任意隔离域读。
+struct SourceSearchSignal: Equatable, Sendable {
+    var played = false
+    var latencyMs: Double?
+}
+
+/// 实际播放成功 + 单站搜索历史耗时记录，供搜索首波选站。
 /// 站源检测（自动/手动）已去掉，不再抽查首页；旧版本存档里的
 /// 首页检测字段解码时自动忽略，旧检测结论不再影响排序。
 /// Evidence is local and keyed by configuration plus full source identity; URLs/media titles are not stored.
@@ -12,7 +19,14 @@ final class SourceVerificationStore: ObservableObject {
     struct Site: Codable, Identifiable { let id: String; let name: String }
     struct Evidence: Codable {
         var playedAt: Date?
+        /// 单站搜索成功耗时 EMA（毫秒）：首波选站的历史耗时
+        /// 依据。只记成功（含回空，耗时本身真实），失败/超时
+        /// 不记——快失败会误升、40 秒超时样本会毒化均值。
+        /// 可选字段，旧存档解码自动为 nil。
+        var searchLatencyMs: Double?
+        var searchSamples: Int?
     }
+
     struct Report: Codable {
         let configID: String
         var sites: [Site]
@@ -48,10 +62,13 @@ final class SourceVerificationStore: ObservableObject {
         guard !configURL.isEmpty else { return }
         let id = Self.configID(configURL)
         var seen = Set<String>()
-        let sites = sources.filter(\.isHomeEligible).compactMap { source -> Site? in
-            let id = Self.sourceID(source)
-            return seen.insert(id).inserted ? Site(id: id, name: source.name) : nil
-        }
+        // 搜索聚合/纯搜索站（hide 或 isSearchOnly）也要记搜索
+        // 耗时供首波选站，故登记范围含可搜索站，不只首页站。
+        let sites = sources.filter { $0.isHomeEligible || $0.isSearchable }
+            .compactMap { source -> Site? in
+                let id = Self.sourceID(source)
+                return seen.insert(id).inserted ? Site(id: id, name: source.name) : nil
+            }
         let old = report(for: configURL)
         let valid = Set(sites.map(\.id))
         let evidence = (old?.evidence ?? [:]).filter { valid.contains($0.key) }
@@ -63,14 +80,61 @@ final class SourceVerificationStore: ObservableObject {
 
     /// 搜索调度等级：0 曾实际播放成功，其余不标等级、保持原次序。
     func searchRanks(configURL: String, sources: [SourceBean]) -> [String: Int] {
+        searchSignals(configURL: configURL, sources: sources)
+            .filter { $0.value.played }
+            .mapValues { _ in 0 }
+    }
+
+    /// 首波选站信号（按站 key）：播放成功历史 + 搜索历史耗时。
+    /// 无记录的站不入表，调用方按未知处理（不奖不罚）。
+    func searchSignals(configURL: String, sources: [SourceBean]) -> [String: SourceSearchSignal] {
         guard let report = report(for: configURL) else { return [:] }
-        var ranks: [String: Int] = [:]
+        var signals: [String: SourceSearchSignal] = [:]
         for source in sources {
-            if report.evidence[Self.sourceID(source)]?.playedAt != nil {
-                ranks[source.key] = 0
+            guard let evidence = report.evidence[Self.sourceID(source)] else { continue }
+            let signal = SourceSearchSignal(
+                played: evidence.playedAt != nil,
+                latencyMs: evidence.searchLatencyMs)
+            if signal.played || signal.latencyMs != nil {
+                signals[source.key] = signal
             }
         }
-        return ranks
+        return signals
+    }
+
+    /// 批量记一轮单站搜索成功耗时（EMA，α=0.4：近几轮为主、
+    /// 单轮抖动不翻盘），整轮只落盘一次，不逐站写主线程。
+    /// 样本封顶单站预算量级；未登记站（内置网盘源等）跳过。
+    func recordSearchLatencies(
+        configURL: String,
+        samples: [(source: SourceBean, milliseconds: Double)]
+    ) {
+        guard !samples.isEmpty,
+              let index = reports.firstIndex(
+                where: { $0.configID == Self.configID(configURL) })
+        else { return }
+        var report = reports[index]
+        let valid = Set(report.sites.map(\.id))
+        var changed = false
+        for (source, milliseconds) in samples {
+            guard milliseconds.isFinite, milliseconds > 0 else { continue }
+            let id = Self.sourceID(source)
+            guard valid.contains(id) else { continue }
+            var evidence = report.evidence[id] ?? Evidence()
+            let sample = min(milliseconds, 40_000)
+            if let previous = evidence.searchLatencyMs {
+                evidence.searchLatencyMs = previous * 0.6 + sample * 0.4
+            } else {
+                evidence.searchLatencyMs = sample
+            }
+            evidence.searchSamples = (evidence.searchSamples ?? 0) + 1
+            report.evidence[id] = evidence
+            changed = true
+        }
+        guard changed else { return }
+        report.updatedAt = Date()
+        reports[index] = report
+        save()
     }
 
     func context(configURL: String, source: SourceBean) -> Context {
