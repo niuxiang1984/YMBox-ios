@@ -1719,11 +1719,17 @@ class DetailViewModel: ObservableObject {
             // 线程；前移后末条即定性。
             CrashLogStore.breadcrumb(
                 "首段完成挂备机延后5秒隔离 第\(index + 1)集")
-            if preparedPlaybacks[key] != nil {
-                preparedPlaybacks[key]?.prewarmed = false
-                preparedPlaybacks[key]?.fetchedBytes =
-                    max(preparedPlaybacks[key]?.fetchedBytes ?? 0,
-                        fetched)
+            // 先拷贝出登记改完写回：可选链赋值
+            // `dict[key]?.prop = max(dict[key]?.prop…)` 在
+            // modify 访问持有期间求值 RHS 并读同一字典，
+            // Swift exclusivity 运行时 abort（swift_beginAccess，
+            // 2026-12-22 15:00 诊断信号栈定性：首段完成
+            // 延后窗内、挂备机前必崩，与并发无关）。
+            if var prepared = preparedPlaybacks[key] {
+                prepared.prewarmed = false
+                prepared.fetchedBytes =
+                    max(prepared.fetchedBytes, fetched)
+                preparedPlaybacks[key] = prepared
             }
             reportProgress(fetched, 0)
             AppDiagnosticStore.shared.preloadRealDataSection =
