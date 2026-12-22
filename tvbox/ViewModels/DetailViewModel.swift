@@ -1378,6 +1378,8 @@ class DetailViewModel: ObservableObject {
                     || PreloadProgressMath.isReady(
                     fraction: PreloadProgressModel.shared.fraction ?? 0,
                     fetchedBytes: prepared.fetchedBytes) {
+                    CrashLogStore.breadcrumb(
+                        "预载就绪100%置绿 第\(index + 1)集")
                     PreloadProgressModel.shared.finish(key: key)
                     if source == "预载下一集" {
                         nextPreloadZeroKBReprepares = 0
@@ -1731,6 +1733,21 @@ class DetailViewModel: ObservableObject {
             // 封顶），切集接管秒切。首段 0KB 也挂：
             // 备机经代理失败回退直连直拉兜底，
             // 仍失败由 watch 判死限次重备。
+            // 隔离（2026-12-22 09:21 诊断）：2700 包
+            // 仍崩，面包屑停在「慢速首段完成」，
+            // 「首段完成挂备机调用/备机预load开始/
+            // 备机load调用」全缺——崩点在挂备机面包屑
+            // 之前或并发线程，Int.max 溢出说已证伪，
+            // secondary/500MB/2700 尚未被证明参与。
+            // 本轮只隔离：选项全不动，挂备机延后
+            // 5 秒，崩在延后期=与备机无关（查
+            // watch 置绿/预缓存恢复/正式引擎），
+            // 崩在挂载后=AE load 本体再摘选项。
+            CrashLogStore.breadcrumb(
+                "首段完成挂备机延后5秒隔离 第\(index + 1)集")
+            try? await Task.sleep(
+                nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return false }
             CrashLogStore.breadcrumb(
                 "首段完成挂备机调用 第\(index + 1)集")
             AetherPlayerSessionController.preloadStandby(
