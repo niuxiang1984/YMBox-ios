@@ -4011,8 +4011,10 @@ struct DetailView: View {
         let netdiskFlag = ["极速", "原画", "夸克", "百度", "UC",
                            "123", "迅雷", "阿里", "115", "天翼"]
             .contains { viewModel.selectedFlag.contains($0) }
-        guard (!netdiskFlag
-               && !PrebufferCacheService.isOwnProxyURL(url)
+        // 网盘/极速硬守卫：引擎 isAudioOnly 可能是
+        // 音频轨先到/route 闩锁误判，不得旁路进音频。
+        guard !netdiskFlag else { return }
+        guard (!PrebufferCacheService.isOwnProxyURL(url)
                && audioExtensions.contains(ext))
                 || sharedAetherController.isAudioOnly else { return }
         autoAudioOpenedURL = url

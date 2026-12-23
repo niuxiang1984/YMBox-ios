@@ -563,12 +563,12 @@ enum StandbyBufferPolicy {
     static let keepBufferingSeconds: TimeInterval = 120
     static let watchdogSeconds: TimeInterval = 150
     /// 手动点播等备机上限与无缓冲早放弃：备机自
-    /// 启动起 4 秒仍领先 0/无首帧多半上游已拒
+    /// 启动起 2 秒仍领先 0/无首帧多半上游已拒
     /// （seg 403/404），等满 5 秒再正式同址 load
     /// 只拖起播；早放弃走重解析/换线。有缓冲
     /// 进展（领先>0）不早放弃，等满上限接管。
     static let manualWaitSeconds: TimeInterval = 5
-    static let noBufferGiveUpSeconds: TimeInterval = 4
+    static let noBufferGiveUpSeconds: TimeInterval = 2
 
     static func shouldAbandonManualWait(
         standbyElapsed: TimeInterval, leadSeconds: Double,
@@ -673,6 +673,13 @@ final class PreloadProgressModel: ObservableObject {
             isVisible = visible
         } else if activeKey != key {
             isVisible = true
+        }
+        if activeKey == key, fraction != nil {
+            // 同 key 重 begin（详情预载重备）不清已推进
+            // 百分比，否则热播两集恒回 0.00%。
+            if targetBytes > 0 { self.targetBytes = targetBytes }
+            updatedAt = Date()
+            return
         }
         activeKey = key
         fraction = 0

@@ -1895,7 +1895,8 @@ final class AetherPlayerSessionController: ObservableObject {
         // 自家代理 direct.mp3 等是网盘伪装后缀（夸克极速
         // 视频伪装 mp3），不判纯音频；真音乐靠 route。
         if audioExtensions.contains(ext),
-           !PrebufferCacheService.isOwnProxyURL(url.absoluteString) {
+           !PrebufferCacheService.isOwnProxyURL(url.absoluteString),
+           !PrebufferCacheService.isLoopbackHost(url.host) {
             return StartupProfile(
                 probesize: 2 * 1024 * 1024,
                 maxAnalyzeDurationMicroseconds: 2_000_000,
@@ -3473,6 +3474,7 @@ final class AetherPlayerSessionController: ObservableObject {
             .sink { [weak self] route in
                 guard let self, self.isOwner else { return }
                 if route == .audio { self.isAudioOnly = true }
+                else if self.engine?.sourceVideoWidth ?? 0 > 0 { self.isAudioOnly = false }
                 self.refreshTracksAndFacts()
                 self.rebuildPictureInPictureController()
             }
@@ -3604,8 +3606,7 @@ final class AetherPlayerSessionController: ObservableObject {
         // 轨晚到时旧判定误进音频模式。只认引擎 route，
         // 或准备结束+时长已定仍无视频宽。
         if engine.sourceVideoWidth == 0, !engine.audioTracks.isEmpty,
-           engine.videoRoute == .audio
-            || (!isPreparing && durationSeconds > 0) {
+           engine.videoRoute == .audio {
             isAudioOnly = true
         } else if engine.sourceVideoWidth > 0 {
             isAudioOnly = false

@@ -1398,6 +1398,16 @@ class DetailViewModel: ObservableObject {
                 // 可接管/在途但领先未满 30s 不置绿；
                 // 备机失败/无备机时锚点段拉满才置绿
                 // （正式 load 命中缓存口径）。
+                // 详情预载只挂备机、无宿主拉取字节，
+                // 百分比按备机领先/30s 门推进，不恒 0。
+                if prepared.fetchedBytes == 0,
+                   let lead = AetherPlayerSessionController
+                       .standbyLeadSeconds(for: prepared.playURL),
+                   lead > 0 {
+                    PreloadProgressModel.shared.update(
+                        key: key,
+                        fraction: min(lead / 30, 0.9999))
+                }
                 let standbyPending = AetherPlayerSessionController
                     .standbyInFlight(for: prepared.playURL)
                     || AetherPlayerSessionController
