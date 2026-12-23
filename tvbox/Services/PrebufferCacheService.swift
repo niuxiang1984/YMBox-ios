@@ -175,6 +175,18 @@ final class PrebufferCacheService {
             || pathQuery.contains("format=m3u8")
     }
 
+    /// spider 回环 cenc 短剧地址：经自家代理备机
+    /// No response、正式绕代理 spider 回环直连
+    /// 291ms 出画（2026-12-23 22:10 诊断），
+    /// 备机与正式都不套自家代理直交引擎。
+    nonisolated static func isSpiderLoopbackCencURL(
+        _ urlString: String) -> Bool {
+        guard let url = validatedHTTPURL(urlString),
+              isLoopbackHost(url.host) else { return false }
+        let text = urlString.lowercased()
+        return text.contains("/spider/") && text.contains("cenc")
+    }
+
     /// 是否应套自家 playlist 缓存代理：HLS 内容且不是自家
     /// 代理地址（防套自己成环）。spider 回环 HLS 要套：
     /// 分片经 /seg 落盘、预缓存按分片拉；净化层另有回环

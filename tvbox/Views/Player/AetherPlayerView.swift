@@ -1379,6 +1379,22 @@ final class AetherPlayerSessionController: ObservableObject {
                         }
                         if !Self.standbyInFlight,
                            !Self.standbyAdoptable { break }
+                        // 备机失败/久无缓冲早放弃不等满
+                        // 12 秒（短剧备机 No response
+                        // 每集等满才转正式）。
+                        let elapsed = Self.standbyStartedAt.map {
+                            Date().timeIntervalSince($0) } ?? 0
+                        let lead = Self.standbyLeadSeconds(
+                            for: url.absoluteString) ?? 0
+                        if StandbyBufferPolicy
+                            .shouldAbandonManualWait(
+                                standbyElapsed: elapsed,
+                                leadSeconds: lead,
+                                adoptable: Self.standbyAdoptable,
+                                failed: Self.standbyFailed(
+                                    for: url.absoluteString)) {
+                            break
+                        }
                     } else {
                         if Self.standbyAdoptable { break }
                         if !Self.standbyInFlight { break }
