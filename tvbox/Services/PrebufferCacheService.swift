@@ -603,10 +603,15 @@ final class PrebufferCacheService {
             }
         }
         var fetched = 0
+        // HLS 锚点口径（2026-12-23 与直链锚点向前
+        // 连续同步）：从片头点所在片向后连续拉，
+        // 百分比只计锚点后分片；片头 0 从第 0 片。
         var index = Self.headSegmentStartIndex(
             durations: segmentDurations,
             introSeconds: introSeconds)
         if index >= endIndex { index = 0 }
+        AppDiagnosticStore.shared.appendCacheNote(
+            "HLS预载锚点向前连续 起始片\(index)/\(segmentURLs.count) 片头\(introSeconds)s 目标\(byteLimit / 1024 / 1024)MB 首段\(initialSegment)")
         var consecutiveZeroWindows = 0
         var firstZeroStatuses: [Int] = []
         // 播放中下一集 HLS 首段慢速单路

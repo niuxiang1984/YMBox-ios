@@ -81,6 +81,19 @@ final class AppDiagnosticStore: ObservableObject {
             cacheNote = String(cacheNote.suffix(4000))
         }
     }
+    /// 大领先卡顿诊断独立行（2026-12-23）：buffered
+    /// 尾/领先/缓存区间连续性/首洞/demand 块距/
+    /// droppedFrames 暴露情况，单独存防 cacheNote
+    /// 4000 字滚动冲掉，导出拼进 [缓存] 段尾。
+    @Published var stallDiagnosticNote = ""
+    func appendStallDiagnosticNote(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        stallDiagnosticNote += "\n[\(stamp)] \(line)"
+        if stallDiagnosticNote.count > 3000 {
+            stallDiagnosticNote = String(
+                stallDiagnosticNote.suffix(3000))
+        }
+    }
     /// 耗电独立段：播放会话电量/掉电速率、热状态变化时刻
     /// 及当时弹幕/预缓存/解码状态、每分钟采样汇总。
     @Published var powerNote = ""
@@ -206,7 +219,7 @@ final class AppDiagnosticStore: ObservableObject {
 
         [配置服务]
         \(configSection)
-        凭据 \(CloudDriveCredentialStore.presenceSummary)
+        凭据（配置中心为单一事实源，脱钩落点单独标注） \(CloudDriveCredentialStore.presenceSummary)
 
         [弹幕]
         \(danmakuSection)
@@ -223,6 +236,7 @@ final class AppDiagnosticStore: ObservableObject {
 
         [缓存]
         \(SparseMediaCache.shared.diagnosticSummary())\(cacheNote)
+        卡顿诊断\(stallDiagnosticNote.isEmpty ? "（无大领先卡顿记录）" : stallDiagnosticNote)
 
         [图片缓存]
         \(ImageLoader.shared.diagnosticLine)

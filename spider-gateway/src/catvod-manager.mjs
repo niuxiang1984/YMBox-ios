@@ -159,6 +159,150 @@ const CONFIG_FILE_PATTERN =
 const INVENTORY_MAX_FILES = 64;
 const INVENTORY_MAX_BYTES = 128 * 1024 * 1024;
 
+// 三根深扫（2026-12-23 cookie 脱钩批）：12-16 同 isolate
+// 删 worker 后 cwd 变 Caches/TVBox/MobileSpider，bundle
+// 硬编码 ./db.json 绕过 scopedFS 落 cwd 根，配置中心一直
+// 读写那份能播；runtime 树盘点/认领却只看
+// MobileSpiderConfig/runtime，诊断全仓全 0。旧 Swift 扫描
+// 三根（MobileSpiderConfig、Caches/TVBox/MobileSpider、
+// Caches/TVBox/SpiderGateway/runtime）整棵能读到，现把
+// 网关盘点与救援候选同样放宽到三根任意深度：只报相对
+// 层级与键数不报值，visited/matched/深度三重 cap 防爆
+// （bundles/jars/LocalBundles 都在树内）。根路径按生产
+// 形状推导（runtimeRoot=<MobileSpiderConfig>/runtime、
+// cwd=<MobileSpider>）；形状不符（桌面/测试临时目录）
+// 不自动扫，避免误扫宿主目录，测试经 scope.legacyRoots
+// 显式注入。cwd 根排第一：脱钩落点最可能在那，防配置
+// 根大树先耗完 visited cap。
+const DEEP_MAX_VISITED_PER_ROOT = 4000;
+const DEEP_MAX_STRONG = 64;
+const DEEP_MAX_WEAK = 16;
+const DEEP_MAX_DEPTH = 8;
+const DEEP_LIST_MAX = 20;
+// 救援候选不进包体目录：bundles/jars/LocalBundles 里的
+// db.json 是包内文件/模板，不是配置中心落点，合并+封存
+// 会污染凭据且改坏包体。盘点仍列出，只是不救援。
+const DEEP_CANDIDATE_SKIP_SEGMENTS = new Set(
+  ["bundles", "jars", "LocalBundles"]);
+
+function legacyScanRoots(runtimeRoot, scope = {}) {
+  if (Array.isArray(scope.legacyRoots)) {
+    return scope.legacyRoots.filter(root => root?.dir)
+      .map(root => ({ label: root.label || path.basename(root.dir),
+        dir: root.dir }));
+  }
+  const roots = [];
+  const cwd = scope.cwdRoot || process.cwd();
+  if (path.basename(cwd) === "MobileSpider") {
+    roots.push({ label: "cwd根", dir: cwd });
+    roots.push({ label: "SpiderGateway根",
+      dir: path.join(path.dirname(cwd), "SpiderGateway", "runtime") });
+  }
+  const configRoot = path.dirname(runtimeRoot);
+  if (path.basename(configRoot) === "MobileSpiderConfig") {
+    roots.push({ label: "配置根", dir: configRoot });
+  }
+  return roots;
+}
+
+function isUnderDir(file, dir) {
+  const rel = path.relative(dir, file);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+// 强匹配（db/config 落点形态）优先占 cap，弱匹配（其它
+// .json）限量，避免包体 json 淹没真正的 db.json。
+function deepMatchTier(name) {
+  const lower = name.toLowerCase();
+  if (lower.startsWith("db.json") || lower.endsWith(".db")
+      || (lower.includes("config") && lower.endsWith(".json"))) {
+    return "strong";
+  }
+  return lower.endsWith(".json") ? "weak" : null;
+}
+
+// 相对层级展示：长 hex 段（digest/configId）截 8 位，
+// 封存后缀同理，只报层级不报完整标识与值。
+function shortRel(rel) {
+  return rel.split("/").map(segment =>
+    /^[a-f0-9]{16,64}$/.test(segment) ? segment.slice(0, 8)
+      : segment.replace(/legacy-claimed-([a-f0-9]{8})[a-f0-9]*/,
+        "legacy-claimed-$1")).join("/");
+}
+
+async function deepScanRoots(roots) {
+  const strong = [];
+  const weak = [];
+  let visited = 0;
+  let truncated = 0;
+  for (const root of roots) {
+    let rootVisited = 0;
+    // BFS：浅层落点（cwd 根 db.json）先于深层包体文件命中。
+    const queue = [{ dir: root.dir, rel: "", depth: 0 }];
+    while (queue.length) {
+      const { dir, rel, depth } = queue.shift();
+      const entries = await readdir(dir, { withFileTypes: true })
+        .catch(() => []);
+      for (const entry of entries) {
+        if (rootVisited >= DEEP_MAX_VISITED_PER_ROOT) {
+          truncated += 1;
+          continue;
+        }
+        rootVisited += 1;
+        visited += 1;
+        const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
+        const file = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (depth < DEEP_MAX_DEPTH) {
+            queue.push({ dir: file, rel: entryRel, depth: depth + 1 });
+          } else {
+            truncated += 1;
+          }
+          continue;
+        }
+        // 符号链接 isFile/isDirectory 皆 false，天然跳过防环。
+        if (!entry.isFile()) continue;
+        const tier = deepMatchTier(entry.name);
+        if (!tier) continue;
+        const item = { file, rootLabel: root.label, rel: entryRel,
+          depth: depth + 1, name: entry.name, tier };
+        if (tier === "strong") {
+          if (strong.length < DEEP_MAX_STRONG) strong.push(item);
+          else truncated += 1;
+        } else if (weak.length < DEEP_MAX_WEAK) {
+          weak.push(item);
+        } else {
+          truncated += 1;
+        }
+      }
+    }
+  }
+  return { matched: [...strong, ...weak], visited, truncated };
+}
+
+// 脱钩落点分类：runtime 树外的 db.json 形态文件。
+// unowned=无归属段（cwd 根/配置根/旧网关根的无主落点，
+// 与旧池同口径认领+封存）；same=路径含当前 configId 或
+// 本仓封存（同接口救援副本，不封存）；cross=别仓段/别仓
+// 封存（隔离，只盘点，跨仓开关开且确认才复制）。
+// 64 位 hex 段是 digest 不是 configId，不算归属。
+function detachedKind(item, runtimeRoot, configId) {
+  if (isUnderDir(item.file, runtimeRoot)) return null;
+  const sealed = /^db\.json\.legacy-claimed(?:-([a-f0-9]{8,64}))?$/
+    .exec(item.name);
+  if (item.name !== "db.json" && !sealed) return null;
+  const segments = item.rel.split("/").slice(0, -1);
+  if (segments.some(segment =>
+      DEEP_CANDIDATE_SKIP_SEGMENTS.has(segment))) return null;
+  if (item.depth > 4) return null;
+  if (sealed?.[1]) return sealed[1] === configId ? "same" : "cross";
+  if (configId && segments.includes(configId)) return "same";
+  if (segments.some(segment => /^[a-f0-9]{8,63}$/.test(segment))) {
+    return "cross";
+  }
+  return "unowned";
+}
+
 function classifyConfigFile(name, ownerId, configId, inBackup) {
   const match = CONFIG_FILE_PATTERN.exec(name);
   if (!match) return name.startsWith("db.json.") ? "otherFiles" : null;
@@ -216,8 +360,11 @@ const INVENTORY_LABELS = [
   ["otherFiles", "其他db文件"]
 ];
 
-// 只读盘点：每桶文件数/键数（拒收文件键数记 0 并计拒收）。
-// 返回值不含任何凭据值；summary 可直接进诊断面包屑。
+// 只读盘点：每桶文件数/键数（拒收文件键数记 0 并计拒收），
+// 外加三根深扫相对层级清单。返回值不含任何凭据值；
+// summary 可直接进诊断面包屑。runtime 树无 db 而三根有
+// 脱钩候选时标 detachedSuspect，诊断报疑落点脱钩+层级，
+// 不再只报全 0 吓人（数据在配置中心、只是落点脱钩）。
 export async function inventoryEngineConfig(runtimeRoot, scope = {}) {
   const configId = /^[a-f0-9]{8,64}$/.test(scope.configId || "")
     ? scope.configId : "";
@@ -228,6 +375,7 @@ export async function inventoryEngineConfig(runtimeRoot, scope = {}) {
   }
   let inspectedBytes = 0;
   let truncated = 0;
+  const inspectedByFile = new Map();
   for (const [index, entry] of files.entries()) {
     const stat = buckets[entry.bucket];
     stat.files += 1;
@@ -238,19 +386,69 @@ export async function inventoryEngineConfig(runtimeRoot, scope = {}) {
       continue;
     }
     const inspected = await inspectConfigDB(entry.file);
+    inspectedByFile.set(entry.file, inspected);
     inspectedBytes += inspected.size || 0;
     if (inspected.ok) stat.keys += inspected.keys;
     else if (inspected.reason !== "missing") stat.rejected += 1;
   }
+  const roots = legacyScanRoots(runtimeRoot, scope);
+  const deepScan = roots.length
+    ? await deepScanRoots(roots)
+    : { matched: [], visited: 0, truncated: 0 };
+  const deep = [];
+  for (const item of deepScan.matched) {
+    let inspected = inspectedByFile.get(item.file);
+    if (!inspected) {
+      // 弱匹配 json 只在小文件时数键，防包体大 json 拖慢盘点。
+      const info = await stat(item.file).catch(() => null);
+      if (!info || inspectedBytes > INVENTORY_MAX_BYTES
+          || (item.tier === "weak" && info.size > 2 * 1024 * 1024)) {
+        inspected = { ok: false, reason: "skipped", size: info?.size || 0 };
+      } else {
+        inspected = await inspectConfigDB(item.file);
+        inspectedBytes += inspected.size || 0;
+      }
+    }
+    deep.push({ ...item, keys: inspected.ok ? inspected.keys : 0,
+      size: inspected.size || 0,
+      rejected: inspected.ok ? "" : inspected.reason,
+      kind: detachedKind(item, runtimeRoot, configId) });
+  }
+  const detached = deep.filter(item => item.kind && item.keys > 0);
+  const runtimeDBFiles = files
+    .filter(entry => entry.bucket !== "otherFiles").length;
+  const detachedSuspect = runtimeDBFiles === 0 && detached.length > 0;
+  const deepList = [...deep].sort((a, b) =>
+    (b.name === "db.json") - (a.name === "db.json")
+    || a.depth - b.depth || b.keys - a.keys);
+  const deepSummary = deepList.slice(0, DEEP_LIST_MAX)
+    .map(item => `${item.rootLabel}/${shortRel(item.rel)}:键${item.keys}`
+      + (item.rejected && item.rejected !== "skipped"
+        ? `/拒收${item.rejected}` : "")
+      + (item.kind ? `/${item.kind}` : ""))
+    .join(" ")
+    + (deepList.length > DEEP_LIST_MAX
+      ? ` +${deepList.length - DEEP_LIST_MAX}` : "");
   const summary = INVENTORY_LABELS
     .map(([bucket, label]) => {
       const stat = buckets[bucket];
       return `${label}${stat.files}文件/键${stat.keys}`
         + (stat.rejected ? `/拒收${stat.rejected}` : "");
     }).join(" ")
-    + (truncated ? ` 截断${truncated}` : "");
+    + (truncated ? ` 截断${truncated}` : "")
+    + (roots.length
+      ? ` 三根深扫[${deepSummary || "无"}]`
+        + (deepScan.truncated ? ` 深扫截断${deepScan.truncated}` : "")
+      : "")
+    + (detachedSuspect
+      ? ` 疑落点脱钩[${detached.map(item =>
+          `${item.rootLabel}/${shortRel(item.rel)}:键${item.keys}`)
+          .join(" ")}]`
+      : "");
   return { configId: configId.slice(0, 8), buckets,
-    totalFiles: files.length, truncated, summary };
+    totalFiles: files.length, truncated, summary,
+    deep, detached, detachedSuspect,
+    deepVisited: deepScan.visited, deepTruncated: deepScan.truncated };
 }
 
 function claimBreadcrumb(message) {
@@ -295,7 +493,9 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
   // 在备份分仓/本仓封存/别仓哪一桶。合并前盘点，报的是
   // 救援前状态。
   const inventory = configId
-    ? await inventoryEngineConfig(runtimeRoot, { configId })
+    ? await inventoryEngineConfig(runtimeRoot,
+        { configId, legacyRoots: scope.legacyRoots,
+          cwdRoot: scope.cwdRoot })
     : null;
   if (inventory) {
     claimBreadcrumb(`目标仓${configId.slice(0, 8)} 全仓盘点 `
@@ -382,6 +582,47 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
       }
     }
   }
+  // 脱钩落点救援（cwd 根 db.json 等已定位落点）：三根深扫
+  // 里 runtime 树外的 db.json 形态文件。unowned 与旧池同
+  // 口径——深合并缺项（当前仓非空优先，fillMissing）后
+  // 确认即封存带归属后缀防复活/串号，未确认只合并读取；
+  // 不加 mtime 守卫：目标仓常是新会话空壳、比脱钩真 db
+  // 新，守卫会把主救援挡死，防复活靠封存。same 是同
+  // 接口副本，受 mtime 守卫防删除复活、不封存。cross
+  // 隔离口径不变：跨仓开关默认关，开且确认才复制缺项、
+  // 源文件不封存不删除。
+  let detachedCandidates = 0;
+  const detachedLabels = new Map();
+  if (configId && inventory?.deep?.length) {
+    const seen = new Set(candidates.map(candidate => candidate.file));
+    for (const item of inventory.deep) {
+      if (!item.kind || item.file === target || seen.has(item.file)) {
+        continue;
+      }
+      const cross = item.kind === "cross";
+      if (cross && !crossWarehouse) continue;
+      const inspected = await inspectConfigDB(item.file);
+      const label = `${item.rootLabel}/${shortRel(item.rel)}`;
+      if (!inspected.ok) {
+        if (inspected.reason !== "missing") {
+          rejected.push(`脱钩${label}=${inspected.reason}`
+            + (inspected.size ? `(${inspected.size}B)` : ""));
+        }
+        continue;
+      }
+      if (item.kind === "same" && current
+          && inspected.mtimeMs < current.mtimeMs) {
+        rejected.push(`脱钩${label}:older-than-target`);
+        continue;
+      }
+      seen.add(item.file);
+      candidates.push(inspected);
+      detachedLabels.set(item.file, label);
+      detachedCandidates += 1;
+      if (item.kind === "unowned") legacyCandidates.push(inspected);
+      if (cross) crossCandidates += 1;
+    }
+  }
   // 候选按内容分优先、时间次之：空壳新 db 不能赢
   // 过有凭据的旧 db。
   candidates.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
@@ -394,13 +635,21 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
     // 无候选但当前 db 有效：滚动备份当前 db（按接口分仓）。
     if (current) await backupCurrent(target);
     if (configId) {
+      // runtime 无候选但三根有脱钩落点（拒收/别仓未开开关
+      // 等）：报疑落点脱钩+层级判层，不只报候选0吓人。
+      const detachedNote = inventory?.detached?.length
+        ? ` 疑落点脱钩[${inventory.detached.map(item =>
+            `${item.rootLabel}/${shortRel(item.rel)}:键${item.keys}`
+            + `/${item.kind}`).join(" ")}]未合并`
+        : "";
       claimBreadcrumb(`目标仓${configId.slice(0, 8)} 候选0 `
         + `当前键${current?.keys ?? 0} 确认${claimConfirmed ? 1 : 0}`
+        + detachedNote
         + (rejected.length ? ` 拒收[${rejected.join(",")}]` : ""));
     }
     return { migrated: false, backedUp: Boolean(current),
       candidates: 0, legacyCandidates: 0, sealed: 0,
-      claimConfirmed, rejected, inventory,
+      detachedCandidates, claimConfirmed, rejected, inventory,
       crossWarehouse: { enabled: crossWarehouseEnabled,
         executed: crossWarehouse, candidates: 0 } };
   }
@@ -432,7 +681,7 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
       return { migrated: false, backedUp: false, failure,
         candidates: candidates.length,
         legacyCandidates: legacyCandidates.length, sealed: 0,
-        claimConfirmed, rejected, inventory,
+        detachedCandidates, claimConfirmed, rejected, inventory,
         crossWarehouse: { enabled: crossWarehouseEnabled,
           executed: crossWarehouse, candidates: crossCandidates } };
     }
@@ -450,11 +699,13 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
   }
   if (configId) {
     const from = candidates.map(c =>
-      `${path.basename(path.dirname(c.file))}/${path.basename(c.file)}`
+      `${detachedLabels.get(c.file)
+        || `${path.basename(path.dirname(c.file))}/${path.basename(c.file)}`}`
       + `:键${c.keys}`).join(",");
     claimBreadcrumb(`目标仓${configId.slice(0, 8)} 来源[${from}] `
       + `键${beforeKeys}->${countKeys(merged)} 新增${added ? 1 : 0} `
       + `确认${claimConfirmed ? 1 : 0} 封存${sealed}/${legacyCandidates.length}`
+      + (detachedCandidates ? ` 脱钩救援${detachedCandidates}` : "")
       + (crossCandidates ? ` 跨仓候选${crossCandidates}` : "")
       + (unsealed.length ? ` 未封[${unsealed.join(",")}]` : "")
       + (rejected.length ? ` 拒收[${rejected.join(",")}]` : ""));
@@ -462,7 +713,7 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
   return { migrated: wrote, from: source.file, size: source.size,
     candidates: candidates.length,
     legacyCandidates: legacyCandidates.length, sealed, unsealed,
-    claimConfirmed, rejected, inventory,
+    detachedCandidates, claimConfirmed, rejected, inventory,
     crossWarehouse: { enabled: crossWarehouseEnabled,
       executed: crossWarehouse, candidates: crossCandidates },
     keysBefore: beforeKeys, keysAfter: countKeys(merged) };
@@ -488,6 +739,23 @@ export async function sealLegacyEngineConfig(runtimeRoot, runtimeDir, scope = {}
     if (file === target) continue;
     const candidate = await validConfigDB(file);
     if (candidate) legacyCandidates.push(candidate);
+  }
+  // 脱钩落点（cwd 根 db.json 等）未确认时只合并读取，
+  // catalog 成功确认后同样补封存防复活/串号；含键核验
+  // 不过（目标缺键）不封，留待下次会话合并。same/cross
+  // 不封：同接口副本与别仓源文件原样保留。
+  const roots = legacyScanRoots(runtimeRoot, scope);
+  if (roots.length) {
+    const seen = new Set(legacyCandidates.map(c => c.file));
+    const { matched } = await deepScanRoots(roots);
+    for (const item of matched) {
+      if (item.file === target || seen.has(item.file)) continue;
+      if (detachedKind(item, runtimeRoot, configId) !== "unowned") {
+        continue;
+      }
+      const candidate = await validConfigDB(item.file);
+      if (candidate) legacyCandidates.push(candidate);
+    }
   }
   if (!legacyCandidates.length) return { sealed: 0, unsealed: [] };
   const { sealed, unsealed } = await sealLegacyFiles(

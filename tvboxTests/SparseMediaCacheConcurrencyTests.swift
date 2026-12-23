@@ -927,8 +927,8 @@ extension SparseMediaCacheConcurrencyTests {
 extension SparseMediaCacheConcurrencyTests {
     func testPreloadInitialWorkIncludesLandingWindow() {
         // 1GB/45 分钟、片头 300 秒：落点约 113MB
-        // 块 28，窗口 27-29；工作序头块→尾块→
-        // 落点窗口→其余连头块，备机 load 全命中。
+        // 块 28，锚点退 8 从块 20 向后连续；
+        // 工作序头块→尾块→锚点连续段。
         let total: Int64 = 1024 * 1024 * 1024
         XCTAssertEqual(
             SparseMediaCache.preloadLandingBlockIndices(
@@ -940,9 +940,9 @@ extension SparseMediaCacheConcurrencyTests {
                 total: total, byteLimit: 16 * 1024 * 1024,
                 introSeconds: 300,
                 estimatedDurationSeconds: 2700),
-            [0, 255, 27, 28, 29, 1, 2, 3])
-        // 片头为 0/时长未知/时长不大于片头：不加
-        // 窗口，退回连头+尾块原序。
+            [0, 255, 20, 21, 22, 23])
+        // 片头为 0/时长未知/时长不大于片头：锚点
+        // 段退回连头，工作序头→尾→其余连头。
         for (intro, duration) in [(0, 2700.0), (300, 0.0),
                                   (300, 300.0)] {
             XCTAssertEqual(
@@ -950,16 +950,16 @@ extension SparseMediaCacheConcurrencyTests {
                     total: total, byteLimit: 16 * 1024 * 1024,
                     introSeconds: intro,
                     estimatedDurationSeconds: duration),
-                [0, 1, 2, 3, 255])
+                [0, 255, 1, 2, 3])
         }
-        // 落点已在首段内（低码率）：不重复拉窗口块。
+        // 落点已在首段内（低码率）：不重复拉锚点块。
         XCTAssertEqual(
             SparseMediaCache.preloadInitialWorkIndices(
                 total: 64 * 1024 * 1024,
                 byteLimit: 16 * 1024 * 1024,
                 introSeconds: 60,
                 estimatedDurationSeconds: 3600),
-            [0, 1, 2, 3, 15])
+            [0, 15, 1, 2, 3])
         // 短文件整集在首段内：不越尾不重复。
         XCTAssertEqual(
             SparseMediaCache.preloadInitialWorkIndices(
@@ -967,7 +967,7 @@ extension SparseMediaCacheConcurrencyTests {
                 byteLimit: 16 * 1024 * 1024,
                 introSeconds: 300,
                 estimatedDurationSeconds: 2700),
-            [0, 1, 2])
+            [0, 2, 1])
     }
 
     func testPreloadYieldCancelBackoffEscalates() {

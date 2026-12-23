@@ -1520,7 +1520,25 @@ final class SparseMediaCache: @unchecked Sendable {
         // 字节分数差，变码率错位一眼可见。
         let isFormalKey = formalKey == key
         let playheadFraction = lastPrefetchRequest?.fraction
+        lastDemandMiss = (key, index, Date())
+        // demand 块号回喂校准落点估偏（2026-12-23
+        // 项3）：备机 load/接管后正式首个贴近估落点
+        // 的 demand miss 块即实际落点附近（ep7 估
+        // 113 实 105），记为校准落点，下一轮首段/
+        // 续拉计划退 8 起拉不再偏。只校准一次且须
+        // 在估落点 ±64 块内，防 scrub 探索远读误校。
+        var calibrationNote: String?
+        if preloadAnchorCalibrated[key] == nil,
+           let estimated = preloadAnchorEstimates[key],
+           abs(index - estimated) <= 64,
+           isPreloadTargetMiss || isFormalMiss {
+            preloadAnchorCalibrated[key] = index
+            calibrationNote = "落点校准 估块\(estimated) "
+                + "demand块\(index) 估偏\(index - estimated)块 "
+                + "下一轮锚点退8从块\(max(index - Self.preloadAnchorBackoffBlocks, 0))起拉"
+        }
         lock.unlock()
+        if let calibrationNote { log(calibrationNote) }
         if isPreloadTargetMiss {
             let stopped = cancelPreloadOwnedFlights(
                 onlyKey: key, excludingIndex: index)
@@ -2054,6 +2072,16 @@ final class SparseMediaCache: @unchecked Sendable {
     }
     private var headPrefetchStates: [String: HeadPrefetchState] = [:]
     private var lastHeadPrefetchKey: String?
+    /// 锚点落点估算/校准（2026-12-23）：计划时记
+    /// 估落点块，备机/正式 demand miss 首块回喂为
+    /// 校准落点，下一轮首段/续拉计划按校准落点
+    /// 退 8 起拉；估偏块数进诊断。key=集键哈希。
+    private var preloadAnchorEstimates: [String: Int64] = [:]
+    private var preloadAnchorCalibrated: [String: Int64] = [:]
+    /// 最近 demand miss（大领先卡顿诊断：demand 块
+    /// 与播放点块差、是否落在已缓存连续段内）。
+    private var lastDemandMiss: (key: String, index: Int64,
+                                 at: Date)?
 
     func noteUpstreamReceived(bytes: Int64) {
         guard bytes > 0 else { return }
@@ -2768,19 +2796,20 @@ final class SparseMediaCache: @unchecked Sendable {
         return max(0, Double(bytes) / rate - elapsed)
     }
 
-    /// 预载块计划（2026-12-21 用户定）：从文件头
-    /// 连续拉满目标（150MB），不再估算片头落点
-    /// 窗口——落点字节按总长×片头秒/时长估算
-    /// 误差可达 20 块，窗口盖不住实际落点、
-    /// 预载拉满切集仍缓冲（19:49 诊断第 2 集
-    /// 窗口起始块 42、实际落点块 34/35）。
-    /// 连头连续拉，落点在 150MB 内必然命中；
-    /// 首段 16MB 从头连续外加落点窗口 ±1 块
-    /// （项3：片头 300 秒落点远在 16MB 外，备机
-    /// load 落点现拉抢 spider No response；
-    /// 窗口只作首段补充不替代连头，估偏由续拉
-    /// 连头补齐兜底），续拉补齐到目标
-    /// （已落盘块复用计数不重拉）。
+    /// 预载块计划（2026-12-23 锚点落点向前连续）：
+    /// 片头>0 时首段/续拉不再文件头连续+落点±1
+    /// 窗口——百度原画 ep7 片头 234s 估落点块 113、
+    /// 实际 demand 块 105 偏 8 块，续拉 66MB 全拉
+    /// 文件头、落点前方无连续段，备机缓冲 235s
+    /// 领先 1s 接管即卡。改从估落点块退 8 块起
+    /// 向后连续拉（退 8 吸收估偏+demux 回读），
+    /// 连续段盖住落点并向前延伸；头块/尾块只作
+    /// 容器探测辅助块另拉、不计百分比。片头为 0
+    /// 或时长未知保持文件头连续（落点即头）。
+    /// demand miss 块号回喂校准估偏（见
+    /// noteDemandMiss 校准段），下一轮计划按校准
+    /// 落点退 8 起拉。百分比只计锚点连续段字节，
+    /// 与就绪口径同步（头/尾辅助块不虚报进度）。
     /// 预载拉块路数：首段单路（限速线多连接瓜分
     /// 带宽、整块凑不满），续拉 4 路冲总量。
     static func preloadLanes(initialSegment: Bool) -> Int {
@@ -2796,66 +2825,107 @@ final class SparseMediaCache: @unchecked Sendable {
         return Array(0..<min(budget, lastIndex + 1))
     }
 
-    /// 首段落点窗口块（项3）：片头点字节位置按
-    /// 总长×片头秒/估算时长（本集时长估下一集）
-    /// 定位，取落点块 ±1。旧首段只连头拉 16MB，
-    /// 片头 300 秒落点远在 16MB 外，备机 load 在
-    /// 落点未命中现拉、与宿主续拉/正式播放抢
-    /// spider 单连接 No response 回退直连，续拉
-    /// 又被防双拉停掉只剩 16MB。落点窗口先落盘，
-    /// 备机 load 头/尾/落点全命中缓存不现拉。
-    /// 估算误差由 ±1 块（12MB 窗）吸收一部分，
-    /// 变码率大偏差仍可能偏出窗外，续拉补齐兜底；
-    /// 片头为 0/时长未知/落点已在首段内不加块。
+    /// 锚点回退块数：估落点退 8 块（32MB）起拉，
+    /// 吸收变码率估偏（ep7 偏 8 块）与 demux 在
+    /// 落点前回读索引/关键帧的余量。
+    static let preloadAnchorBackoffBlocks: Int64 = 8
+
+    /// 估落点块（纯函数）：片头点字节位置按
+    /// 总长×片头秒/估算时长（本集时长估下一集）。
+    /// 片头为 0/时长未知返回 nil（文件头连续）。
+    static func preloadLandingBlock(
+        total: Int64, introSeconds: Int,
+        estimatedDurationSeconds: Double) -> Int64? {
+        guard total > 0, introSeconds > 0,
+              estimatedDurationSeconds > Double(introSeconds)
+        else { return nil }
+        let landingByte = Double(total)
+            * Double(introSeconds) / estimatedDurationSeconds
+        return min(Int64(landingByte) / blockSize,
+                   (total - 1) / blockSize)
+    }
+
+    /// 旧落点±1 窗口（保留纯函数兼容既有测试/
+    /// 诊断口径；计划已改锚点向前连续，不再用它
+    /// 派发）。
     static func preloadLandingBlockIndices(
         total: Int64, introSeconds: Int,
         estimatedDurationSeconds: Double) -> [Int64] {
-        guard total > 0, introSeconds > 0,
-              estimatedDurationSeconds > Double(introSeconds)
+        guard let landing = preloadLandingBlock(
+            total: total, introSeconds: introSeconds,
+            estimatedDurationSeconds: estimatedDurationSeconds)
         else { return [] }
-        let landingByte = Double(total)
-            * Double(introSeconds) / estimatedDurationSeconds
-        let landing = Int64(landingByte) / blockSize
         let lastIndex = (total - 1) / blockSize
         return [landing - 1, landing, landing + 1]
             .filter { $0 >= 0 && $0 <= lastIndex }
     }
 
-    /// 首段工作序（纯函数）：头块→尾块→落点窗口
-    /// →其余连头块。单路串行时切集提前消费也先
-    /// 有容器头/尾索引/起播落点；落点已在连头
-    /// 计划内时退回连头+尾块原序不重复拉。
+    /// 锚点计划（纯函数）：片头>0 从估落点（或
+    /// demand 校准落点）退 8 块向后连续拉
+    /// byteLimit 预算块；endFraction<1 时不越片尾
+    /// 开始块。片头 0/时长未知退回文件头连续。
+    static func preloadAnchorBlockIndices(
+        total: Int64, byteLimit: Int, introSeconds: Int,
+        estimatedDurationSeconds: Double,
+        calibratedLandingBlock: Int64? = nil,
+        endFraction: Double = 1) -> [Int64] {
+        guard total > 0, byteLimit > 0 else { return [] }
+        let landing = calibratedLandingBlock
+            ?? preloadLandingBlock(
+                total: total, introSeconds: introSeconds,
+                estimatedDurationSeconds:
+                    estimatedDurationSeconds)
+        guard let landing else {
+            return preloadBlockIndices(
+                total: total, byteLimit: byteLimit)
+        }
+        let budget = max(
+            (Int64(byteLimit) + blockSize - 1) / blockSize, 1)
+        let lastIndex = (total - 1) / blockSize
+        let start = max(
+            landing - preloadAnchorBackoffBlocks, 0)
+        var end = min(start + budget - 1, lastIndex)
+        if endFraction < 1 {
+            let endBlock = Int64(
+                Double(total)
+                    * min(max(endFraction, 0), 1)) / blockSize
+            end = min(end, max(endBlock, start))
+        }
+        guard end >= start else { return [start] }
+        return Array(start...end)
+    }
+
+    /// 首段工作序（纯函数）：头块→尾块→锚点连续
+    /// 段。单路串行时切集提前消费也先有容器头/
+    /// 尾索引，再拉落点前方连续段；片头 0 时锚点
+    /// 段即连头段，工作序头→尾→其余连头。
     static func preloadInitialWorkIndices(
         total: Int64, byteLimit: Int, introSeconds: Int,
-        estimatedDurationSeconds: Double) -> [Int64] {
-        let base = preloadBlockIndices(
-            total: total, byteLimit: byteLimit)
-        guard total > 0, !base.isEmpty else { return base }
+        estimatedDurationSeconds: Double,
+        calibratedLandingBlock: Int64? = nil) -> [Int64] {
+        let plan = preloadAnchorBlockIndices(
+            total: total, byteLimit: byteLimit,
+            introSeconds: introSeconds,
+            estimatedDurationSeconds: estimatedDurationSeconds,
+            calibratedLandingBlock: calibratedLandingBlock)
+        guard total > 0, !plan.isEmpty else { return plan }
         let lastIndex = (total - 1) / blockSize
-        let landing = preloadLandingBlockIndices(
-            total: total, introSeconds: introSeconds,
-            estimatedDurationSeconds: estimatedDurationSeconds)
-            .filter { !base.contains($0) && $0 != lastIndex }
-        guard !landing.isEmpty else {
-            return base.contains(lastIndex)
-                ? base : base + [lastIndex]
-        }
         var work: [Int64] = []
         func appendUnique(_ index: Int64) {
             if !work.contains(index) { work.append(index) }
         }
-        appendUnique(base[0])
+        appendUnique(0)
         appendUnique(lastIndex)
-        landing.forEach(appendUnique)
-        base.forEach(appendUnique)
+        plan.forEach(appendUnique)
         return work
     }
 
-    /// 预载片头走稀疏缓存块：已落盘块直接复用计数，
-    /// 缺块经单飞拉取落盘（含尾块供 MKV 索引探测），
-    /// 不再与正式播放/缓存预拉重复拉同一片头。
-    /// 块计划见 preloadBlockIndices（连头连续）。
-    /// 返回已备字节数（文件头连续块+尾块），
+    /// 预载走稀疏缓存块：已落盘块直接复用计数，
+    /// 缺块经单飞拉取落盘（含头/尾辅助块供容器
+    /// 探测），不再与正式播放/缓存预拉重复拉。
+    /// 块计划见 preloadAnchorBlockIndices（落点
+    /// 退 8 向前连续，片头 0 连头）。
+    /// 返回已备字节数（只计锚点连续段），
     /// 不可缓存返回 0。
     func prefetchHeadBlocks(
         identity: String, upstreamString: String,
@@ -2887,35 +2957,42 @@ final class SparseMediaCache: @unchecked Sendable {
             return 0
         }
         let total = validated.total
-        // 下一集预缓存终点：片尾开始处（按本集
-        // 时长比例估下一集同位置），不拉片尾
-        // 段；首段预载 endFraction=1 不受影响。
-        let endBytes = endFraction < 1
-            ? Int(Double(total)
-                  * min(max(endFraction, 0), 1))
-            : byteLimit
-        let planByteLimit = min(byteLimit, max(endBytes, 0))
-        let plan = Self.preloadBlockIndices(
-            total: total, byteLimit: planByteLimit)
-        // 首段加片头落点窗口（项3，见
-        // preloadInitialWorkIndices）：备机 load
-        // 落点命中缓存不现拉抢 spider；续拉仍连头
-        // 连续补齐，落点块已落盘复用计数不重拉。
-        var work: [Int64]
-        if initialSegment {
-            work = Self.preloadInitialWorkIndices(
-                total: total, byteLimit: planByteLimit,
-                introSeconds: introSeconds,
-                estimatedDurationSeconds:
-                    estimatedDurationSeconds)
-        } else {
-            work = plan
-            let lastIndex = (total - 1) / Self.blockSize
-            if lastIndex >= 0, !work.contains(lastIndex) {
-                work.append(lastIndex)
-            }
+        // 锚点落点向前连续（2026-12-23）：首段与
+        // 续拉同计划——片头>0 从估/校准落点退 8
+        // 块向后连续拉，endFraction 截到片尾开始
+        // 块；片头 0 文件头连续。头/尾辅助块另拉
+        // 供容器探测，不计百分比/已备字节。
+        lock.lock()
+        let calibratedLanding =
+            preloadAnchorCalibrated[key]
+        lock.unlock()
+        let estimatedLanding = Self.preloadLandingBlock(
+            total: total, introSeconds: introSeconds,
+            estimatedDurationSeconds: estimatedDurationSeconds)
+        if let estimatedLanding {
+            lock.lock()
+            preloadAnchorEstimates[key] = estimatedLanding
+            lock.unlock()
         }
-        log("预载连头连续 计划块\(plan.count) 工作块\(work.count) 起始块0 目标\(byteLimit / 1024 / 1024)MB\(initialSegment && introSeconds > 0 ? " 片头落点\(introSeconds)s估时长\(Int(estimatedDurationSeconds))s" : "")")
+        let plan = Self.preloadAnchorBlockIndices(
+            total: total, byteLimit: byteLimit,
+            introSeconds: introSeconds,
+            estimatedDurationSeconds: estimatedDurationSeconds,
+            calibratedLandingBlock: calibratedLanding,
+            endFraction: endFraction)
+        let planSet = Set(plan)
+        var work: [Int64] = []
+        func appendWork(_ index: Int64) {
+            if !work.contains(index) { work.append(index) }
+        }
+        appendWork(0)
+        appendWork((total - 1) / Self.blockSize)
+        plan.forEach(appendWork)
+        let landingNote = (calibratedLanding
+            ?? estimatedLanding).map {
+            " 落点块\($0)\(calibratedLanding != nil ? "(校准)" : "(估)")"
+        } ?? ""
+        log("预载锚点向前连续 计划块\(plan.count) 工作块\(work.count) 起始块\(plan.first ?? 0)\(landingNote) 目标\(byteLimit / 1024 / 1024)MB 首段\(initialSegment)\(introSeconds > 0 ? " 片头\(introSeconds)s估时长\(Int(estimatedDurationSeconds))s" : " 片头0连头")")
         // 首段单路串行（20:35 诊断后用户定）：百度
         // 限速总带宽被多连接瓜分，118 秒无一整块
         // 落盘记 0KB。单路把全部带宽给块 0，首块
@@ -2981,6 +3058,10 @@ final class SparseMediaCache: @unchecked Sendable {
                                 yieldUntilHealthy:
                                     yieldUntilHealthy,
                                 onPartial: { received in
+                                    // 百分比只计锚点连续段：
+                                    // 头/尾辅助块不虚报进度。
+                                    guard planSet.contains(index)
+                                    else { return }
                                     if let report = tracker
                                         .notePartial(
                                             index: index,
@@ -2997,8 +3078,10 @@ final class SparseMediaCache: @unchecked Sendable {
             while let (index, bytes, state, cancelled)
                 = await group.next() {
                 inFlight -= 1
-                prepared = tracker.noteFinished(
-                    index: index, bytes: bytes)
+                if planSet.contains(index) {
+                    prepared = tracker.noteFinished(
+                        index: index, bytes: bytes)
+                }
                 completed += 1
                 if let state, breakState == nil {
                     breakState = state
@@ -3932,6 +4015,101 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 拉，已缓存块跳过不重拉。预载下一集期间闸门挂起
     /// 让路。开关关不拉。切后台申请有限后台时间，系统
     /// 回收即停，回前台由播放器再次调用续拉。
+    /// 大领先卡顿诊断（2026-12-23 项4）：已缓存
+    /// 区间连续性（段数/播放点起连续到哪/首洞块）、
+    /// 最近 demand 块与播放点估块差。领先 82.6s 仍
+    /// 卡 -1001 疑洞：bufferedPosition 是引擎缓冲
+    /// 尾，中间有洞时尾领先虚高，本行区分真连续
+    /// 与洞后虚高。HLS 只报区间段数。
+    func cacheContinuityNote(proxyURL: String?,
+                             positionFraction: Double) -> String {
+        guard let key = resolvedKey(forPlaybackURL: proxyURL),
+              let ctx = context(forKey: key) else {
+            return "缓存连续性 无登记集"
+        }
+        let ranges = allCachedFractions(proxyURL: proxyURL)
+        lock.lock()
+        let miss = lastDemandMiss
+        let calibrated = preloadAnchorCalibrated[key]
+        let estimated = preloadAnchorEstimates[key]
+        lock.unlock()
+        var note = "缓存区间\(ranges.count)段"
+        if !ranges.isEmpty {
+            note += " [" + ranges.prefix(6).map {
+                "\(Int($0.lowerBound * 100))-\(Int($0.upperBound * 100))%"
+            }.joined(separator: ",") + "]"
+        }
+        if !ctx.isHLS, let meta = loadMeta(key), meta.total > 0 {
+            let playBlock = Int64(
+                min(max(positionFraction, 0), 1)
+                    * Double(meta.total)) / Self.blockSize
+            func expected(_ index: Int64) -> Int64 {
+                min(Self.blockSize,
+                    meta.total - index * Self.blockSize)
+            }
+            // 播放点块起向前扫连续段（封顶 512 块防
+            // 诊断本身扫整集），首洞即连续性断点。
+            var cursor = playBlock
+            let cap = min(playBlock + 512,
+                          (meta.total - 1) / Self.blockSize)
+            while cursor <= cap,
+                  hasBlock(key: key, index: cursor,
+                           expected: expected(cursor)) {
+                cursor += 1
+            }
+            note += " 播放点估块\(playBlock) 连续到块\(cursor - 1)"
+                + (cursor <= cap
+                    ? " 首洞块\(cursor)(距播放点\(cursor - playBlock)块)"
+                    : " 连续512块+无洞")
+            if let miss, miss.key == key {
+                note += " 最近demand块\(miss.index)"
+                    + " 距播放点\(miss.index - playBlock)块"
+                    + " \(Int(Date().timeIntervalSince(miss.at)))s前"
+            } else {
+                note += " 最近demand 无同集记录"
+            }
+        }
+        if let estimated {
+            note += " 落点估块\(estimated)"
+                + (calibrated.map { " 校准块\($0) 估偏\($0 - estimated)" }
+                   ?? " 未校准")
+        }
+        return note
+    }
+
+    /// 接管后正式预缓存立即重启（2026-12-23 项3）：
+    /// 清恢复冷却/健康保持/未拉满守卫后以播放点
+    /// 锚 forceRestart，消接管后 28s 空窗（旧版
+    /// 健康门武装+领先 1s，5 秒轮询被保持期挡住，
+    /// 领先耗尽才重启）。只清本集守卫，不动预载
+    /// 闸门（闸门在时 startPrefetch 仍挂起排队，
+    /// 闸门归零从最新点恢复）。
+    func restartPrefetchAfterTakeover(
+        proxyURL: String?, positionFraction: Double,
+        playing: Bool, range: ClosedRange<Double>,
+        durationSeconds: Double) {
+        if let key = resolvedKey(forPlaybackURL: proxyURL) {
+            lock.lock()
+            prefetchResumeCooldownUntil = .distantPast
+            prefetchHealthHoldUntil = .distantPast
+            prefetchHealthGateArmed = false
+            if incompletePrefetchKey == key {
+                incompletePrefetchKey = nil
+            }
+            if capStoppedKey == key { capStoppedKey = nil }
+            if prefetchCompletedKey == key {
+                prefetchCompletedKey = nil
+            }
+            lock.unlock()
+        }
+        log("接管后正式预缓存立即重启 播放点\(Int(min(max(positionFraction, 0), 1) * 100))% 清冷却/健康保持")
+        startPrefetch(proxyURL: proxyURL,
+                      positionFraction: positionFraction,
+                      playing: playing, forceRestart: true,
+                      range: range,
+                      durationSeconds: durationSeconds)
+    }
+
     func startPrefetch(proxyURL: String?, positionFraction: Double,
                        playing: Bool = false,
                        forceRestart: Bool = false,
@@ -5914,6 +6092,8 @@ final class SparseMediaCache: @unchecked Sendable {
         let inflight = inflightBlocks.count
         let concurrency = prefetchConcurrencyLimit
         let headStates = headPrefetchStates
+        let anchorEstimates = preloadAnchorEstimates
+        let anchorCalibrated = preloadAnchorCalibrated
         let lastHeadKey = lastHeadPrefetchKey
         let deleteSnapshot = lastDeleteSnapshot
         let suppressed = blockFailureSuppressed
@@ -6002,6 +6182,14 @@ final class SparseMediaCache: @unchecked Sendable {
                     + " 总长\(head.totalBytes / 1024 / 1024)MB"
                     + " 状态\(head.state)"
                     + " 更新\(Int(Date().timeIntervalSince(head.updatedAt)))s前")
+            }
+            if let estimated = anchorEstimates[ctx.key] {
+                lines.append(
+                    " 锚点落点 估块\(estimated)"
+                    + (anchorCalibrated[ctx.key].map {
+                        " 校准块\($0) 估偏\($0 - estimated)块"
+                    } ?? " 未校准")
+                    + " 退8起拉")
             }
         }
         if ctxs.isEmpty, let lastHeadKey,

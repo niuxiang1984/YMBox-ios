@@ -701,30 +701,11 @@ struct DetailEpisodeSheet: View {
         .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
     }
 
-    /// 集号提取（移植 Android EpisodeMatcher.extractEpisodeNumber）：
-    /// 去括号注/年份/清晰度编码后匹配 ep/第/e/分隔符 + 数字，
-    /// 兜底全串数字拼接；提取不到返回 nil。
+    /// 集号提取：共用 EpisodeNumberParser（文件名/SxxExx/
+    /// 第X集/EP/E 语义档优先，规格数字与长串不误认）；
+    /// 提取不到返回 nil，调用方回退列表序号。
     static func extractEpisodeNumber(from name: String) -> Int? {
-        var text = name
-        text = text.replacingOccurrences(
-            of: "\\[.*?\\]|\\(.*?\\)", with: "", options: .regularExpression)
-        text = text.replacingOccurrences(
-            of: "\\b(19|20)\\d{2}\\b", with: "", options: .regularExpression)
-        text = text.lowercased().replacingOccurrences(
-            of: "2160p|1080p|720p|480p|4k|h26[45]|x26[45]|mp4",
-            with: "", options: .regularExpression)
-        if let regex = try? NSRegularExpression(
-            pattern: "(?:ep|第|e|[-.\\s])\\s?(\\d{1,4})",
-            options: [.caseInsensitive]
-        ), let match = regex.firstMatch(
-            in: text, range: NSRange(text.startIndex..., in: text)
-        ), match.numberOfRanges > 1,
-           let range = Range(match.range(at: 1), in: text),
-           let number = Int(text[range]) {
-            return number
-        }
-        let digits = text.filter { $0.isNumber }
-        return digits.isEmpty ? nil : Int(digits)
+        EpisodeNumberParser.parse(name)
     }
 }
 

@@ -435,6 +435,14 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 重算与接管 seek/play 叠加（2026-12-22 接管后
     /// SIGABRT 嫌疑之一）。
     private var firstFrameRecordedGeneration = -1
+    /// 接管后正式预缓存待重启代次：接管时时长未知
+    /// 先记下，duration sink/recordFirstFrame 补
+    /// 立即重启，不等 5 秒轮询（28s 空窗）。
+    private var pendingTakeoverPrefetchGeneration = -1
+    /// 正式预缓存启动面包屑已记代次（防轮询刷屏）。
+    private var prefetchStartBreadcrumbGeneration = -1
+    /// 大领先卡顿诊断节流时刻。
+    private var lastStallDiagnosticAt = Date.distantPast
     /// 备机接管待补 seek（续播点≠备机片头点）：
     /// finishAdoptedStandby 里先 await seek 再 play，
     /// 不在 adopt 内起 seekTask 与紧随的 play 并发
@@ -516,8 +524,37 @@ final class AetherPlayerSessionController: ObservableObject {
     // （预拉缓存喂 load），诊断 [预载] 记备机结果。
     private static var standbyEngine: AetherEngine?
     private static var standbyURLString: String?
+    /// 就绪（2026-12-23 领先门）：缓冲到起播点+30s
+    /// 才标就绪（百分比 100% 变绿/自动切集接管认
+    /// 它）。旧版起播点+2s 即就绪，百度原画备机
+    /// 缓冲 235s 领先 1s 接管即卡。
     private static var standbyReady = false
+    /// 可接管：load 完成且缓冲≥起播点+2s（或首帧）。
+    /// 手动切集/点播不拦、立即接管；自动切集等
+    /// 就绪（领先 30s）或超时走正式 load。
+    private static var standbyAdoptable = false
+    /// 备机集号（面包屑带集号；-1 未知）。
+    private static var standbyEpisodeIndex = -1
+    /// 当前正式集号（DetailViewModel 起播时登记，
+    /// 接管后 play/首帧/预缓存/看门狗面包屑用）。
+    private static var breadcrumbEpisodeIndex = -1
     private static var standbyTask: Task<Void, Never>?
+
+    /// 接管就绪领先门秒数（起播点后须缓冲满）。
+    static let standbyLeadGateSeconds: Double = 30
+    /// 自动切集等领先门超时：到期未达标取消备机
+    /// 走正式 load（正式预缓存播放点锚立即重启，
+    /// 不再领先 1s 接管卡死）。
+    static let standbyLeadWaitTimeoutSeconds: Double = 12
+
+    static func noteEpisodeIndex(_ index: Int) {
+        breadcrumbEpisodeIndex = index
+    }
+
+    static var breadcrumbEpisodeText: String {
+        breadcrumbEpisodeIndex >= 0
+            ? "第\(breadcrumbEpisodeIndex + 1)集" : "集号未知"
+    }
     /// 备机 load 的起播点（片头跳过点）：切集起播点与之
     /// 一致时接管零 seek；不一致接管后 seek 补齐，不再
     /// 因起播点 >0 整段跳过接管走正式 load（自动切集
@@ -534,6 +571,13 @@ final class AetherPlayerSessionController: ObservableObject {
     private static var standbyDirectFallbackURLString: String?
     private static var standbyGeneration = 0
     private static var standbyWatchdog: Task<Void, Never>?
+    /// 自动切集标记：ended 上报被宿主接受时置位，
+    /// 下一次 play 消费（30 秒内有效）。片尾跳过
+    /// 走 PlayerView onPlaybackEnded 不经此处，靠
+    /// play 入口旧集剩余≤片尾窗的启发式兜底（见
+    /// play 内判定注释）。手动下一集/选集不置位，
+    /// 领先门不拦手动接管。
+    private static var nextPlayAutoSwitchAt: Date?
 
     /// 诊断秒数安全转换：bufferedPosition/起播点为 NaN
     /// 或无穷时 Int() 直接 SIGTRAP（切集闪退嫌疑），
@@ -546,7 +590,10 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 取消备机（等备机超时转正式 load / 备机 load 超时）：
     /// 停引擎断流量，不与正式 load 双拉耗电耗流量。
     static func cancelStandby(reason: String) {
-        guard standbyInFlight || standbyEngine != nil else { return }
+        guard standbyInFlight || standbyAdoptable
+            || standbyEngine != nil else { return }
+        CrashLogStore.breadcrumb(
+            "备机取消 第\(standbyEpisodeIndex + 1)集 standbyGen=\(standbyGeneration) 原因\(reason) 就绪\(standbyReady) 可接管\(standbyAdoptable) 缓冲到\(standbyEngine.map { safeSeconds($0.clock.bufferedPosition) } ?? 0)s")
         standbyGeneration += 1
         standbyWatchdog?.cancel()
         standbyWatchdog = nil
@@ -556,6 +603,8 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyEngine = nil
         standbyURLString = nil
         standbyReady = false
+        standbyAdoptable = false
+        standbyEpisodeIndex = -1
         standbyInFlight = false
         standbyDirectFallbackURLString = nil
         standbyStartPosition = 0
@@ -567,6 +616,24 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 预拉 0KB 且备机未就绪的命中是死地址，不消费）。
     static func standbyReady(for urlString: String) -> Bool {
         standbyReady && standbyURLString == urlString
+    }
+
+    /// 备机可接管（领先未满 30s 也可手动接管）：
+    /// 百分比 100% 判定用——可接管但未就绪时不
+    /// 置绿，等领先门达标。
+    static func standbyAdoptable(for urlString: String) -> Bool {
+        standbyAdoptable && standbyURLString == urlString
+    }
+
+    /// 备机当前缓冲领先秒数（缓冲尾-起播点），
+    /// 无备机返回 nil。诊断/领先门判读用。
+    static func standbyLeadSeconds(
+        for urlString: String) -> Double? {
+        guard standbyURLString == urlString,
+              let engine = standbyEngine else { return nil }
+        let buffered = engine.clock.bufferedPosition
+        guard buffered.isFinite else { return nil }
+        return max(buffered - standbyStartPosition, 0)
     }
 
     static func standbyFailed(for urlString: String) -> Bool {
@@ -652,10 +719,11 @@ final class AetherPlayerSessionController: ObservableObject {
         let form = standbyURLString.map {
             addressForm($0)
         } ?? "无"
-        return "备机 就绪\(standbyReady) 在途\(standbyInFlight)"
+        return "备机 就绪\(standbyReady) 可接管\(standbyAdoptable) 在途\(standbyInFlight)"
             + " 失败地址\(standbyFailedURLString != nil)"
             + " 起播点\(safeSeconds(standbyStartPosition))s"
             + " 缓冲到\(standbyEngine.map { safeSeconds($0.clock.bufferedPosition) } ?? 0)s"
+            + " 领先\(standbyEngine.map { safeSeconds($0.clock.bufferedPosition - standbyStartPosition) } ?? 0)s/门\(Int(standbyLeadGateSeconds))s"
             + " 形态\(form)"
             + " 地址\(standbyURLString.map { AppDiagnosticStore.maskedURL($0) } ?? "无")"
     }
@@ -673,7 +741,8 @@ final class AetherPlayerSessionController: ObservableObject {
                                startPosition: Double = 0,
                                showKeys: [String] = [],
                                identityURLString: String? = nil,
-                               fallbackURLString: String? = nil) {
+                               fallbackURLString: String? = nil,
+                               episodeIndex: Int = -1) {
         // 备机身份地址=预备登记地址（自家代理），
         // 实际 load 地址可为回退直连：接管/就绪判定
         // 认身份地址，引擎读直连不影响消费命中。
@@ -681,13 +750,16 @@ final class AetherPlayerSessionController: ObservableObject {
         // 同地址已就绪/在途不重启：重复触发曾取消重 load，
         // 备机永远差几秒就绪、切集只能等超时转正式 load。
         if standbyURLString == identity,
-           standbyReady || standbyInFlight { return }
+           standbyReady || standbyAdoptable
+            || standbyInFlight { return }
         cancelStandby(reason: "换备机目标")
         standbyFailedURLString = nil
         standbyDirectFallbackURLString = nil
         standbyGeneration += 1
         let generation = standbyGeneration
         standbyReady = false
+        standbyAdoptable = false
+        standbyEpisodeIndex = episodeIndex
         standbyInFlight = true
         standbyStartPosition = startPosition.isFinite ? max(startPosition, 0) : 0
         standbyURLString = identity
@@ -695,9 +767,9 @@ final class AetherPlayerSessionController: ObservableObject {
         // 挂住与没启动在诊断里分不开（采集 HLS 备机
         // 17 秒未就绪无任何记录，2026-12-15 诊断）。
         AppDiagnosticStore.shared.appendPreloadNote(
-            "备机预load开始 \(source) 起播点\(safeSeconds(standbyStartPosition))s")
+            "备机预load开始 \(source) 第\(episodeIndex + 1)集 起播点\(safeSeconds(standbyStartPosition))s 领先门\(Int(standbyLeadGateSeconds))s")
         CrashLogStore.breadcrumb(
-            "备机预load开始 \(source) 起播点\(safeSeconds(standbyStartPosition))s")
+            "备机预load开始 \(source) 第\(episodeIndex + 1)集 standbyGen=\(generation) 起播点\(safeSeconds(standbyStartPosition))s")
         // 备机 load 期间缓存预拉让路（闸门租约，load 结束
         // 释放并恢复被挂起的预拉），防抢连接拖慢备机。
         let gate = SparseMediaCache.shared.beginPreloadPriority()
@@ -709,8 +781,14 @@ final class AetherPlayerSessionController: ObservableObject {
             try? await Task.sleep(nanoseconds: UInt64(
                 StandbyBufferPolicy.watchdogSeconds * 1_000_000_000))
             guard !Task.isCancelled,
-                  standbyGeneration == generation,
-                  standbyInFlight, !standbyReady else { return }
+                  standbyGeneration == generation else { return }
+            // 看门狗判定面包屑（只加日志）：可接管
+            // 备机不拆（领先未满 30s 保留手动接管/
+            // 自动切等达标），未可接管才判死拆机。
+            CrashLogStore.breadcrumb(
+                "备机看门狗判定 \(source) 第\(standbyEpisodeIndex + 1)集 standbyGen=\(generation) 在途\(standbyInFlight) 就绪\(standbyReady) 可接管\(standbyAdoptable) 缓冲到\(standbyEngine.map { safeSeconds($0.clock.bufferedPosition) } ?? 0)s 判定\(standbyInFlight && !standbyReady && !standbyAdoptable ? "拆机" : "保留")")
+            guard standbyInFlight, !standbyReady,
+                  !standbyAdoptable else { return }
             cancelStandby(reason: "\(source)预load超\(Int(StandbyBufferPolicy.watchdogSeconds))秒")
         }
         standbyTask = Task { @MainActor in
@@ -736,7 +814,8 @@ final class AetherPlayerSessionController: ObservableObject {
                     startPosition: startPosition,
                     showKeys: showKeys,
                     identityURLString: identity,
-                    fallbackURLString: nil)
+                    fallbackURLString: nil,
+                    episodeIndex: episodeIndex)
                 // 递归调用内 cancelStandby 会清标记，
                 // 返回后（同主线程、无交错）再置位。
                 Self.standbyDirectFallbackURLString = identity
@@ -847,8 +926,15 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 数值与 PreloadProgressMath
                 // .nextEpisodeStandbyBufferByteLimit
                 // 保持一致（500MB）。
+                // 详情备机窗 4→32 段（2026-12-23 领先
+                // 门）：4 段缓冲领先够不到起播+30s，
+                // 就绪永不标、百分比永不变绿；32 段
+                // 盖住 30s 门（段时长未知留余量），
+                // 详情无正式播放竞争。接管后整集保留
+                // 32 段窗（正式 6/10），producer 更靠
+                // 前，真机盯耗电/内存。
                 options.forwardBufferSegments =
-                    source == "预载下一集" ? 2700 : 4
+                    source == "预载下一集" ? 2700 : 32
                 if source == "预载下一集" {
                     options.sessionCacheByteBudget =
                         500 * 1024 * 1024
@@ -888,32 +974,63 @@ final class AetherPlayerSessionController: ObservableObject {
                 }
                 engine.pause()
                 // load 返回只代表 playlist/容器探通，不代表
-                // 分片拉得到：夸克极速 HLS 分片上游 400 时
-                // load 照样返回、缓冲恒 0，旧版等 1.5 秒
-                // 到期无条件标就绪，预载 0KB 显示 100%、
-                // 切集消费死地址首帧永不到（2026-12-20
-                // 《心诉》第4集 nativeItemFailed）。
-                // 就绪须有真实缓冲（起播点+2 秒）或首帧，
-                // 不挂假 100%。但 6 秒无缓冲不再判失败
-                // 拆机：同一引擎继续缓冲到 120 秒（备机
-                // 不拆，StandbyBufferPolicy），慢分片攒
-                // 够即就绪；期间在途标记保持，watch/
-                // 调度不重试不重备。首查点先释放优先
-                // 闸门，久等不堵预缓存/续拉恢复。
+                // 分片拉得到（2026-12-20《心诉》第4集）。
+                // 两档（2026-12-23 领先门）：缓冲≥起播+2s
+                // 或首帧=可接管（手动不拦）；缓冲≥起播
+                // +30s=就绪（百分比变绿/自动切接管）。
+                // 短集/续播近尾领先目标钳到时长-1。
+                // 同一引擎继续缓冲到 120 秒不拆；可接管
+                // 即释放优先闸门，宿主续拉锚点段继续喂
+                // 领先，不被闸门堵住。120 秒仍未满门但
+                // 可接管：保留备机不判失败，自动切时
+                // play 内再等达标/超时正式 load。
                 let loadReturnedAt = Date()
                 let initialCheckAt = loadReturnedAt.addingTimeInterval(
                     StandbyBufferPolicy.initialCheckSeconds)
                 let bufferDeadline = loadReturnedAt.addingTimeInterval(
                     StandbyBufferPolicy.keepBufferingSeconds)
+                func leadTarget() -> Double {
+                    var target = standbyStartPosition
+                        + Self.standbyLeadGateSeconds
+                    let duration = engine.duration
+                    if duration.isFinite, duration > 0 {
+                        target = min(
+                            target,
+                            max(duration - 1,
+                                standbyStartPosition + 2))
+                    }
+                    return target
+                }
                 var loggedKeepBuffering = false
+                var loggedAdoptable = false
                 while Date() < bufferDeadline,
                       !Task.isCancelled,
                       standbyGeneration == generation,
                       standbyURLString == identity,
-                      engine.clock.bufferedPosition
-                          < standbyStartPosition + 2,
-                      !engine.hasFirstFrameReadyForDisplay {
-                    if !loggedKeepBuffering, Date() >= initialCheckAt {
+                      engine.clock.bufferedPosition < leadTarget() {
+                    let adoptableNow = engine.clock
+                        .bufferedPosition
+                        >= standbyStartPosition + 2
+                        || engine.hasFirstFrameReadyForDisplay
+                    if adoptableNow, !standbyAdoptable {
+                        standbyAdoptable = true
+                        if !gateReleased {
+                            gateReleased = true
+                            SparseMediaCache.shared
+                                .endPreloadPriority(
+                                    generation: gate)
+                        }
+                    }
+                    if adoptableNow, !loggedAdoptable {
+                        loggedAdoptable = true
+                        CrashLogStore.breadcrumb(
+                            "备机可接管 \(source) 第\(episodeIndex + 1)集 standbyGen=\(generation) 缓冲到\(Self.safeSeconds(engine.clock.bufferedPosition))s 领先\(Self.safeSeconds(engine.clock.bufferedPosition - standbyStartPosition))s/门\(Int(Self.standbyLeadGateSeconds))s 继续缓冲等就绪")
+                        AppDiagnosticStore.shared
+                            .appendPreloadNote(
+                            "备机可接管 \(source) 第\(episodeIndex + 1)集 缓冲到\(Self.safeSeconds(engine.clock.bufferedPosition))s 领先\(Self.safeSeconds(engine.clock.bufferedPosition - standbyStartPosition))s 未满\(Int(Self.standbyLeadGateSeconds))s门 手动可接管自动切等达标")
+                    }
+                    if !loggedKeepBuffering, Date() >= initialCheckAt,
+                       !adoptableNow {
                         loggedKeepBuffering = true
                         if !gateReleased {
                             gateReleased = true
@@ -931,12 +1048,15 @@ final class AetherPlayerSessionController: ObservableObject {
                     engine.stop()
                     return
                 }
-                guard engine.clock.bufferedPosition
-                        >= standbyStartPosition + 2
-                        || engine.hasFirstFrameReadyForDisplay else {
+                let adoptableFinal = engine.clock
+                    .bufferedPosition
+                    >= standbyStartPosition + 2
+                    || engine.hasFirstFrameReadyForDisplay
+                guard adoptableFinal else {
                     if retryDirectFallback(
                         reason: "继续缓冲仍无缓冲") { return }
                     standbyReady = false
+                    standbyAdoptable = false
                     standbyInFlight = false
                     standbyFailedURLString = identity
                     standbyWatchdog?.cancel()
@@ -948,13 +1068,31 @@ final class AetherPlayerSessionController: ObservableObject {
                         "备机预load失败 \(source) 不拆继续缓冲\(Int(StandbyBufferPolicy.keepBufferingSeconds))秒仍缓冲0s无首帧 分片上游不可达 回退重新解析")
                     return
                 }
-                standbyReady = true
-                standbyInFlight = false
+                standbyAdoptable = true
                 standbyFailedURLString = nil
-                standbyWatchdog?.cancel()
-                standbyWatchdog = nil
-                AppDiagnosticStore.shared.appendPreloadNote(
-                    "备机预load完成 \(source) 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms 起播点\(Self.safeSeconds(standbyStartPosition))s 缓冲到\(Self.safeSeconds(engine.clock.bufferedPosition))s 切集只切换")
+                if engine.clock.bufferedPosition >= leadTarget() {
+                    standbyReady = true
+                    standbyInFlight = false
+                    standbyWatchdog?.cancel()
+                    standbyWatchdog = nil
+                    CrashLogStore.breadcrumb(
+                        "备机就绪领先达标 \(source) 第\(episodeIndex + 1)集 standbyGen=\(generation) 缓冲到\(Self.safeSeconds(engine.clock.bufferedPosition))s 领先\(Self.safeSeconds(engine.clock.bufferedPosition - standbyStartPosition))s")
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "备机预load完成就绪 \(source) 第\(episodeIndex + 1)集 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms 起播点\(Self.safeSeconds(standbyStartPosition))s 缓冲到\(Self.safeSeconds(engine.clock.bufferedPosition))s 领先\(Self.safeSeconds(engine.clock.bufferedPosition - standbyStartPosition))s 切集只切换")
+                } else {
+                    // 120 秒领先未满门：保留可接管备机，
+                    // 在途清掉（watch 不判死、调度不重
+                    // 备），producer 暂停待命仍可能继续
+                    // 缓冲；自动切 play 内等达标/超时。
+                    standbyReady = false
+                    standbyInFlight = false
+                    standbyWatchdog?.cancel()
+                    standbyWatchdog = nil
+                    CrashLogStore.breadcrumb(
+                        "备机领先未满门保留 \(source) 第\(episodeIndex + 1)集 standbyGen=\(generation) 缓冲到\(Self.safeSeconds(engine.clock.bufferedPosition))s 领先\(Self.safeSeconds(engine.clock.bufferedPosition - standbyStartPosition))s/门\(Int(Self.standbyLeadGateSeconds))s")
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "备机领先未满门保留 \(source) 第\(episodeIndex + 1)集 缓冲到\(Self.safeSeconds(engine.clock.bufferedPosition))s 领先\(Self.safeSeconds(engine.clock.bufferedPosition - standbyStartPosition))s/门\(Int(Self.standbyLeadGateSeconds))s 手动可接管 自动切等达标或超时正式load")
+                }
             } catch {
                 guard standbyGeneration == generation else { return }
                 let detail = Self.loadFailureDetail(
@@ -962,6 +1100,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 if retryDirectFallback(
                     reason: "\(error.localizedDescription) \(detail)") { return }
                 standbyReady = false
+                standbyAdoptable = false
                 standbyInFlight = false
                 standbyFailedURLString = identity
                 standbyWatchdog?.cancel()
@@ -977,17 +1116,26 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 接管后 seek 补齐——旧版起播点 >0 直接跳过接管
     /// 走正式 load，自动切集缓冲约 3 秒带花瓣。
     private func adoptStandbyIfReady(url: URL,
-                                     startPosition: Double) -> Bool {
-        guard Self.standbyReady,
+                                     startPosition: Double,
+                                     requireLeadGate: Bool = false)
+        -> Bool {
+        // 手动接管认可接管档（领先未满 30s 不拦）；
+        // 自动切集认就绪档（领先门达标）。
+        guard Self.standbyAdoptable,
+              !requireLeadGate || Self.standbyReady,
               Self.standbyURLString == url.absoluteString,
               let standby = Self.standbyEngine else { return false }
         let standbyStart = Self.standbyStartPosition
-        CrashLogStore.breadcrumb("备机接管开始 停旧引擎")
+        let standbyEpisode = Self.standbyEpisodeIndex
+        CrashLogStore.breadcrumb(
+            "备机接管开始 第\(standbyEpisode + 1)集 gen=\(loadGeneration) standbyGen=\(Self.standbyGeneration) 领先门要求\(requireLeadGate) 就绪\(Self.standbyReady) 缓冲到\(Self.safeSeconds(standby.clock.bufferedPosition))s 领先\(Self.safeSeconds(standby.clock.bufferedPosition - standbyStart))s 停旧引擎")
         // 先断旧引擎订阅再 stop：stop 期间的 state/clock
         // 回调写已切集状态是竞态闪退嫌疑。
         cancellables.removeAll()
+        let stopStartedAt = Date()
         engine?.stop()
-        CrashLogStore.breadcrumb("备机接管 旧引擎已停")
+        CrashLogStore.breadcrumb(
+            "备机接管 旧引擎已停 第\(standbyEpisode + 1)集 gen=\(loadGeneration) stop耗时\(Int(Date().timeIntervalSince(stopStartedAt) * 1000))ms")
         Self.standbyGeneration += 1
         Self.standbyWatchdog?.cancel()
         Self.standbyWatchdog = nil
@@ -995,13 +1143,27 @@ final class AetherPlayerSessionController: ObservableObject {
         Self.standbyEngine = nil
         Self.standbyURLString = nil
         Self.standbyReady = false
+        Self.standbyAdoptable = false
+        Self.standbyEpisodeIndex = -1
         Self.standbyInFlight = false
         Self.standbyDirectFallbackURLString = nil
         Self.standbyStartPosition = 0
         engine = standby
         Self.sharedEngine = standby
+        // 时长/播放点先落 controller 再 subscribe：
+        // 旧版 durationSeconds 在 play 入口清 0、
+        // 靠 sink 回放补，recordFirstFrame 时时长
+        // 可能仍 0，正式预缓存启动被守卫挡住拖到
+        // 轮询（接管后 28s 空窗嫌疑之一）。
+        if standby.duration.isFinite, standby.duration > 0 {
+            durationSeconds = standby.duration
+        }
+        let standbyClock = standby.clock.currentTime
+        currentTimeSeconds = standbyClock.isFinite
+            && standbyClock > 0 ? standbyClock : startPosition
         subscribe(standby)
-        CrashLogStore.breadcrumb("备机接管完成 已订阅备机")
+        CrashLogStore.breadcrumb(
+            "备机接管完成 第\(standbyEpisode + 1)集 gen=\(loadGeneration) 已订阅备机 时长\(Self.safeSeconds(durationSeconds))s 播放点\(Self.safeSeconds(currentTimeSeconds))s")
         AppDiagnosticStore.shared.appendPreloadNote(
             "备机接管切集 只切换播放 起播点\(Self.safeSeconds(startPosition))s 备机点\(Self.safeSeconds(standbyStart))s 缓冲到\(Self.safeSeconds(standby.clock.bufferedPosition))s")
         if abs(startPosition - standbyStart) > 2 {
@@ -1089,6 +1251,27 @@ final class AetherPlayerSessionController: ObservableObject {
             applyPlaybackRate()
             return
         }
+        // 自动切集判定（领先门只拦自动）：ended 标记
+        // 优先；片尾跳过走 PlayerView onPlaybackEnded
+        // 不经 ended 标记，靠旧集剩余进片尾窗启发式
+        // （片尾段内手动切集会被判自动等门，面包屑
+        // 记判定来源供真机判读；手动下一集在片尾段
+        // 外不拦）。
+        let previousRemaining = durationSeconds > 0
+            ? durationSeconds - currentTimeSeconds : -1
+        let outroSeconds = AppSettings.skipMarks(
+            show: subtitleShowKey).outro
+        let autoFlagFresh = Self.nextPlayAutoSwitchAt.map {
+            Date().timeIntervalSince($0) < 30 } ?? false
+        Self.nextPlayAutoSwitchAt = nil
+        let isAutoSwitch = !isLive
+            && currentURLString != url.absoluteString
+            && (autoFlagFresh || engineEnded
+                || (previousRemaining >= 0
+                    && previousRemaining <= 2)
+                || (outroSeconds > 0 && previousRemaining >= 0
+                    && previousRemaining
+                        <= Double(outroSeconds) + 5))
         if currentURLString != url.absoluteString {
             continuousCacheURL = nil
         }
@@ -1098,46 +1281,81 @@ final class AetherPlayerSessionController: ObservableObject {
         currentIsLive = isLive
         switchStartedAt = Date()
         durationSeconds = 0
+        CrashLogStore.breadcrumb(
+            "播放器play判定 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration) 自动切集\(isAutoSwitch) ended标记\(autoFlagFresh) 引擎ended\(engineEnded) 旧集剩余\(Self.safeSeconds(previousRemaining))s 片尾\(outroSeconds)s 备机就绪\(Self.standbyReady) 可接管\(Self.standbyAdoptable) 在途\(Self.standbyInFlight)")
         if !isLive,
-           adoptStandbyIfReady(url: url, startPosition: startPosition) {
+           adoptStandbyIfReady(
+            url: url, startPosition: startPosition,
+            requireLeadGate: isAutoSwitch) {
             switchPath = "备机接管"
             finishAdoptedStandby()
             return
         }
-        // 备机在途未就绪：等至多 5 秒接管。采集 HLS
-        // 备机 load 慢、正式 load 重开要 8 秒以上
-        // （2026-12-15 诊断），等备机完成通常比重启
-        // 正式 load 先出画；等不到再正式 load。
-        if !isLive, Self.standbyInFlight,
-           Self.standbyURLString == url.absoluteString {
-            switchPath = "等备机接管"
+        // 等备机：手动等可接管至多 5 秒（采集 HLS
+        // load 慢，等备机比重启正式 load 先出画）；
+        // 自动切等领先门达标至多 12 秒，超时取消
+        // 备机走正式 load（不再领先 1s 接管卡）。
+        // 备机已保留可接管但未就绪（120 秒未满门）
+        // 时自动切同样进等待，producer 待命期仍
+        // 可能继续缓冲达标。
+        if !isLive,
+           Self.standbyURLString == url.absoluteString,
+           Self.standbyInFlight || Self.standbyAdoptable {
+            switchPath = isAutoSwitch
+                ? "等备机领先门" : "等备机接管"
             isPreparing = true
             loadGeneration += 1
             let generation = loadGeneration
             loadTask?.cancel()
+            let waitSeconds = isAutoSwitch
+                ? Self.standbyLeadWaitTimeoutSeconds : 5
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "等备机\(isAutoSwitch ? "领先门" : "可接管") \(Self.breadcrumbEpisodeText) gen=\(generation) 等至多\(Int(waitSeconds))s 当前领先\(Self.standbyLeadSeconds(for: url.absoluteString).map { String(Int($0)) } ?? "未知")s/门\(Int(Self.standbyLeadGateSeconds))s")
             loadTask = Task { @MainActor [weak self] in
-                let deadline = Date().addingTimeInterval(5)
+                let deadline = Date().addingTimeInterval(
+                    waitSeconds)
                 while Date() < deadline, !Task.isCancelled {
-                    if Self.standbyReady { break }
-                    if !Self.standbyInFlight { break }
+                    if isAutoSwitch {
+                        if Self.standbyReady { break }
+                        // 保留备机 producer 待命续缓冲：
+                        // 领先达标即标就绪接管，不等
+                        // 备机任务（已收尾）回写。
+                        if let lead = Self.standbyLeadSeconds(
+                            for: url.absoluteString),
+                           lead >= Self.standbyLeadGateSeconds {
+                            Self.standbyReady = true
+                            break
+                        }
+                        if !Self.standbyInFlight,
+                           !Self.standbyAdoptable { break }
+                    } else {
+                        if Self.standbyAdoptable { break }
+                        if !Self.standbyInFlight { break }
+                    }
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
                 guard let self, !Task.isCancelled,
                       self.loadGeneration == generation,
                       self.currentURLString == url.absoluteString,
                       self.isOwner else { return }
+                CrashLogStore.breadcrumb(
+                    "等备机判定 \(Self.breadcrumbEpisodeText) gen=\(generation) 自动\(isAutoSwitch) 就绪\(Self.standbyReady) 可接管\(Self.standbyAdoptable) 在途\(Self.standbyInFlight) 领先\(Self.standbyLeadSeconds(for: url.absoluteString).map { String(Int($0)) } ?? "未知")s")
                 if self.adoptStandbyIfReady(
-                    url: url, startPosition: startPosition) {
+                    url: url, startPosition: startPosition,
+                    requireLeadGate: isAutoSwitch) {
                     self.finishAdoptedStandby()
                     return
                 }
-                // 超时立即取消备机：旧版正式 load 后备机
-                // 还在拉，双 load 抢流量耗电。
-                if Self.standbyInFlight {
-                    Self.cancelStandby(reason: "等备机超时转正式load")
+                // 超时立即取消备机：正式 load 后备机
+                // 还在拉会双 load 抢流量耗电。
+                if Self.standbyInFlight || Self.standbyAdoptable {
+                    Self.cancelStandby(
+                        reason: isAutoSwitch
+                            ? "等领先门超时转正式load"
+                            : "等备机超时转正式load")
                 }
                 AppDiagnosticStore.shared.appendPreloadNote(
-                    "等备机超时/失败 转正式load")
+                    "等备机\(isAutoSwitch ? "领先门" : "")超时/失败 转正式load \(Self.breadcrumbEpisodeText) gen=\(generation)")
                 self.switchPath = "等备机超时正式load"
                 self.liveResetCount = 0
                 self.didNativeFallback = false
@@ -1159,8 +1377,33 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 旧版 play() 局部 engine 常量仍指向已被 stop 的
     /// 旧引擎，engine.play() 播旧机、备机白预 load，
     /// 切集仍缓冲约 3 秒带花瓣即此。
+    /// 接管后正式预缓存立即以播放点锚重启（项3）：
+    /// 不等首帧/5 秒轮询/健康保持，消 28s 空窗。
+    /// 时长未知记 pending，duration 到达即补。
+    private func restartPrefetchAfterTakeoverNow() {
+        guard !currentIsLive, currentURLString != nil else { return }
+        guard durationSeconds > 0 else {
+            pendingTakeoverPrefetchGeneration = loadGeneration
+            CrashLogStore.breadcrumb(
+                "接管后正式预缓存待时长 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration) 时长未知 pending")
+            return
+        }
+        pendingTakeoverPrefetchGeneration = -1
+        reportCachePlaybackHealth()
+        continuousCacheURL = currentURLString
+        CrashLogStore.breadcrumb(
+            "接管后正式预缓存启动 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration) 播放点\(Self.safeSeconds(currentTimeSeconds))s/时长\(Self.safeSeconds(durationSeconds))s")
+        SparseMediaCache.shared.restartPrefetchAfterTakeover(
+            proxyURL: currentURLString,
+            positionFraction: currentTimeSeconds / durationSeconds,
+            playing: wantsPlay, range: cachePrefetchRange,
+            durationSeconds: durationSeconds)
+        refreshCachedFractions(force: true)
+    }
+
     private func finishAdoptedStandby() {
-        CrashLogStore.breadcrumb("备机接管收尾开始")
+        CrashLogStore.breadcrumb(
+            "备机接管收尾开始 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration + 1)")
         // 备机 load 前已按 subtitleLoadPolicy 设提前量
         // 15/10（不再恒 0 出生）；接管后再按正式口径
         // 重申一次，防备机期 showKeys 与本集记忆不一致。
@@ -1200,39 +1443,48 @@ final class AetherPlayerSessionController: ObservableObject {
             pendingAdoptSeekPosition = nil
             isPreparing = true
             CrashLogStore.breadcrumb(
-                "备机接管补seek \(Self.safeSeconds(seekPosition))s 先seek后play")
+                "备机接管补seek \(Self.breadcrumbEpisodeText) gen=\(generation) \(Self.safeSeconds(seekPosition))s 先seek后play")
             seekTask?.cancel()
             seekTask = Task { @MainActor [weak self] in
                 await engine.seek(to: seekPosition)
                 guard let self, !Task.isCancelled,
                       self.loadGeneration == generation,
                       self.isOwner else { return }
-                CrashLogStore.breadcrumb("备机接管补seek完成 play")
+                CrashLogStore.breadcrumb(
+                    "备机接管补seek完成 \(Self.breadcrumbEpisodeText) gen=\(generation) play")
                 self.isPreparing = false
                 if self.wantsPlay {
                     engine.play()
+                    CrashLogStore.breadcrumb(
+                        "接管后play返回 \(Self.breadcrumbEpisodeText) gen=\(generation) 状态\(String(describing: engine.state)) 首帧\(engine.hasFirstFrameReadyForDisplay)")
                     self.applyPlaybackRate()
                 }
                 if engine.hasFirstFrameReadyForDisplay {
                     self.recordFirstFrame()
                 }
+                self.restartPrefetchAfterTakeoverNow()
                 self.refreshTracksAndFacts()
                 self.ensurePlayingAfterSwitch(
                     generation: generation)
             }
             refreshTracksAndFacts()
-            CrashLogStore.breadcrumb("备机接管收尾完成 等seek")
+            CrashLogStore.breadcrumb(
+                "备机接管收尾完成 \(Self.breadcrumbEpisodeText) gen=\(generation) 等seek")
             return
         }
         pendingAdoptSeekPosition = nil
         engine?.play()
+        CrashLogStore.breadcrumb(
+            "接管后play返回 \(Self.breadcrumbEpisodeText) gen=\(generation) 状态\(String(describing: engine?.state)) 首帧\(engine?.hasFirstFrameReadyForDisplay ?? false) 缓冲到\(engine.map { Self.safeSeconds($0.clock.bufferedPosition) } ?? 0)s")
         applyPlaybackRate()
         if engine?.hasFirstFrameReadyForDisplay == true {
             recordFirstFrame()
         }
+        restartPrefetchAfterTakeoverNow()
         refreshTracksAndFacts()
         ensurePlayingAfterSwitch(generation: loadGeneration)
-        CrashLogStore.breadcrumb("备机接管收尾完成 已play")
+        CrashLogStore.breadcrumb(
+            "备机接管收尾完成 \(Self.breadcrumbEpisodeText) gen=\(generation) 已play")
     }
 
     /// 切集后自动播放保证（无论设没设片头片尾）：ended
@@ -1251,6 +1503,8 @@ final class AetherPlayerSessionController: ObservableObject {
                 guard let self, !Task.isCancelled,
                       self.loadGeneration == generation,
                       self.isOwner, self.wantsPlay else { return }
+                CrashLogStore.breadcrumb(
+                    "切集看门狗判定 \(Self.breadcrumbEpisodeText) gen=\(generation) isPlaying\(self.isPlaying) 状态\(String(describing: self.engine?.state)) 进度\(Self.safeSeconds(self.currentTimeSeconds))s 首帧\(self.engine?.hasFirstFrameReadyForDisplay ?? false) 判定\(self.isPlaying ? "已播停查" : "重申play")")
                 if self.isPlaying { return }
                 AppDiagnosticStore.shared.appendPreloadNote(
                     "切集后未自动播放 重申play 状态\(String(describing: self.engine?.state)) 进度\(Int(self.currentTimeSeconds))s 首帧=\(self.engine?.hasFirstFrameReadyForDisplay ?? false)")
@@ -1269,6 +1523,8 @@ final class AetherPlayerSessionController: ObservableObject {
                   self.engine?.hasFirstFrameReadyForDisplay != true,
                   let urlString = self.currentURLString,
                   let url = URL(string: urlString) else { return }
+            CrashLogStore.breadcrumb(
+                "切集看门狗判定 \(Self.breadcrumbEpisodeText) gen=\(generation) 重申play仍无首帧 判定同地址正式load兜底")
             AppDiagnosticStore.shared.appendPreloadNote(
                 "切集后重申play仍无首帧 同地址正式load兜底")
             self.switchPath = "接管失败正式load"
@@ -1495,8 +1751,11 @@ final class AetherPlayerSessionController: ObservableObject {
             try? await Task.sleep(
                 nanoseconds: watchdogSeconds * 1_000_000_000)
             guard let self, !Task.isCancelled,
-                  self.loadGeneration == generation, self.isOwner,
-                  self.wantsPlay, !self.currentIsLive,
+                  self.loadGeneration == generation, self.isOwner
+            else { return }
+            CrashLogStore.breadcrumb(
+                "首帧看门狗判定 \(Self.breadcrumbEpisodeText) gen=\(generation) wantsPlay\(self.wantsPlay) 直播\(self.currentIsLive) 首帧已记\(self.firstFrameRecordedGeneration == generation) isPlaying\(self.isPlaying) 判定\(self.wantsPlay && !self.currentIsLive && self.firstFrameRecordedGeneration != generation && !self.isPlaying ? "报起播超时" : "放行")")
+            guard self.wantsPlay, !self.currentIsLive,
                   self.firstFrameRecordedGeneration != generation,
                   !self.isPlaying else { return }
             self.reportFailure(
@@ -1771,6 +2030,47 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 播放卡顿/重缓冲状态（phase/state 上报缓存让路）。
     private var cachePlaybackStruggling = false
 
+    /// 大领先卡顿诊断（2026-12-23 项4）：领先
+    /// 82.6s 仍卡 -1001 疑洞——记 buffered 尾/
+    /// 播放点/领先、缓存区间连续性与首洞、最近
+    /// demand 块距播放点、AE droppedFrames（遥测
+    /// 未暴露该字段时反射列 frame/drop 相关字段
+    /// 名如实标注，不编造属性）。10 秒节流，
+    /// 只在首帧后卡顿/重缓冲触发。
+    private func logStallDiagnostic(phase: String) {
+        let now = Date()
+        guard now.timeIntervalSince(lastStallDiagnosticAt) >= 10
+        else { return }
+        lastStallDiagnosticAt = now
+        let buffered = engine?.clock.bufferedPosition ?? 0
+        let lead = buffered.isFinite
+            ? buffered - currentTimeSeconds : 0
+        let fraction = durationSeconds > 0
+            ? currentTimeSeconds / durationSeconds : 0
+        let continuity = SparseMediaCache.shared
+            .cacheContinuityNote(
+                proxyURL: currentURLString,
+                positionFraction: fraction)
+        var droppedNote = "droppedFrames AE遥测未暴露"
+        if let telemetry = engine?.liveTelemetry {
+            let fields = Mirror(reflecting: telemetry).children
+                .compactMap { child -> String? in
+                    guard let label = child.label else { return nil }
+                    let lower = label.lowercased()
+                    guard lower.contains("drop")
+                        || lower.contains("frame")
+                    else { return nil }
+                    return "\(label)=\(child.value)"
+                }
+            droppedNote = fields.isEmpty
+                ? "droppedFrames AE遥测未暴露(无frame/drop字段)"
+                : "遥测帧字段 " + fields.joined(separator: " ")
+        }
+        let line = "卡顿诊断 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration) phase=\(phase) 播放点\(Self.safeSeconds(currentTimeSeconds))s 缓冲到\(Self.safeSeconds(buffered))s 领先\(Self.safeSeconds(lead))s \(continuity) \(droppedNote)"
+        CrashLogStore.breadcrumb(line)
+        AppDiagnosticStore.shared.appendStallDiagnosticNote(line)
+    }
+
     /// 上报播放健康度给连续预缓存：缓冲领先按倍速折算
     /// 墙钟秒，<10s 或卡顿时缓存让路降速，其余全速。
     private func reportCachePlaybackHealth() {
@@ -1803,6 +2103,11 @@ final class AetherPlayerSessionController: ObservableObject {
         guard !currentIsLive, durationSeconds > 0,
               firstFrameRecordedGeneration == loadGeneration
         else { return }
+        if prefetchStartBreadcrumbGeneration != loadGeneration {
+            prefetchStartBreadcrumbGeneration = loadGeneration
+            CrashLogStore.breadcrumb(
+                "正式预缓存启动 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration) 播放点\(Self.safeSeconds(currentTimeSeconds))s/时长\(Self.safeSeconds(durationSeconds))s 路径\(switchPath)")
+        }
         reportCachePlaybackHealth()
         continuousCacheURL = currentURLString
         SparseMediaCache.shared.startPrefetch(
@@ -2804,6 +3109,11 @@ final class AetherPlayerSessionController: ObservableObject {
         lastEndedReportAt = Date()
         if onPlaybackEnded?() == true {
             didReportEnded = true
+            // 自动切集标记：下一次 play 认自动、领先
+            // 门生效（手动下一集不经此处不拦）。
+            Self.nextPlayAutoSwitchAt = Date()
+            CrashLogStore.breadcrumb(
+                "ended自动切集标记 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration)")
         }
     }
 
@@ -2853,6 +3163,7 @@ final class AetherPlayerSessionController: ObservableObject {
                         == self.loadGeneration {
                         self.cachePlaybackStruggling = true
                         self.reportCachePlaybackHealth()
+                        self.logStallDiagnostic(phase: String(describing: phase))
                     }
                 case .playing:
                     self.cachePlaybackStruggling = false
@@ -2942,8 +3253,15 @@ final class AetherPlayerSessionController: ObservableObject {
                 guard let self, self.isOwner, duration.isFinite, duration > 0
                 else { return }
                 self.durationSeconds = duration
-                // 时长后到且首帧已出：立即启动全速预缓存。
-                self.startCachePrefetch()
+                // 接管时长后到：补立即重启（pending），
+                // 不等轮询；否则时长后到且首帧已出
+                // 立即启动全速预缓存。
+                if self.pendingTakeoverPrefetchGeneration
+                    == self.loadGeneration {
+                    self.restartPrefetchAfterTakeoverNow()
+                } else {
+                    self.startCachePrefetch()
+                }
             }
             .store(in: &cancellables)
         engine.$audioTracks
@@ -3315,6 +3633,8 @@ final class AetherPlayerSessionController: ObservableObject {
         firstFrameRecordedGeneration = loadGeneration
         firstFrameURLString = currentURLString
         let now = Date()
+        CrashLogStore.breadcrumb(
+            "首帧 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration) 路径\(switchPath) 播放点\(Self.safeSeconds(currentTimeSeconds))s 缓冲到\(engine.map { Self.safeSeconds($0.clock.bufferedPosition) } ?? 0)s load后\(loadStartedAt.map { Int(now.timeIntervalSince($0) * 1000) } ?? -1)ms")
         let elapsedMs = Int(now.timeIntervalSince(loadStartedAt) * 1000)
         let loadMs = loadReturnedAt.map {
             Int($0.timeIntervalSince(loadStartedAt) * 1000)
@@ -3339,7 +3659,12 @@ final class AetherPlayerSessionController: ObservableObject {
         // 首帧后立即全速连续预缓存（用户 2026-12-15：
         // 网速拉满、缓存完即停更省电；缓冲不足自动
         // 让路降速）。时长未到时由 duration sink 补启动。
-        startCachePrefetch()
+        // 接管 pending 时走立即重启口径清守卫。
+        if pendingTakeoverPrefetchGeneration == loadGeneration {
+            restartPrefetchAfterTakeoverNow()
+        } else {
+            startCachePrefetch()
+        }
     }
 
     private func reportFailure(message: String) {

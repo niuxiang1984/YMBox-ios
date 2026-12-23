@@ -99,13 +99,28 @@ enum CloudDriveCredentialStore {
     }
 
     /// 只读展示用：某网盘当前生效凭据来源（不含值）。
+    /// 脱钩落点（cwd 根 db.json 等，见 engineConfigValues）
+    /// 单独标注：值在配置中心、只是落点与 runtime 仓脱钩，
+    /// 网关下次建会话合并+封存后回到仓内口径。
     static func presence(for provider: CloudDriveProvider)
         -> (configured: Bool, source: String) {
         let engine = engineConfigValues()[provider.gatewayKey]
         let value = gatewayValues[provider.gatewayKey]
-        guard let value, !value.isEmpty else { return (false, "未配置") }
-        if value == engine { return (true, "配置中心") }
+        guard let value, !value.isEmpty else {
+            return (false, detachedInventoryNote.isEmpty
+                ? "未配置" : "未入仓·疑落点脱钩")
+        }
+        if value == engine {
+            return (true, engineDetachedKeys.contains(provider.gatewayKey)
+                ? "配置中心·脱钩落点待救援合并" : "配置中心")
+        }
         return (true, "本机兜底")
+    }
+
+    /// 当前生效值里来自脱钩落点的键（设置页提示用，不含值）。
+    static var detachedCredentialKeys: Set<String> {
+        _ = engineConfigValues()
+        return engineDetachedKeys
     }
 
     /// 各网盘 Cookie 的关键键：缺了必判未登录。扫描/原生值
@@ -166,25 +181,36 @@ enum CloudDriveCredentialStore {
         let stored = fileStore.values(configId: currentConfigId)
         let engine = engineConfigValues()
         let merged = gatewayValues
+        let inventory = warehouseInventory()
         let providers = CloudDriveProvider.allCases.map { provider in
             let native = provider.credential
                 .flatMap { stored[$0.rawValue] }
             let scanned = engine[provider.gatewayKey]
             guard let value = merged[provider.gatewayKey],
                   !value.isEmpty else {
-                // =无带层级信息判层：原生桶键数/扫描候选/
-                // 旧池待认领数/超限跳过数，不含任何值。
+                // runtime 树无 db 但三根有脱钩候选时报疑落点
+                // 脱钩+落点层级，不报「无」吓人：数据在配置
+                // 中心、只是落点脱钩，待网关救援合并。
                 let stats = engineScanStats
-                return "\(provider.title)=无(原生桶键\(stored.count)"
+                let layer = "原生桶键\(stored.count)"
                     + ",扫描候选\(stats.candidates)"
                     + ",旧池\(stats.legacyPool)"
+                    + ",脱钩候选\(stats.detached)"
                     + ",超限跳过\(stats.oversized)"
-                    + ",committed\(currentConfigId == ApiConfig.mirroredCommittedConfigId ? "合" : "未合"))"
+                    + ",committed\(currentConfigId == ApiConfig.mirroredCommittedConfigId ? "合" : "未合")"
+                if !inventory.runtimeHasDB, !inventory.detached.isEmpty {
+                    return "\(provider.title)=未入仓(疑落点脱钩:"
+                        + inventory.detached.joined(separator: " ")
+                        + ",待救援合并,\(layer))"
+                }
+                return "\(provider.title)=无(\(layer))"
             }
             // 报实际选用来源（按完整度评分选出的那个），不是
-            // 「原生有值就报原生」；两候选长度一并报，便于与
-            // gateway 报错里的凭据长/键数对位。
-            let source = value == scanned ? "配置中心引擎db"
+            // 「原生有值就报原生」；脱钩落点单独标注；两候选
+            // 长度一并报，便于与 gateway 报错对位。
+            let source = value == scanned
+                ? (engineDetachedKeys.contains(provider.gatewayKey)
+                    ? "配置中心脱钩落点待救援合并" : "配置中心引擎db")
                 : (value == native ? "设置原生兜底" : "合并")
             let missing = missingEssentialKeys(
                 in: value, for: provider.gatewayKey)
@@ -195,17 +221,53 @@ enum CloudDriveCredentialStore {
                 + (missing.isEmpty ? "" : ",缺关键键\(missing.joined(separator: "/"))")
                 + ")"
         }.joined(separator: " ")
-        return providers + "\n全仓盘点(只报键数) "
-            + warehouseInventorySummary()
+        return providers + "\n全仓盘点(只报键数) " + inventory.summary
     }
 
-    /// 全仓只读盘点：引擎 runtime 各仓 db 文件 + 原生各桶，
-    /// 只报文件数/键数不报值。与网关 inventoryEngineConfig
-    /// 同口径分类。配置中心有值而凭据报无时，靠此行定位
-    /// 数据落在哪一桶：本仓/备份分仓/本仓封存应已被扫描或
-    /// 网关认领覆盖；旧池待认领；别仓/别仓备份/封存别仓
-    /// 需用户确认后开跨仓救援开关；原生别桶同理不自动迁。
-    static func warehouseInventorySummary() -> String {
+    /// 脱钩落点层级清单（只报层级+键数）；runtime 有 db
+    /// 时为空串口径由调用方判，presence 未配置标注用。
+    private static var detachedInventoryNote: String {
+        let inventory = warehouseInventory()
+        return inventory.runtimeHasDB ? ""
+            : inventory.detached.joined(separator: " ")
+    }
+
+    /// 全仓只读盘点：引擎 runtime 各仓 db 文件 + 原生各桶
+    /// + 三根深扫相对层级，只报文件数/键数不报值。与网关
+    /// inventoryEngineConfig 同口径分类。配置中心有值而
+    /// 凭据报无时，靠此行定位数据落在哪一桶/哪一层：
+    /// 本仓/备份分仓/本仓封存应已被扫描或网关认领覆盖；
+    /// 旧池待认领；脱钩落点（cwd 根 db.json 等）待网关
+    /// 救援合并+封存；别仓/别仓备份/封存别仓需用户确认
+    /// 后开跨仓救援开关；原生别桶同理不自动迁。
+    private static var inventoryCache: (
+        date: Date, configId: String,
+        result: (summary: String, detached: [String],
+                 runtimeHasDB: Bool))?
+    private static let inventoryLock = NSLock()
+
+    static func warehouseInventory()
+        -> (summary: String, detached: [String], runtimeHasDB: Bool) {
+        // 设置页逐行 presence + 诊断都会调盘点，深扫三根
+        // 整棵不便宜：5 秒缓存，救援合并后最多滞后 5 秒。
+        inventoryLock.lock()
+        if let cache = inventoryCache,
+           cache.configId == currentConfigId,
+           Date().timeIntervalSince(cache.date) < 5 {
+            let result = cache.result
+            inventoryLock.unlock()
+            return result
+        }
+        inventoryLock.unlock()
+        let result = warehouseInventoryUncached()
+        inventoryLock.lock()
+        inventoryCache = (Date(), currentConfigId, result)
+        inventoryLock.unlock()
+        return result
+    }
+
+    private static func warehouseInventoryUncached()
+        -> (summary: String, detached: [String], runtimeHasDB: Bool) {
         let fm = FileManager.default
         let configId = currentConfigId
         var buckets: [String: (files: Int, keys: Int)] = [:]
@@ -316,12 +378,190 @@ enum CloudDriveCredentialStore {
             }
         }
         let committed = ApiConfig.mirroredCommittedConfigId
-        return "引擎[\(engine)] 原生桶[本仓键\(nativeCurrent)"
+        let deep = deepInventory(configId: configId)
+        let runtimeHasDB = order.dropLast().contains {
+            (buckets[$0]?.files ?? 0) > 0
+        }
+        let summary = "引擎[\(engine)] 原生桶[本仓键\(nativeCurrent)"
             + " 别桶\(nativeOtherBuckets)个/键\(nativeOtherKeys)"
             + " 旧扁平键\(nativeLegacy)]"
+            + " 三根深扫[\(deep.entries.isEmpty ? "无" : deep.entries.joined(separator: " "))]"
+            + (deep.truncated > 0 ? " 深扫截断\(deep.truncated)" : "")
+            + (!runtimeHasDB && !deep.detached.isEmpty
+                ? " 疑落点脱钩[\(deep.detached.joined(separator: " "))]"
+                : "")
             + " 当前仓\(configId.isEmpty ? "空" : String(configId.prefix(8)))"
             + " committed\(committed.isEmpty ? "空" : String(committed.prefix(8)))"
             + " 跨仓开关\(crossWarehouseRescueEnabled ? "开" : "关")"
+        return (summary, deep.detached, runtimeHasDB)
+    }
+
+    /// 三根深扫（与网关 deepScanRoots 同口径）：旧扫描三根
+    /// 整棵任意深度 db/config/json，只报相对层级+键数不报
+    /// 值；visited/matched/深度 cap 防爆，强匹配（db/config
+    /// 落点形态）优先占 cap，弱匹配（其它 .json）限量。
+    /// cwd 根排第一，防配置根大树先耗完 cap。
+    private static func deepInventory(configId: String)
+        -> (entries: [String], detached: [String], truncated: Int) {
+        let fm = FileManager.default
+        let roots: [(label: String, url: URL)] = [
+            ("cwd根", fm.urls(for: .cachesDirectory, in: .userDomainMask)
+                .first?.appendingPathComponent("TVBox/MobileSpider")),
+            ("SpiderGateway根",
+             fm.urls(for: .cachesDirectory, in: .userDomainMask)
+                .first?.appendingPathComponent(
+                    "TVBox/SpiderGateway/runtime")),
+            ("配置根",
+             fm.urls(for: .applicationSupportDirectory,
+                     in: .userDomainMask)
+                .first?.appendingPathComponent(
+                    "TVBox/MobileSpiderConfig"))
+        ].compactMap { pair in pair.1.map { (pair.0, $0) } }
+        struct Item {
+            var label: String
+            var rel: String
+            var depth: Int
+            var name: String
+            var keys: Int
+            var kind: String?
+        }
+        var strong: [Item] = []
+        var weak: [Item] = []
+        var truncated = 0
+        var inspectedBytes = 0
+        for root in roots {
+            var visited = 0
+            var queue: [(url: URL, rel: String, depth: Int)] =
+                [(root.url, "", 0)]
+            while !queue.isEmpty {
+                let current = queue.removeFirst()
+                let names = (try? fm.contentsOfDirectory(
+                    at: current.url,
+                    includingPropertiesForKeys: [.isDirectoryKey,
+                                                .fileSizeKey])) ?? []
+                for file in names {
+                    if visited >= 4000 { truncated += 1; continue }
+                    visited += 1
+                    let rel = current.rel.isEmpty
+                        ? file.lastPathComponent
+                        : current.rel + "/" + file.lastPathComponent
+                    let values = try? file.resourceValues(
+                        forKeys: [.isDirectoryKey, .fileSizeKey])
+                    if values?.isDirectory == true {
+                        if current.depth < 8 {
+                            queue.append((file, rel, current.depth + 1))
+                        } else {
+                            truncated += 1
+                        }
+                        continue
+                    }
+                    let name = file.lastPathComponent.lowercased()
+                    let isStrong = name.hasPrefix("db.json")
+                        || name.hasSuffix(".db")
+                        || (name.contains("config")
+                            && name.hasSuffix(".json"))
+                    guard isStrong || name.hasSuffix(".json") else {
+                        continue
+                    }
+                    if isStrong, strong.count >= 64 {
+                        truncated += 1
+                        continue
+                    }
+                    if !isStrong, weak.count >= 16 {
+                        truncated += 1
+                        continue
+                    }
+                    var keys = 0
+                    let size = values?.fileSize ?? 0
+                    if size > 2, inspectedBytes <= 128 * 1024 * 1024,
+                       size <= (isStrong ? 64 : 2) * 1024 * 1024,
+                       let data = try? Data(contentsOf: file),
+                       let parsed = try? JSONSerialization
+                           .jsonObject(with: data),
+                       let object = parsed as? [String: Any] {
+                        inspectedBytes += size
+                        keys = countJSONKeys(object)
+                    }
+                    let item = Item(
+                        label: root.label, rel: rel,
+                        depth: current.depth + 1, name: name, keys: keys,
+                        kind: detachedKind(
+                            file: file, rel: rel, name: name,
+                            depth: current.depth + 1, configId: configId))
+                    if isStrong { strong.append(item) }
+                    else { weak.append(item) }
+                }
+            }
+        }
+        let all = (strong + weak).sorted {
+            ($0.name == "db.json" ? 0 : 1, $0.depth, -$0.keys)
+                < ($1.name == "db.json" ? 0 : 1, $1.depth, -$1.keys)
+        }
+        func display(_ item: Item) -> String {
+            "\(item.label)/\(shortRel(item.rel)):键\(item.keys)"
+                + (item.kind.map { "/\($0)" } ?? "")
+        }
+        var entries = all.prefix(20).map(display)
+        if all.count > 20 { entries.append("+\(all.count - 20)") }
+        let detached = all.filter { $0.kind != nil && $0.keys > 0 }
+            .map(display)
+        return (entries, detached, truncated)
+    }
+
+    /// 相对层级展示：长 hex 段截 8 位，封存后缀同理。
+    private static func shortRel(_ rel: String) -> String {
+        rel.split(separator: "/").map { segment in
+            let text = String(segment)
+            if (16...64).contains(text.count),
+               text.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) {
+                return String(text.prefix(8))
+            }
+            if let range = text.range(of: "legacy-claimed-") {
+                let owner = text[range.upperBound...]
+                if owner.count > 8 {
+                    return String(text[..<range.upperBound])
+                        + String(owner.prefix(8))
+                }
+            }
+            return text
+        }.joined(separator: "/")
+    }
+
+    /// 脱钩落点分类（与网关 detachedKind 同口径）：
+    /// runtime 树外 db.json 形态；unowned 无归属段待认领
+    /// 封存，same 同接口副本，cross 别仓只盘点。包体目录
+    /// （bundles/jars/LocalBundles）内不算落点。
+    private static func detachedKind(
+        file: URL, rel: String, name: String, depth: Int,
+        configId: String
+    ) -> String? {
+        guard depth <= 4 else { return nil }
+        if file.path.contains("/MobileSpiderConfig/runtime/") {
+            return nil
+        }
+        let sealedPrefix = "db.json.legacy-claimed-"
+        let isSealed = name == "db.json.legacy-claimed"
+            || name.hasPrefix(sealedPrefix)
+        guard name == "db.json" || isSealed else { return nil }
+        let segments = rel.split(separator: "/").dropLast()
+            .map(String.init)
+        if segments.contains(where: {
+            ["bundles", "jars", "LocalBundles"].contains($0)
+        }) { return nil }
+        if name.hasPrefix(sealedPrefix) {
+            let owner = String(name.dropFirst(sealedPrefix.count))
+            return owner == configId ? "same" : "cross"
+        }
+        if !configId.isEmpty, segments.contains(configId) {
+            return "same"
+        }
+        if segments.contains(where: { segment in
+            (8...63).contains(segment.count)
+                && segment.allSatisfy {
+                    $0.isHexDigit && !$0.isUppercase
+                }
+        }) { return "cross" }
+        return "unowned"
     }
 
     private static func countJSONKeys(_ object: [String: Any]) -> Int {
@@ -369,13 +609,17 @@ enum CloudDriveCredentialStore {
         var candidates = 0
         var legacyPool = 0
         var oversized = 0
+        var detached = 0
     }
 
     private static var scanCache: (signature: String,
                                    values: [String: String],
-                                   stats: EngineScanStats)?
+                                   stats: EngineScanStats,
+                                   detachedKeys: Set<String>)?
     /// 最近一次引擎扫描层级统计（诊断判层用，无值）。
     private(set) static var engineScanStats = EngineScanStats()
+    /// 最近一次扫描中由脱钩落点填缺的键（来源标注用）。
+    private(set) static var engineDetachedKeys: Set<String> = []
     private static let scanLock = NSLock()
 
     /// 扫描引擎配置目录。真实结构（catvod-manager/mobile-entry）：
@@ -389,7 +633,11 @@ enum CloudDriveCredentialStore {
     /// 超过，整文件跳过）、200 文件上限按枚举序可能先耗在
     /// 缓存文件上、多 digest 目录旧文件先命中顶替新配置。
     /// 现口径：db.json/config* 优先、db.json 上限 64MB（与网关认领同口径）、
-    /// 同键取修改时间最新文件的值。
+    /// 同键取修改时间最新文件的值。脱钩落点（cwd 根
+    /// db.json 等 runtime 树外无主/同接口 db，与网关救援
+    /// 候选同口径）只填仓内缺项、绝不覆盖仓内值：配置
+    /// 中心一直有 cookie 而诊断报无正是落点脱钩，网关建
+    /// 会话合并+封存后回到仓内口径；别仓段不扫（隔离）。
     static func engineConfigValues() -> [String: String] {
         engineConfigValues(configId: currentConfigId)
     }
@@ -417,6 +665,8 @@ enum CloudDriveCredentialStore {
         ].compactMap { $0 }
         var candidates: [(url: URL, size: Int, modified: Date,
                           priority: Int, isRescueCopy: Bool)] = []
+        var detached: [(url: URL, size: Int, modified: Date)] = []
+        var detachedSeen: Set<String> = []
         var stats = EngineScanStats()
         for root in roots {
             guard let enumerator = fm.enumerator(
@@ -447,8 +697,40 @@ enum CloudDriveCredentialStore {
                 // 旧池计数都看不见，同接口副本纳入候选。
                 let isSealedCurrent =
                     rawName == "db.json.legacy-claimed-\(configId)"
-                guard file.pathComponents.contains(configId)
-                        || isSealedCurrent else { continue }
+                if !file.pathComponents.contains(configId),
+                   !isSealedCurrent {
+                    // 脱钩落点：runtime 树外 db.json 形态、
+                    // 无别仓归属段（unowned/same 同网关口径；
+                    // same 已含 configId 段走仓内候选，此处
+                    // 只收 unowned 与旧无后缀封存）。只填缺项
+                    // 见收集段；包体目录内不算落点。
+                    let relComponents = Array(file.pathComponents
+                        .dropFirst(root.pathComponents.count))
+                    let kind = detachedKind(
+                        file: file,
+                        rel: relComponents.joined(separator: "/"),
+                        name: rawName, depth: relComponents.count,
+                        configId: configId)
+                    if kind == "unowned",
+                       !detachedSeen.contains(file.path),
+                       let values = try? file.resourceValues(
+                           forKeys: [.fileSizeKey,
+                                     .contentModificationDateKey,
+                                     .isDirectoryKey]),
+                       values.isDirectory != true,
+                       let size = values.fileSize, size > 0 {
+                        if size > 64 * 1024 * 1024 {
+                            stats.oversized += 1
+                        } else {
+                            detachedSeen.insert(file.path)
+                            detached.append((
+                                file, size,
+                                values.contentModificationDate
+                                    ?? .distantPast))
+                        }
+                    }
+                    continue
+                }
                 let name = rawName
                 let ext = file.pathExtension.lowercased()
                 let isDB = name == "db.json" || isSealedCurrent
@@ -492,15 +774,22 @@ enum CloudDriveCredentialStore {
                 < ($1.priority, -$1.modified.timeIntervalSince1970)
         }
         candidates = Array(candidates.prefix(60))
+        detached.sort { $0.modified > $1.modified }
+        detached = Array(detached.prefix(16))
         stats.candidates = candidates.count
+        stats.detached = detached.count
         let signature = configId + "|池\(stats.legacyPool)超\(stats.oversized)|"
             + candidates.map {
+            "\($0.url.path)|\($0.size)|\($0.modified.timeIntervalSince1970)"
+        }.joined(separator: ";")
+            + "|脱钩|" + detached.map {
             "\($0.url.path)|\($0.size)|\($0.modified.timeIntervalSince1970)"
         }.joined(separator: ";")
         scanLock.lock()
         if let cache = scanCache, cache.signature == signature {
             let values = cache.values
             engineScanStats = cache.stats
+            engineDetachedKeys = cache.detachedKeys
             scanLock.unlock()
             return values
         }
@@ -513,9 +802,25 @@ enum CloudDriveCredentialStore {
             else { continue }
             collectEngineValues(from: text, into: &found)
         }
+        // 脱钩落点只填仓内缺项（当前仓非空优先，与网关
+        // 深合并同口径）：仓内已有值绝不被脱钩旧值覆盖，
+        // 删除复活窗口只剩未封存期，网关封存后自动关闭。
+        var detachedFound: [String: String] = [:]
+        for candidate in detached.reversed() {
+            guard let data = try? Data(contentsOf: candidate.url),
+                  let text = String(data: data, encoding: .utf8)
+            else { continue }
+            collectEngineValues(from: text, into: &detachedFound)
+        }
+        var detachedKeys: Set<String> = []
+        for (key, value) in detachedFound where found[key] == nil {
+            found[key] = value
+            detachedKeys.insert(key)
+        }
         scanLock.lock()
-        scanCache = (signature, found, stats)
+        scanCache = (signature, found, stats, detachedKeys)
         engineScanStats = stats
+        engineDetachedKeys = detachedKeys
         scanLock.unlock()
         return found
     }

@@ -447,9 +447,19 @@ class DetailViewModel: ObservableObject {
             for identity in previousIdentities
             where seen.insert(identity).inserted
                 && identity != currentCacheIdentity {
+                // 删上集耗时/释放面包屑（只加日志）：
+                // 自动切集闪退无栈，先看删集是否同步
+                // 阻塞切集链/释放量异常。
+                let deleteStartedAt = Date()
+                let bytesBefore = SparseMediaCache.shared
+                    .totalCachedBytes()
                 SparseMediaCache.shared.deleteEpisode(
                     identity: identity,
                     reason: "切集删上一集 第\(previousIndex + 1)集")
+                let bytesAfter = SparseMediaCache.shared
+                    .totalCachedBytes()
+                CrashLogStore.breadcrumb(
+                    "删上一集缓存 第\(previousIndex + 1)集->第\(index + 1)集 耗时\(Int(Date().timeIntervalSince(deleteStartedAt) * 1000))ms 释放\(max(bytesBefore - bytesAfter, 0) / 1024 / 1024)MB 现有\(bytesAfter / 1024 / 1024)MB")
             }
         }
     }
@@ -974,10 +984,26 @@ class DetailViewModel: ObservableObject {
         let flag = selectedFlag
         let index = selectedEpisodeIndex
         let key = preparedKey(flag: flag, index: index, episodeID: episode.url)
-        guard preparedPlaybacks[key] == nil else {
+        if let prepared = preparedPlaybacks[key] {
+            // 续播点后到（详情先按片头预热、历史状态
+            // 随后恢复续播）：备机起播点与续播点差
+            // >2s 则作废重备按续播点 load，防接管补
+            // seek 1.6s（起播101续播2284诊断）。
+            let desiredStart = max(
+                prepared.standbyStartPosition, resumeSeconds)
+            guard resumeSeconds > 2,
+                  abs(desiredStart
+                      - prepared.standbyStartPosition) > 2
+            else {
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "详情预载跳过 第\(index + 1)集 已预备")
+                return
+            }
+            preparedPlaybacks.removeValue(forKey: key)
+            AetherPlayerSessionController.cancelStandby(
+                reason: "详情预载续播点变化重备")
             AppDiagnosticStore.shared.appendPreloadNote(
-                "详情预载跳过 第\(index + 1)集 已预备")
-            return
+                "详情预载重备 第\(index + 1)集 续播点\(Int(resumeSeconds))s 旧备机点\(Int(prepared.standbyStartPosition))s 按续播点load")
         }
         guard detailPreloadArmedKey != key else { return }
         // 选集/线路已变（如缓存详情先按历史集触发、随后
@@ -1168,6 +1194,8 @@ class DetailViewModel: ObservableObject {
             if prepared.fetchedBytes == 0,
                !prepared.prewarmed,
                !AetherPlayerSessionController.standbyReady(
+                   for: prepared.playURL),
+               !AetherPlayerSessionController.standbyAdoptable(
                    for: prepared.playURL),
                !AetherPlayerSessionController.standbyInFlight(
                    for: prepared.playURL) {
@@ -1373,11 +1401,20 @@ class DetailViewModel: ObservableObject {
             }
             if let prepared = preparedPlaybacks[key],
                PreloadProgressModel.shared.isActive(key: key) {
+                // 100% 变绿认领先门（2026-12-23）：备机
+                // 可接管/在途但领先未满 30s 不置绿；
+                // 备机失败/无备机时锚点段拉满才置绿
+                // （正式 load 命中缓存口径）。
+                let standbyPending = AetherPlayerSessionController
+                    .standbyInFlight(for: prepared.playURL)
+                    || AetherPlayerSessionController
+                        .standbyAdoptable(for: prepared.playURL)
                 if AetherPlayerSessionController.standbyReady(
                         for: prepared.playURL)
-                    || PreloadProgressMath.isReady(
+                    || (!standbyPending
+                        && PreloadProgressMath.isReady(
                     fraction: PreloadProgressModel.shared.fraction ?? 0,
-                    fetchedBytes: prepared.fetchedBytes) {
+                    fetchedBytes: prepared.fetchedBytes)) {
                     CrashLogStore.breadcrumb(
                         "预载就绪100%置绿 第\(index + 1)集")
                     PreloadProgressModel.shared.finish(key: key)
@@ -1402,6 +1439,8 @@ class DetailViewModel: ObservableObject {
                    !prepared.prewarmed,
                    prepareTasks[key] == nil,
                    !AetherPlayerSessionController.standbyReady(
+                       for: prepared.playURL),
+                   !AetherPlayerSessionController.standbyAdoptable(
                        for: prepared.playURL),
                    !AetherPlayerSessionController.standbyInFlight(
                        for: prepared.playURL),
@@ -1602,13 +1641,24 @@ class DetailViewModel: ObservableObject {
             .map { AppSettings.skipMarks(show: $0).intro }
             .max() ?? 0
         _ = initialLimit
+        // 详情预热按续播点 load（2026-12-23 项5）：
+        // 有续播进度时起播点=续播点（与正式起播
+        // max(续播,片头) 同口径），备机不再片头点
+        // load、接管补 seek 远跳（起播101续播2284
+        // 补seek1643ms）。下一集预载无续播、片头点。
+        let standbyStart = source == "预载下一集"
+            ? Double(introSeconds)
+            : max(Double(introSeconds),
+                  (flag == selectedFlag
+                   && index == selectedEpisodeIndex)
+                    ? resumeSeconds : 0)
         preparedPlaybacks[key] = PreparedPlayback(
             flag: flag, index: index, episodeID: episodeID,
             playURL: finalURL, headers: headers, subtitles: subtitles,
             notice: notice, spiderQualityOptions: spiderQuality,
             qualityBaseURL: resolvedURL, diagnostic: diagnostic,
             artworkURL: artworkURL, fetchedBytes: 0,
-            standbyStartPosition: Double(introSeconds),
+            standbyStartPosition: standbyStart,
             localProxy: localProxy)
         if preparedPlaybacks.count > 4 {
             preparedPlaybacks.removeValue(
@@ -1804,6 +1854,12 @@ class DetailViewModel: ObservableObject {
                             endFraction: endFraction,
                             stopAtCacheLimit: true,
                             yieldUntilHealthy: true,
+                            // 续拉同锚点计划：落点退 8
+                            // 向前连续，不再文件头连续
+                            // 拉 66MB 落点前方无段。
+                            introSeconds: introSeconds,
+                            estimatedDurationSeconds:
+                                estimatedDurationSeconds,
                             onProgress: reportContinuation)
                 }
                 return await PrebufferCacheService.shared
@@ -1888,16 +1944,17 @@ class DetailViewModel: ObservableObject {
             AetherPlayerSessionController.preloadStandby(
                 url: standbyURL, headers: headers,
                 subtitles: subtitles, source: source,
-                startPosition: Double(introSeconds),
+                startPosition: standbyStart,
                 showKeys: showNameCandidates,
                 fallbackURLString: PrebufferCacheService
                     .isOwnProxyURL(finalURL)
                     && !PrebufferCacheService.isHLS(resolvedURL)
                     && PrebufferCacheService
                         .validatedHTTPURL(resolvedURL) != nil
-                    ? resolvedURL : nil)
+                    ? resolvedURL : nil,
+                episodeIndex: index)
             AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)备机挂上秒切 第\(index + 1)集 \(kind) 起播点\(introSeconds)s 首段\(fetched / 1024)KB secondary")
+                "\(source)备机挂上秒切 第\(index + 1)集 \(kind) 起播点\(Int(standbyStart))s 首段\(fetched / 1024)KB secondary 领先门30s")
             CrashLogStore.breadcrumb(
                 "预载下一集备机挂上 第\(index + 1)集")
             // 备机只管秒切，500MB 预缓存宿主续拉：
@@ -1990,7 +2047,7 @@ class DetailViewModel: ObservableObject {
         AetherPlayerSessionController.preloadStandby(
             url: standbyURL, headers: headers,
             subtitles: subtitles, source: source,
-            startPosition: Double(introSeconds),
+            startPosition: standbyStart,
             showKeys: showNameCandidates,
             // 经代理预热失败回退原始直连预热
             // （采集直链代理 load No response、
@@ -2001,9 +2058,10 @@ class DetailViewModel: ObservableObject {
                 && !PrebufferCacheService.isHLS(resolvedURL)
                 && PrebufferCacheService
                     .validatedHTTPURL(resolvedURL) != nil
-                ? resolvedURL : nil)
+                ? resolvedURL : nil,
+            episodeIndex: index)
         AppDiagnosticStore.shared.appendPreloadNote(
-            "\(source)备机引擎预热启动 第\(index + 1)集 \(kind) 起播点\(introSeconds)s 详情无正式播放备机秒切 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
+            "\(source)备机引擎预热启动 第\(index + 1)集 \(kind) 起播点\(Int(standbyStart))s\(standbyStart > Double(introSeconds) ? "(续播点)" : "(片头点)") 详情无正式播放备机秒切 领先门30s 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
         AppDiagnosticStore.shared.preloadRealDataSection =
             "\(source) 第\(index + 1)集 \(kind)"
             + " 详情备机预热"
@@ -2125,6 +2183,8 @@ class DetailViewModel: ObservableObject {
         AppDiagnosticStore.shared.startupTimingNote = ""
         resolveElapsedMs = nil
 
+        AetherPlayerSessionController.noteEpisodeIndex(
+            selectedEpisodeIndex)
         CrashLogStore.breadcrumb(
             "起播解析 第\(selectedEpisodeIndex + 1)集 来源\(reason)")
         beginResolveTracking(reason: reason)
@@ -2233,6 +2293,8 @@ class DetailViewModel: ObservableObject {
         // >0 同样可消费正式 load 命中缓存兜底。
         if (AetherPlayerSessionController.standbyReady(
                 for: prepared.playURL)
+            || AetherPlayerSessionController.standbyAdoptable(
+                for: prepared.playURL)
             || AetherPlayerSessionController.standbyInFlight(
                 for: prepared.playURL)),
            Date().timeIntervalSince(prepared.preparedAt) < 1800 {
@@ -2263,6 +2325,8 @@ class DetailViewModel: ObservableObject {
         if prepared.fetchedBytes == 0,
            !prepared.prewarmed,
            !AetherPlayerSessionController.standbyReady(
+               for: prepared.playURL),
+           !AetherPlayerSessionController.standbyAdoptable(
                for: prepared.playURL),
            !AetherPlayerSessionController.standbyInFlight(
                for: prepared.playURL) {

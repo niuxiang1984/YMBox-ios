@@ -247,13 +247,10 @@ struct OfflinePlaybackQueue {
         return OfflinePlaybackQueue(entries: sorted, startIndex: start)
     }
 
+    /// 下载队列排序集号：共用 EpisodeNumberParser，
+    /// `[1.6GB]03.mkv…` 这类标题不再按大小数字排。
     private static func episodeNumber(_ name: String) -> Int? {
-        var digits = ""
-        for character in name {
-            if character.isNumber { digits.append(character) }
-            else if !digits.isEmpty { break }
-        }
-        return Int(digits)
+        EpisodeNumberParser.parse(name)
     }
 }
 

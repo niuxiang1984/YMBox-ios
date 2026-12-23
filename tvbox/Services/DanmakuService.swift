@@ -1505,22 +1505,10 @@ enum DanmakuService {
         text.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? text
     }
 
-    /// 集号提取：第N集/话/期优先（避开「第1季第5集」的季号），
-    /// 其次 EP/E 后数字，最后首段数字；无数字返回 -1。
-    /// 旧版把所有数字拼起来（第1季第5集→15），必然匹配不到。
+    /// 集号提取：共用 EpisodeNumberParser（与详情/选集/
+    /// 播放器标题同一口径，规格数字不误认）；无集号返回 -1。
     static func extractNumber(_ text: String) -> Int {
-        for pattern in [#"第\s*(\d+)\s*[集话期]"#,
-                        #"(?i)(?:ep|e)\s*(\d+)"#,
-                        #"(\d+)"#] {
-            guard let regex = try? NSRegularExpression(pattern: pattern),
-                  let match = regex.firstMatch(
-                    in: text, range: NSRange(text.startIndex..., in: text)),
-                  match.numberOfRanges > 1,
-                  let range = Range(match.range(at: 1), in: text),
-                  let number = Int(text[range]) else { continue }
-            return number
-        }
-        return -1
+        EpisodeNumberParser.parse(text) ?? -1
     }
 
     private static func stringValue(_ dict: [String: Any], _ keys: [String]) -> String? {

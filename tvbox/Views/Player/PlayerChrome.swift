@@ -1796,37 +1796,107 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                     onSearch()
                 }
             }
-            popupRow(title: "字号 \(Int(subtitleSize))（点按切换）",
-                     selected: false) {
-                subtitleSize = subtitleSize >= 24 ? 14 : subtitleSize + 2
+            // 五项数值改 − 值 ＋ 步进（与片头/片尾
+            // 同形态），不关窗、实时生效、AppStorage
+            // 持久化不变；到界钳住不再循环回绕。
+            subtitleStepperRow(
+                label: "字号",
+                valueText: "\(Int(subtitleSize.rounded()))",
+                canDecrease: subtitleSize > 14,
+                canIncrease: subtitleSize < 24,
+                decrease: {
+                    subtitleSize = max(14, subtitleSize - 1)
+                },
+                increase: {
+                    subtitleSize = min(24, subtitleSize + 1)
+                })
+            subtitleStepperRow(
+                label: "位置",
+                valueText: "\(Int(subtitleBottom.rounded()))",
+                canDecrease: subtitleBottom > 48,
+                canIncrease: subtitleBottom < 140,
+                decrease: {
+                    subtitleBottom = max(48, subtitleBottom - 2)
+                },
+                increase: {
+                    subtitleBottom = min(140, subtitleBottom + 2)
+                })
+            subtitleStepperRow(
+                label: "背景",
+                valueText: "\(Int((subtitleBG * 100).rounded()))%",
+                canDecrease: subtitleBG > 0,
+                canIncrease: subtitleBG < 0.7,
+                decrease: {
+                    subtitleBG = max(0, subtitleBG - 0.1)
+                },
+                increase: {
+                    subtitleBG = min(0.7, subtitleBG + 0.1)
+                })
+            subtitleStepperRow(
+                label: "主字幕偏移",
+                valueText: String(format: "%+.1fs",
+                                  subtitleMainDelay),
+                canDecrease: subtitleMainDelay > -10,
+                canIncrease: subtitleMainDelay < 10,
+                decrease: {
+                    subtitleMainDelay = max(-10,
+                                            subtitleMainDelay - 0.5)
+                },
+                increase: {
+                    subtitleMainDelay = min(10,
+                                            subtitleMainDelay + 0.5)
+                })
+            subtitleStepperRow(
+                label: "第二字幕延迟",
+                valueText: String(format: "%+.1fs", subtitleDelay),
+                canDecrease: subtitleDelay > -10,
+                canIncrease: subtitleDelay < 10,
+                decrease: {
+                    subtitleDelay = max(-10, subtitleDelay - 0.5)
+                },
+                increase: {
+                    subtitleDelay = min(10, subtitleDelay + 0.5)
+                })
+        }
+    }
+
+    /// 字幕数值行：标签 − 值 ＋，与片头/片尾时长行
+    /// 同形态同钮；步进不关窗，重置自动隐藏计时。
+    private func subtitleStepperRow(
+        label: String, valueText: String,
+        canDecrease: Bool, canIncrease: Bool,
+        decrease: @escaping () -> Void,
+        increase: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 15))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            popupStepButton(
+                icon: "minus", label: label + "减少",
+                enabled: canDecrease) {
+                decrease()
                 actions.onInteract()
             }
-            popupRow(title: "位置 \(Int(subtitleBottom))（点按切换）",
-                     selected: false) {
-                subtitleBottom = subtitleBottom >= 140 ? 48
-                    : subtitleBottom + 24
-                actions.onInteract()
-            }
-            popupRow(title: "背景 \(Int(subtitleBG * 100))%（点按切换）",
-                     selected: false) {
-                subtitleBG = subtitleBG >= 0.7 ? 0 : subtitleBG + 0.175
-                actions.onInteract()
-            }
-            popupRow(title: "主字幕偏移 "
-                     + String(format: "%+.1fs", subtitleMainDelay)
-                     + "（点按 +0.5）", selected: false) {
-                subtitleMainDelay = subtitleMainDelay >= 10 ? -10
-                    : subtitleMainDelay + 0.5
-                actions.onInteract()
-            }
-            popupRow(title: "第二字幕延迟 "
-                     + String(format: "%+.1fs", subtitleDelay)
-                     + "（点按 +0.5）", selected: false) {
-                subtitleDelay = subtitleDelay >= 5 ? -5
-                    : subtitleDelay + 0.5
+            Text(valueText)
+                .font(.system(size: 15, weight: .medium)
+                    .monospacedDigit())
+                .foregroundStyle(.white)
+                .frame(minWidth: 56)
+                .multilineTextAlignment(.center)
+                .accessibilityLabel(label + valueText)
+            popupStepButton(
+                icon: "plus", label: label + "增加",
+                enabled: canIncrease) {
+                increase()
                 actions.onInteract()
             }
         }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .frame(minHeight: 44)
     }
 
     @ViewBuilder
@@ -1896,7 +1966,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 .font(.system(size: 15))
                 .foregroundStyle(.white)
             Spacer(minLength: 0)
-            skipMarkStepButton(
+            popupStepButton(
                 icon: "minus",
                 label: (isIntro ? "片头" : "片尾") + "时长减少1秒",
                 enabled: seconds > 0) {
@@ -1911,13 +1981,13 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 .accessibilityLabel(
                     (isIntro ? "片头" : "片尾")
                         + "时长\(seconds)秒")
-            skipMarkStepButton(
+            popupStepButton(
                 icon: "plus",
                 label: (isIntro ? "片头" : "片尾") + "时长增加1秒",
                 enabled: seconds < 300) {
                 adjustSkip(isIntro: isIntro, delta: 1)
             }
-            skipMarkStepButton(
+            popupStepButton(
                 icon: "xmark",
                 label: "清除" + (isIntro ? "片头" : "片尾"),
                 enabled: seconds > 0) {
@@ -1930,7 +2000,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         .frame(minHeight: 44)
     }
 
-    private func skipMarkStepButton(
+    private func popupStepButton(
         icon: String, label: String, enabled: Bool,
         action: @escaping () -> Void
     ) -> some View {

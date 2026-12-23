@@ -385,7 +385,7 @@ export function siblingConfigPath(bundlePath) {
     ? `${bundlePath.slice(0, -3)}.config.js` : null;
 }
 
-export async function loadBundleStartConfig(configPath) {
+export async function loadBundleStartConfig(configPath, routedRequire) {
   if (!configPath) return null;
   let source;
   try {
@@ -396,10 +396,13 @@ export async function loadBundleStartConfig(configPath) {
   if (!source.trim() || source.length > 4 * 1024 * 1024) return null;
   try {
     const moduleObject = { exports: {} };
-    const localRequire = createRequire(pathToFileURL(configPath));
+    // config 文件与 bundle 同源不可信：require 走宿主
+    // routed（fs scoped），不给原生 createRequire。
+    const localRequire = routedRequire
+      || createRequire(pathToFileURL(configPath));
     new Function("require", "module", "exports", "__filename", "__dirname",
-      source)(localRequire, moduleObject, moduleObject.exports,
-        configPath, path.dirname(configPath));
+      rewriteDynamicFSImport(source))(localRequire, moduleObject,
+        moduleObject.exports, configPath, path.dirname(configPath));
     const exported = moduleObject.exports?.default ?? moduleObject.exports;
     if (!exported || typeof exported !== "object"
         || Array.isArray(exported)) return null;
@@ -565,6 +568,142 @@ function restoreHostState(snapshot) {
   } catch {}
 }
 
+// scopedFS 绕过根修（2026-12-23 cookie 脱钩批）：此前只
+// 重定向相对路径，bundle 硬编码 ./db.json 经绝对路径
+// （path.join(process.cwd())、path.resolve、__dirname）或
+// 动态 import('node:fs')/createRequire 拿真 fs 时直落
+// cwd 根（Caches/TVBox/MobileSpider/db.json），配置中心
+// 与 runtime 仓脱钩。现口径：
+// - 相对路径 -> runtimeDir（原有）。
+// - 绝对 db.json（任意落点，凭据库只认 runtimeDir 一份，
+//   隔离口径下 bundle 无理由读写别处 db.json）->
+//   runtimeDir/db.json。db.json.* 变体在 cwd/bundle 根下
+//   同样重定向保 basename。
+// - cwd 根下绝对路径：直属文件（path.join(process.cwd(),
+//   x) 形态）与任意深度 db/config/json 状态文件重定向
+//   到 runtimeDir 对应相对层级；bundles/jars 包体目录内
+//   非 db.json 文件不碰（包体资产照常读）。
+// - __dirname 下 db/config/json 同样进 runtimeDir。
+// - 动态 import('fs'/'node:fs'/'fs/promises') 在求值前
+//   改写到宿主注入的 scoped 命名空间；createRequire 经
+//   engineRequire('module') 拦截，返回的 require 对
+//   builtin 回到 engineRequire（fs 必 scoped）。
+// 残余绕过（记录不假装全堵）：import(变量)、import(文件
+// 路径) 后其内部 require、require(相对 JS) 内部 require、
+// child_process/worker 另起进程写文件。
+const SCOPED_TWO_PATHS = new Set(
+  ["copyFile", "cp", "link", "rename", "symlink"]);
+const SCOPED_ONE_PATH = new Set(["access", "appendFile", "chmod",
+  "chown", "exists", "glob", "lchmod", "lchown", "lstat",
+  "lutimes", "mkdir", "mkdtemp", "open", "openAsBlob", "opendir",
+  "readFile", "readdir", "readlink", "realpath", "rm", "rmdir",
+  "stat", "statfs", "truncate", "unlink", "utimes", "watch",
+  "watchFile", "unwatchFile", "writeFile", "createReadStream",
+  "createWriteStream"]);
+
+function isUnderPath(file, dir) {
+  if (!dir) return false;
+  const rel = path.relative(dir, file);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function isCredentialStateName(name) {
+  const lower = name.toLowerCase();
+  return lower.startsWith("db.json") || lower.endsWith(".db")
+    || (lower.includes("config") && lower.endsWith(".json"))
+    || lower.endsWith(".json");
+}
+
+// __dirname 下只认强形态（db/config），普通 .json 可能是
+// 包体资产，照常读。
+function isStrongStateName(name) {
+  const lower = name.toLowerCase();
+  return lower.startsWith("db.json") || lower.endsWith(".db")
+    || (lower.includes("config") && lower.endsWith(".json"));
+}
+
+export function createScopedPath({ runtimeDir, cwdRoot, bundleDir }) {
+  const roots = [cwdRoot, bundleDir].filter(Boolean);
+  return value => {
+    if (value instanceof URL) {
+      if (value.protocol !== "file:") return value;
+      try {
+        value = decodeURIComponent(value.pathname);
+      } catch {
+        return value;
+      }
+    }
+    if (typeof value !== "string") return value;
+    if (!path.isAbsolute(value)) return path.resolve(runtimeDir, value);
+    const normalized = path.normalize(value);
+    if (isUnderPath(normalized, runtimeDir)) return normalized;
+    const name = path.basename(normalized);
+    if (name === "db.json") return path.join(runtimeDir, "db.json");
+    if (name.startsWith("db.json.")
+        && roots.some(root => isUnderPath(normalized, root))) {
+      return path.join(runtimeDir, name);
+    }
+    // __dirname 在 cwd/bundles 之下时先判 bundle 强形态，
+    // 否则包体资产排除会把 __dirname/config.json 一并放行。
+    if (bundleDir && isUnderPath(normalized, bundleDir)
+        && isStrongStateName(name)) {
+      return path.join(runtimeDir, name);
+    }
+    if (cwdRoot && isUnderPath(normalized, cwdRoot)) {
+      const rel = path.relative(cwdRoot, normalized);
+      const segments = rel.split(path.sep);
+      const inBundleAssets = segments[0] === "bundles"
+        || segments[0] === "jars";
+      if (!inBundleAssets
+          && (segments.length === 1 || isCredentialStateName(name))) {
+        return path.join(runtimeDir, rel);
+      }
+      return normalized;
+    }
+    return normalized;
+  };
+}
+
+export function createScopedFS(scopedPath) {
+  const scopedFS = target => new Proxy(target, {
+    get(object, property) {
+      if (property === "promises") return scopedFS(fs.promises);
+      const value = object[property];
+      const name = String(property).replace(/Sync$/, "");
+      if (typeof value !== "function"
+          || (!SCOPED_ONE_PATH.has(name)
+            && !SCOPED_TWO_PATHS.has(name))) return value;
+      return (...args) => {
+        args[0] = scopedPath(args[0]);
+        if (SCOPED_TWO_PATHS.has(name)) args[1] = scopedPath(args[1]);
+        return Reflect.apply(value, object, args);
+      };
+    }
+  });
+  return scopedFS;
+}
+
+// 动态 import 的 ESM 命名空间：逐键经 scoped proxy 取，
+// 不能 spread proxy（会枚举出未 scoped 的原方法）。
+export function scopedFSNamespace(scopedFS, promises = false) {
+  const target = promises ? fs.promises : fs;
+  const scoped = scopedFS(target);
+  const namespace = { default: scoped };
+  for (const key of Object.keys(target)) {
+    try { namespace[key] = scoped[key]; } catch {}
+  }
+  return namespace;
+}
+
+// 求值前改写静态形态动态 import('fs'...) 到宿主 scoped
+// 入口。只认字面量 builtin 名；字符串字面量里恰好同形
+// 的文本会被误改（概率低且只影响该字符串内容）。
+export function rewriteDynamicFSImport(source) {
+  return source.replace(
+    /\bimport\s*\(\s*(['"`])(node:)?(fs(?:\/promises)?)\1\s*\)/g,
+    'globalThis.__catvodImportFs("$3")');
+}
+
 // In-process engine (Arcane-style model, our own implementation): the
 // bundle is evaluated in the gateway's own isolate, no worker. Switching
 // interfaces is then stop-old -> clear require cache -> evaluate new,
@@ -600,33 +739,45 @@ export async function createCatVodEngine(bundlePath, options = {}) {
   const source = await readFile(bundlePath, "utf8");
   recordStage(`bundle已读 ${Math.round(source.length / 1024)}KB`);
   const baseRequire = createRequire(pathToFileURL(bundlePath));
-  const scopedPath = value => typeof value === "string" && !path.isAbsolute(value)
-    ? path.resolve(runtimeDir, value) : value;
-  const twoPaths = new Set(["copyFile", "cp", "link", "rename", "symlink"]);
-  const onePath = new Set(["access", "appendFile", "chmod", "chown", "exists",
-    "lchmod", "lchown", "lstat", "lutimes", "mkdir", "mkdtemp", "open",
-    "openAsBlob", "opendir", "readFile", "readdir", "readlink", "realpath",
-    "rm", "rmdir", "stat", "statfs", "truncate", "unlink", "utimes", "watch",
-    "watchFile", "unwatchFile", "writeFile", "createReadStream",
-    "createWriteStream"]);
-  const scopedFS = target => new Proxy(target, {
-    get(object, property) {
-      if (property === "promises") return scopedFS(fs.promises);
-      const value = object[property];
-      const name = String(property).replace(/Sync$/, "");
-      if (typeof value !== "function"
-          || (!onePath.has(name) && !twoPaths.has(name))) return value;
-      return (...args) => {
-        args[0] = scopedPath(args[0]);
-        if (twoPaths.has(name)) args[1] = scopedPath(args[1]);
-        return Reflect.apply(value, object, args);
-      };
-    }
-  });
+  const bundleDir = bundlePath.replace(/\/[^/]*$/, "");
+  const scopedPath = createScopedPath({
+    runtimeDir, cwdRoot: process.cwd(), bundleDir });
+  const scopedFS = createScopedFS(scopedPath);
+  // 动态 import('node:fs') 改写入口（见 rewriteDynamicFSImport）：
+  // 每会话刷新，与 builtin 全局同口径，防旧会话 scoped 残留。
+  globalThis.__catvodImportFs = name => Promise.resolve(
+    scopedFSNamespace(scopedFS, name.endsWith("/promises")));
   const engineRequire = name => {
     if (name === "fs" || name === "node:fs") return scopedFS(fs);
     if (name === "fs/promises" || name === "node:fs/promises") {
       return scopedFS(fs.promises);
+    }
+    if (name === "module" || name === "node:module") {
+      // createRequire 拦截：返回的 require 对 builtin 回到
+      // engineRequire（fs 必 scoped、net/http 必 tracked），
+      // 文件 require 仍走原生（其内部 require 是残余绕过）。
+      const realModule = baseRequire(name);
+      return new Proxy(realModule, {
+        get(object, property) {
+          if (property === "createRequire") {
+            return filename => {
+              const realRequire = createRequire(filename);
+              const routed = request =>
+                builtinModules.includes(request)
+                  || builtinModules.includes(`node:${request}`)
+                  ? engineRequire(request) : realRequire(request);
+              routed.resolve = realRequire.resolve;
+              routed.cache = realRequire.cache;
+              routed.extensions = realRequire.extensions;
+              routed.main = realRequire.main;
+              return routed;
+            };
+          }
+          const value = object[property];
+          return typeof value === "function"
+            ? value.bind(object) : value;
+        }
+      });
     }
     return wrapTrackedModule(name, baseRequire(name), resourceContext);
   };
@@ -656,9 +807,9 @@ export async function createCatVodEngine(bundlePath, options = {}) {
       });
     } catch {}
   }
-  const bundleDir = bundlePath.replace(/\/[^/]*$/, "");
   const evaluate = (code, moduleObject) => new Function(
-    "require", "module", "exports", "__filename", "__dirname", code
+    "require", "module", "exports", "__filename", "__dirname",
+    rewriteDynamicFSImport(code)
   )(localRequire, moduleObject, moduleObject.exports,
     bundlePath, bundleDir);
   try {
@@ -689,7 +840,7 @@ export async function createCatVodEngine(bundlePath, options = {}) {
   // 无 config 文件时退回空段兼容。段名必须存在：蜘蛛读
   // config.<段>.<字段> 无可选链即抛错（luyett TG搜）。
   const bundleConfig = await loadBundleStartConfig(
-    options.configPath || siblingConfigPath(bundlePath));
+    options.configPath || siblingConfigPath(bundlePath), localRequire);
   recordStage(bundleConfig
     ? `bundle start调用 带同目录config ${Object.keys(bundleConfig).length}段`
     : "bundle start调用 无同目录config空段兼容");

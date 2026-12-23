@@ -37,6 +37,16 @@ struct CloudDriveSettingsView: View {
                      : "已按当前接口用到的网盘列出状态。凭据以配置中心（引擎）为准，这里只读展示；登录/更新请进配置中心。")
                     .font(.caption)
                     .foregroundColor(.secondary)
+
+                // 脱钩落点提示：凭据在配置中心、只是落在旧
+                // 位置（cwd 根 db.json），打开一次接口后网关
+                // 自动合并入仓并封存旧文件，无需重新登录。
+                if !CloudDriveCredentialStore
+                    .detachedCredentialKeys.isEmpty {
+                    Text("检测到凭据落在旧位置（配置中心一直有、只是落点脱钩），打开一次接口后会自动合并，无需重新登录。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
             .padding(24)
             .padding(.bottom, DockLayout.settingsContentBottomPadding)
