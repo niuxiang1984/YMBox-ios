@@ -567,26 +567,16 @@ class DetailViewModel: ObservableObject {
         return source.type != 3
     }
 
-    /// 地址头后缀剥离+采集默认 okhttp UA（ReelFlow
-    /// 口径）：正式发布与预载预备共用。后缀显式头覆盖
-    /// 已有同名；采集无 UA 补 okhttp，配置/蜘蛛给了
-    /// 不覆盖，猫源网盘不动。
+    /// 地址头后缀剥离+默认 okhttp UA：正式发布与
+    /// 预载预备共用。@后缀全源解析；采集站或
+    /// HLS 线（蜘蛛采集线同）无 UA 补 okhttp，
+    /// 已有 UA 不覆盖；网盘直链不动。
     private func applyingHeaderSuffix(
         url: String, headers: [String: String],
         collection: Bool
     ) -> (url: String, headers: [String: String]) {
-        let parsed = PrebufferCacheService.parseHeaderSuffix(url)
-        var merged = headers
-        for (name, value) in parsed.headers {
-            merged = merged.filter {
-                $0.key.lowercased() != name.lowercased()
-            }
-            merged[name] = value
-        }
-        if collection {
-            merged = PrebufferCacheService.collectionHeaders(merged)
-        }
-        return (parsed.url, merged)
+        PrebufferCacheService.playbackHeaders(
+            url: url, headers: headers, collection: collection)
     }
 
     private func publishPlayUrl(_ url: String,
@@ -806,11 +796,16 @@ class DetailViewModel: ObservableObject {
     func autoSwitchLine(allowSameAddressRetry: Bool = true) -> Bool {
         guard isPlaying || playUrl != nil || playbackResolveFailedCount > 0,
               let info = vodInfo else { return false }
-        // 无备机后 standbyFailed 恒假，此档保留
-        // 兜底（旧会话残留失败标记时跳同地址重试）。
+        // 备机已消费/失败的地址正式不复用：同址与
+        // 绕代理都是同一一次性上游，必再 404 空转
+        // （用户须重试点播即此），直接进重解析
+        // 新鲜地址（蜘蛛）/换线（采集）。
         if let current = playUrl,
            AetherPlayerSessionController.standbyFailed(for: current) {
             cacheRetryTried = true
+            directRetryTried = true
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "备机失败地址不复用 跳同址/绕代理 直接重解析或换线")
         }
         // 采集（CMS）失败链瘦身（ReelFlow 口径）：无解析
         // 环节，同址重试/绕代理/重解析拿回同一坏地址纯
@@ -883,13 +878,13 @@ class DetailViewModel: ObservableObject {
             return true
         }
         autoSwitchTriedFlags.insert(selectedFlag)
-        let orderedFlags = info.playFlags
-        guard let currentPosition = orderedFlags.firstIndex(of: selectedFlag)
-        else { return false }
         let progress = max(currentPlaybackSeconds(), 0)
-        for flag in orderedFlags[(currentPosition + 1)...] {
-            guard !autoSwitchTriedFlags.contains(flag),
-                  let episodes = info.playUrlMap[flag],
+        // 环绕试全线：默认直连线不在首位时，其前
+        // 线路也要能被自动换线用到。
+        for flag in VodInfo.autoSwitchOrder(
+            flags: info.playFlags, current: selectedFlag,
+            tried: autoSwitchTriedFlags) {
+            guard let episodes = info.playUrlMap[flag],
                   !episodes.isEmpty else { continue }
             autoSwitchTriedFlags.insert(flag)
             // 失败后 isPlaying 可能已被解析失败清掉，换线重新起播。
@@ -2075,6 +2070,23 @@ class DetailViewModel: ObservableObject {
         let key = preparedKey(flag: flag, index: selectedEpisodeIndex,
                               episodeID: episodeID)
         if consumePreparedIfFresh(key: key, reason: reason) { return }
+        // 键不匹配兜底：自动切集时线路已被自动换线改名/
+        // 集 id 刷新变化，预备键 flag|index|episodeID 对
+        // 不上但同集预备已就绪（备机可接管/已落盘），
+        // 按集号消费，不白白重解析丢备机。
+        if let fallback = preparedPlaybacks.first(where: {
+            $0.value.index == selectedEpisodeIndex
+                && $0.key != key
+                && ($0.value.fetchedBytes > 0 || $0.value.prewarmed
+                    || AetherPlayerSessionController.standbyReady(
+                        for: $0.value.playURL)
+                    || AetherPlayerSessionController.standbyAdoptable(
+                        for: $0.value.playURL))
+        }), consumePreparedIfFresh(key: fallback.key, reason: reason) {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "预载键不匹配按集号消费 第\(selectedEpisodeIndex + 1)集 预备线路\(fallback.value.flag) 当前线路\(flag)")
+            return
+        }
 
         // 在途预载复用：详情预载/预载下一集正在解析同一集
         // 时等待其结果消费，不取消、不重复解析（旧版点播
@@ -2151,7 +2163,9 @@ class DetailViewModel: ObservableObject {
         }
 
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载未命中 第\(selectedEpisodeIndex + 1)集 无预备结果 来源\(reason) 走正式解析")
+            "预载未命中 第\(selectedEpisodeIndex + 1)集 无预备结果 来源\(reason) 走正式解析"
+            + " 已备集[\(preparedPlaybacks.values.map { String($0.index + 1) }.sorted().joined(separator: ","))]"
+            + " 在途\(prepareTasks.count)个")
         // 预载未命中：取消其他在途预载，否则它与正式解析
         // 在网关队列/带宽上重复竞争。已预备好的其他集保留。
         cancelPreloads()
@@ -2202,6 +2216,16 @@ class DetailViewModel: ObservableObject {
             return false
         }
         guard let prepared = preparedPlaybacks[key] else { return false }
+        // 备机已失败的预备地址不消费：一次性地址
+        // 已被备机消费，正式同址 load 必 404，
+        // 判未命中直接重新解析（重试点播才播的根）。
+        if AetherPlayerSessionController.standbyFailed(
+            for: prepared.playURL) {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "预载备机失败不消费 第\(selectedEpisodeIndex + 1)集 重新解析新鲜地址 来源\(reason)")
+            preparedPlaybacks.removeValue(forKey: key)
+            return false
+        }
         // 预拉 0KB：命中地址多半已死/代理不通，
         // 无备机兜底，消费必 load 失败 fail-open
         // 黑屏缓冲。判未命中重新解析新鲜地址，

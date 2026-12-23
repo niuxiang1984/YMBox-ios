@@ -268,13 +268,15 @@ struct HeroCarouselView: View {
                     containerHeight: containerHeight)
     }
     private var height: CGFloat { layout.height }
-    /// 高清图解码上限：iPad 按屏宽像素取，钳 1280–2048
-    /// （original 图不被 1280 解码档压糊，内存仍有界）；
-    /// 手机保持原 1280。
+    /// 高清图解码上限（长边）：iPad 按屏宽像素取，钳
+    /// 1280–2048；手机 1920——w1280 竖海报是 1280×1920，
+    /// 旧 1280 长边档把宽压到约 853px，低于手机屏宽
+    /// 像素（402pt×3=1206），有缓存也糊。1920 即原图
+    /// 长边，不放大、只不压。
     private var decodePixelSize: CGFloat {
         layout.isPad
             ? min(2048, max(1280, containerWidth * displayScale))
-            : 1280
+            : 1920
     }
     /// TMDB 尺寸档按目标像素宽选（Rex 口径，仅 iPad 用）：
     /// iPad 横竖屏像素宽均超 1280，取 original；手机

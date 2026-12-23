@@ -85,6 +85,40 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
             recentFormalMiss: false, stage: .formalPrecache),
             0.25)
         XCTAssertEqual(SparseMediaCache.serialQuietSeconds, 5)
+        // 码率下限（2026-12-23 21:36 夸克 4729MB/
+        // 2729s 码率约1.73MB/s，2倍速下限约5.2）：
+        // lead 见底/爬坡起步都不低于下限，不自伤。
+        let floor = SparseMediaCache.formalPrecacheFloorMBps(
+            totalBytes: 4729 * 1024 * 1024,
+            durationSeconds: 2729, rate: 2)
+        XCTAssertEqual(floor, 5.2, accuracy: 0.05)
+        for ahead in [0.5, 1.9, 3.8] {
+            XCTAssertEqual(SparseMediaCache.serialRampRateMBps(
+                elapsedSeconds: 60, aheadSeconds: ahead,
+                struggling: false, playing: true,
+                stage: .formalPrecache,
+                formalFloorMBps: floor), floor)
+        }
+        XCTAssertEqual(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 0, aheadSeconds: 20,
+            struggling: false, playing: true,
+            stage: .formalPrecache,
+            formalFloorMBps: floor), floor)
+        // 总长未知回退 4；下限不串下一集阶段。
+        XCTAssertEqual(SparseMediaCache.formalPrecacheFloorMBps(
+            totalBytes: 0, durationSeconds: 2729, rate: 2), 4)
+        XCTAssertEqual(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 60, aheadSeconds: 3,
+            struggling: false, playing: true,
+            stage: .nextPrecache,
+            formalFloorMBps: floor), 0.25)
+        // 下限档放宽路数（聚合节拍封顶不变）。
+        XCTAssertEqual(SparseMediaCache.desiredConcurrency(
+            cap: 4, limit: 4, playing: true,
+            mode: "串行爬坡5.2MB/s", rateMBps: floor), 2)
+        XCTAssertEqual(SparseMediaCache.desiredConcurrency(
+            cap: 4, limit: 4, playing: true,
+            mode: "串行爬坡2MB/s", rateMBps: 2), 1)
     }
 
     func testNextEpisodeCheckpointAndTarget() {

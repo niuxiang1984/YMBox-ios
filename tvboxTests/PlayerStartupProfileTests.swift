@@ -66,6 +66,11 @@ final class PlayerStartupProfileTests: XCTestCase {
             url: URL(string: "https://cdn.example.test/song.flac")!,
             isLive: false)
         XCTAssertTrue(audio.audioOnly)
+        // 自家代理 direct.mp3 是网盘伪装后缀，不判纯音频。
+        let disguised = AetherPlayerSessionController.startupProfile(
+            url: URL(string: "http://127.0.0.1:8899/direct.mp3?t=x")!,
+            isLive: false)
+        XCTAssertFalse(disguised.audioOnly)
         let live = AetherPlayerSessionController.startupProfile(
             url: URL(string: "https://cdn.example.test/live.m3u8")!,
             isLive: true)

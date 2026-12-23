@@ -566,6 +566,10 @@ final class AetherPlayerSessionController: ObservableObject {
     private static var standbyStartPosition: Double = 0
     /// 备机 load 在途（切集时可短等接管，见 play）。
     private static var standbyInFlight = false
+    /// 备机 load 启动时刻：手动等备机无缓冲早
+    /// 放弃判定（自启动计时，不自点播计时，
+    /// 详情页已预热数秒的死备机点播即放弃）。
+    private static var standbyStartedAt: Date?
     /// 最近备机 load 失败的地址：正式 load 同地址时
     /// 跳过同地址缓存重试、直进绕代理直连档。
     private static var standbyFailedURLString: String?
@@ -610,6 +614,7 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyAdoptable = false
         standbyEpisodeIndex = -1
         standbyInFlight = false
+        standbyStartedAt = nil
         standbyDirectFallbackURLString = nil
         standbyStartPosition = 0
         AppDiagnosticStore.shared.appendPreloadNote(
@@ -675,7 +680,7 @@ final class AetherPlayerSessionController: ObservableObject {
         CrashLogStore.breadcrumb("AEprewarm开始 \(source)")
         let report = await AetherEngine.prewarm(
             url: url,
-            httpHeaders: effectiveHeaders(headers))
+            httpHeaders: effectiveHeaders(headers, url: url))
         let warm = report.isWarm
             && AetherEngine.isPrewarmed(url: url)
         AppDiagnosticStore.shared.appendPreloadNote(
@@ -765,6 +770,7 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyAdoptable = false
         standbyEpisodeIndex = episodeIndex
         standbyInFlight = true
+        standbyStartedAt = Date()
         standbyStartPosition = startPosition.isFinite ? max(startPosition, 0) : 0
         standbyURLString = identity
         // 起始也记一条：只有完成/失败记录时，备机 load
@@ -845,7 +851,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 configureBackgroundRetention(engine)
                 standbyEngine = engine
                 var options = LoadOptions()
-                options.httpHeaders = effectiveHeaders(headers)
+                options.httpHeaders = effectiveHeaders(headers, url: url)
                 options.externalSubtitles = subtitles.map { subtitle in
                     ExternalSubtitleTrack(
                         url: subtitle.url,
@@ -1258,11 +1264,24 @@ final class AetherPlayerSessionController: ObservableObject {
             if case .ended = engine.state { return true }
             return false
         }()
+        // 同址重复 play（onAppear/onChange url/headers
+        // 迟到连发）只复用：旧版复用也 surfaceRevision
+        // 重建 surface，起播几秒闪黑；头迟到变化更走
+        // 全量 startLoad 从片头/续播点重播。已起播/
+        // load 在途时头只更新存档不重 load（新头下次
+        // load 生效），surface 不重建，一次落点起播。
         if wasOwner, !engineEnded,
            currentURLString == url.absoluteString,
-           currentHeaders == headers, currentIsLive == isLive,
+           currentIsLive == isLive,
            playbackError == nil {
-            surfaceRevision += 1
+            if currentHeaders != headers {
+                CrashLogStore.breadcrumb(
+                    "同址play头迟到变化不重load \(Self.breadcrumbEpisodeText) 进度\(Self.safeSeconds(currentTimeSeconds))s 首帧\(engine.hasFirstFrameReadyForDisplay)")
+                currentHeaders = headers
+            } else {
+                CrashLogStore.breadcrumb(
+                    "同址play复用不重建surface \(Self.breadcrumbEpisodeText) 进度\(Self.safeSeconds(currentTimeSeconds))s 首帧\(engine.hasFirstFrameReadyForDisplay)")
+            }
             engine.play()
             applyPlaybackRate()
             return
@@ -1288,6 +1307,21 @@ final class AetherPlayerSessionController: ObservableObject {
                 || (outroSeconds > 0 && previousRemaining >= 0
                     && previousRemaining
                         <= Double(outroSeconds) + 5))
+        // 自动切集起播钳到片头点：旧集位置漏进
+        // startPosition 时接管补 seek 会把新集 seek
+        // 进片尾窗、再自动切一集（真机 ep11 只播
+        // 1 秒被跳）。手动选集/续播不钳。
+        let introSeconds = AppSettings.skipMarks(
+            show: subtitleShowKey).intro
+        let effectiveStartPosition = EpisodeStartPolicy
+            .autoSwitchStart(
+                startPosition: startPosition,
+                introSeconds: Double(introSeconds),
+                isAutoSwitch: isAutoSwitch)
+        if effectiveStartPosition != startPosition {
+            CrashLogStore.breadcrumb(
+                "自动切集起播钳制 \(Self.breadcrumbEpisodeText) 原起播点\(Self.safeSeconds(startPosition))s 钳到片头\(introSeconds)s")
+        }
         if currentURLString != url.absoluteString {
             continuousCacheURL = nil
         }
@@ -1301,7 +1335,7 @@ final class AetherPlayerSessionController: ObservableObject {
             "播放器play判定 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration) 自动切集\(isAutoSwitch) ended标记\(autoFlagFresh) 引擎ended\(engineEnded) 旧集剩余\(Self.safeSeconds(previousRemaining))s 片尾\(outroSeconds)s 备机就绪\(Self.standbyReady) 可接管\(Self.standbyAdoptable) 在途\(Self.standbyInFlight)")
         if !isLive,
            adoptStandbyIfReady(
-            url: url, startPosition: startPosition,
+            url: url, startPosition: effectiveStartPosition,
             requireLeadGate: isAutoSwitch) {
             switchPath = "备机接管"
             finishAdoptedStandby()
@@ -1324,7 +1358,8 @@ final class AetherPlayerSessionController: ObservableObject {
             let generation = loadGeneration
             loadTask?.cancel()
             let waitSeconds = isAutoSwitch
-                ? Self.standbyLeadWaitTimeoutSeconds : 5
+                ? Self.standbyLeadWaitTimeoutSeconds
+                : StandbyBufferPolicy.manualWaitSeconds
             AppDiagnosticStore.shared.appendPreloadNote(
                 "等备机\(isAutoSwitch ? "领先门" : "可接管") \(Self.breadcrumbEpisodeText) gen=\(generation) 等至多\(Int(waitSeconds))s 当前领先\(Self.standbyLeadSeconds(for: url.absoluteString).map { String(Int($0)) } ?? "未知")s/门\(Int(Self.standbyLeadGateSeconds))s")
             loadTask = Task { @MainActor [weak self] in
@@ -1347,6 +1382,22 @@ final class AetherPlayerSessionController: ObservableObject {
                     } else {
                         if Self.standbyAdoptable { break }
                         if !Self.standbyInFlight { break }
+                        // 无缓冲早放弃：备机启动已久仍
+                        // 领先 0 不等满 5 秒，立即走
+                        // 失败处置（重解析/换线）。
+                        let elapsed = Self.standbyStartedAt.map {
+                            Date().timeIntervalSince($0) } ?? 0
+                        let lead = Self.standbyLeadSeconds(
+                            for: url.absoluteString) ?? 0
+                        if StandbyBufferPolicy
+                            .shouldAbandonManualWait(
+                                standbyElapsed: elapsed,
+                                leadSeconds: lead,
+                                adoptable: Self.standbyAdoptable,
+                                failed: Self.standbyFailed(
+                                    for: url.absoluteString)) {
+                            break
+                        }
                     }
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
@@ -1357,18 +1408,41 @@ final class AetherPlayerSessionController: ObservableObject {
                 CrashLogStore.breadcrumb(
                     "等备机判定 \(Self.breadcrumbEpisodeText) gen=\(generation) 自动\(isAutoSwitch) 就绪\(Self.standbyReady) 可接管\(Self.standbyAdoptable) 在途\(Self.standbyInFlight) 领先\(Self.standbyLeadSeconds(for: url.absoluteString).map { String(Int($0)) } ?? "未知")s")
                 if self.adoptStandbyIfReady(
-                    url: url, startPosition: startPosition,
+                    url: url, startPosition: effectiveStartPosition,
                     requireLeadGate: isAutoSwitch) {
                     self.finishAdoptedStandby()
                     return
                 }
                 // 超时立即取消备机：正式 load 后备机
                 // 还在拉会双 load 抢流量耗电。
-                if Self.standbyInFlight || Self.standbyAdoptable {
+                let standbyWasInFlight = Self.standbyInFlight
+                    || Self.standbyAdoptable
+                if standbyWasInFlight {
+                    // HLS 备机无缓冲超时=地址已被备机
+                    // 消费/上游已拒，标记失败地址，
+                    // 正式不复用同址（必 404 空转、
+                    // 须重试点播），直接报失败走宿主
+                    // 重解析/换线。直链备机超时仍正式
+                    // 同址 load（缓存代理可命中）。
+                    if PrebufferCacheService.isHLSContent(
+                        url.absoluteString) {
+                        Self.standbyFailedURLString =
+                            url.absoluteString
+                    }
                     Self.cancelStandby(
                         reason: isAutoSwitch
                             ? "等领先门超时转正式load"
-                            : "等备机超时转正式load")
+                            : "等备机超时/无缓冲早放弃")
+                }
+                if PrebufferCacheService.isHLSContent(
+                    url.absoluteString),
+                   Self.standbyFailed(for: url.absoluteString) {
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "等备机超时/失败 HLS备机地址不复用 直接重解析或换线 \(Self.breadcrumbEpisodeText) gen=\(generation)")
+                    self.switchPath = "备机失败重解析"
+                    self.isPreparing = false
+                    self.onPlaybackFailed?()
+                    return
                 }
                 AppDiagnosticStore.shared.appendPreloadNote(
                     "等备机\(isAutoSwitch ? "领先门" : "")超时/失败 转正式load \(Self.breadcrumbEpisodeText) gen=\(generation)")
@@ -1377,7 +1451,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 self.didNativeFallback = false
                 self.didCertProxyFallback = false
                 self.nativeFallbackNote = ""
-                self.startLoad(url: url, startPosition: startPosition)
+                self.startLoad(url: url, startPosition: effectiveStartPosition)
             }
             return
         }
@@ -1386,7 +1460,7 @@ final class AetherPlayerSessionController: ObservableObject {
         didNativeFallback = false
         didCertProxyFallback = false
         nativeFallbackNote = ""
-        startLoad(url: url, startPosition: startPosition)
+        startLoad(url: url, startPosition: effectiveStartPosition)
     }
 
     /// 备机接管后起播：播的是接管后的 self.engine。
@@ -1451,7 +1525,12 @@ final class AetherPlayerSessionController: ObservableObject {
         loadReturnedAt = Date()
         lastBadgeFactsRefreshAt = nil
         badgeRuntimeSources = []
-        surfaceRevision += 1
+        // 补 seek 时先不重建 surface：备机片头帧先上屏
+        // 播几秒、seek 落点黑屏重播即用户闪黑。seek
+        // 完成再换 surface 一次落点出画。
+        if pendingAdoptSeekPosition == nil {
+            surfaceRevision += 1
+        }
         let generation = loadGeneration
         if let seekPosition = pendingAdoptSeekPosition,
            let engine {
@@ -1468,6 +1547,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 CrashLogStore.breadcrumb(
                     "备机接管补seek完成 \(Self.breadcrumbEpisodeText) gen=\(generation) play")
                 self.isPreparing = false
+                self.surfaceRevision += 1
                 if self.wantsPlay {
                     engine.play()
                     CrashLogStore.breadcrumb(
@@ -1584,7 +1664,8 @@ final class AetherPlayerSessionController: ObservableObject {
         surfaceRevision += 1
 
         var options = LoadOptions()
-        options.httpHeaders = Self.effectiveHeaders(currentHeaders)
+        options.httpHeaders = Self.effectiveHeaders(
+            currentHeaders, url: URL(string: currentURLString ?? ""))
         options.isLive = currentIsLive
         // 直播本地 DVR 窗口 30 分钟（学 Arcane，用户
         // 2026-12-16 要求）：暂停可回拖、落后可回直播。
@@ -1795,7 +1876,10 @@ final class AetherPlayerSessionController: ObservableObject {
         let ext = url.pathExtension.lowercased()
         let audioExtensions = ["mp3", "m4a", "aac", "flac", "wav",
                                "ogg", "oga", "opus", "wma"]
-        if audioExtensions.contains(ext) {
+        // 自家代理 direct.mp3 等是网盘伪装后缀（夸克极速
+        // 视频伪装 mp3），不判纯音频；真音乐靠 route。
+        if audioExtensions.contains(ext),
+           !PrebufferCacheService.isOwnProxyURL(url.absoluteString) {
             return StartupProfile(
                 probesize: 2 * 1024 * 1024,
                 maxAnalyzeDurationMicroseconds: 2_000_000,
@@ -1866,12 +1950,21 @@ final class AetherPlayerSessionController: ObservableObject {
             note: "直链/网盘原画 probesize=8MiB analyze=5s")
     }
 
+    /// 引擎 load 头：HLS 线无 UA 补 okhttp（蜘蛛
+    /// 采集线同，浏览器 UA 被采集 CDN 拒），
+    /// 非 HLS 直链（网盘原画）补浏览器 UA 不变，
+    /// 已有 UA 不覆盖。
     private static func effectiveHeaders(
-        _ headers: [String: String]
+        _ headers: [String: String], url: URL? = nil
     ) -> [String: String] {
         var result = headers
         if !result.keys.contains(where: { $0.lowercased() == "user-agent" }) {
-            result["User-Agent"] = browserUserAgent
+            let hls = url.map {
+                PrebufferCacheService.isHLSContent($0.absoluteString)
+            } ?? false
+            result["User-Agent"] = hls
+                ? PrebufferCacheService.collectionUserAgent
+                : browserUserAgent
         }
         return result
     }
@@ -3491,8 +3584,12 @@ final class AetherPlayerSessionController: ObservableObject {
                 "选轨结果 兜底选#\(preferred.id) 引擎active"
                 + "\(engine.activeSubtitleTrackIndex.map(String.init) ?? "无")"
         }
+        // 视频宽未发布≠纯音频：HLS/极速音频轨先到、视频
+        // 轨晚到时旧判定误进音频模式。只认引擎 route，
+        // 或准备结束+时长已定仍无视频宽。
         if engine.sourceVideoWidth == 0, !engine.audioTracks.isEmpty,
-           isPlaying || !isPreparing {
+           engine.videoRoute == .audio
+            || (!isPreparing && durationSeconds > 0) {
             isAudioOnly = true
         } else if engine.sourceVideoWidth > 0 {
             isAudioOnly = false
@@ -3762,6 +3859,7 @@ final class AetherPlayerSessionController: ObservableObject {
                : (urlString.hasPrefix("file://") ? "本地/净化" : "直连")))
         let headerKeys = currentHeaders.keys.map { $0.lowercased() }
         let headerNote = "UA\(headerKeys.contains("user-agent") ? "有" : "无")"
+            + "/UA类=\(PrebufferCacheService.userAgentKindNote(Self.effectiveHeaders(currentHeaders, url: URL(string: urlString))))"
             + "/Ref\(headerKeys.contains("referer") ? "有" : "无")"
             + "/Cookie\(headerKeys.contains("cookie") ? "有" : "无")"
             + "/头数\(currentHeaders.count)"

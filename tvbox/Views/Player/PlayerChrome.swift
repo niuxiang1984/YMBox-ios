@@ -562,6 +562,59 @@ enum StandbyBufferPolicy {
     static let initialCheckSeconds: TimeInterval = 6
     static let keepBufferingSeconds: TimeInterval = 120
     static let watchdogSeconds: TimeInterval = 150
+    /// 手动点播等备机上限与无缓冲早放弃：备机自
+    /// 启动起 4 秒仍领先 0/无首帧多半上游已拒
+    /// （seg 403/404），等满 5 秒再正式同址 load
+    /// 只拖起播；早放弃走重解析/换线。有缓冲
+    /// 进展（领先>0）不早放弃，等满上限接管。
+    static let manualWaitSeconds: TimeInterval = 5
+    static let noBufferGiveUpSeconds: TimeInterval = 4
+
+    static func shouldAbandonManualWait(
+        standbyElapsed: TimeInterval, leadSeconds: Double,
+        adoptable: Bool, failed: Bool
+    ) -> Bool {
+        if failed { return true }
+        if adoptable { return false }
+        return standbyElapsed >= noBufferGiveUpSeconds
+            && leadSeconds <= 0
+    }
+}
+
+/// 切集起播点身份守卫：同址重试留下的 reloadToken/
+/// lastKnownPosition 是旧集的，SwiftUI onChange 重置
+/// 发生在新地址 body 求值之后，新集首帧 body 会拿
+/// 旧集片尾位置当起播点（备机接管补 seek 到旧集
+/// 2576s、新集进片尾窗再自动切一集即此）。位置只
+/// 认同地址；自动切集起播钳到片头点，不认旧位置。
+enum EpisodeStartPolicy {
+    static func resolve(
+        identityMatches: Bool, retrying: Bool,
+        playbackStarted: Bool, lastKnownPosition: Double,
+        startPosition: Double, introSeconds: Double
+    ) -> Double {
+        guard identityMatches else {
+            return max(startPosition, introSeconds, 0)
+        }
+        if retrying {
+            if playbackStarted {
+                return max(lastKnownPosition, 0)
+            }
+            return max(lastKnownPosition, startPosition,
+                       introSeconds, 0)
+        }
+        return max(startPosition, introSeconds, 0)
+    }
+
+    static func autoSwitchStart(
+        startPosition: Double, introSeconds: Double,
+        isAutoSwitch: Bool
+    ) -> Double {
+        guard isAutoSwitch else {
+            return max(startPosition, 0)
+        }
+        return max(min(startPosition, introSeconds), 0)
+    }
 }
 
 /// 预载百分比显示窗：串行链可早于显示窗完成，

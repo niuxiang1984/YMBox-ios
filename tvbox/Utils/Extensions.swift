@@ -846,7 +846,7 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
         // 档位按升序找最小够用档：旧版从 1600 往下找，
         // 卡片 420 也会顶上 Hero 1600 大图常驻内存。
         let tiers: [CGFloat] = [192, 240, 288, 320, 370, 420, 540,
-                                600, 640, 780, 800, 1200, 1280, 1600, 2048]
+                                600, 640, 780, 800, 1200, 1280, 1600, 1920, 2048]
         if let exact = ImageCache.shared.get(
             forKey: url.absoluteString + "|" + String(Int(maxPixelSize))) {
             return exact
@@ -866,6 +866,22 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
         return nil
     }
     
+    /// 精确或更高解码档位缓存（低档不算够用，大图面必须升档）。
+    static func sufficientCachedImage(url: URL?,
+                                      maxPixelSize: CGFloat) -> PlatformImage? {
+        guard let url else { return nil }
+        let tiers: [CGFloat] = [192, 240, 288, 320, 370, 420, 540,
+                                600, 640, 780, 800, 1200, 1280, 1600,
+                                1920, 2048]
+        for tier in tiers where tier >= maxPixelSize {
+            if let hit = ImageCache.shared.get(
+                forKey: url.absoluteString + "|" + String(Int(tier))) {
+                return hit
+            }
+        }
+        return nil
+    }
+
     var body: some View {
         Group {
             if let image = loadedImage {
@@ -916,10 +932,14 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
             loadedImage = cached
             return
         }
-        // 主图已有任一档位缓存且已上屏：不再为精确档位
-        // 重复下载解码一份（多档同图常驻是运存大头）。
+        // 主图已有精确/更高档位缓存且已上屏才收工。旧版任一
+        // 档位（含取色/卡片先落的 420 低档）命中就返回，
+        // 低档种子顶上大海报后永不升档，就是有缓存还模糊
+        // 且时好时坏（谁先落缓存谁定档）。低档只垫底，
+        // 继续走精确档：文件缓存命中时只是本地重解码。
         if loadedImage != nil,
-           Self.cachedImage(url: url, maxPixelSize: maxPixelSize) != nil {
+           Self.sufficientCachedImage(url: url,
+                                      maxPixelSize: maxPixelSize) != nil {
             return
         }
         // 低清先行：高清未缓存且无垫底图时，并发主动加载本片

@@ -66,11 +66,15 @@ struct VodInfo: Codable, Identifiable {
         // 解析播放列表：
         // playFrom 格式: "线路1$$$线路2$$$线路3"
         // playUrl  格式: "第1集$url1#第2集$url2$$$第1集$url3#第2集$url4"
-        let flags = playFrom.components(separatedBy: "$$$").filter { !$0.isEmpty }
+        // 不过滤空段再 zip：空 flag 段过滤会让后续
+        // 线路与 urls 错位串线。逐段对齐，空名跳过。
+        let flags = playFrom.components(separatedBy: "$$$")
         let urls = playUrl.components(separatedBy: "$$$")
         var parsedRoutes: [(flag: String, episodes: [Episode], directScore: Int)] = []
-        for (i, flag) in flags.enumerated() {
-            if i < urls.count {
+        for (i, rawFlag) in flags.enumerated() {
+            let flag = rawFlag.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if !flag.isEmpty, i < urls.count {
                 let episodes = urls[i].components(separatedBy: "#").compactMap { item -> Episode? in
                     guard let separator = item.firstIndex(of: "$") else { return nil }
                     let name = String(item[..<separator]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -87,22 +91,34 @@ struct VodInfo: Codable, Identifiable {
             }
         }
 
-        // 资源站常把需要网页解析的 share 线路放在第一条、直连 m3u8 放在第二条。
-        // macOS 端没有网页嗅探器；只要存在明确直连线路，就隐藏不可直接播放的线路。
-        let directRoutes = parsedRoutes.filter { $0.directScore > 0 && !$0.episodes.isEmpty }
-        let usableRoutes = directRoutes.isEmpty
-            ? parsedRoutes.filter { !$0.episodes.isEmpty }
-            : directRoutes.sorted { $0.directScore > $1.directScore }
-
-        info.playFlags = usableRoutes.map(\.flag)
-        for route in usableRoutes {
+        // 多线路完整保留（2026-12-23 真机：咕噜秒播
+        // 云初令 ReelFlow 显示咕噜4K/旋风VIP/蚂蚁资源/
+        // 爱奇艺等多线，我们只剩直连线）：旧版只要有
+        // 直连线就隐藏其余线，详情/选集 chips 无线可切，
+        // 失败自动换线也用不到被藏的线。现全部保留
+        // 原序显示可切换；默认选中仍优先直连分最高线
+        // （share 页线不作默认），自动换线环绕试全线。
+        // 同名 flag 无法在 map/chips 区分，保留集数
+        // 多的一份防覆盖丢集。
+        var seenFlags: Set<String> = []
+        for route in parsedRoutes where !route.episodes.isEmpty {
+            if seenFlags.contains(route.flag) {
+                if route.episodes.count
+                    > (info.playUrlMap[route.flag]?.count ?? 0) {
+                    info.playUrlMap[route.flag] = route.episodes
+                }
+                continue
+            }
+            seenFlags.insert(route.flag)
+            info.playFlags.append(route.flag)
             info.playUrlMap[route.flag] = route.episodes
         }
+        let bestDirect = parsedRoutes
+            .filter { $0.directScore > 0 && !$0.episodes.isEmpty }
+            .max { $0.directScore < $1.directScore }
+        info.playFlag = bestDirect?.flag
+            ?? info.playFlags.first ?? ""
 
-        if let first = info.playFlags.first {
-            info.playFlag = first
-        }
-        
         return info
     }
 
@@ -124,6 +140,22 @@ struct VodInfo: Codable, Identifiable {
         return score
     }
     
+    /// 自动换线试线顺序：当前线之后环绕到线首，
+    /// 已试线跳过。默认线常为直连线（不在首位），
+    /// 只试其后会漏掉前面的多条线路。
+    static func autoSwitchOrder(
+        flags: [String], current: String, tried: Set<String>
+    ) -> [String] {
+        guard let position = flags.firstIndex(of: current) else {
+            return flags.filter { !tried.contains($0) }
+        }
+        let rotated = Array(flags[(position + 1)...])
+            + Array(flags[...position])
+        return rotated.filter {
+            $0 != current && !tried.contains($0)
+        }
+    }
+
     /// 当前线路下的剧集。
     var currentEpisodes: [Episode] {
         playUrlMap[playFlag] ?? []

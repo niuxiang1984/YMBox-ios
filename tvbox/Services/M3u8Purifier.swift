@@ -120,8 +120,11 @@ enum M3u8Purifier {
         // 两跳），每跳 1.5s 封顶，超时直接回退原地址直连，
         // 不为去广告拖慢首帧。
         request.timeoutInterval = 1.5
+        // 净化拉 playlist 同 HLS 口径：无 UA 补
+        // okhttp，不先用浏览器 UA 把一次性地址
+        // 消费成 404 再回退。
         for (key, value) in PrebufferCacheService
-            .effectiveHeaders(headers) {
+            .collectionHeaders(headers) {
             request.setValue(value, forHTTPHeaderField: key)
         }
         let config = URLSessionConfiguration.ephemeral

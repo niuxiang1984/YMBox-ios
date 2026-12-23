@@ -23,7 +23,9 @@ enum DetailInfoCache {
 
     static func key(configURL: String, sourceKey: String,
                     videoID: String) -> String {
-        let raw = configURL + "|" + sourceKey + "|" + videoID
+        // v2：旧缓存存的是过滤后线路（只剩直连线），
+        // 不失效则详情先上屏仍无线、后台刷新才补。
+        let raw = "v2|" + configURL + "|" + sourceKey + "|" + videoID
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

@@ -351,7 +351,7 @@ final class PrebufferCacheTests: XCTestCase {
         // 头名清单只记名、补默认 UA，供分片失败定性。
         XCTAssertEqual(PrebufferCacheService.headerNamesNote(
             ["Referer": "https://a/", "Cookie": "x"]),
-            "cookie,referer,user-agent")
+            "cookie,referer,user-agent UA类=浏览器")
     }
 
     func testEffectiveHeadersAddsBrowserUAOnlyWhenMissing() {
@@ -370,6 +370,30 @@ final class PrebufferCacheTests: XCTestCase {
         let kept = PrebufferCacheService.collectionHeaders(
             ["User-Agent": "Custom/1.0"])
         XCTAssertEqual(kept["User-Agent"], "Custom/1.0")
+    }
+
+    func testPlaybackHeadersHLSGetsOkhttpDirectUntouched() {
+        // 蜘蛛采集 HLS 线（非 CMS）无 UA 补 okhttp；
+        // 已有 UA 不覆盖；网盘直链不补（后续浏览器）。
+        let hls = PrebufferCacheService.playbackHeaders(
+            url: "https://cdn.example.com/v/index.m3u8",
+            headers: [:], collection: false)
+        XCTAssertEqual(hls.headers["User-Agent"], "okhttp/3.15")
+        let kept = PrebufferCacheService.playbackHeaders(
+            url: "https://cdn.example.com/v/index.m3u8@Referer=https://a/",
+            headers: ["User-Agent": "Custom/1.0"],
+            collection: false)
+        XCTAssertEqual(kept.headers["User-Agent"], "Custom/1.0")
+        XCTAssertEqual(kept.headers["Referer"], "https://a/")
+        XCTAssertEqual(kept.url, "https://cdn.example.com/v/index.m3u8")
+        let direct = PrebufferCacheService.playbackHeaders(
+            url: "https://pan.example.com/movie.mkv",
+            headers: [:], collection: false)
+        XCTAssertNil(direct.headers["User-Agent"])
+        XCTAssertEqual(PrebufferCacheService.userAgentKindNote(
+            ["User-Agent": "okhttp/3.15"]), "okhttp")
+        XCTAssertEqual(PrebufferCacheService.userAgentKindNote(
+            [:]), "浏览器")
     }
 
     func testParseHeaderSuffixStripsTailIntoHeaders() {

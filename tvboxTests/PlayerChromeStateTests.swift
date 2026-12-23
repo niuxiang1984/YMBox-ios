@@ -147,6 +147,44 @@ final class PlayerChromeStateTests: XCTestCase {
         XCTAssertGreaterThan(
             StandbyBufferPolicy.watchdogSeconds,
             StandbyBufferPolicy.keepBufferingSeconds)
+        // 手动等备机无缓冲早放弃：启动满 4 秒领先
+        // 0 放弃；有领先/可接管不放弃；已失败立即。
+        XCTAssertTrue(StandbyBufferPolicy
+            .shouldAbandonManualWait(
+                standbyElapsed: 4, leadSeconds: 0,
+                adoptable: false, failed: false))
+        XCTAssertFalse(StandbyBufferPolicy
+            .shouldAbandonManualWait(
+                standbyElapsed: 4, leadSeconds: 3,
+                adoptable: false, failed: false))
+        XCTAssertFalse(StandbyBufferPolicy
+            .shouldAbandonManualWait(
+                standbyElapsed: 2, leadSeconds: 0,
+                adoptable: false, failed: false))
+        XCTAssertTrue(StandbyBufferPolicy
+            .shouldAbandonManualWait(
+                standbyElapsed: 0, leadSeconds: 0,
+                adoptable: false, failed: true))
+    }
+
+    func testEpisodeStartPolicyIdentityGuard() {
+        // 换集首帧：旧集片尾位置不进新集，起播片头。
+        XCTAssertEqual(EpisodeStartPolicy.resolve(
+            identityMatches: false, retrying: true,
+            playbackStarted: true, lastKnownPosition: 2576,
+            startPosition: 0, introSeconds: 139), 139)
+        // 同址重试：续播当前位置。
+        XCTAssertEqual(EpisodeStartPolicy.resolve(
+            identityMatches: true, retrying: true,
+            playbackStarted: true, lastKnownPosition: 2576,
+            startPosition: 0, introSeconds: 139), 2576)
+        // 自动切集钳片头，手动不钳。
+        XCTAssertEqual(EpisodeStartPolicy.autoSwitchStart(
+            startPosition: 2576, introSeconds: 139,
+            isAutoSwitch: true), 139)
+        XCTAssertEqual(EpisodeStartPolicy.autoSwitchStart(
+            startPosition: 2576, introSeconds: 139,
+            isAutoSwitch: false), 2576)
     }
 
     func testPreloadProgressModelKeyGuardAndMonotonic() {

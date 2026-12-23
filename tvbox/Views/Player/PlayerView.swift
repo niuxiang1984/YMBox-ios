@@ -172,6 +172,13 @@ struct PlayerView: View {
     @State private var reloadToken = 0
     /// 最近播放位置：切内核/重试后从此处续播，而不是回到起始位置。
     @State private var lastKnownPosition: Double = 0
+    /// lastKnownPosition 所属地址：换集后 onChange 重置
+    /// 晚于新地址 body 求值，起播点先按身份守卫，
+    /// 旧集位置不进新集（接管补 seek 旧集片尾根源）。
+    @State private var lastKnownURL: String?
+    /// 片尾触发武装地址：本集先观测到片尾窗外进度
+    /// 才允许片尾触发，旧集迟到近尾 tick 不切新集。
+    @State private var outroArmedURL: String?
     /// 已触发跳过片尾的地址（每集只触发一次；换集后由 urlString 变化重置）。
     @State private var outroTriggeredURL: String?
     /// 片尾触发被宿主拒绝（解析中等）时的重试节流时刻。
@@ -211,17 +218,16 @@ struct PlayerView: View {
             danmakuCorrectedTitle])
     }
     private var childStartPosition: Double {
-        if overrideEngine != nil || reloadToken > 0 {
-            // 切内核/重试：已起播过续播当前位置；从未起播（起播失败
-            // 回退）保留续播点与跳过片头，不从 0 重来。
-            if playbackStarted {
-                return max(lastKnownPosition, 0)
-            }
-            return max(lastKnownPosition, startPosition, Double(skipMarks.intro))
-        }
-        // 跳过片头（播放设置）：起播点取续播进度与片头点较大者，
-        // 续播进度已过片头点时不回跳。各内核共用此分发层。
-        return max(startPosition, Double(skipMarks.intro))
+        // 身份守卫：同址重试的 reloadToken/lastKnown
+        // 只认同地址；换集首帧 body 先于 onChange
+        // 重置求值，旧集片尾位置不得当新集起播点。
+        EpisodeStartPolicy.resolve(
+            identityMatches: lastKnownURL == urlString,
+            retrying: overrideEngine != nil || reloadToken > 0,
+            playbackStarted: playbackStarted,
+            lastKnownPosition: lastKnownPosition,
+            startPosition: startPosition,
+            introSeconds: Double(skipMarks.intro))
     }
 
     private func handleProgress(_ seconds: Double, _ duration: Double?) {
@@ -245,8 +251,17 @@ struct PlayerView: View {
         // 宿主拒绝（解析中/身份不符）不消费触发，2 秒
         // 节流重试（旧版先标记后回调，被拒即到片尾不切）。
         guard outro > 0,
-              let duration, duration.isFinite, duration - outro > 10,
-              seconds >= duration - outro,
+              let duration, duration.isFinite, duration - outro > 10
+        else { return }
+        // 武装：本集先观测到片尾窗外进度才允许触发；
+        // 接管补 seek 误入片尾窗/旧集迟到近尾 tick
+        // 未武装不切。续播点本在片尾窗内则播到
+        // 自然结束走 ended 切集，不跳过本集。
+        if seconds < duration - outro {
+            outroArmedURL = urlString
+            return
+        }
+        guard outroArmedURL == urlString,
               outroTriggeredURL != urlString,
               Date().timeIntervalSince(outroRetryAt) >= 2
         else { return }
@@ -373,6 +388,9 @@ struct PlayerView: View {
         })
         .id("\(selectedEngine.rawValue)-\(reloadToken)")
         .onAppear {
+            if lastKnownURL == nil {
+                lastKnownURL = urlString
+            }
             stopOtherEngines()
         }
         .onChange(of: selectedEngine) { _, _ in
@@ -386,6 +404,8 @@ struct PlayerView: View {
             allEnginesFailed = false
             reloadToken = 0
             lastKnownPosition = 0
+            lastKnownURL = urlString
+            outroArmedURL = nil
             outroTriggeredURL = nil
             outroRetryAt = .distantPast
             autoLineRequestedURL = nil

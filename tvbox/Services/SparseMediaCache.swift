@@ -221,6 +221,13 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 静音保活在后台续拉（预载下一集/详情预载的
     /// 保活口径不变，息屏播放 wantsPlay 不停）。
     private var prefetchDurationSeconds: Double = 0
+    /// 正式集总长（直链 meta，startPrefetch 轮询刷新）：
+    /// 算媒体码率给正式预缓存速率下限，防 lead 低压
+    /// 0.25 自伤环（2026-12-23 21:36 夸克 4.6GB/2729s
+    /// 码率约1.7MB/s、2倍速需3.4，lead<2 压0.25、
+    /// lead<4 压2 都低于播放消耗，越压 lead 越低）。
+    private var formalTotalBytes: Int64 = 0
+    private var formalTotalBytesKey: String?
     private var lastReportedPlaying: Bool?
     private var resumeRampStartedAt: Date?
     private var appInBackground = false
@@ -498,20 +505,57 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 阶段严格让路。暂停只按阶段计时爬坡。
     /// 路数只是实现手段：限速期单路保证聚合速率不翻倍，
     /// 全速期才放开内部并发。
+    /// 正式预缓存速率下限纯函数：媒体码率×倍速×1.5，
+    /// 钳 [2, 32]MB/s；总长/时长未知（HLS 等）回退
+    /// 4MB/s——低于播放消耗的限速只会让 lead 越掉
+    /// 越压（自伤环），下限保证预缓存至少跑赢播放
+    /// 1.5 倍、lead 能回升。真卡顿时 updatePlayback-
+    /// Health 已整段停预缓存，速率下限不与正式
+    /// demand 抢（seek 宽限内假卡顿除外，正要快拉）。
+    static func formalPrecacheFloorMBps(
+        totalBytes: Int64, durationSeconds: Double,
+        rate: Double) -> Double {
+        guard totalBytes > 0, durationSeconds > 0,
+              durationSeconds.isFinite else { return 4 }
+        let bitrateMBps = Double(totalBytes)
+            / durationSeconds / 1024 / 1024
+        let floor = min(max(bitrateMBps * max(rate, 0.5) * 1.5, 2), 32)
+        return (floor * 10).rounded() / 10
+    }
+
     static func serialRampRateMBps(
         elapsedSeconds: Double, aheadSeconds: Double?,
         struggling: Bool, playing: Bool,
         recentFormalMiss: Bool = false,
-        stage: SerialPullStage = .nextHead) -> Double? {
+        stage: SerialPullStage = .nextHead,
+        formalFloorMBps: Double? = nil) -> Double? {
         if playing {
             if stage == .formalPrecache {
                 // demand miss 是预缓存要治的病，不压档；
-                // 只真卡顿/lead见底（墙钟）收回。
-                if struggling { return 0.25 }
+                // lead 见底只收到码率下限，不再 0.25/2
+                // 低于播放消耗自伤（见 formalPrecache-
+                // FloorMBps）。下限未知退回旧档。
+                let floor = formalFloorMBps ?? 0
+                if struggling { return max(0.25, floor) }
                 if let aheadSeconds {
-                    if aheadSeconds < 2 { return 0.25 }
-                    if aheadSeconds < 4 { return 2 }
+                    if aheadSeconds < 2 {
+                        return max(0.25, floor)
+                    }
+                    if aheadSeconds < 4 {
+                        return max(2, floor)
+                    }
                 }
+                // 爬坡起步档同样不低于下限：每轮重启
+                // 2MB/s 起步在 2 倍速大码率下必掉 lead。
+                let tier: Double? = switch max(elapsedSeconds, 0) {
+                case ..<3: 2
+                case ..<6: 4
+                case ..<10: 8
+                case ..<15: 16
+                default: nil
+                }
+                guard let tier else { return nil }
+                return max(tier, floor)
             } else {
                 if struggling || recentFormalMiss {
                     return 0.25
@@ -556,7 +600,13 @@ final class SparseMediaCache: @unchecked Sendable {
             // prefetchPlaying可能残留，认播放器最近申报。
             playing: lastReportedPlaying ?? prefetchPlaying,
             recentFormalMiss: recentMiss,
-            stage: serialPullStage)
+            stage: serialPullStage,
+            formalFloorMBps: Self.formalPrecacheFloorMBps(
+                totalBytes: formalTotalBytesKey
+                    == (prefetchKey ?? lastPrefetchKey)
+                    ? formalTotalBytes : 0,
+                durationSeconds: prefetchDurationSeconds,
+                rate: playbackRate))
     }
 
     /// 当前串行爬坡速率（字节/秒，nil=全速），供首段/
@@ -4584,6 +4634,14 @@ final class SparseMediaCache: @unchecked Sendable {
         if durationSeconds > 0 {
             prefetchDurationSeconds = durationSeconds
         }
+        // 正式集总长供码率下限（见 formalTotalBytes）：
+        // 5 秒轮询刷新，meta 探活后到也能补上；换集
+        // 旧总长不串（key 对不上时下限走回退档）。
+        if !ctx.isHLS, let total = loadMeta(key)?.total,
+           total > 0 {
+            formalTotalBytes = total
+            formalTotalBytesKey = key
+        }
         // 暂停→播放渐提速（Rex）：只在真切换时起
         // 提速计时，首启/切集不提速直接按健康档。
         if playing, lastReportedPlaying == false {
@@ -4838,7 +4896,8 @@ final class SparseMediaCache: @unchecked Sendable {
             cap: prefetchConcurrencyCap(
                 upstream: URL(string: ctx.upstream)),
             limit: prefetchConcurrencyLimit,
-            playing: playing, mode: startMode)
+            playing: playing, mode: startMode,
+            rateMBps: serialRampRateMBpsLocked())
         // 旧锚点在途块取消：fetchBlock 是非结构化 Task，
         // 取消 prefetchTask 停不掉已在拉的旧块，旧块与
         // 引擎 seek 新流、新锚点预缓存三路抢 spider 单
@@ -5162,10 +5221,16 @@ final class SparseMediaCache: @unchecked Sendable {
     }
 
     /// 期望并发：爬坡/让路单路保证聚合速率等于档位，
-    /// 全速放开内部并发，暂停减速2路。
+    /// 全速放开内部并发，暂停减速2路。聚合速率由
+    /// 派发节拍虚拟时间轴封顶，路数只是并行度：
+    /// 码率下限档（>=4MB/s）单连接常达不到档位
+    /// （网盘单连接限速），放 2 路、>=8 放 3 路，
+    /// 聚合仍不超档位（2026-12-23 21:36 下限
+    /// 5.2MB/s 单路拉不满等于没下限）。
     static func desiredConcurrency(cap: Int, limit: Int,
                                    playing: Bool,
-                                   mode: String) -> Int {
+                                   mode: String,
+                                   rateMBps: Double? = nil) -> Int {
         let effective = max(1, min(cap, limit))
         switch mode {
         case "全速":
@@ -5173,6 +5238,10 @@ final class SparseMediaCache: @unchecked Sendable {
         case "暂停减速":
             return min(effective, 2)
         default:
+            guard mode.hasPrefix("串行爬坡"),
+                  let rateMBps else { return 1 }
+            if rateMBps >= 8 { return min(effective, 3) }
+            if rateMBps >= 4 { return min(effective, 2) }
             return 1
         }
     }
@@ -5183,7 +5252,8 @@ final class SparseMediaCache: @unchecked Sendable {
             cap: prefetchConcurrencyCap(upstream: upstream),
             limit: prefetchConcurrencyLimit,
             playing: prefetchPlaying,
-            mode: throttleModeLocked())
+            mode: throttleModeLocked(),
+            rateMBps: serialRampRateMBpsLocked())
     }
 
     /// 上游拒绝（403/429，HLS 经代理表现为 502）：

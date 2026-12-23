@@ -205,7 +205,22 @@ final class PrebufferCacheService {
     ) -> String {
         let names = effectiveHeaders(headers).keys
             .map { $0.lowercased() }.sorted()
-        return names.isEmpty ? "无" : names.joined(separator: ",")
+        let joined = names.isEmpty ? "无" : names.joined(separator: ",")
+        return joined + " UA类=" + userAgentKindNote(headers)
+    }
+
+    /// UA 值类别（只报类别不报值）：诊断头名只有
+    /// user-agent 分不清 okhttp/浏览器/蜘蛛自带，
+    /// 采集 403/404 定性必须看类别。
+    nonisolated static func userAgentKindNote(
+        _ headers: [String: String]
+    ) -> String {
+        let value = effectiveHeaders(headers).first {
+            $0.key.lowercased() == "user-agent"
+        }?.value ?? ""
+        if value.lowercased().hasPrefix("okhttp") { return "okhttp" }
+        if value.contains("Mozilla/") { return "浏览器" }
+        return value.isEmpty ? "无" : "自定义"
     }
 
     /// 采集站防盗链默认头：站点/猫源没给 UA 时补浏览器
@@ -232,7 +247,10 @@ final class PrebufferCacheService {
     /// 采集 CDN 多认这个；浏览器 UA 反被防盗链拒
     /// （2026-12-23 ReelFlow 对照：其采集基本能播，
     /// 默认 okhttp/3.15；我们浏览器 UA 批量 404）。
-    /// 配置/蜘蛛给了 UA 不覆盖，猫源网盘不动。
+    /// 配置/蜘蛛给了 UA 不覆盖。2026-12-23 真机：
+    /// 咕噜秒播是蜘蛛站（type=3）采集线，只补 CMS
+    /// 时蜘蛛采集仍发浏览器 UA，seg 403/404；现
+    /// HLS 线不分源一律 okhttp，网盘直链不动。
     nonisolated static let collectionUserAgent = "okhttp/3.15"
 
     nonisolated static func collectionHeaders(
@@ -245,6 +263,29 @@ final class PrebufferCacheService {
             result["User-Agent"] = collectionUserAgent
         }
         return result
+    }
+
+    /// 发布/预备共用头处理：@后缀全源解析剥尾巴；
+    /// 采集站或 HLS 线无 UA 补 okhttp（蜘蛛采集线
+    /// 同样吃到），已有 UA 不覆盖；非 HLS 直链
+    /// （网盘原画）不动，后续 effectiveHeaders
+    /// 仍补浏览器 UA。
+    nonisolated static func playbackHeaders(
+        url: String, headers: [String: String],
+        collection: Bool
+    ) -> (url: String, headers: [String: String]) {
+        let parsed = parseHeaderSuffix(url)
+        var merged = headers
+        for (name, value) in parsed.headers {
+            merged = merged.filter {
+                $0.key.lowercased() != name.lowercased()
+            }
+            merged[name] = value
+        }
+        if collection || isHLSContent(parsed.url) {
+            merged = collectionHeaders(merged)
+        }
+        return (parsed.url, merged)
     }
 
     /// TVBox 播放地址头后缀解析：采集蜘蛛/drpy 常把
@@ -885,10 +926,17 @@ final class PrebufferProxyServer: @unchecked Sendable {
 
     private func registerSession(headers: [String: String],
                                  localContent: String? = nil,
-                                 cacheKey: String? = nil) -> String {
+                                 cacheKey: String? = nil,
+                                 hls: Bool = false) -> String {
         let token = UUID().uuidString
         queue.sync {
-            sessions[token] = PrebufferCacheService.effectiveHeaders(headers)
+            // HLS 会话无 UA 补 okhttp：旧版注册即补
+            // 浏览器 UA，后续 fetch 见已有 UA 不再
+            // 换，蜘蛛采集线 playlist/seg 全程浏览器
+            // UA 被 CDN 拒。直链会话保持浏览器口径。
+            sessions[token] = hls
+                ? PrebufferCacheService.collectionHeaders(headers)
+                : PrebufferCacheService.effectiveHeaders(headers)
             if let cacheKey { sessionCacheKeys[token] = cacheKey }
             sessionOrder.append(token)
             if let localContent {
@@ -915,7 +963,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                           cacheKey: String? = nil) async -> String? {
         guard let port = await ensureStarted() else { return nil }
         let token = registerSession(headers: headers, localContent: content,
-                                    cacheKey: cacheKey)
+                                    cacheKey: cacheKey, hls: true)
         let result = "http://127.0.0.1:\(port)/localplaylist.m3u8?t=\(token)"
             + (cacheKey.map { "&k=\($0)" } ?? "")
         return PrebufferCacheService.isValidProxyURL(
@@ -927,7 +975,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
         guard PrebufferCacheService
                 .shouldProxyPlaylistUpstream(upstream),
               let port = await ensureStarted() else { return nil }
-        let token = registerSession(headers: headers, cacheKey: cacheKey)
+        let token = registerSession(headers: headers, cacheKey: cacheKey,
+                                    hls: true)
         let encoded = Self.base64URL(Data(upstream.utf8))
         let result = "http://127.0.0.1:\(port)/playlist.m3u8?u=\(encoded)&t=\(token)"
             + (cacheKey.map { "&k=\($0)" } ?? "")
@@ -946,7 +995,14 @@ final class PrebufferProxyServer: @unchecked Sendable {
         let token = registerSession(headers: headers, cacheKey: cacheKey)
         let ext = upstreamURL.pathExtension.lowercased()
             .filter { $0.isLetter || $0.isNumber }
+        // 网盘伪装音频后缀（夸克极速 [4.1GB]E06.mp3 实为
+        // 视频/HLS）不保留：direct.mp3 会让引擎 audioOnly
+        // 只出音频、宿主误进音频模式。真音乐经代理同走
+        // direct，靠引擎 route 判纯音频，不靠后缀。
+        let audioExts = ["mp3", "m4a", "aac", "flac", "wav",
+                         "ogg", "oga", "opus", "wma"]
         let route = ext.isEmpty || ext.count > 5
+            || audioExts.contains(ext)
             ? "direct" : "direct.\(ext)"
         let encoded = Self.base64URL(Data(upstream.utf8))
         let result = "http://127.0.0.1:\(port)/\(route)?u=\(encoded)&t=\(token)"
@@ -1709,8 +1765,10 @@ final class PrebufferProxyServer: @unchecked Sendable {
                               allowAnyStatus: Bool = false) async -> (Data, HTTPURLResponse)? {
         var request = URLRequest(url: url)
         request.timeoutInterval = route == "playlist" ? 15 : 30
+        // playlist/seg 上游无 UA 一律 okhttp（与
+        // 会话注册同口径，防调用方漏补又发浏览器）。
         for (key, value) in PrebufferCacheService
-            .effectiveHeaders(headers) {
+            .collectionHeaders(headers) {
             request.setValue(value, forHTTPHeaderField: key)
         }
         let config = URLSessionConfiguration.ephemeral
@@ -1719,7 +1777,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
         // 每拉取独立 delegate：证书接受 + 302 时把会话头
         // 重新带上（URLSession 跨域重定向默认丢手工
         // Cookie/Referer，采集 CDN 落点无头即拒）。
-        let delegate = ProxyFetchDelegate(headers: headers)
+        let delegate = ProxyFetchDelegate(
+            headers: PrebufferCacheService.collectionHeaders(headers))
         let session = URLSession(configuration: config,
                                  delegate: delegate,
                                  delegateQueue: nil)

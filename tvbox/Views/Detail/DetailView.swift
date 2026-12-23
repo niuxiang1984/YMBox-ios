@@ -656,7 +656,9 @@ struct DetailView: View {
         -> some View {
         CachedAsyncImage(
             url: posterURL,
-            maxPixelSize: 1600,
+            // 长边 1920=w1280 竖海报原图长边；旧 1600 把宽
+            // 压到约 1067px，低于手机屏宽像素，有缓存也糊。
+            maxPixelSize: 1920,
             keepPreviousOnURLChange: true,
             previewURLs: [URL.posterURL(from: effectiveVideo.pic)]
                 .compactMap { $0 }
@@ -1182,12 +1184,12 @@ struct DetailView: View {
                   let match = tmdbMatch,
                   match.preferredPosterPaths.count > 1 else { return }
             let count = match.preferredPosterPaths.count
-            // 预取整个轮播池（w1280/1600 档同头图口径），切图
+            // 预取整个轮播池（w1280/1920 档同头图口径），切图
             // 淡入首帧命中缓存，不闪站点图占位。
             ImageLoader.shared.prefetch(
                 urls: match.preferredPosterPaths.compactMap {
                     TmdbSettings.imageURL(path: $0, size: "w1280")
-                }, maxPixelSize: 1600)
+                }, maxPixelSize: 1920)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
                 guard !Task.isCancelled else { return }
@@ -4004,7 +4006,14 @@ struct DetailView: View {
         let ext = URL(string: url)?.pathExtension.lowercased() ?? ""
         let audioExtensions = ["mp3", "m4a", "aac", "flac", "wav",
                                "ogg", "oga", "opus", "wma"]
-        guard audioExtensions.contains(ext)
+        // 网盘/极速线伪装 mp3 后缀不算纯音频，只认引擎
+        // route 判定；自家代理地址后缀同样不可信。
+        let netdiskFlag = ["极速", "原画", "夸克", "百度", "UC",
+                           "123", "迅雷", "阿里", "115", "天翼"]
+            .contains { viewModel.selectedFlag.contains($0) }
+        guard (!netdiskFlag
+               && !PrebufferCacheService.isOwnProxyURL(url)
+               && audioExtensions.contains(ext))
                 || sharedAetherController.isAudioOnly else { return }
         autoAudioOpenedURL = url
         audioReturnToDetail = true

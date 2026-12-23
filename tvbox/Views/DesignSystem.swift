@@ -76,14 +76,22 @@ struct AnimatedMistBackground: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.pageIsActive) private var pageIsActive
     @Environment(\.scenePhase) private var scenePhase
-    @State private var appeared = false
 
     /// 页面动画仅显示时运行（用户 2026-12-20）：被 push
-    /// 盖住/切 Tab/onDisappear、进后台、页面未激活时
-    /// 雾效全停；回显示页才恢复。
+    /// 盖住/切 Tab、进后台、页面未激活时雾效全停；
+    /// 回显示页才恢复。不再用 onAppear 做门控
+    /// （2026-12-23）：appeared 初值 false 让每次挂载都
+    /// 先暂停再恢复一轮，暂停时钟算错时恢复后本地时钟
+    /// 从 0 走、够不到动画 beginTime，雾延迟出现且
+    /// 定格。显示与否由 pageIsActive/scenePhase/
+    /// mistPaused 三处显式信号决定，进页即漂移。
+    /// 红绿雾停顶不可见（opacity 0）时同样暂停，
+    /// 上滑淡入即恢复，不白跑合成器。
     private var animationPaused: Bool {
-        mistPaused || !pageIsActive || !appeared
+        mistPaused || !pageIsActive
             || scenePhase != .active
+            || (scrollMists && heroColor != nil
+                && heroProgress <= 0.01)
     }
 
     /// 红雾游走周期（秒，Android GradientCycleMs）。
@@ -117,8 +125,12 @@ struct AnimatedMistBackground: View, Equatable {
 
                 // 首页/详情上滑后终点背景上的两团雾：只在 Hero 取色
                 // 机制下随上滑进度淡入（进度已是 smoothstep），
-                // 停顶进度为 0 时不渲染，海报区不出现。
-                if scrollMists, heroColor != nil, heroProgress > 0.01 {
+                // 停顶进度为 0 时 opacity 0 海报区不出现。
+                // 进页即挂载预组装（2026-12-23）：旧版进度
+                // 过 0.01 才挂载，组装+暂停恢复一轮让雾
+                // 延迟几秒才显；预挂载时 animationPaused
+                // 已因进度≤0.01 暂停，淡入同帧恢复漂移。
+                if scrollMists, heroColor != nil {
                     FlowingLightMists(paused: animationPaused)
                         .opacity(heroProgress)
                 }
@@ -126,8 +138,6 @@ struct AnimatedMistBackground: View, Equatable {
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .onAppear { appeared = true }
-        .onDisappear { appeared = false }
     }
 
     // MARK: Android 配色（ThemeGradientBackground 原值）
@@ -342,10 +352,12 @@ struct FlowingLightMists: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.pageIsActive) private var pageIsActive
     @Environment(\.scenePhase) private var scenePhase
-    @State private var appeared = false
 
+    /// 同 AnimatedMistBackground：不用 onAppear 门控，
+    /// 进页即显示漂移，离页靠 pageIsActive/scenePhase/
+    /// 调用点 paused 停（2026-12-23 定格修复）。
     private var animationPaused: Bool {
-        paused || !pageIsActive || !appeared
+        paused || !pageIsActive
             || scenePhase != .active
     }
 
@@ -395,8 +407,6 @@ struct FlowingLightMists: View {
         .accessibilityHidden(true)
         #endif
         }
-        .onAppear { appeared = true }
-        .onDisappear { appeared = false }
     }
 
     private struct Glow {
@@ -1018,6 +1028,40 @@ struct YimiPetalLoadingView: View {
 
 #if os(iOS)
 
+/// CA 图层冻结/续播（雾效/扫光/花瓣共用）。
+/// 顺序不可换（2026-12-23 两团雾定格根因）：必须先
+/// convertTime 取当前本地时刻再 speed=0；旧写法先
+/// speed=0 再 convert，本地时刻被算成旧 timeOffset
+/// （初值 0），恢复后本地时钟从 0 走，而子层动画
+/// beginTime 是媒体时钟量级，永远够不到，fillMode
+/// both 钉死首帧——雾延迟显形后定格不动。
+extension CALayer {
+    func freezeClock() {
+        let frozen = convertTime(CACurrentMediaTime(), from: nil)
+        speed = 0
+        timeOffset = frozen
+    }
+
+    /// 从冻结帧续走：beginTime 回拨到本地时钟恰为
+    /// timeOffset 处，相位与冻结帧连续（光碟退场
+    /// 快照交棒不跳位）。冻结值异常（≤0 或超媒体
+    /// 时钟，如离窗时 convert 失真）返回 false，
+    /// 调用方重置时钟并重组装动画自愈。
+    @discardableResult
+    func resumeClock() -> Bool {
+        let pausedTime = timeOffset
+        let now = CACurrentMediaTime()
+        speed = 1
+        timeOffset = 0
+        guard pausedTime > 0, pausedTime <= now else {
+            beginTime = 0
+            return false
+        }
+        beginTime = now - pausedTime
+        return true
+    }
+}
+
 /// 雾效种类：普通页单团红雾 / 红绿两团雾。
 enum NativeMistKind: Equatable {
     case theme(dark: Bool)
@@ -1071,27 +1115,23 @@ final class NativeMistUIView: UIView {
         if paused != isPaused {
             isPaused = paused
             if paused {
-                layer.speed = 0
-                layer.timeOffset = layer.convertTime(
-                    CACurrentMediaTime(), from: nil)
-            } else {
-                // 恢复续冻结点相位，不按绝对时钟重组装：
-                // 详情雾效整段播放+出场被冻（快照拍的正是
-                // 冻结点附近相位），旧版恢复重组装让相位
-                // 跳过整个暂停时长，Hero 光晕团在盖层淡出
-                // 后整页跳位，iPad 光晕团大最明显（用户
-                // 2026-12-21 iPad 光碟退场后详情闪一下）。
-                // 标准 CA 续播：beginTime 回拨暂停时长，
-                // 本地时钟从 timeOffset 续走，显示相位与
-                // 冻结帧逐帧连续。暂停期 bounds 变化已
-                // 重组装的，冻结帧即其显示相位，同样续走
-                // 不跳。首页被详情盖住暂停后返回同理。
-                let pausedTime = layer.timeOffset
-                layer.speed = 1
-                layer.timeOffset = 0
-                layer.beginTime = CACurrentMediaTime()
-                    - pausedTime
+                layer.freezeClock()
+            } else if !layer.resumeClock() {
+                // 冻结值异常自愈：时钟已重置恒等，
+                // 重组装动画按当前相位重新挂载。
+                configKey = ""
+                if bounds.width > 0, bounds.height > 0 {
+                    let key = "\(kind)-\(reduceMotion)-\(bounds.width)x\(bounds.height)"
+                    configKey = key
+                    build()
+                }
             }
+            // 恢复续冻结点相位，不按绝对时钟重组装：
+            // 详情雾效整段播放+出场被冻（快照拍的正是
+            // 冻结点附近相位），相位跳过暂停时长会在
+            // 盖层淡出后整页跳位（2026-12-21 iPad
+            // 光碟退场闪一下）；resumeClock 回拨
+            // beginTime 使本地时钟从冻结帧续走。
         }
     }
 
@@ -1342,8 +1382,7 @@ final class NativeMistUIView: UIView {
         }
         if cfg.paused, !isPaused {
             isPaused = true
-            layer.speed = 0
-            layer.timeOffset = layer.convertTime(CACurrentMediaTime(), from: nil)
+            layer.freezeClock()
         }
     }
 }
@@ -1372,17 +1411,11 @@ final class NativeShimmerUIView: UIView {
         guard paused != isPaused else { return }
         isPaused = paused
         if paused {
-            layer.speed = 0
-            layer.timeOffset = layer.convertTime(
-                CACurrentMediaTime(), from: nil)
-        } else {
-            // 同雾效续冻结点相位（见 NativeMistUIView）：
-            // 旧版恢复重组装按绝对时钟，扫光带跳位；
-            // 尺寸变化暂停期 layout 已重组装，不靠恢复重建。
-            let pausedTime = layer.timeOffset
-            layer.speed = 1
-            layer.timeOffset = 0
-            layer.beginTime = CACurrentMediaTime() - pausedTime
+            layer.freezeClock()
+        } else if !layer.resumeClock() {
+            // 冻结值异常自愈：重挂扫光动画。
+            builtSize = .zero
+            rebuildIfNeeded()
         }
     }
 
@@ -1472,9 +1505,7 @@ final class NativePetalUIView: UIView {
         if paused != isPaused {
             isPaused = paused
             if paused {
-                layer.speed = 0
-                layer.timeOffset = layer.convertTime(
-                    CACurrentMediaTime(), from: nil)
+                layer.freezeClock()
             } else {
                 layer.speed = 1
                 layer.timeOffset = 0
