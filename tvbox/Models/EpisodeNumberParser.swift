@@ -16,7 +16,7 @@ enum EpisodeNumberParser {
 static func parse(_ name: String) -> Int? {
 let text = normalizeFullwidthDigits(name)
 .trimmingCharacters(in:.whitespacesAndNewlines)
-guard!text.isEmpty else { return nil}
+guard !text.isEmpty else { return nil}
 
 // 强档 1：文件名 `03.mkv`（实际文件最可信，压过
 // 括号注里的规格/总集数）；年份形（Movie.2024.mkv）
@@ -156,7 +156,7 @@ if text[dot] == ".", dot > text.startIndex {
 let beforeDot = text.index(before: dot)
 if text[beforeDot].isNumber,
 beforeDot == text.startIndex
-||!text[text.index(before: beforeDot)].isNumber {
+|| !text[text.index(before: beforeDot)].isNumber {
 return true
 }
 }
@@ -167,7 +167,7 @@ let afterDot = text.index(after: capture.upperBound)
 if afterDot < text.endIndex, text[afterDot].isNumber {
 let afterRun = text.index(after: afterDot)
 if afterRun == text.endIndex
-||!text[afterRun].isNumber {
+|| !text[afterRun].isNumber {
 return true
 }
 }
@@ -189,16 +189,16 @@ if let digit = digits[character] {
 current = digit
 } else if character == "十" || character == "百"
 || character == "千" {
-let unit = character == "十"? 10
-: (character == "百"? 100: 1000)
-total += (current == 0? 1: current) * unit
+let unit = character == "十" ? 10
+: (character == "百" ? 100 : 1000)
+total += (current == 0 ? 1 : current) * unit
 current = 0
 } else {
 return nil
 }
 }
 let value = total + current
-return value > 0? value: nil
+return value > 0 ? value : nil
 }
 
 /// 全角数字归一（０３→03），其余字符不动。
