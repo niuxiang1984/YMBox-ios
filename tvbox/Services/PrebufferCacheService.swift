@@ -873,8 +873,12 @@ final class PrebufferCacheService {
             consecutiveZeroWindows = 0
         }
         if fetched == 0, !firstZeroStatuses.isEmpty {
+            let segHost = segmentURLs.first?.host ?? "?"
+            let maskedSegHost = segHost.split(separator: ".")
+                .map { String($0.prefix(1)) + "***" }
+                .joined(separator: ".")
             AppDiagnosticStore.shared.appendCacheNote(
-                "HLS片头预拉0KB 首窗分片全失败 清单\(segmentURLs.count)片 状态\(firstZeroStatuses) 扫到片\(index)")
+                "HLS片头预拉0KB 首窗分片全失败 清单\(segmentURLs.count)片 状态\(firstZeroStatuses) 扫到片\(index) 分片host=\(maskedSegHost) 路径=\(segmentURLs.first?.path ?? "?")")
         }
         // 同上：首段完成不淘汰扫盘。
         return fetched
@@ -932,7 +936,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
     /// 空体、代理 502、预拉恒 0KB（2026-12-20 热播线路二，
     /// 正式播放只拉一次+预缓存用已登记清单故正常）。
     /// 同会话同地址只拉上游一次，后续 serve 缓存改写。
-    private var playlistCache: [String: (text: String, base: URL)] = [:]
+    private var playlistCache: [String: (text: String, base: URL, fetchedAt: Date)] = [:]
     /// /seg 在途单飞：备机先行与并行分片预取同片只拉
     /// 一次上游，后到者等同一结果（防双路抢采集源）。
     private var segInFlight: [String: Task<Data?, Never>] = [:]
@@ -1435,8 +1439,18 @@ final class PrebufferProxyServer: @unchecked Sendable {
             // 签名首拉成功再拉 404，ReelFlow 同注册共享）。
             let cacheID = upstream + "|"
                 + PrebufferCacheService.headersFingerprint(headers)
-            let cachedPlaylist = queue.sync {
-                playlistCache[cacheID]
+            // TTL 60s：getM3u8 类签名 playlist 分片地址
+            // 时效短，旧版无 TTL 恒 serve 旧表，分片全
+            // 400、预载 0KB（2026-12-24 热播线路二，
+            // 正式重解析 time 参数变了才绕开缓存）。
+            let cachedPlaylist = queue.sync { () -> (text: String, base: URL)? in
+                guard let entry = playlistCache[cacheID],
+                      Date().timeIntervalSince(entry.fetchedAt) < 60
+                else {
+                    playlistCache.removeValue(forKey: cacheID)
+                    return nil
+                }
+                return (entry.text, entry.base)
             }
             let text: String
             let baseURL: URL
@@ -1492,7 +1506,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                         $0.absoluteString)
                 } ?? upstreamURL
                 queue.sync {
-                    playlistCache[cacheID] = (text, baseURL)
+                    playlistCache[cacheID] = (text, baseURL, Date())
                     // 跨 token 共享后不再随会话清，设上限
                     // 防长会话无界涨（文本小，128 份足够）。
                     while playlistCache.count > 128,
@@ -1589,6 +1603,14 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 }
             }
             guard let data = fetchedData else {
+                // 分片上游拒绝多为签名过期：失效含该分片
+                // 的 playlist 缓存，下次拉表拿新鲜签名，
+                // 不再恒 serve 旧表全片 400。
+                queue.sync {
+                    playlistCache = playlistCache.filter {
+                        !$0.value.text.contains(upstream)
+                    }
+                }
                 return response(status: 502, body: Data(),
                                          contentType: "text/plain")
             }
@@ -1781,8 +1803,53 @@ final class PrebufferProxyServer: @unchecked Sendable {
 
     private static var lastFetchFailureLog = Date.distantPast
     private static let fetchLogLock = NSLock()
+    /// 分片去头才通的 host（夸克极速：蜘蛛给的浏览器
+    /// UA+cookie/referer 带到签名分片上游回 400，
+    /// ReelFlow 默认 okhttp 口径、历史直连引擎不带
+    /// 这套头能播）。记住后该 host 分片直接去头拉，
+    /// 不再每片先吃一次 400。
+    private static var strippedSegHosts: Set<String> = []
 
     private static func fetch(url: URL,
+                              headers: [String: String],
+                              route: String = "seg",
+                              allowAnyStatus: Bool = false) async -> (Data, HTTPURLResponse)? {
+        let host = url.host?.lowercased() ?? ""
+        let minimal = ["User-Agent":
+            PrebufferCacheService.collectionUserAgent]
+        fetchLogLock.lock()
+        let knownStripped = strippedSegHosts.contains(host)
+        fetchLogLock.unlock()
+        if route == "seg", knownStripped {
+            return await fetchOnce(url: url, headers: minimal,
+                                   route: route,
+                                   allowAnyStatus: allowAnyStatus)
+        }
+        if let result = await fetchOnce(
+            url: url, headers: headers, route: route,
+            allowAnyStatus: allowAnyStatus) {
+            return result
+        }
+        // 分片被拒重试去头档：只留 okhttp UA，摘
+        // cookie/referer/浏览器 UA。采集站真需要原头
+        // 时首拉已成功不会走到这；首拉失败去头再试
+        // 一次无副作用。成功记住 host。
+        guard route == "seg",
+              headers.keys.contains(where: {
+                  ["cookie", "referer"].contains($0.lowercased())
+              }) || PrebufferCacheService
+                .userAgentKindNote(headers) == "浏览器"
+        else { return nil }
+        guard let retry = await fetchOnce(
+            url: url, headers: minimal, route: route,
+            allowAnyStatus: allowAnyStatus) else { return nil }
+        fetchLogLock.lock()
+        strippedSegHosts.insert(host)
+        fetchLogLock.unlock()
+        return retry
+    }
+
+    private static func fetchOnce(url: URL,
                               headers: [String: String],
                               route: String = "seg",
                               allowAnyStatus: Bool = false) async -> (Data, HTTPURLResponse)? {
