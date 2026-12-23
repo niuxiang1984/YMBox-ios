@@ -989,7 +989,7 @@ final class AetherPlayerSessionController: ObservableObject {
                     StandbyBufferPolicy.initialCheckSeconds)
                 let bufferDeadline = loadReturnedAt.addingTimeInterval(
                     StandbyBufferPolicy.keepBufferingSeconds)
-                func leadTarget() -> Double {
+                @MainActor func leadTarget() -> Double {
                     var target = standbyStartPosition
                         + Self.standbyLeadGateSeconds
                     let duration = engine.duration
@@ -3634,7 +3634,7 @@ final class AetherPlayerSessionController: ObservableObject {
         firstFrameURLString = currentURLString
         let now = Date()
         CrashLogStore.breadcrumb(
-            "首帧 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration) 路径\(switchPath) 播放点\(Self.safeSeconds(currentTimeSeconds))s 缓冲到\(engine.map { Self.safeSeconds($0.clock.bufferedPosition) } ?? 0)s load后\(loadStartedAt.map { Int(now.timeIntervalSince($0) * 1000) } ?? -1)ms")
+            "首帧 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration) 路径\(switchPath) 播放点\(Self.safeSeconds(currentTimeSeconds))s 缓冲到\(engine.map { Self.safeSeconds($0.clock.bufferedPosition) } ?? 0)s load后\(Int(now.timeIntervalSince(loadStartedAt) * 1000))ms")
         let elapsedMs = Int(now.timeIntervalSince(loadStartedAt) * 1000)
         let loadMs = loadReturnedAt.map {
             Int($0.timeIntervalSince(loadStartedAt) * 1000)
