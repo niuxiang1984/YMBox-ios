@@ -175,10 +175,8 @@ final class PrebufferCacheService {
             || pathQuery.contains("format=m3u8")
     }
 
-    /// spider 回环 cenc 短剧地址：经自家代理备机
-    /// No response、正式绕代理 spider 回环直连
-    /// 291ms 出画（2026-12-23 22:10 诊断），
-    /// 备机与正式都不套自家代理直交引擎。
+    /// spider 回环 cenc 短剧地址判定：不补 okhttp、
+    /// playlist 失败回 502 快失败（见下）。
     nonisolated static func isSpiderLoopbackCencURL(
         _ urlString: String) -> Bool {
         guard let url = validatedHTTPURL(urlString),
@@ -294,7 +292,10 @@ final class PrebufferCacheService {
             }
             merged[name] = value
         }
-        if collection || isHLSContent(parsed.url) {
+        // spider 回环 cenc 短剧上一版正常：不补
+        // okhttp，保持原头口径（4127934 回归比对）。
+        if (collection || isHLSContent(parsed.url)),
+           !isSpiderLoopbackCencURL(parsed.url) {
             merged = collectionHeaders(merged)
         }
         return (parsed.url, merged)
@@ -1465,6 +1466,16 @@ final class PrebufferProxyServer: @unchecked Sendable {
                         .hasPrefix("#EXTM3U")
                         || fetchedText.hasPrefix(
                             "\u{FEFF}#EXTM3U") else {
+                    // spider 回环上游失败回 502 快失败
+                    // （上一版口径）：透传 HTML/404 给
+                    // 备机引擎会挂 No response 等满
+                    // 领先门（4127934 短集回归）。
+                    if PrebufferCacheService.isLoopbackHost(
+                        upstreamURL.host) {
+                        return response(
+                            status: 502, body: Data(),
+                            contentType: "text/plain")
+                    }
                     return response(
                         status: http.statusCode, body: data,
                         contentType: http.value(

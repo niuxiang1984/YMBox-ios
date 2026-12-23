@@ -611,20 +611,18 @@ class DetailViewModel: ObservableObject {
         // 绕代理直连档必须真绕：旧版 bypass 只挡直链代理，
         // HLS 仍净化+套缓存代理，采集线代理层失败时
         // 直连档与上一档同路必再失败。
-        let spiderCenc = PrebufferCacheService
-            .isSpiderLoopbackCencURL(url)
-        let needsPurify = !bypassCacheProxy && !spiderCenc
+        let needsPurify = !bypassCacheProxy
             && M3u8Purifier.shouldPurify(url, flag: selectedFlag)
-        let needsProxy = !bypassCacheProxy && !spiderCenc
+        let needsProxy = !bypassCacheProxy
             && AppSettings.prebufferToFile
             && PrebufferCacheService.isHLS(url)
         // 百度探活全拒的本地直链代理不可跳过：直连已被
         // 探活+真机双证被拒，跳过等于必失败。
-        let needsDirectProxy = !bypassCacheProxy && !spiderCenc && localProxy
+        let needsDirectProxy = !bypassCacheProxy && localProxy
             && !PrebufferCacheService.isHLS(url)
         // 全资源落盘：预缓冲开时直链/网盘/远程直链统一走
         // 本机代理稀疏落盘缓存。
-        let needsDirectCache = !bypassCacheProxy && !spiderCenc
+        let needsDirectCache = !bypassCacheProxy
             && AppSettings.prebufferToFile
             && !PrebufferCacheService.isHLS(url)
             && PrebufferCacheService.validatedHTTPURL(url) != nil
@@ -1589,10 +1587,7 @@ class DetailViewModel: ObservableObject {
         // 极速预备同正式口径走代理：净化（开关开时）+
         // 套缓存代理预拉分片落盘、百分比正常推进；
         // 预拉 0KB 证伪代理时下面回退直连地址。
-        let spiderCenc = PrebufferCacheService
-            .isSpiderLoopbackCencURL(finalURL)
-        if !spiderCenc,
-           M3u8Purifier.shouldPurify(finalURL, flag: flag) {
+        if M3u8Purifier.shouldPurify(finalURL, flag: flag) {
             let result = await M3u8Purifier.purify(
                 urlString: finalURL, headers: headers)
             finalURL = result.url
@@ -1601,7 +1596,7 @@ class DetailViewModel: ObservableObject {
         let preparedIdentity = AppSettings.prebufferToFile
             ? cacheIdentity(flag: flag, index: index,
                             episodeID: episodeID) : nil
-        if !spiderCenc, PrebufferCacheService.isHLS(finalURL),
+        if PrebufferCacheService.isHLS(finalURL),
            let proxied = await PrebufferCacheService.shared
                .proxiedPlaylistURL(for: finalURL, headers: headers,
                                    force: true,
@@ -1617,7 +1612,7 @@ class DetailViewModel: ObservableObject {
         // 直链预载也走本机 direct 代理：片头/片尾缓存由
         // 代理喂引擎，load 不等网盘。代理起不来回退直连
         // （只备地址，诊断明说）。
-        if !spiderCenc, !PrebufferCacheService.isHLS(finalURL),
+        if !PrebufferCacheService.isHLS(finalURL),
            PrebufferCacheService.validatedHTTPURL(finalURL) != nil,
            !PrebufferCacheService.isOwnProxyURL(finalURL) {
             if let proxied = await PrebufferCacheService.shared
