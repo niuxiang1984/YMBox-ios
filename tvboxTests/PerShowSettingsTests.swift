@@ -139,11 +139,14 @@ final class PerShowSettingsTests: XCTestCase {
         XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: true, prebufferEnabled: true,
             duration: 2700, remaining: 744, outroSeconds: 143))
-        // 窗内预缓存没完成仍不放行（串行口径不变，
-        // 到片尾正式解析）。
+        // 窗内但进度未到80%预缓存没完成不放行。
         XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: true,
             duration: 2700, remaining: 743, outroSeconds: 143))
+        // 慢线兜底提前：进度80%且剩余进片尾+600窗。
+        XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
+            precacheFinished: false, prebufferEnabled: true,
+            duration: 2700, remaining: 540, outroSeconds: 143))
         // 慢线临近片尾兜底：剩余=片尾+180放行。
         XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: true,

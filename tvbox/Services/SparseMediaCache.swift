@@ -451,15 +451,28 @@ final class SparseMediaCache: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// 让路解除后重起爬坡计时：正式预缓存/seek插队
-    /// 期间阶段计时不算健康爬坡，恢复慢速起步。
-    func restartSerialPullRamp(reason: String) {
+    /// 让路解除后恢复爬坡：让路时长不计入健康爬坡，
+    /// 但保留让路前档位。旧版整段清零，首段每被
+    /// miss 让路一次回最低档、miss 约10秒一次时永远
+    /// 爬不上去（2026-12-23 19:43 首段只拉11MB）。
+    /// 长让路（>10秒）封顶保留10秒进度（8MB/s档）。
+    func restartSerialPullRamp(reason: String,
+                               pausedSeconds: Double = 0) {
         lock.lock()
-        serialPullStageStartedAt = Date()
+        let now = Date()
+        var elapsed = max(
+            now.timeIntervalSince(serialPullStageStartedAt)
+                - max(pausedSeconds, 0), 0)
+        if pausedSeconds > 10 {
+            elapsed = min(elapsed, 10)
+        }
+        serialPullStageStartedAt =
+            now.addingTimeInterval(-elapsed)
         serialRampTierLogged = ""
         let stage = serialPullStage
         lock.unlock()
-        log("串行爬坡重起 \(stage.rawValue) \(reason)")
+        log("串行爬坡恢复 \(stage.rawValue) \(reason)"
+            + " 保留进度\(String(format: "%.1f", elapsed))s")
     }
 
     var serialPullStageNote: String {
@@ -469,26 +482,45 @@ final class SparseMediaCache: @unchecked Sendable {
         return "阶段\(serialPullStage.rawValue)"
             + " 已\(String(format: "%.1f", elapsed))s"
             + " 爬坡\(Self.serialRampTierName(rateMBps: serialRampRateMBpsLocked()))"
-            + " 正式lead\(playbackBufferAheadSeconds.map { String(format: "%.1f", $0) } ?? "未知")s"
+            + " 正式lead墙钟\(playbackBufferAheadSeconds.map { String(format: "%.1f", $0) } ?? "未知")s"
+            + "/媒体\(Self.mediaLeadSeconds(aheadWallSeconds: playbackBufferAheadSeconds, rate: playbackRate).map { String(format: "%.1f", $0) } ?? "未知")s"
+            + "@\(String(format: "%g", playbackRate))x"
             + " 卡顿\(playbackStruggling)"
     }
 
     /// 爬坡速率纯函数（MB/s，nil=全速）：每阶段慢速
-    /// 起步 2→4→8→16，满15秒且正式lead健康才全速；
-    /// lead<8 收回2、lead<4/真卡顿/近正式未命中收回
-    /// 0.25。暂停无正式demand竞争，只按阶段计时爬坡。
+    /// 起步 2→4→8→16，满15秒且播放正常才全速。
+    /// aheadSeconds 是墙钟秒（媒体领先/倍速，2倍速
+    /// lead20墙钟=40媒体秒），阈值一律墙钟口径。
+    /// 正式预缓存阶段 miss 不压档（旧版近10秒miss压
+    /// 0.25、miss约10秒刷新，lead20s+永久最低档，
+    /// 5分钟只拉44MB，2026-12-23 19:43）；下一集
+    /// 阶段严格让路。暂停只按阶段计时爬坡。
     /// 路数只是实现手段：限速期单路保证聚合速率不翻倍，
     /// 全速期才放开内部并发。
     static func serialRampRateMBps(
         elapsedSeconds: Double, aheadSeconds: Double?,
         struggling: Bool, playing: Bool,
-        recentFormalMiss: Bool = false) -> Double? {
-        if playing, struggling || recentFormalMiss {
-            return 0.25
-        }
-        if playing, let aheadSeconds {
-            if aheadSeconds < 4 { return 0.25 }
-            if aheadSeconds < 8 { return 2 }
+        recentFormalMiss: Bool = false,
+        stage: SerialPullStage = .nextHead) -> Double? {
+        if playing {
+            if stage == .formalPrecache {
+                // demand miss 是预缓存要治的病，不压档；
+                // 只真卡顿/lead见底（墙钟）收回。
+                if struggling { return 0.25 }
+                if let aheadSeconds {
+                    if aheadSeconds < 2 { return 0.25 }
+                    if aheadSeconds < 4 { return 2 }
+                }
+            } else {
+                if struggling || recentFormalMiss {
+                    return 0.25
+                }
+                if let aheadSeconds {
+                    if aheadSeconds < 4 { return 0.25 }
+                    if aheadSeconds < 8 { return 2 }
+                }
+            }
         }
         switch max(elapsedSeconds, 0) {
         case ..<3: return 2
@@ -508,8 +540,8 @@ final class SparseMediaCache: @unchecked Sendable {
         rateMBps == nil ? 4 : 1
     }
 
-    /// 须持 lock：当前阶段爬坡速率。近10秒正式demand
-    /// 未命中即收回最低档，正式demand永远最高。
+    /// 须持 lock：当前阶段爬坡速率。近10秒 miss 只压
+    /// 下一集阶段，正式预缓存阶段不认（阶段分档）。
     private func serialRampRateMBpsLocked() -> Double? {
         // 只认正式demand让路未命中；探索远读/备机miss
         // 不把串行拉取持续压到最低档。
@@ -523,7 +555,8 @@ final class SparseMediaCache: @unchecked Sendable {
             // 正式预缓存已完成/被串行闸门暂停时
             // prefetchPlaying可能残留，认播放器最近申报。
             playing: lastReportedPlaying ?? prefetchPlaying,
-            recentFormalMiss: recentMiss)
+            recentFormalMiss: recentMiss,
+            stage: serialPullStage)
     }
 
     /// 当前串行爬坡速率（字节/秒，nil=全速），供首段/
@@ -575,7 +608,7 @@ final class SparseMediaCache: @unchecked Sendable {
 
     /// 下一集首段启动判定纯函数：正式预缓存真正拉完
     /// 即进入静默→首段，不再等80%；慢线/不可用/达上限
-    /// 拉不完时，临近片尾兜底启动（普通集片尾前180秒，
+    /// 拉不完时兜底启动（普通集进度80%+片尾前600秒窗，
     /// 短集过半或片尾前45秒），正式预缓存让位串行阶段，
     /// 不让预载永远不触发。预缓冲关无正式预缓存阶段，
     /// 沿用80%/片尾+600窗启动。
@@ -595,6 +628,14 @@ final class SparseMediaCache: @unchecked Sendable {
         if duration <= 180 {
             return progress >= 0.5
                 || remaining <= Double(max(outroSeconds, 0)) + 45
+        }
+        // 慢线兜底提前：进度≥80%且剩余进片尾+600窗
+        // 放行。旧版等片尾+180（2倍速只剩约90墙钟秒
+        // 到片尾），解析+静默后首段与正式尾段demand
+        // 正面抢、备机来不及挂（2026-12-23 19:43）。
+        if progress >= 0.8,
+           remaining <= Double(max(outroSeconds, 0)) + 600 {
+            return true
         }
         if remaining <= Double(max(outroSeconds, 0)) + 180 {
             return true
@@ -1801,6 +1842,20 @@ final class SparseMediaCache: @unchecked Sendable {
         armsExclusive ? 10 : 3
     }
 
+    /// 正式 miss 是否真停下一集在途块：只独占洞、
+    /// 真卡顿或 lead 见底（墙钟<4）才取消整块；
+    /// lead 健康的非独占 miss 只短停后续派发，在途
+    /// 块拉完落盘。旧版每次 miss 都取消，首段块
+    /// 反复拉一半被掐、重建连接重拉前缀浪费上游
+    /// （2026-12-23 19:43 块47两次被取消）。
+    static func demandMissCancelsPreloadFlight(
+        armsExclusive: Bool, struggling: Bool,
+        aheadSeconds: Double?) -> Bool {
+        if armsExclusive || struggling { return true }
+        guard let aheadSeconds else { return true }
+        return aheadSeconds < 4
+    }
+
     /// 未命中是否让预载让路（真停在途块+短停保持）：
     /// 与独占窗同口径区分正式需求与探索远读。旧版
     /// 正式集任何未命中都真停预载，scrub 关键帧爬
@@ -2001,7 +2056,11 @@ final class SparseMediaCache: @unchecked Sendable {
                     message: "备机未命中 宿主续拉让路真停\(stopped)块 块\(index)")
             }
         }
-        if yieldsPreload, !armsExclusive {
+        if yieldsPreload, !armsExclusive,
+           Self.demandMissCancelsPreloadFlight(
+               armsExclusive: armsExclusive,
+               struggling: playbackStruggling,
+               aheadSeconds: playbackBufferAheadSeconds) {
             let stopped = cancelPreloadOwnedFlights()
             if stopped > 0 {
                 logYieldThrottled(
@@ -3508,7 +3567,8 @@ final class SparseMediaCache: @unchecked Sendable {
                 }
                 if waited > 0 {
                     restartSerialPullRamp(
-                        reason: "让路解除")
+                        reason: "让路解除",
+                        pausedSeconds: waited)
                 }
             }
             if Task.isCancelled {

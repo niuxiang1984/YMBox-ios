@@ -513,7 +513,8 @@ final class PrebufferCacheService {
         }
         if waited > 0, !Task.isCancelled {
             SparseMediaCache.shared.restartSerialPullRamp(
-                reason: "HLS让路解除")
+                reason: "HLS让路解除",
+                pausedSeconds: waited)
         }
     }
 

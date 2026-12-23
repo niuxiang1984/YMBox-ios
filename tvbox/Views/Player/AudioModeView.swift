@@ -1100,6 +1100,8 @@ private final class SpinningCoverUIView: UIView {
     private let coverLayer = CALayer()
     private var currentImage: PlatformImage?
     private var spinning = false
+    private var currentAngle: Double = 0
+    private var sampleGeneration = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1125,7 +1127,12 @@ private final class SpinningCoverUIView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
-            healSpinAnimationIfNeeded()
+            // 离窗期间 CA 可能剥掉动画；入窗按当前角度重挂。
+            if spinning {
+                startSpinAnimation()
+            }
+        } else {
+            currentAngle = presentationAngle()
         }
     }
 
@@ -1137,45 +1144,81 @@ private final class SpinningCoverUIView: UIView {
         setSpinning(spinning)
     }
 
-    /// 自愈：创建期 bounds 为零/未入窗时挂的动画可能没真正
-    /// 上图层，而 spinning 已记 true，同值 update 会被 guard
-    /// 吞掉永久不转。入窗/布局时发现动画丢了就重挂。
     private func healSpinAnimationIfNeeded() {
-        guard spinning,
-              coverLayer.animation(forKey: "spin") == nil || coverLayer.speed == 0
+        guard spinning, window != nil,
+              coverLayer.animation(forKey: "spin") == nil
         else { return }
-        setSpinning(true)
+        startSpinAnimation()
+    }
+
+    private func presentationAngle() -> Double {
+        guard let transform = coverLayer.presentation()?.transform else {
+            return currentAngle
+        }
+        return atan2(Double(transform.m12), Double(transform.m11))
     }
 
     private func setSpinning(_ on: Bool) {
-        // 同值不直接吞：on 且动画不存在/图层速度为 0 时
-        // 也要走重挂路径（暂停再播不恢复的覆盖面）。
         guard on != spinning
-            || (on && (coverLayer.animation(forKey: "spin") == nil
-                       || coverLayer.speed == 0))
+            || (on && coverLayer.animation(forKey: "spin") == nil)
         else { return }
         spinning = on
         if on {
-            if coverLayer.animation(forKey: "spin") == nil {
-                let anim = CABasicAnimation(keyPath: "transform.rotation.z")
-                anim.fromValue = 0
-                anim.toValue = Double.pi * 2
-                anim.duration = 10
-                anim.repeatCount = .infinity
-                anim.isRemovedOnCompletion = false
-                coverLayer.add(anim, forKey: "spin")
-            }
-            let pausedTime = coverLayer.timeOffset
-            coverLayer.speed = 1
-            coverLayer.timeOffset = 0
-            coverLayer.beginTime = 0
-            let timeSincePause = coverLayer.convertTime(CACurrentMediaTime(), from: nil) - pausedTime
-            coverLayer.beginTime = timeSincePause
+            startSpinAnimation()
         } else {
-            let pausedTime = coverLayer.convertTime(CACurrentMediaTime(), from: nil)
-            coverLayer.speed = 0
-            coverLayer.timeOffset = pausedTime
+            currentAngle = presentationAngle()
+            coverLayer.removeAnimation(forKey: "spin")
+            coverLayer.transform = CATransform3DMakeRotation(
+                CGFloat(currentAngle), 0, 0, 1)
+            noteAnimationDiagnostic(sample: "停")
         }
+    }
+
+    /// 不碰 layer speed/timeOffset/beginTime：旧实现初始启动就
+    /// 按 Apple 暂停/恢复配方改图层时钟，离窗创建时
+    /// convertTime 口径与入窗后父时钟不一致，本地时间可为负，
+    /// 动画永远未开始（2026-12-23 横竖都不转、五值全真）。
+    /// 改为动画自身 from 当前角度续转，暂停摘动画冻角度。
+    private func startSpinAnimation() {
+        coverLayer.speed = 1
+        coverLayer.timeOffset = 0
+        coverLayer.beginTime = 0
+        coverLayer.transform = CATransform3DIdentity
+        coverLayer.removeAnimation(forKey: "spin")
+        let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+        anim.fromValue = currentAngle
+        anim.toValue = currentAngle + Double.pi * 2
+        anim.duration = 10
+        anim.repeatCount = .infinity
+        anim.isRemovedOnCompletion = false
+        anim.fillMode = .forwards
+        coverLayer.add(anim, forKey: "spin")
+        noteAnimationDiagnostic(sample: "起")
+        sampleGeneration += 1
+        let generation = sampleGeneration
+        let angle0 = presentationAngle()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, generation == self.sampleGeneration else { return }
+            let angle1 = self.presentationAngle()
+            var delta = (angle1 - angle0) * 180 / Double.pi
+            while delta < -180 { delta += 360 }
+            while delta > 180 { delta -= 360 }
+            self.noteAnimationDiagnostic(
+                sample: String(format: "采样1.2s角度%.1f→%.1f Δ%.1f°",
+                               angle0 * 180 / Double.pi,
+                               angle1 * 180 / Double.pi, delta))
+        }
+    }
+
+    private func noteAnimationDiagnostic(sample: String) {
+        let keys = coverLayer.animationKeys()?.joined(separator: ",") ?? "无"
+        if AppDiagnosticStore.shared.audioSpinNote.count > 600 {
+            AppDiagnosticStore.shared.audioSpinNote = "唱片旋转"
+        }
+        AppDiagnosticStore.shared.audioSpinNote +=
+            " | 动画[\(sample)] keys=\(keys) speed=\(coverLayer.speed) "
+            + "timeOffset=\(coverLayer.timeOffset) beginTime=\(coverLayer.beginTime) "
+            + String(format: "角度=%.1f°", presentationAngle() * 180 / Double.pi)
     }
 }
 #endif

@@ -69,6 +69,21 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
             elapsedSeconds: 60, aheadSeconds: 30,
             struggling: false, playing: true,
             recentFormalMiss: true), 0.25)
+        // 正式预缓存阶段 miss 不压档：lead 健康满15秒
+        // 全速，lead 墙钟<4 收2、<2 收0.25。
+        XCTAssertNil(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 60, aheadSeconds: 20,
+            struggling: false, playing: true,
+            recentFormalMiss: true, stage: .formalPrecache))
+        XCTAssertEqual(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 60, aheadSeconds: 3,
+            struggling: false, playing: true,
+            recentFormalMiss: true, stage: .formalPrecache), 2)
+        XCTAssertEqual(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 60, aheadSeconds: 1,
+            struggling: false, playing: true,
+            recentFormalMiss: false, stage: .formalPrecache),
+            0.25)
         XCTAssertEqual(SparseMediaCache.serialQuietSeconds, 5)
     }
 
@@ -398,6 +413,26 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
         XCTAssertEqual(
             SparseMediaCache.preloadMissHoldSeconds(
                 armsExclusive: false), 3)
+    }
+
+    func testDemandMissCancelsPreloadFlightOnlyWhenUnhealthy() {
+        // lead 健康非独占 miss 不取消在途首段块。
+        XCTAssertFalse(
+            SparseMediaCache.demandMissCancelsPreloadFlight(
+                armsExclusive: false, struggling: false,
+                aheadSeconds: 20))
+        XCTAssertTrue(
+            SparseMediaCache.demandMissCancelsPreloadFlight(
+                armsExclusive: false, struggling: false,
+                aheadSeconds: 3))
+        XCTAssertTrue(
+            SparseMediaCache.demandMissCancelsPreloadFlight(
+                armsExclusive: true, struggling: false,
+                aheadSeconds: 20))
+        XCTAssertTrue(
+            SparseMediaCache.demandMissCancelsPreloadFlight(
+                armsExclusive: false, struggling: true,
+                aheadSeconds: 20))
     }
 
     func testDesiredConcurrencyYieldingDropsToOne() {
@@ -1083,6 +1118,11 @@ extension SparseMediaCacheConcurrencyTests {
             precacheFinished: false, prebufferEnabled: true,
             precacheUnavailableOrCapped: false,
             duration: 2700, remaining: 300, outroSeconds: 120))
+        // 慢线兜底提前：进度80%且剩余进片尾+600窗。
+        XCTAssertTrue(SparseMediaCache.shouldStartNextHead(
+            precacheFinished: false, prebufferEnabled: true,
+            precacheUnavailableOrCapped: false,
+            duration: 2700, remaining: 540, outroSeconds: 120))
         XCTAssertTrue(SparseMediaCache.shouldStartNextHead(
             precacheFinished: false, prebufferEnabled: true,
             precacheUnavailableOrCapped: true,
