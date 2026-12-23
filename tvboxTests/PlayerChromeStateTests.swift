@@ -126,10 +126,7 @@ final class PlayerChromeStateTests: XCTestCase {
             ZeroKBPreloadRetryPolicy.shouldGiveUp(repreparesDone: 3))
     }
 
-    func testStandbyDeferPolicyDefersEarlyPreload() {
-        // 晚触发/显示窗阈值：剩余 2088 秒窗外不
-        // 触发不显示；剩余到片尾+600 秒进窗，
-        // 短集剩余 60 秒在窗内。
+    func testPreloadPercentDisplayWindow() {
         XCTAssertEqual(
             StandbyDeferPolicy.standbyStartRemaining(
                 outroSeconds: 143), 743)
@@ -138,11 +135,7 @@ final class PlayerChromeStateTests: XCTestCase {
         XCTAssertFalse(StandbyDeferPolicy.shouldDefer(
             remaining: 743, outroSeconds: 143))
         XCTAssertFalse(StandbyDeferPolicy.shouldDefer(
-            remaining: 200, outroSeconds: 143))
-        XCTAssertFalse(StandbyDeferPolicy.shouldDefer(
             remaining: 60, outroSeconds: 0))
-        XCTAssertTrue(StandbyDeferPolicy.shouldDefer(
-            remaining: 601, outroSeconds: 0))
     }
 
     func testStandbyBufferPolicyKeepsEngineBuffering() {

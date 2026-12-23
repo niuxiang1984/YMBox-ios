@@ -610,15 +610,26 @@ function isUnderPath(file, dir) {
 function isCredentialStateName(name) {
   const lower = name.toLowerCase();
   return lower.startsWith("db.json") || lower.endsWith(".db")
+    || lower.endsWith(".db.json") || isAuthStateName(lower)
     || (lower.includes("config") && lower.endsWith(".json"))
     || lower.endsWith(".json");
 }
 
-// __dirname 下只认强形态（db/config），普通 .json 可能是
-// 包体资产，照常读。
+// bundle 自有状态文件不止 db.json：wexfnwconfig.json
+// （*config.json 已含）、default.db.json、.guazi-auth
+// 都是配置中心真身，落 cwd 根即与 runtime 仓脱钩。
+function isAuthStateName(lower) {
+  return /(^|[._-])auth($|[._-])/.test(lower)
+    || lower.endsWith("-auth") || lower.endsWith(".auth")
+    || lower.endsWith("_auth");
+}
+
+// __dirname 下只认强形态（db/config/auth 状态），普通
+// .json 可能是包体资产，照常读。
 function isStrongStateName(name) {
   const lower = name.toLowerCase();
   return lower.startsWith("db.json") || lower.endsWith(".db")
+    || lower.endsWith(".db.json") || isAuthStateName(lower)
     || (lower.includes("config") && lower.endsWith(".json"));
 }
 

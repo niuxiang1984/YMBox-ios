@@ -7,7 +7,7 @@ import XCTest
 /// 回归：prepare×自家缓存代理致备机全灭，UZN 直连
 /// 无代理不触发；PiP native 字幕暂缺），native
 /// 偏好仅开字幕/有外挂时下发防 DEFAULT rendition
-/// 自动渲染破默认关，提前量 15/10 不取默认 60（过滤正修后降下限）。
+/// 自动渲染破默认关，提前量正式active15、inactive/备机0真关第二reader。
 /// AE 7.85：sharesSourceBytes VOD 恒开（正式+备机），
 /// 尾预取仅字幕 active 给 512KiB，直播两者皆关。
 final class SubtitleLoadPolicyTests: XCTestCase {
@@ -47,7 +47,7 @@ final class SubtitleLoadPolicyTests: XCTestCase {
         let policy = AetherPlayerSessionController
             .subtitleLoadPolicy(
                 wanted: false, hasExternal: false, isLive: false)
-        XCTAssertEqual(policy.advanceSeconds, 10)
+        XCTAssertEqual(policy.advanceSeconds, 0)
         XCTAssertTrue(policy.skipsContainerAttachments)
         XCTAssertFalse(policy.preferredLanguages.isEmpty)
         // 未开字幕不下发 native 偏好：无 DEFAULT
@@ -61,6 +61,21 @@ final class SubtitleLoadPolicyTests: XCTestCase {
         XCTAssertFalse(policy.isActive)
         XCTAssertTrue(policy.sharesSourceBytes)
         XCTAssertNil(policy.sourceTailPrefetchBytes)
+    }
+
+    func testStandbyAdvanceAlwaysZero() {
+        for wanted in [true, false] {
+            let policy = AetherPlayerSessionController
+                .subtitleLoadPolicy(
+                    wanted: wanted, hasExternal: false,
+                    isLive: false, isStandby: true)
+            XCTAssertEqual(policy.advanceSeconds, 0)
+        }
+        let external = AetherPlayerSessionController
+            .subtitleLoadPolicy(
+                wanted: false, hasExternal: true,
+                isLive: false, isStandby: true)
+        XCTAssertEqual(external.advanceSeconds, 0)
     }
 
     func testActiveCueFilterWindowOffsetDedupe() {

@@ -191,13 +191,17 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     nonisolated static func subtitleLoadPolicy(
-        wanted: Bool, hasExternal: Bool, isLive: Bool
+        wanted: Bool, hasExternal: Bool, isLive: Bool,
+        isStandby: Bool = false
     ) -> SubtitleLoadPolicy {
         let active = wanted || hasExternal
         let languages = ["zh-Hans", "zh", "chi", "en"]
         return SubtitleLoadPolicy(
             isActive: active,
-            advanceSeconds: active ? 15 : 10,
+            // 串行减法：正式active才15；inactive旧10会被
+            // AE钳到15仍开第二reader，只有0真关。备机
+            // 待命期恒0，接管finishAdoptedStandby恢复正式档。
+            advanceSeconds: active && !isStandby ? 15 : 0,
             skipsContainerAttachments: !active,
             preferredLanguages: languages,
             nativePreferredLanguages: active ? languages : [],
@@ -829,7 +833,15 @@ final class AetherPlayerSessionController: ObservableObject {
                 }
             }
             do {
+                // 挂载冲击诊断（2026-12-23）：引擎创建
+                // 在 MainActor 上同步执行，耗时与正式
+                // 健康同记，卡顿对账分 CPU/主线程 vs
+                // 上游竞争。
+                let engineInitStartedAt = Date()
                 let engine = try AetherEngine()
+                CrashLogStore.breadcrumb(
+                    "备机引擎创建 \(source) 第\(episodeIndex + 1)集 耗时\(Int(Date().timeIntervalSince(engineInitStartedAt) * 1000))ms "
+                    + SparseMediaCache.shared.formalHealthNote)
                 configureBackgroundRetention(engine)
                 standbyEngine = engine
                 var options = LoadOptions()
@@ -855,12 +867,12 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 预取第二 reader（远程容器按字节读、集群
                 // 含视频数据），备机期与正式播放+续拉并发
                 // 是新增一份读，真机盯 petal/续拉速率；
-                // 提前量 15/10 不取 60 即为压这份领先。
+                // 备机提前量恒0，待命期不开字幕前向reader。
                 let subtitlePolicy = Self.subtitleLoadPolicy(
                     wanted: AppSettings.subtitleEnabled(
                         anyOf: showKeys) == true,
                     hasExternal: !subtitles.isEmpty,
-                    isLive: false)
+                    isLive: false, isStandby: true)
                 engine.maximumSubtitleOffsetSeconds =
                     subtitlePolicy.advanceSeconds
                 options.preferredSubtitleLanguages =
@@ -900,18 +912,17 @@ final class AetherPlayerSessionController: ObservableObject {
                 // UZN 口径（2026-12-22 用户定）：
                 // 下一集备机 80% 晚触发、预缓存已
                 // 串行拉完上游空闲才接入，提前缓冲
-                // 上限 500MB（UZN 设置截图）：前向
-                // 窗给 2700 段（AE 文档上限；曾给
-                // Int.max，首段拉完挂备机即 SIGABRT，
-                // 疑 AE 内部段数乘算溢出，2026-12-22
-                // 06:57 诊断）+
-                // sessionCacheByteBudget 500MB。
+                // 上限 200MB（2026-12-23 用户定，
+                // 不再对齐 UZN 的500MB）：前向
+                // 窗给600段（对齐UZN备机）+
+                // sessionCacheByteBudget与hard limit
+                // 同为200MB，预算不是软目标。
                 // 注意预算/大窗只是上限不是拉取
                 // 目标：备机 load 后 pause，producer
                 // 只缓冲到起播点附近就停，不会自己
                 // 拉满 500MB（2026-12-22 18:57 真机：
                 // 缓冲到 101s、切过去卡缓冲）。
-                // 500MB 预缓存由宿主续拉落盘
+                // 200MB 预缓存由宿主续拉落盘
                 // （DetailViewModel continuationPull），
                 // 备机只管秒切；预算保留作接管后
                 // session 保留上限。详情备机 4 段够点播
@@ -925,7 +936,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 预算赋值用整数表达式推断字段类型，
                 // 数值与 PreloadProgressMath
                 // .nextEpisodeStandbyBufferByteLimit
-                // 保持一致（500MB）。
+                // 保持一致（200MB）。
                 // 详情备机窗 4→32 段（2026-12-23 领先
                 // 门）：4 段缓冲领先够不到起播+30s，
                 // 就绪永不标、百分比永不变绿；32 段
@@ -934,10 +945,12 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 32 段窗（正式 6/10），producer 更靠
                 // 前，真机盯耗电/内存。
                 options.forwardBufferSegments =
-                    source == "预载下一集" ? 2700 : 32
+                    source == "预载下一集" ? 600 : 32
                 if source == "预载下一集" {
                     options.sessionCacheByteBudget =
-                        500 * 1024 * 1024
+                        200 * 1024 * 1024
+                    options.sessionCacheHardLimitBytes =
+                        200 * 1024 * 1024
                     options.sharedOutputRole = .secondary
                     engine.logTag = "standby-next"
                 }
@@ -973,6 +986,9 @@ final class AetherPlayerSessionController: ObservableObject {
                     return
                 }
                 engine.pause()
+                CrashLogStore.breadcrumb(
+                    "备机load返回 \(source) 第\(episodeIndex + 1)集 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms 缓冲到\(safeSeconds(engine.clock.bufferedPosition))s "
+                    + SparseMediaCache.shared.formalHealthNote)
                 // load 返回只代表 playlist/容器探通，不代表
                 // 分片拉得到（2026-12-20《心诉》第4集）。
                 // 两档（2026-12-23 领先门）：缓冲≥起播+2s
@@ -1404,9 +1420,8 @@ final class AetherPlayerSessionController: ObservableObject {
     private func finishAdoptedStandby() {
         CrashLogStore.breadcrumb(
             "备机接管收尾开始 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration + 1)")
-        // 备机 load 前已按 subtitleLoadPolicy 设提前量
-        // 15/10（不再恒 0 出生）；接管后再按正式口径
-        // 重申一次，防备机期 showKeys 与本集记忆不一致。
+        // 备机待命期提前量0；接管后按正式口径恢复
+        // active15/inactive0，防备机期记忆不一致。
         engine?.maximumSubtitleOffsetSeconds =
             Self.subtitleLoadPolicy(
                 wanted: subtitleWanted,
@@ -1597,8 +1612,8 @@ final class AetherPlayerSessionController: ObservableObject {
         // rendition 供 AVKit 渲染，宿主 overlay 不进
         // PiP；prepare 关后 PiP 无 native 字幕暂缺，
         // 内联 overlay 不受影响）。
-        // 提前量开字幕/有外挂 30s、未开 10s，恒 0 真机
-        // 引擎轨 0 条；不取默认 60 减第二 demuxer 领先。
+        // 提前量正式active15、inactive0真关第二reader；
+        // 轨发现靠探针+偏好语言，真机盯轨数。
         let subtitlePolicy = Self.subtitleLoadPolicy(
             wanted: subtitleWanted,
             hasExternal: !currentSubtitles.isEmpty,

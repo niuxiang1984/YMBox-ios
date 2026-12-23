@@ -908,7 +908,6 @@ struct VinylArtworkView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.pageIsActive) private var pageIsActive
     @Environment(\.scenePhase) private var scenePhase
-    @State private var appeared = false
 
     let image: PlatformImage?
     let isPlaying: Bool
@@ -948,8 +947,6 @@ struct VinylArtworkView: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
-        .onAppear { appeared = true }
-        .onDisappear { appeared = false }
     }
 
     @ViewBuilder
@@ -958,8 +955,15 @@ struct VinylArtworkView: View {
         ZStack {
             Circle().fill(Color.white.opacity(0.08))
             if let image {
+                // 不加 appeared 门控：竖横分支重建时 onAppear 时序
+                // 会让封面创建期算出 false 且后续同值更新被吞，
+                // 永久不转（2026-12-23 竖屏实测）。representable
+                // 挂载/卸载本身即可见性，pageIsActive+scenePhase 足够。
                 SpinningCoverView(image: image,
-                                  spinning: isPlaying && !reduceMotion && pageIsActive && appeared && scenePhase == .active)
+                                  spinning: isPlaying && !reduceMotion && pageIsActive && scenePhase == .active)
+                    .onChange(of: isPlaying) { _, _ in noteSpinCondition() }
+                    .onChange(of: pageIsActive) { _, _ in noteSpinCondition() }
+                    .onAppear { noteSpinCondition() }
             } else {
                 Image(systemName: "music.note")
                     .font(.system(size: size * 0.12, weight: .light))
@@ -973,6 +977,13 @@ struct VinylArtworkView: View {
                 .stroke(Color.white.opacity(0.24), lineWidth: max(1, size * 0.002))
                 .padding(max(3, size * 0.03))
         }
+    }
+
+    private func noteSpinCondition() {
+        AppDiagnosticStore.shared.audioSpinNote =
+            "唱片旋转 isPlaying=\(isPlaying) reduceMotion=\(reduceMotion) "
+            + "pageIsActive=\(pageIsActive) scenePhase=\(scenePhase) "
+            + "spinning=\(isPlaying && !reduceMotion && pageIsActive && scenePhase == .active)"
     }
 
     private func tonearm(size: CGFloat, center: CGPoint) -> some View {
@@ -1103,8 +1114,19 @@ private final class SpinningCoverUIView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        coverLayer.frame = bounds
+        // 不用 frame：旋转 transform 非恒等时 frame 语义
+        // 未定义、setter 会反推 bounds/position 干涉动画。
+        coverLayer.bounds = CGRect(origin: .zero, size: bounds.size)
+        coverLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
         coverLayer.cornerRadius = min(bounds.width, bounds.height) / 2
+        healSpinAnimationIfNeeded()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            healSpinAnimationIfNeeded()
+        }
     }
 
     func update(image: PlatformImage, spinning: Bool) {
@@ -1115,8 +1137,23 @@ private final class SpinningCoverUIView: UIView {
         setSpinning(spinning)
     }
 
+    /// 自愈：创建期 bounds 为零/未入窗时挂的动画可能没真正
+    /// 上图层，而 spinning 已记 true，同值 update 会被 guard
+    /// 吞掉永久不转。入窗/布局时发现动画丢了就重挂。
+    private func healSpinAnimationIfNeeded() {
+        guard spinning,
+              coverLayer.animation(forKey: "spin") == nil || coverLayer.speed == 0
+        else { return }
+        setSpinning(true)
+    }
+
     private func setSpinning(_ on: Bool) {
-        guard on != spinning else { return }
+        // 同值不直接吞：on 且动画不存在/图层速度为 0 时
+        // 也要走重挂路径（暂停再播不恢复的覆盖面）。
+        guard on != spinning
+            || (on && (coverLayer.animation(forKey: "spin") == nil
+                       || coverLayer.speed == 0))
+        else { return }
         spinning = on
         if on {
             if coverLayer.animation(forKey: "spin") == nil {

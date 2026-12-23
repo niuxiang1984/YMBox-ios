@@ -483,21 +483,22 @@ enum PreloadProgressMath {
     /// 定，对齐 UZN）：80% 晚触发后只慢速拉
     /// 首段，首段拉完即就绪 100%（闪电口径），
     /// 百分比母即首段目标；随即挂备机秒切+宿主续拉
-    /// 预缓存（500MB 封顶，见下），切集备机
+    /// 预缓存（200MB 封顶，见下），切集备机
     /// 接管秒切、缓存条可见已拉量。不用 AE
     /// prewarm（预载期 SIGABRT 两次复现嫌疑
     /// 停用）。
     static let nextEpisodeTargetBytes = headTargetBytes
 
-    /// 下一集预缓存上限（2026-12-22 用户截图
-    /// UZN 设置「预加载缓冲上限 500MB」）：
-    /// 宿主续拉落盘到 500MB 封顶即停（备机
+    /// 下一集预缓存上限（2026-12-23 用户定
+    /// 约200MB即可，不再对齐 UZN 的500MB）：
+    /// 宿主续拉落盘到 200MB 封顶即停，短集
+    /// 整集小于200MB照常拉完（备机
     /// pause 后 producer 不自拉满，真机定性
     /// 见 DetailViewModel continuationPull）；
     /// 同数值也落到备机 AE
     /// `sessionCacheByteBudget` 作保留上限。
     static let nextEpisodeStandbyBufferByteLimit =
-        500 * 1024 * 1024
+        200 * 1024 * 1024
 
     static func fraction(fetchedBytes: Int, targetBytes: Int,
                          totalBytes: Int64) -> Double {
@@ -563,21 +564,10 @@ enum StandbyBufferPolicy {
     static let watchdogSeconds: TimeInterval = 150
 }
 
-/// 预载晚触发/百分比显示窗阈值：触发对齐
-/// UZN 百分比晚触发（2026-12-22 用户定
-/// 80%），剩余进片尾+600 秒窗兜底触发；
-/// 百分比显示仍离片尾 10 分钟露出。此前
-/// 正式播放完全不被预载/备机接入挤。
-/// 短集整集在窗内。
+/// 预载百分比显示窗：串行链可早于显示窗完成，
+/// 内部照常跟踪，剩余进片尾+600秒才露出百分比。
+/// 触发时机由正式预缓存真正拉完/兜底决定，不再80%。
 enum StandbyDeferPolicy {
-    /// UZN 式触发进度：播到 80% 才起下一集
-    /// 预载（解析+慢速首段+挂备机），42 分钟
-    /// 集剩余约 504 媒体秒、2 倍速约 252 墙钟
-    /// 秒，够解析+首段+备机拉数百 MB。
-    static let triggerProgress = 0.80
-
-    /// 触发/显示剩余阈值（媒体秒）：片尾标记前
-    /// 600 秒，2 倍速约 300 墙钟秒余量拉 150MB。
     static func standbyStartRemaining(
         outroSeconds: Int) -> Double {
         600 + Double(max(outroSeconds, 0))

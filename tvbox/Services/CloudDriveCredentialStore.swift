@@ -290,9 +290,13 @@ enum CloudDriveCredentialStore {
         }
         func classify(name: String, owner: String?,
                       inBackup: Bool) -> String? {
-            let sealedPrefix = "db.json.legacy-claimed-"
-            if name.hasPrefix(sealedPrefix) {
-                let ownerId = String(name.dropFirst(sealedPrefix.count))
+            // *.db.json（default.db.json）与 db.json 同桶：
+            // 此前盘点深扫列得出、桶分类不认，救援也不认。
+            let sealedMarker = ".legacy-claimed-"
+            if let range = name.range(of: sealedMarker),
+               name[..<range.lowerBound] == "db.json"
+                || name[..<range.lowerBound].hasSuffix(".db.json") {
+                let ownerId = String(name[range.upperBound...])
                 guard ownerId.allSatisfy({ $0.isHexDigit && !$0.isUppercase }),
                       (8...64).contains(ownerId.count) else {
                     return "其他db文件"
@@ -300,7 +304,11 @@ enum CloudDriveCredentialStore {
                 return ownerId == configId ? "封存本仓" : "封存别仓"
             }
             guard name == "db.json"
-                    || name == "db.json.legacy-claimed" else {
+                    || name == "db.json.legacy-claimed"
+                    || name.hasSuffix(".db.json")
+                    || name.hasSuffix(".db.json.legacy-claimed")
+                    || (isStateFileName(name)
+                        && (owner != nil || inBackup)) else {
                 return name.hasPrefix("db.json.") ? "其他db文件" : nil
             }
             if inBackup {
@@ -424,6 +432,9 @@ enum CloudDriveCredentialStore {
             var name: String
             var keys: Int
             var kind: String?
+            var topKeys: [String] = []
+            var credentialKeys: [String] = []
+            var scope: String = ""
         }
         var strong: [Item] = []
         var weak: [Item] = []
@@ -456,10 +467,10 @@ enum CloudDriveCredentialStore {
                         continue
                     }
                     let name = file.lastPathComponent.lowercased()
+                    if name.contains(".ym-claimed-") { continue }
                     let isStrong = name.hasPrefix("db.json")
                         || name.hasSuffix(".db")
-                        || (name.contains("config")
-                            && name.hasSuffix(".json"))
+                        || isStateFileName(name)
                     guard isStrong || name.hasSuffix(".json") else {
                         continue
                     }
@@ -472,6 +483,8 @@ enum CloudDriveCredentialStore {
                         continue
                     }
                     var keys = 0
+                    var topKeys: [String] = []
+                    var credentialKeys: [String] = []
                     let size = values?.fileSize ?? 0
                     if size > 2, inspectedBytes <= 128 * 1024 * 1024,
                        size <= (isStrong ? 64 : 2) * 1024 * 1024,
@@ -481,13 +494,46 @@ enum CloudDriveCredentialStore {
                        let object = parsed as? [String: Any] {
                         inspectedBytes += size
                         keys = countJSONKeys(object)
+                        // 判层只报键名不报值：顶键形态
+                        // （config/_meta/pan）+ 抽到的凭据键。
+                        topKeys = object.keys.sorted().prefix(8)
+                            .map { key in
+                                key.count <= 32 ? key : "?"
+                            }
+                        var found: [String: String] = [:]
+                        collectEngineValues(
+                            fromJSON: object, into: &found, depth: 0)
+                        credentialKeys = found.keys.sorted()
+                    }
+                    // runtime 树内报仓属判层：别仓
+                    // default.db.json 是 cross 隔离、不是没扫到。
+                    let segments = rel.split(separator: "/")
+                        .dropLast().map(String.init)
+                    let scope: String
+                    if !file.path.contains(
+                        "/MobileSpiderConfig/runtime/") {
+                        scope = ""
+                    } else if !configId.isEmpty,
+                              segments.contains(configId) {
+                        scope = "same"
+                    } else if segments.contains(where: { segment in
+                        (8...63).contains(segment.count)
+                            && segment.allSatisfy {
+                                $0.isHexDigit && !$0.isUppercase
+                            }
+                    }) {
+                        scope = "cross"
+                    } else {
+                        scope = "unowned"
                     }
                     let item = Item(
                         label: root.label, rel: rel,
                         depth: current.depth + 1, name: name, keys: keys,
                         kind: detachedKind(
                             file: file, rel: rel, name: name,
-                            depth: current.depth + 1, configId: configId))
+                            depth: current.depth + 1, configId: configId),
+                        topKeys: topKeys,
+                        credentialKeys: credentialKeys, scope: scope)
                     if isStrong { strong.append(item) }
                     else { weak.append(item) }
                 }
@@ -499,7 +545,12 @@ enum CloudDriveCredentialStore {
         }
         func display(_ item: Item) -> String {
             "\(item.label)/\(shortRel(item.rel)):键\(item.keys)"
-                + (item.kind.map { "/\($0)" } ?? "")
+                + (item.kind.map { "/\($0)" }
+                    ?? (item.scope.isEmpty ? "" : "/\(item.scope)"))
+                + (item.topKeys.isEmpty ? ""
+                    : "/顶键[\(item.topKeys.joined(separator: ","))]")
+                + (item.credentialKeys.isEmpty ? ""
+                    : "/凭据键[\(item.credentialKeys.joined(separator: ","))]")
         }
         var entries = all.prefix(20).map(display)
         if all.count > 20 { entries.append("+\(all.count - 20)") }
@@ -542,14 +593,17 @@ enum CloudDriveCredentialStore {
         let sealedPrefix = "db.json.legacy-claimed-"
         let isSealed = name == "db.json.legacy-claimed"
             || name.hasPrefix(sealedPrefix)
-        guard name == "db.json" || isSealed else { return nil }
+            || name.hasSuffix(".db.json.legacy-claimed")
+            || (name.contains(".db.json.legacy-claimed-"))
+        guard name == "db.json" || isSealed
+                || isStateFileName(name) else { return nil }
         let segments = rel.split(separator: "/").dropLast()
             .map(String.init)
         if segments.contains(where: {
             ["bundles", "jars", "LocalBundles"].contains($0)
         }) { return nil }
-        if name.hasPrefix(sealedPrefix) {
-            let owner = String(name.dropFirst(sealedPrefix.count))
+        if let range = name.range(of: ".legacy-claimed-") {
+            let owner = String(name[range.upperBound...])
             return owner == configId ? "same" : "cross"
         }
         if !configId.isEmpty, segments.contains(configId) {
@@ -584,15 +638,16 @@ enum CloudDriveCredentialStore {
         "ucCookie": ["ucCookie", "uc_cookie", "cookie_uc",
                      "ucCookies", "UC Cookie", "uc"],
         "pan115Cookie": ["pan115Cookie", "115Cookie", "115_cookie",
-                         "cookie115", "cookie_115", "pan115"],
+                         "cookie115", "cookie_115", "pan115", "115"],
         "tianyiCookie": ["tianyiCookie", "tianyi_cookie", "189Cookie",
-                         "cookie_189", "tianyi"],
+                         "cookie_189", "tianyi", "189"],
         "xunleiToken": ["xunleiToken", "xunlei_token", "thunderToken",
-                        "xunleiCookie", "xunlei"],
+                        "xunleiCookie", "xunlei", "thunder"],
         "aliToken": ["aliToken", "ali_token", "aliRefreshToken",
-                     "aliyunToken", "alipanToken", "ali"],
+                     "aliyunToken", "alipanToken", "ali",
+                     "aliyun", "alipan"],
         "pan123Cookie": ["pan123Cookie", "123Cookie", "123_cookie",
-                         "cookie_123", "pan123"]
+                         "cookie_123", "pan123", "123"]
     ]
 
     private static func normalizedKey(_ key: String) -> String {
@@ -602,6 +657,27 @@ enum CloudDriveCredentialStore {
     private static let normalizedAliases: [String: Set<String>] = {
         engineKeyAliases.mapValues { Set($0.map(normalizedKey)) }
     }()
+
+    /// bundle 自有状态文件名（真身未必是 db.json，2026-12-23
+    /// 15:54 诊断）：cwd 根 wexfnwconfig.json 键121
+    /// （{config:{sites},_meta,pan:{provider:{config:JSON
+    /// 字符串}}}，凭据藏 pan.*.config）、.guazi-auth、
+    /// 别仓 default.db.json。旧口径只认 db.json：深扫列得出
+    /// 却判不出脱钩、扫描读不到，凭据全无而配置中心能播。
+    /// 与网关 isStateFileName 同口径；认领标记文件不算。
+    static func isStateFileName(_ rawName: String) -> Bool {
+        let name = rawName.lowercased()
+        if name == "db.json" || name.contains(".ym-claimed-") {
+            return false
+        }
+        if name.hasSuffix(".db.json") { return true }
+        if name.contains("config"), name.hasSuffix(".json") {
+            return true
+        }
+        return name.hasSuffix("-auth") || name.hasSuffix(".auth")
+            || name.hasSuffix("_auth")
+            || name.contains("-auth.") || name.contains(".auth.")
+    }
 
     /// 扫描缓存：按候选文件路径+大小+修改时间签名失效，
     /// 避免每次 invoke 全量解析 db.json（可达数 MB）。
@@ -669,12 +745,15 @@ enum CloudDriveCredentialStore {
         var detachedSeen: Set<String> = []
         var stats = EngineScanStats()
         for root in roots {
+            // 不跳隐藏文件：.guazi-auth 是隐藏状态真身，
+            // skipsHiddenFiles 时整棵 invisible。.config-backup
+            // 会被配置根重复枚举，候选按路径去重（见下）。
             guard let enumerator = fm.enumerator(
                 at: root,
                 includingPropertiesForKeys: [.fileSizeKey,
                                             .contentModificationDateKey,
                                             .isDirectoryKey],
-                options: [.skipsHiddenFiles]) else { continue }
+                options: []) else { continue }
             for case let file as URL in enumerator {
                 let rawName = file.lastPathComponent.lowercased()
                 // 诊断层级：无主旧池（digest 目录下无接口子
@@ -711,7 +790,22 @@ enum CloudDriveCredentialStore {
                         rel: relComponents.joined(separator: "/"),
                         name: rawName, depth: relComponents.count,
                         configId: configId)
-                    if kind == "unowned",
+                    // 已被别接口认领标记的真身不读（cookie
+                    // 不共享，与网关 claimed-other 同口径）。
+                    let markerPrefix = file.lastPathComponent
+                        + ".ym-claimed-"
+                    let siblings = isStateFileName(rawName)
+                        ? ((try? fm.contentsOfDirectory(
+                            atPath: file.deletingLastPathComponent()
+                                .path)) ?? [])
+                        : []
+                    let claimedOther = siblings.contains {
+                        $0.hasPrefix(markerPrefix)
+                            && String($0.dropFirst(markerPrefix.count))
+                                != configId
+                    } && !siblings.contains(
+                        markerPrefix + configId)
+                    if kind == "unowned", !claimedOther,
                        !detachedSeen.contains(file.path),
                        let values = try? file.resourceValues(
                            forKeys: [.fileSizeKey,
@@ -735,6 +829,7 @@ enum CloudDriveCredentialStore {
                 let ext = file.pathExtension.lowercased()
                 let isDB = name == "db.json" || isSealedCurrent
                 guard isDB || name.hasPrefix("config")
+                        || isStateFileName(name)
                         || ["json", "db", "txt"].contains(ext),
                       let values = try? file.resourceValues(
                           forKeys: [.fileSizeKey,
@@ -767,6 +862,11 @@ enum CloudDriveCredentialStore {
             candidates.removeAll {
                 $0.isRescueCopy && $0.modified < newestWarehouseDB
             }
+        }
+        // 隐藏枚举后备份分仓与配置根重复命中同文件，去重。
+        var seenCandidatePaths: Set<String> = []
+        candidates = candidates.filter {
+            seenCandidatePaths.insert($0.url.path).inserted
         }
         // db.json 优先、同级新文件优先；上限 60 个候选防卡。
         candidates.sort {
@@ -896,7 +996,7 @@ enum CloudDriveCredentialStore {
                 let normalized = normalizedKey(key)
                 for (canonical, aliases) in normalizedAliases
                 where aliases.contains(normalized) {
-                    if let value = credentialString(from: raw),
+                    if let value = credentialString(from: raw, canonical: canonical),
                        isPlausibleCredential(value, for: canonical) {
                         keepBest(value, for: canonical, into: &found)
                     }
@@ -909,25 +1009,54 @@ enum CloudDriveCredentialStore {
                 collectEngineValues(fromJSON: item, into: &found,
                                     depth: depth + 1)
             }
+        } else if let text = node as? String,
+                  text.count <= 64 * 1024,
+                  text.trimmingCharacters(
+                      in: .whitespacesAndNewlines).hasPrefix("{"),
+                  let data = text.data(using: .utf8),
+                  let parsed = try? JSONSerialization
+                      .jsonObject(with: data) {
+            // pan.<provider>.config 等 JSON 字符串内嵌凭据。
+            collectEngineValues(fromJSON: parsed, into: &found,
+                                depth: depth + 1)
         }
     }
 
     /// 凭据值形态：字符串 / {cookie|token|value:...} 对象 /
-    /// [{name,value}] 或 {名:值} 的 Cookie 键值集合。
-    private static func credentialString(from raw: Any) -> String? {
+    /// pan.<provider>.config 的 JSON 字符串（内含
+    /// cookie/token 字段或本身 cookie 串）/ [{name,value}]
+    /// 或 {名:值} 的 Cookie 键值集合。迅雷
+    /// pan.thunder.config 是设备 JSON（deviceId/deviceSign
+    /// 等、无 cookie/token）必须判无，不能拼成 token。
+    private static func credentialString(
+        from raw: Any, canonical: String, fromConfigString: Bool = false
+    ) -> String? {
         if let text = raw as? String {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("{"), trimmed.count <= 64 * 1024,
+               let data = trimmed.data(using: .utf8),
+               let parsed = try? JSONSerialization
+                   .jsonObject(with: data) {
+                return credentialString(
+                    from: parsed, canonical: canonical,
+                    fromConfigString: true)
+            }
             return trimmed.isEmpty ? nil : trimmed
         }
         if let object = raw as? [String: Any] {
             for key in ["cookie", "token", "value", "refreshToken",
-                        "refresh_token"] {
+                        "refresh_token", "authToken", "accessToken"] {
                 if let value = object[key] as? String,
                    !value.trimmingCharacters(
                        in: .whitespacesAndNewlines).isEmpty {
                     return value.trimmingCharacters(
                         in: .whitespacesAndNewlines)
                 }
+            }
+            if let config = object["config"] as? String,
+               let value = credentialString(
+                   from: config, canonical: canonical) {
+                return value
             }
             // 猫源轮换存储形态 {"/quark/<md5>": "<完整Cookie>"}
             // 落盘为 {md5: cookie}：值本身已是完整 Cookie 时
@@ -940,9 +1069,11 @@ enum CloudDriveCredentialStore {
             if let longest = cookieLikeValues.max(by: { $0.count < $1.count }) {
                 return longest
             }
-            // 键值集合形态只认全字符串、键名像 Cookie 名的
-            // 小对象，防把站点配置对象误拼成 Cookie。
-            guard object.count <= 24,
+            // 键值集合形态只认 Cookie 类、非 config JSON
+            // 解析结果、全字符串小对象，防把站点/设备配置
+            // 对象误拼成 Cookie/token。
+            guard !fromConfigString, canonical.hasSuffix("Cookie"),
+                  object.count <= 24,
                   object.values.allSatisfy({ $0 is String }) else { return nil }
             let pairs = object.compactMap { key, value -> String? in
                 guard let text = value as? String, !text.isEmpty,

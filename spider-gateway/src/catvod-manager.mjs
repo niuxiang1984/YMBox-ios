@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -57,6 +57,218 @@ function countKeys(value) {
   return total;
 }
 
+// bundle 自有状态文件（2026-12-23 cookie 真身批）：配置中心
+// 真身未必是 db.json——实测 cwd 根 wexfnwconfig.json 键121
+// （{config:{sites:{list:[...]}}, _meta, pan:{<provider>:
+// {config:"<JSON 字符串>"}}}，凭据藏在 pan.*.config 里）、
+// .guazi-auth 键11、别仓 default.db.json 键11。旧口径只认
+// db.json 形态：深扫列得出、detachedKind 全判 null、救援
+// 候选0、Swift 扫描同样读不到，诊断凭据全无而配置中心能
+// 播。现口径：状态文件（*config.json/*.db.json/*-auth）
+// 纳入盘点/救援/扫描，但只抽凭据键合并进目标 db.json，
+// 绝不整文件合并（sites 清单/pan 结构进 db.json 会污染）、
+// 绝不改名封存真身（bundle 可能仍经绕过路径读写 cwd 根
+// 真身，封存即配置中心变空壳）。隔离靠认领标记文件
+// <真身>.ym-claimed-<configId>（只存凭据键名+值哈希+
+// 源 mtime，不存值）：确认后写入，别接口见标记判 cross
+// 不自动继承；同接口凭标记哈希做更新/删除同步，配置
+// 中心改 cookie 能传播、删 cookie 不复活，目标仓独立
+// 写入的值（哈希不符）永不被真身覆盖。
+const CREDENTIAL_ALIASES = {
+  quarkCookie: ["quarkcookie", "quark"],
+  baiduCookie: ["baiducookie", "baidu"],
+  ucCookie: ["uccookie", "uc"],
+  pan115Cookie: ["pan115cookie", "115cookie", "pan115", "115"],
+  tianyiCookie: ["tianyicookie", "189cookie", "tianyi", "189"],
+  xunleiToken: ["xunleitoken", "thundertoken", "xunleicookie",
+    "xunlei", "thunder"],
+  aliToken: ["alitoken", "alirefreshtoken", "aliyuntoken",
+    "alipantoken", "ali", "aliyun", "alipan"],
+  pan123Cookie: ["pan123cookie", "123cookie", "pan123", "123"]
+};
+const NORMALIZED_CREDENTIAL_ALIASES = new Map();
+for (const [canonical, aliases] of Object.entries(CREDENTIAL_ALIASES)) {
+  for (const alias of aliases) {
+    NORMALIZED_CREDENTIAL_ALIASES.set(alias, canonical);
+  }
+}
+
+function normalizedCredentialKey(key) {
+  return String(key).toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function isPlausibleCredentialValue(value, canonical) {
+  if (!value || value.length > 32 * 1024) return false;
+  const lower = value.toLowerCase();
+  if (["your_cookie", "请填写", "请输入", "占位", "placeholder",
+    "xxxxxx", "cookie_here", "填入", "示例"]
+    .some(marker => lower.includes(marker))) return false;
+  if (value.includes("=")) return true;
+  return (canonical === "aliToken" || canonical === "xunleiToken")
+    && value.length >= 16 && !value.includes(" ");
+}
+
+// 凭据值形态：字符串 / {cookie|token|value|refreshToken} /
+// pan.<provider>.config 的 JSON 字符串（内含 cookie/token
+// 字段或本身就是 cookie 串）/ [{name,value}] / cookie
+// 键值集合。迅雷 pan.thunder.config 是设备 JSON（无
+// cookie/token 字段）必须判无，不能把整串 JSON 当 token。
+function credentialStringFrom(raw, canonical, depth = 0,
+    fromConfigString = false) {
+  if (depth > 4) return null;
+  if (typeof raw === "string") {
+    const text = raw.trim();
+    if (!text) return null;
+    if (text.startsWith("{") && text.length <= 64 * 1024) {
+      try {
+        return credentialStringFrom(JSON.parse(text), canonical,
+          depth + 1, true);
+      } catch { /* 不是 JSON 字符串，按 cookie 串判 */ }
+    }
+    return isPlausibleCredentialValue(text, canonical) ? text : null;
+  }
+  if (Array.isArray(raw)) {
+    const pairs = raw.flatMap(item => {
+      if (!isPlainObject(item)) return [];
+      const name = item.name, value = item.value;
+      return typeof name === "string" && typeof value === "string"
+        && name && value ? [`${name}=${value}`] : [];
+    });
+    const joined = pairs.join("; ");
+    return joined && isPlausibleCredentialValue(joined, canonical)
+      ? joined : null;
+  }
+  if (!isPlainObject(raw)) return null;
+  for (const key of ["cookie", "token", "value", "refreshToken",
+    "refresh_token", "authToken", "accessToken"]) {
+    const value = credentialStringFrom(raw[key], canonical, depth + 1);
+    if (value) return value;
+  }
+  // pan.<provider> 形态：{config: "<JSON 字符串|cookie 串>"}。
+  if (typeof raw.config === "string") {
+    const value = credentialStringFrom(raw.config, canonical,
+      depth + 1);
+    if (value) return value;
+  }
+  const cookieLike = Object.values(raw)
+    .filter(value => typeof value === "string")
+    .map(value => value.trim())
+    .filter(value => value.includes("=") && value.includes(";")
+      && isPlausibleCredentialValue(value, canonical));
+  if (cookieLike.length) {
+    return cookieLike.sort((a, b) => b.length - a.length)[0];
+  }
+  // cookie 键值集合只认 Cookie 类且非 config JSON 解析
+  // 结果：pan.thunder.config 的设备 JSON（deviceId/
+  // deviceSign/peerId）拼出来不是 token，绝不能采信。
+  const entries = Object.entries(raw);
+  if (!fromConfigString && canonical.endsWith("Cookie")
+      && entries.length && entries.length <= 24
+      && entries.every(([k, v]) => typeof v === "string" && v
+        && /^[A-Za-z0-9_.-]+$/.test(k))) {
+    const joined = entries.map(([k, v]) => `${k}=${v}`).sort()
+      .join("; ");
+    if (isPlausibleCredentialValue(joined, canonical)) return joined;
+  }
+  return null;
+}
+
+// 只抽凭据键（canonical 名 -> 值），其余结构一概不带。
+// 同键多候选取最长（完整 cookie 胜过短残值）。
+function extractCredentialSubset(parsed) {
+  const subset = {};
+  const walk = (node, depth) => {
+    if (depth > 8 || node === null || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    for (const [key, raw] of Object.entries(node)) {
+      const canonical = NORMALIZED_CREDENTIAL_ALIASES
+        .get(normalizedCredentialKey(key));
+      if (canonical) {
+        const value = credentialStringFrom(raw, canonical);
+        if (value && (!subset[canonical]
+            || value.length > subset[canonical].length)) {
+          subset[canonical] = value;
+        }
+      }
+      if (raw && typeof raw === "object") walk(raw, depth + 1);
+      else if (typeof raw === "string" && raw.trim().startsWith("{")
+          && raw.length <= 64 * 1024) {
+        try { walk(JSON.parse(raw), depth + 1); } catch { /* 非 JSON */ }
+      }
+    }
+  };
+  walk(parsed, 0);
+  return subset;
+}
+
+// 诊断判层只报键名：顶层键名（限量、限长、字符白名单）
+// 与抽到的凭据 canonical 键名，绝不报值。
+function topKeyNames(parsed) {
+  return Object.keys(parsed).slice(0, 8).map(key =>
+    /^[A-Za-z0-9_.\-\u4e00-\u9fff]{1,32}$/.test(key) ? key : "?");
+}
+
+function isAuthStateName(lower) {
+  return /(^|[._-])auth($|[._-])/.test(lower)
+    || lower.endsWith("-auth") || lower.endsWith(".auth")
+    || lower.endsWith("_auth");
+}
+
+// bundle 自有状态文件名（db.json 之外）：*config.json /
+// *.db.json / *-auth。内容门在救援层（只抽凭据键、无
+// 凭据键不算候选），文件名本身不证明有凭据。
+function isStateFileName(name) {
+  const lower = name.toLowerCase();
+  if (lower === "db.json") return false;
+  return lower.endsWith(".db.json")
+    || (lower.includes("config") && lower.endsWith(".json"))
+    || isAuthStateName(lower);
+}
+
+function credentialValueHash(value) {
+  return createHash("sha256").update(String(value)).digest("hex");
+}
+
+const STATE_CLAIM_MARKER = ".ym-claimed-";
+
+async function readStateClaimMarkers(file) {
+  const dir = path.dirname(file);
+  const prefix = `${path.basename(file)}${STATE_CLAIM_MARKER}`;
+  const markers = new Map();
+  const entries = await readdir(dir).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.startsWith(prefix)) continue;
+    const owner = entry.slice(prefix.length);
+    if (!/^[a-f0-9]{8,64}$/.test(owner)) continue;
+    try {
+      const marker = JSON.parse(
+        await readFile(path.join(dir, entry), "utf8"));
+      if (isPlainObject(marker)) markers.set(owner, marker);
+    } catch { /* 标记损坏按无标记，合并仍 fill-missing */ }
+  }
+  return markers;
+}
+
+async function writeStateClaimMarker(file, configId, subset, mtimeMs) {
+  const marker = { v: 1, sourceMtimeMs: mtimeMs || 0, keys: {} };
+  for (const [key, value] of Object.entries(subset)) {
+    marker.keys[key] = credentialValueHash(value);
+  }
+  const target = `${file}${STATE_CLAIM_MARKER}${configId}`;
+  const tmp = `${target}.tmp-${process.pid}`;
+  try {
+    await writeFile(tmp, JSON.stringify(marker), { mode: 0o600 });
+    await rename(tmp, target);
+    return true;
+  } catch {
+    await rm(tmp, { force: true }).catch(() => {});
+    return false;
+  }
+}
+
 // 失败原因分级进面包屑：此前 >64MB/解析失败/空壳一律当不存在，
 // 诊断「凭据=无」无从判层。只报原因与字节数，不报内容。
 async function inspectConfigDB(file) {
@@ -86,9 +298,12 @@ async function inspectConfigDB(file) {
   // （新包崩溃会话刚建、只有默认键）分数低，不能
   // 覆盖好备份、也不能挡住迁移（用户 2026-12-16
   // 网盘 cookie+WebDAV 全没）。
+  const credentialSubset = extractCredentialSubset(parsed);
   return { file, ok: true, size: info.size, mtimeMs: info.mtimeMs,
     score: JSON.stringify(parsed).length, keys: countKeys(parsed),
-    parsed };
+    topKeys: topKeyNames(parsed),
+    credentialKeys: Object.keys(credentialSubset),
+    credentialSubset, parsed };
 }
 
 async function validConfigDB(file) {
@@ -214,7 +429,12 @@ function isUnderDir(file, dir) {
 // .json）限量，避免包体 json 淹没真正的 db.json。
 function deepMatchTier(name) {
   const lower = name.toLowerCase();
+  // 状态文件同强匹配：default.db.json 此前只算 weak .json、
+  // .guazi-auth 无 .json 后缀根本不入列，真身在盘点里
+  // 要么弱要么 invisible。认领标记文件不入列。
+  if (lower.includes(STATE_CLAIM_MARKER)) return null;
   if (lower.startsWith("db.json") || lower.endsWith(".db")
+      || lower.endsWith(".db.json") || isAuthStateName(lower)
       || (lower.includes("config") && lower.endsWith(".json"))) {
     return "strong";
   }
@@ -288,9 +508,10 @@ async function deepScanRoots(roots) {
 // 64 位 hex 段是 digest 不是 configId，不算归属。
 function detachedKind(item, runtimeRoot, configId) {
   if (isUnderDir(item.file, runtimeRoot)) return null;
-  const sealed = /^db\.json\.legacy-claimed(?:-([a-f0-9]{8,64}))?$/
+  const sealed = /^(?:db\.json|[\w.-]+\.db\.json)\.legacy-claimed(?:-([a-f0-9]{8,64}))?$/
     .exec(item.name);
-  if (item.name !== "db.json" && !sealed) return null;
+  if (item.name !== "db.json" && !sealed
+      && !isStateFileName(item.name)) return null;
   const segments = item.rel.split("/").slice(0, -1);
   if (segments.some(segment =>
       DEEP_CANDIDATE_SKIP_SEGMENTS.has(segment))) return null;
@@ -304,8 +525,22 @@ function detachedKind(item, runtimeRoot, configId) {
 }
 
 function classifyConfigFile(name, ownerId, configId, inBackup) {
-  const match = CONFIG_FILE_PATTERN.exec(name);
-  if (!match) return name.startsWith("db.json.") ? "otherFiles" : null;
+  const match = CONFIG_FILE_PATTERN.exec(name)
+    || /^[\w.-]+\.db\.json(?:\.legacy-claimed(?:-([a-f0-9]{8,64}))?)?$/
+      .exec(name);
+  if (!match) {
+    // 接口仓/备份分仓内的状态文件（wexfnwconfig.json /
+    // .guazi-auth 已被 scopedFS 重定向进仓）同桶盘点；
+    // 无归属段的状态文件不进 runtime 桶（深扫判脱钩）。
+    if (isStateFileName(name) && (ownerId || inBackup)) {
+      if (inBackup) {
+        if (!ownerId) return "backupRoot";
+        return ownerId === configId ? "backupCurrent" : "backupOther";
+      }
+      return ownerId === configId ? "current" : "otherInterface";
+    }
+    return name.startsWith("db.json.") ? "otherFiles" : null;
+  }
   const sealedOwner = match[1] || "";
   if (sealedOwner) {
     return sealedOwner === configId ? "sealedCurrent" : "sealedOther";
@@ -409,9 +644,20 @@ export async function inventoryEngineConfig(runtimeRoot, scope = {}) {
         inspectedBytes += inspected.size || 0;
       }
     }
+    // runtime 树内文件 kind 为 null（不重复救援），但判层
+    // 要报仓属：default.db.json 在别仓段是 cross 隔离、
+    // 不是没扫到。scope 只展示，救援口径仍走桶分类。
+    const segments = item.rel.split("/").slice(0, -1);
+    const scope = !isUnderDir(item.file, runtimeRoot) ? ""
+      : configId && segments.includes(configId) ? "same"
+      : segments.some(segment => /^[a-f0-9]{8,63}$/.test(segment))
+        ? "cross" : "unowned";
     deep.push({ ...item, keys: inspected.ok ? inspected.keys : 0,
       size: inspected.size || 0,
       rejected: inspected.ok ? "" : inspected.reason,
+      topKeys: inspected.ok ? inspected.topKeys : [],
+      credentialKeys: inspected.ok ? inspected.credentialKeys : [],
+      scope,
       kind: detachedKind(item, runtimeRoot, configId) });
   }
   const detached = deep.filter(item => item.kind && item.keys > 0);
@@ -425,7 +671,15 @@ export async function inventoryEngineConfig(runtimeRoot, scope = {}) {
     .map(item => `${item.rootLabel}/${shortRel(item.rel)}:键${item.keys}`
       + (item.rejected && item.rejected !== "skipped"
         ? `/拒收${item.rejected}` : "")
-      + (item.kind ? `/${item.kind}` : ""))
+      + (item.kind ? `/${item.kind}`
+        : item.scope ? `/${item.scope}` : "")
+      // 判层键名分类（只报键名不报值）：真身形态
+      // （顶键 config/_meta/pan）与抽到的凭据键一目了然，
+      // 下次候选0 能直接判是文件名/隔离/内容哪一层。
+      + (item.topKeys?.length
+        ? `/顶键[${item.topKeys.join(",")}]` : "")
+      + (item.credentialKeys?.length
+        ? `/凭据键[${item.credentialKeys.join(",")}]` : ""))
     .join(" ")
     + (deepList.length > DEEP_LIST_MAX
       ? ` +${deepList.length - DEEP_LIST_MAX}` : "");
@@ -477,6 +731,57 @@ async function sealLegacyFiles(files, targetParsed, configId) {
   return { sealed, unsealed };
 }
 
+
+// 状态文件候选：只抽凭据键；无凭据键且无本仓认领标记
+// 不算候选（盘点顶键已判层）。已被别接口认领标记的真身
+// 判 cross 隔离，跨仓开关开且确认才复制子集、不改标记。
+async function stateCandidateFrom(inspected, options) {
+  const { kind, label, configId, crossWarehouse } = options;
+  const markers = await readStateClaimMarkers(inspected.file);
+  const ownMarker = markers.get(configId) || null;
+  const claimedOther = [...markers.keys()]
+    .some(owner => owner !== configId);
+  if (claimedOther && !ownMarker && !crossWarehouse) {
+    return { rejected: `${label}:claimed-other` };
+  }
+  const subset = inspected.credentialSubset || {};
+  if (!Object.keys(subset).length && !ownMarker) return null;
+  return { file: inspected.file, subset,
+    mtimeMs: inspected.mtimeMs, size: inspected.size,
+    kind, label, ownMarker, claimedOther };
+}
+
+// 状态子集应用：无标记只填缺项（当前仓优先）；有本仓
+// 标记时真身对标记键权威——配置中心改值传播、删值同步
+// 删除（仅当目标值哈希仍等于上次合并值），目标仓独立
+// 写入的值哈希不符、永不覆盖/删除。
+function applyStateSubset(merged, candidate) {
+  const changed = [];
+  const markerKeys = isPlainObject(candidate.ownMarker?.keys)
+    ? candidate.ownMarker.keys : null;
+  if (markerKeys) {
+    for (const [key, hash] of Object.entries(markerKeys)) {
+      if (!(key in candidate.subset) && merged[key] !== undefined
+          && credentialValueHash(merged[key]) === hash) {
+        delete merged[key];
+        changed.push(key);
+      }
+    }
+  }
+  for (const [key, value] of Object.entries(candidate.subset)) {
+    const currentValue = merged[key];
+    const fillable = currentValue === undefined
+      || currentValue === null || currentValue === "";
+    const ownMerged = markerKeys
+      && credentialValueHash(currentValue ?? "") === markerKeys[key];
+    if ((fillable || ownMerged) && currentValue !== value) {
+      merged[key] = value;
+      changed.push(key);
+    }
+  }
+  return changed;
+}
+
 export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
   const configId = /^[a-f0-9]{8,64}$/.test(scope.configId || "")
     ? scope.configId : "";
@@ -510,6 +815,7 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
     : path.join(runtimeRoot, CONFIG_BACKUP_DIR);
   const current = await validConfigDB(target);
   const candidates = [];
+  const stateCandidates = [];
   const legacyCandidates = [];
   const rejected = [];
   const entries = await readdir(runtimeRoot, { withFileTypes: true }).catch(() => []);
@@ -553,8 +859,13 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
     // 文件原样保留。别仓仅在跨仓开关开且已确认时加入。
     const walked = await walkConfigFiles(runtimeRoot, configId);
     for (const entry of walked) {
+      const stateFile = isStateFileName(path.basename(entry.file));
       const sameInterface = entry.bucket === "backupCurrent"
-        || entry.bucket === "sealedCurrent";
+        || entry.bucket === "sealedCurrent"
+        // 本仓状态文件（scopedFS 重定向进仓的
+        // wexfnwconfig.json/.guazi-auth、换 digest 前同
+        // configId 仓的 default.db.json）：只抽凭据键。
+        || (stateFile && entry.bucket === "current");
       const cross = crossWarehouse
         && (entry.bucket === "otherInterface"
           || entry.bucket === "backupOther"
@@ -562,6 +873,32 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
       if (!sameInterface && !cross) continue;
       if (entry.file === target) continue;
       const inspected = await inspectConfigDB(entry.file);
+      if (inspected.ok && stateFile) {
+        const label = `${entry.bucket}/`
+          + `${path.basename(path.dirname(entry.file)).slice(0, 8)}/`
+          + path.basename(entry.file);
+        const candidate = await stateCandidateFrom(inspected, {
+          kind: cross ? "cross" : "same", label, configId,
+          crossWarehouse });
+        if (candidate?.rejected) {
+          rejected.push(candidate.rejected);
+          continue;
+        }
+        if (!candidate) continue;
+        // 备份/封存/旧 digest 状态副本受 mtime 守卫防删除
+        // 复活；本仓活真身与已有本仓标记的走标记同步。
+        const liveInTarget = path.dirname(entry.file) === runtimeDir;
+        if (!cross && current && !liveInTarget && !candidate.ownMarker
+            && inspected.mtimeMs < current.mtimeMs) {
+          rejected.push(`${label}:older-than-target`);
+          continue;
+        }
+        if (!stateCandidates.some(c => c.file === entry.file)) {
+          stateCandidates.push(candidate);
+          if (cross) crossCandidates += 1;
+        }
+        continue;
+      }
       if (inspected.ok) {
         // 防删除复活：备份/封存是旧副本，用户在配置中心
         // 删掉 cookie 后引擎落盘使目标仓比副本新，此时
@@ -610,6 +947,34 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
         }
         continue;
       }
+      if (isStateFileName(item.name)) {
+        // 真身文件：只抽凭据键、不整合并、不改名封存，
+        // 隔离/防复活靠认领标记（见 stateCandidateFrom）。
+        const candidate = await stateCandidateFrom(inspected, {
+          kind: item.kind, label, configId, crossWarehouse });
+        if (candidate?.rejected) {
+          rejected.push(`脱钩${candidate.rejected}`);
+          continue;
+        }
+        if (!candidate) {
+          rejected.push(`脱钩${label}:no-credential-keys`
+            + `/顶键[${inspected.topKeys.join(",")}]`);
+          continue;
+        }
+        if (item.kind === "same" && current && !candidate.ownMarker
+            && inspected.mtimeMs < current.mtimeMs) {
+          rejected.push(`脱钩${label}:older-than-target`);
+          continue;
+        }
+        seen.add(item.file);
+        if (!stateCandidates.some(c => c.file === item.file)) {
+          stateCandidates.push(candidate);
+        }
+        detachedLabels.set(item.file, label);
+        detachedCandidates += 1;
+        if (cross) crossCandidates += 1;
+        continue;
+      }
       if (item.kind === "same" && current
           && inspected.mtimeMs < current.mtimeMs) {
         rejected.push(`脱钩${label}:older-than-target`);
@@ -626,7 +991,7 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
   // 候选按内容分优先、时间次之：空壳新 db 不能赢
   // 过有凭据的旧 db。
   candidates.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
-  const source = candidates[0];
+  const source = candidates[0] || stateCandidates[0];
   const backupCurrent = async (fromFile) => {
     await mkdir(backupDir, { recursive: true, mode: 0o700 }).catch(() => {});
     await copyFile(fromFile, path.join(backupDir, "db.json")).catch(() => {});
@@ -640,7 +1005,12 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
       const detachedNote = inventory?.detached?.length
         ? ` 疑落点脱钩[${inventory.detached.map(item =>
             `${item.rootLabel}/${shortRel(item.rel)}:键${item.keys}`
-            + `/${item.kind}`).join(" ")}]未合并`
+            + `/${item.kind}`
+            + (item.topKeys?.length
+              ? `/顶键[${item.topKeys.join(",")}]` : "")
+            + (item.credentialKeys?.length
+              ? `/凭据键[${item.credentialKeys.join(",")}]` : ""))
+            .join(" ")}]未合并`
         : "";
       claimBreadcrumb(`目标仓${configId.slice(0, 8)} 候选0 `
         + `当前键${current?.keys ?? 0} 确认${claimConfirmed ? 1 : 0}`
@@ -648,7 +1018,8 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
         + (rejected.length ? ` 拒收[${rejected.join(",")}]` : ""));
     }
     return { migrated: false, backedUp: Boolean(current),
-      candidates: 0, legacyCandidates: 0, sealed: 0,
+      candidates: 0, stateCandidates: 0, legacyCandidates: 0,
+      sealed: 0,
       detachedCandidates, claimConfirmed, rejected, inventory,
       crossWarehouse: { enabled: crossWarehouseEnabled,
         executed: crossWarehouse, candidates: 0 } };
@@ -660,6 +1031,13 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
   const beforeKeys = countKeys(merged);
   const before = JSON.stringify(merged);
   for (const candidate of candidates) fillMissing(merged, candidate.parsed);
+  // 状态真身子集最后应用（旧到新，新真身胜）：只动凭据
+  // 键，sites/pan 结构不进 db.json。
+  const stateChangedKeys = [];
+  for (const candidate of [...stateCandidates]
+      .sort((a, b) => a.mtimeMs - b.mtimeMs)) {
+    stateChangedKeys.push(...applyStateSubset(merged, candidate));
+  }
   const added = JSON.stringify(merged) !== before;
   let wrote = false;
   let failure = "";
@@ -680,6 +1058,7 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
         + ` 未封存下次重试`);
       return { migrated: false, backedUp: false, failure,
         candidates: candidates.length,
+        stateCandidates: stateCandidates.length,
         legacyCandidates: legacyCandidates.length, sealed: 0,
         detachedCandidates, claimConfirmed, rejected, inventory,
         crossWarehouse: { enabled: crossWarehouseEnabled,
@@ -697,21 +1076,43 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
     ({ sealed, unsealed } = await sealLegacyFiles(
       legacyCandidates, merged, configId));
   }
+  // 状态真身认领标记：确认后写（合并写失败已提前返回、
+  // 不写标记下次重试）；cross 复制与已被别仓认领的不写。
+  // 真身文件本身不改名不删除，bundle 照常读写。
+  let stateClaimed = 0;
+  if (claimConfirmed) {
+    for (const candidate of stateCandidates) {
+      if (candidate.kind === "cross" || candidate.claimedOther) {
+        continue;
+      }
+      if (await writeStateClaimMarker(candidate.file, configId,
+          candidate.subset, candidate.mtimeMs)) {
+        stateClaimed += 1;
+      }
+    }
+  }
   if (configId) {
-    const from = candidates.map(c =>
+    const from = [...candidates.map(c =>
       `${detachedLabels.get(c.file)
         || `${path.basename(path.dirname(c.file))}/${path.basename(c.file)}`}`
-      + `:键${c.keys}`).join(",");
+      + `:键${c.keys}`),
+      ...stateCandidates.map(c =>
+        `${c.label}:凭据键[${Object.keys(c.subset).join(",")}]`)]
+      .join(",");
     claimBreadcrumb(`目标仓${configId.slice(0, 8)} 来源[${from}] `
       + `键${beforeKeys}->${countKeys(merged)} 新增${added ? 1 : 0} `
       + `确认${claimConfirmed ? 1 : 0} 封存${sealed}/${legacyCandidates.length}`
       + (detachedCandidates ? ` 脱钩救援${detachedCandidates}` : "")
+      + (stateCandidates.length
+        ? ` 状态真身${stateCandidates.length}认领标记${stateClaimed}` : "")
       + (crossCandidates ? ` 跨仓候选${crossCandidates}` : "")
       + (unsealed.length ? ` 未封[${unsealed.join(",")}]` : "")
       + (rejected.length ? ` 拒收[${rejected.join(",")}]` : ""));
   }
   return { migrated: wrote, from: source.file, size: source.size,
     candidates: candidates.length,
+    stateCandidates: stateCandidates.length, stateClaimed,
+    stateChangedKeys: [...new Set(stateChangedKeys)],
     legacyCandidates: legacyCandidates.length, sealed, unsealed,
     detachedCandidates, claimConfirmed, rejected, inventory,
     crossWarehouse: { enabled: crossWarehouseEnabled,
@@ -745,6 +1146,7 @@ export async function sealLegacyEngineConfig(runtimeRoot, runtimeDir, scope = {}
   // 不过（目标缺键）不封，留待下次会话合并。same/cross
   // 不封：同接口副本与别仓源文件原样保留。
   const roots = legacyScanRoots(runtimeRoot, scope);
+  const stateCandidates = [];
   if (roots.length) {
     const seen = new Set(legacyCandidates.map(c => c.file));
     const { matched } = await deepScanRoots(roots);
@@ -754,16 +1156,41 @@ export async function sealLegacyEngineConfig(runtimeRoot, runtimeDir, scope = {}
         continue;
       }
       const candidate = await validConfigDB(item.file);
-      if (candidate) legacyCandidates.push(candidate);
+      if (!candidate) continue;
+      if (isStateFileName(item.name)) {
+        // 状态真身不改名封存：子集已在目标仓才补认领
+        // 标记防串号，缺键留待下次会话合并。
+        const state = await stateCandidateFrom(candidate, {
+          kind: "unowned", label: item.name, configId,
+          crossWarehouse: false });
+        if (state && !state.rejected
+            && Object.keys(state.subset).every(key =>
+              current.parsed[key] !== undefined
+              && current.parsed[key] !== "")) {
+          stateCandidates.push(state);
+        }
+        continue;
+      }
+      legacyCandidates.push(candidate);
     }
   }
-  if (!legacyCandidates.length) return { sealed: 0, unsealed: [] };
+  let stateClaimed = 0;
+  for (const candidate of stateCandidates) {
+    if (await writeStateClaimMarker(candidate.file, configId,
+        candidate.subset, candidate.mtimeMs)) {
+      stateClaimed += 1;
+    }
+  }
+  if (!legacyCandidates.length && !stateClaimed) {
+    return { sealed: 0, unsealed: [], stateClaimed };
+  }
   const { sealed, unsealed } = await sealLegacyFiles(
     legacyCandidates, current.parsed, configId);
   claimBreadcrumb(`目标仓${configId.slice(0, 8)} 目录成功后封存`
     + `${sealed}/${legacyCandidates.length}`
+    + (stateClaimed ? ` 状态真身认领标记${stateClaimed}` : "")
     + (unsealed.length ? ` 未封[${unsealed.join(",")}]` : ""));
-  return { sealed, unsealed };
+  return { sealed, unsealed, stateClaimed };
 }
 
 export function safeProxyEnvironment(environment = process.env) {

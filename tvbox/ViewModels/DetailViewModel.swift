@@ -1085,52 +1085,32 @@ class DetailViewModel: ObservableObject {
         duration > 0 && duration <= 180
     }
 
-    /// 预载触发队列放行纯函数（晚触发）：剩余先到
-    /// 片尾+600 秒窗内才谈放行，窗外一律不预载
-    /// （预缓存真完成也不提前）；窗内普通集仍要
-    /// 预缓存真完成（串行口径不变，没完成到片尾
-    /// 正式解析），短集整集都在窗内、预缓存期间
-    /// 一并放行（同档闸门串行执行），预缓冲关
-    /// 无队列可等直接放行。
+    /// 串行链触发纯函数：正式预缓存真正拉完即放行
+    /// 进入静默5秒→首段，不再等80%；慢线拉不完时
+    /// 临近片尾兜底，短集过半兜底，预缓冲关沿用
+    /// 80%/片尾+600窗。详见 SparseMediaCache
+    /// shouldStartNextHead。
     static func nextPreloadQueueReady(
         precacheFinished: Bool, prebufferEnabled: Bool,
         duration: Double, remaining: Double,
-        outroSeconds: Int) -> Bool {
-        // UZN 晚触发（2026-12-22 用户定 80%）：
-        // 播到 80%（或剩余进片尾+600 秒窗兜底）
-        // 才放行，预缓存早完成也不提前接入备机；
-        // 到点后仍等预缓存真完成串行接入，备机
-        // 接入时上游空闲（UZN 不卡的两条）。
-        let progress = duration > 0
-            ? 1 - remaining / duration : 0
-        guard progress >= StandbyDeferPolicy.triggerProgress
-                || remaining <= nextPreloadTriggerRemaining(
-                    outroSeconds: outroSeconds)
-        else { return false }
-        if precacheFinished { return true }
-        if prebufferEnabled,
-           isShortEpisodeForPreload(duration: duration) {
-            return true
-        }
-        return !prebufferEnabled
+        outroSeconds: Int,
+        precacheUnavailableOrCapped: Bool = false) -> Bool {
+        SparseMediaCache.shouldStartNextHead(
+            precacheFinished: precacheFinished,
+            prebufferEnabled: prebufferEnabled,
+            precacheUnavailableOrCapped:
+                precacheUnavailableOrCapped,
+            duration: duration, remaining: remaining,
+            outroSeconds: outroSeconds)
     }
 
-    /// 预载下一集（晚触发+串行队列，2026-12-21
-    /// 用户定）：剩余到片尾+600 秒（离片尾
-    /// 10 分钟）才触发，预缓存早完成也不提前——
-    /// 早触发解析+首段预拉仍挤正式播放卡顿。
-    /// 窗内普通集仍等预缓存真完成再接着预载，
-    /// 短集（≤180 秒）整集在窗内、预缓存期间
-    /// 一并触发、同档闸门串行执行，都不并行抢
-    /// 上游；普通集预缓存没完成（含不可用/达
-    /// 上限/未拉满）就不预载，到片尾走自动切集
-    /// 正式解析。触发即显示百分比，100% 变绿。
-    /// 现行口径（2026-12-22 用户定，对齐
-    /// UZN）：播到 80% 晚触发（预缓存串行
-    /// 拉完才接入），单路慢速拉首段就绪
-    /// 100%（闪电口径），随即挂备机秒切+宿主续拉
-    /// 预缓存（500MB 封顶），切集备机接管
-    /// 秒切、缓存条可见已拉量。
+    /// 预载下一集串行链（2026-12-23 用户重定）：
+    /// 正式预缓存真正拉完→静默5秒→首段16MB→备机
+    /// 挂载→静默5秒→下一集200MB。每阶段慢速爬坡、
+    /// 正式lead健康后全速，正式demand永远最高。
+    /// 慢线/短集/预缓冲关兜底见 nextPreloadQueueReady，
+    /// 不让预载永远不触发；手动切集不等待串行链，
+    /// 备机可接管即接管，否则正式load。
     private func scheduleNextPreloadIfNeeded(seconds: Double, duration: Double) {
         let outroSeconds = skipOutroSecondsMax
         let remaining = duration - seconds
@@ -1153,7 +1133,10 @@ class DetailViewModel: ObservableObject {
             precacheFinished: precacheFinished,
             prebufferEnabled: AppSettings.prebufferToFile,
             duration: duration, remaining: remaining,
-            outroSeconds: outroSeconds)
+            outroSeconds: outroSeconds,
+            precacheUnavailableOrCapped:
+                SparseMediaCache.shared
+                    .currentPrefetchUnavailableOrCapped)
         guard AppSettings.preloadNextEpisode, isPlaying,
               duration > 0, seconds > 0,
               queueReady,
@@ -1278,40 +1261,13 @@ class DetailViewModel: ObservableObject {
             }
             return
         }
-        // 健康门：预缓存完成≠正式领先够（洞内 miss/
-        // seek 恢复仍在吃上游）。领先<8s/卡顿/未知
-        // 先不启动，进度 tick 重试，无临近兜底强起。
-        // HLS 正式缓冲领先常未知（bufferedPosition=0）：
-        // 串行队列已放行（预缓存真完成/开关关到阈值）
-        // 时未知领先不无限挡预载；已知领先 <8s/卡顿
-        // 仍延后。
-        let currentIsHLS = playUrl.map {
-            PrebufferCacheService.isHLSContent($0)
-        } ?? false
-        let hlsUnknownAheadAllowed = queueReady && currentIsHLS
-            && SparseMediaCache.shared.formalBufferAheadUnknown
-        // 不健康就不预载（旧临近片尾强起：领先 2.1s
-        // 首段拉 93 秒、正式连续未命中，切集还要等
-        // 在途预载占位，2026-12-20 20:01 诊断）；
-        // 到片尾仍不健康走正式解析更快出画。
-        if !hlsUnknownAheadAllowed,
-           !SparseMediaCache.shared.canStartNextPreload(
-               precacheFinished: precacheFinished) {
-            if nextPreloadDeferLogAt.map({
-                Date().timeIntervalSince($0) >= 30
-            }) ?? true {
-                nextPreloadDeferLogAt = Date()
-                AppDiagnosticStore.shared.appendPreloadNote(
-                    "预载下一集延后 正式未健康 "
-                    + SparseMediaCache.shared.formalHealthNote)
-            }
-            return
-        }
+        // 不再叠健康门：串行阶段+爬坡+真让路已保证
+        // 正式demand优先，lead低只收回速率/真停。
         nextPreloadArmedKey = key
         let inDisplayWindow = !StandbyDeferPolicy.shouldDefer(
             remaining: remaining, outroSeconds: outroSeconds)
         AppDiagnosticStore.shared.appendPreloadNote(
-            "预载下一集晚触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 80%晚触发慢速首段就绪挂备机+宿主续拉预缓存500MB封顶 预缓存已完成=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集同档一并预载" : "") 串行队列 "
+            "预载下一集串行触发 第\(nextIndex + 1)集 剩余\(Int(duration - seconds))s 片尾\(outroSeconds)s 线路\(selectedFlag) 预缓存真正拉完=\(precacheFinished)\(shortEpisode && !precacheFinished ? " 短集兜底" : !precacheFinished ? " 临近片尾兜底" : "") 静默5s→首段16MB→备机→静默5s→200MB "
             + SparseMediaCache.shared.formalHealthNote)
         let flag = selectedFlag
         let byteLimit = PreloadProgressMath.nextEpisodeTargetBytes
@@ -1504,7 +1460,7 @@ class DetailViewModel: ObservableObject {
     /// 80% 晚触发、预缓存串行拉完才接入，先单路
     /// 慢速拉首段落盘，首段就绪挂备机（secondary
     /// 不写显示准则/不抢 Now Playing），备机
-    /// 宿主续拉预缓存（500MB 封顶），切集
+    /// 宿主续拉预缓存（200MB 封顶），切集
     /// 备机接管秒切。AE prewarm 停用（预载期
     /// SIGABRT 两次复现嫌疑）。失败静默。
     @discardableResult
@@ -1623,16 +1579,6 @@ class DetailViewModel: ObservableObject {
                 AppDiagnosticStore.shared.appendPreloadNote(
                     "\(source)直链代理启动失败 第\(index + 1)集 回退直连只备地址")
             }
-        } else if localProxy, !PrebufferCacheService.isHLS(finalURL) {
-            if let proxied = await PrebufferCacheService.shared
-                .proxiedDirectURL(for: finalURL, headers: headers) {
-                finalURL = proxied
-                diagnostic = (diagnostic ?? "")
-                    + "｜本地代理转发已启用（127.0.0.1）"
-            } else {
-                diagnostic = (diagnostic ?? "")
-                    + "｜本地代理启动失败，回退直连"
-            }
         }
         guard !Task.isCancelled else { return false }
         let introSeconds = [vodInfo?.name ?? "",
@@ -1672,14 +1618,11 @@ class DetailViewModel: ObservableObject {
         let kind = PrebufferCacheService.isHLSContent(resolvedURL)
             ? "HLS" : "直链"
         if source == "预载下一集" {
-            // 播放中下一集（UZN 口径）：先单路
-            // 慢速拉首段 16MB 落盘（不抢带宽），
-            // 首段就绪挂备机秒切，宿主再续拉下一集
-            // 预缓存到 500MB 封顶（见下续拉段），
-            // 切集备机接管、缓存条可见已拉量。
-            gateReleased = true
-            SparseMediaCache.shared
-                .endPreloadPriority(generation: gate)
+            // 串行链：解析完成不释放预载闸门，正式预缓存
+            // 保持暂停/已完成，依次静默5秒→首段16MB→
+            // 备机挂载→静默5秒；释放闸门后才进下一集
+            // 200MB阶段。若正式预缓存是兜底未拉完，释放
+            // 后它先恢复，200MB阶段真让路等它真正拉完。
             let isHLS = PrebufferCacheService
                 .isHLSContent(resolvedURL)
                 || PrebufferCacheService.isHLSContent(finalURL)
@@ -1690,7 +1633,7 @@ class DetailViewModel: ObservableObject {
             // 百分比母=首段目标（byteLimit 已是
             // 首段 16MB）；无稀疏落盘直链走 heads
             // 兜底（封顶 32MB，续拉同样受限并在
-            // 诊断明说），其余宿主续拉到 500MB。
+            // 诊断明说），其余宿主续拉到 200MB。
             let effectiveTarget = byteLimit
             let outroSeconds = skipOutroSecondsMax
             // 下一集时长估算：同剧集时长接近，用本集
@@ -1719,68 +1662,6 @@ class DetailViewModel: ObservableObject {
                         totalBytes: total)
                 }
             }
-            func limitedPull(limit: Int) async -> Int {
-                if isHLS {
-                    return await PrebufferCacheService.shared
-                        .prefetchHead(
-                            urlString: finalURL,
-                            headers: headers,
-                            byteLimit: limit,
-                            outroSeconds: outroSeconds,
-                            introSeconds: introSeconds,
-                            yieldToFormalPlayback: true,
-                            initialSegment: true,
-                            onProgress: { bytes in
-                                reportProgress(bytes, 0)
-                            })
-                }
-                if let sparseIdentity {
-                    // 首段加片头落点窗口（项3）：片头
-                    // 秒+本集时长估下一集落点字节，
-                    // 备机 load 落点命中缓存不现拉抢
-                    // spider（百度 ep6 片头 300 秒落点
-                    // 远在 16MB 首段外、备机 No
-                    // response 回退直连即此）。
-                    return await SparseMediaCache.shared
-                        .prefetchHeadBlocks(
-                            identity: sparseIdentity,
-                            upstreamString: resolvedURL,
-                            headers: headers,
-                            byteLimit: limit,
-                            yieldToFormalPlayback: true,
-                            paceContinuation: true,
-                            initialSegment: true,
-                            introSeconds: introSeconds,
-                            estimatedDurationSeconds:
-                                estimatedDurationSeconds,
-                            onProgress: reportProgress)
-                }
-                return await PrebufferCacheService.shared
-                    .prefetchHead(
-                        urlString: resolvedURL,
-                        headers: headers,
-                        byteLimit: limit,
-                        outroSeconds: outroSeconds,
-                        introSeconds: introSeconds,
-                        yieldToFormalPlayback: true,
-                        initialSegment: true,
-                        onProgress: { bytes in
-                            reportProgress(bytes, 0)
-                        })
-            }
-            // 宿主续拉下一集预缓存（2026-12-22 真机
-            // 定性）：备机 load 后立即 pause，
-            // sessionCacheByteBudget/2700 窗只是
-            // 上限不是拉取目标，AE producer 只缓冲
-            // 到起播点附近就停（百度两集缓冲到
-            // 101s、切过去卡缓冲），不会自己拉满
-            // 500MB。续拉改宿主落盘：与备机/正式
-            // 播放同代理单飞不重复拉，让路正式
-            // 播放（卡顿/低领先暂停、正式未命中
-            // 真停在途块），达缓存上限停；短集
-            // 总长不足 500MB 拉完整集。百分比已
-            // 首段就绪 100%，续拉只更新已拉量与
-            // 诊断目标，不回退百分比。
             let continuationTarget =
                 PreloadProgressMath
                     .nextEpisodeStandbyBufferByteLimit
@@ -1795,48 +1676,36 @@ class DetailViewModel: ObservableObject {
                         prepared.fetchedBytes = bytes
                         self.preparedPlaybacks[key] = prepared
                     }
-                    // 百分比模型只认首段目标、已 100%
-                    // 变绿：续拉进度不写模型，避免分母
-                    // 被 500MB 覆盖、诊断口径与闪电
-                    // 就绪判定被污染。续拉量只进登记
-                    // fetchedBytes 与续拉诊断行。
                     _ = total
                 }
             }
-            let currentDuration = estimatedDurationSeconds
-            // pacedForDirectFallback（项3）：备机回退
-            // 直连后宿主续拉不再防双拉停拉，改单路
-            // 限速 2MB/s 继续落盘——备机直连只缓冲
-            // 起播点附近就 pause，不会拉满 500MB，
-            // 停拉只剩首段、接管超时正式绕代理不吃
-            // 缓存卡顿；限速+让路门（正式未命中真
-            // 停/备机 demand 真停同集续拉）压住双拉
-            // 竞争，缓存继续涨切集可命中。
-            func continuationPull(
-                pacedForDirectFallback: Bool = false
+            // 首段与200MB同一拉取器、同一锚点、同一爬坡、
+            // 同一让路/超时，只是目标量不同：先拉到16MB
+            // 检查点挂备机，静默5秒后同一函数续拉到
+            // 200MB。取消旧首段15秒超时/固定2MB/s/单路
+            // 特殊档；网盘直链不分provider，极速只是HLS
+            // 形态差异。检查点保留是为挂备机时宿主停拉，
+            // 不是另一套拉取逻辑。
+            func serialPull(
+                limit: Int,
+                report: @escaping @Sendable (Int, Int64) -> Void
             ) async -> Int {
                 if isHLS {
                     return await PrebufferCacheService.shared
                         .prefetchHead(
                             urlString: finalURL,
                             headers: headers,
-                            byteLimit: continuationTarget,
+                            byteLimit: limit,
                             outroSeconds: outroSeconds,
                             introSeconds: introSeconds,
                             yieldToFormalPlayback: true,
-                            initialSegment: false,
-                            pacePreload: pacedForDirectFallback,
                             stopAtCacheLimit: true,
-                            yieldUntilHealthy: true,
                             onProgress: { bytes in
-                                reportContinuation(bytes, 0)
+                                report(bytes, 0)
                             })
                 }
                 if let sparseIdentity {
-                    // 片尾终点按本集时长比例估下一集
-                    // 同位置，不拉片尾段；时长未知
-                    // 不截，500MB 封顶兜底。
-                    let duration = currentDuration
+                    let duration = estimatedDurationSeconds
                     let endFraction = duration > Double(outroSeconds) + 10
                         ? (duration - Double(outroSeconds))
                             / duration
@@ -1846,53 +1715,54 @@ class DetailViewModel: ObservableObject {
                             identity: sparseIdentity,
                             upstreamString: resolvedURL,
                             headers: headers,
-                            byteLimit: continuationTarget,
+                            byteLimit: limit,
                             yieldToFormalPlayback: true,
-                            paceContinuation:
-                                pacedForDirectFallback,
-                            initialSegment: false,
                             endFraction: endFraction,
                             stopAtCacheLimit: true,
-                            yieldUntilHealthy: true,
-                            // 续拉同锚点计划：落点退 8
-                            // 向前连续，不再文件头连续
-                            // 拉 66MB 落点前方无段。
                             introSeconds: introSeconds,
                             estimatedDurationSeconds:
                                 estimatedDurationSeconds,
-                            onProgress: reportContinuation)
+                            onProgress: report)
                 }
                 return await PrebufferCacheService.shared
                     .prefetchHead(
                         urlString: resolvedURL,
                         headers: headers,
-                        byteLimit: continuationTarget,
+                        byteLimit: limit,
                         outroSeconds: outroSeconds,
                         introSeconds: introSeconds,
                         yieldToFormalPlayback: true,
-                        initialSegment: false,
-                        pacePreload: pacedForDirectFallback,
                         stopAtCacheLimit: true,
                         onProgress: { bytes in
-                            reportContinuation(bytes, 0)
+                            report(bytes, 0)
                         })
             }
+            let serialKey = preparedIdentity.map {
+                PrebufferCacheService.cacheKey(for: $0)
+            }
+            guard await SparseMediaCache.shared.waitSerialQuiet(
+                stage: .quietAfterPrecache, key: serialKey)
+            else { return false }
+            SparseMediaCache.shared.beginSerialPullStage(
+                .nextHead, key: serialKey,
+                reason: "第\(index + 1)集首段16MB爬坡")
             AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)慢速首段启动 第\(index + 1)集 \(kind) 起播点\(introSeconds)s 首段目标\(effectiveTarget / 1024 / 1024)MB 单路2MB/s 就绪后挂备机+宿主续拉预缓存500MB封顶 解析耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
+                "\(source)串行首段启动 第\(index + 1)集 \(kind) 起播点\(introSeconds)s 首段目标\(effectiveTarget / 1024 / 1024)MB 爬坡2→4→8→16→全速 解析耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms "
+                + SparseMediaCache.shared.serialPullStageNote)
             CrashLogStore.breadcrumb(
-                "预载下一集慢速首段开始 第\(index + 1)集")
-            let fetched = await limitedPull(
-                limit: effectiveTarget)
+                "预载下一集串行首段开始 第\(index + 1)集")
+            let fetched = await serialPull(
+                limit: effectiveTarget, report: reportProgress)
             guard !Task.isCancelled else { return false }
             CrashLogStore.breadcrumb(
-                "预载下一集慢速首段完成 第\(index + 1)集 "
+                "预载下一集串行首段完成 第\(index + 1)集 "
                 + "已拉\(fetched / 1024)KB")
             // 延后面包屑紧跟首段完成：此前它排在
             // 登记更新/诊断字符串之后，三次崩溃都
             // 没等到它，分不清崩在同步段还是并发
             // 线程；前移后末条即定性。
             CrashLogStore.breadcrumb(
-                "首段完成挂备机延后5秒隔离 第\(index + 1)集")
+                "首段完成进入备机挂载阶段 第\(index + 1)集")
             // 先拷贝出登记改完写回：可选链赋值
             // `dict[key]?.prop = max(dict[key]?.prop…)` 在
             // modify 访问持有期间求值 RHS 并读同一字典，
@@ -1908,39 +1778,21 @@ class DetailViewModel: ObservableObject {
             reportProgress(fetched, 0)
             AppDiagnosticStore.shared.preloadRealDataSection =
                 "\(source) 第\(index + 1)集 \(kind)"
-                + " 慢速首段\(fetched / 1024)KB/目标\(effectiveTarget / 1024 / 1024)MB 单路2MB/s 宿主续拉500MB封顶"
+                + " 串行首段\(fetched / 1024)KB/目标\(effectiveTarget / 1024 / 1024)MB 爬坡 下一集200MB封顶"
                 + " 地址形态\(PrebufferCacheService.isOwnProxyURL(finalURL) ? (SparseMediaCache.cacheKey(fromProxyURL: finalURL) != nil ? "自家缓存代理" : "自家纯转发代理无k") : "直连")"
                 + " @\(ISO8601DateFormatter().string(from: Date()))"
             AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)慢速首段\(fetched > 0 ? "完成就绪" : "0KB") 第\(index + 1)集 首段\(fetched / 1024)KB 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
-            // 首段拉完挂备机（UZN 口径）：备机从
-            // 片头点 load、命中已落盘首段即就绪
-            // 秒切；500MB 预缓存由宿主续拉落盘
-            // （备机 pause 后 producer 不自拉满，
-            // 见 continuationPull）。首段 0KB 也挂：
-            // 备机经代理失败回退直连直拉兜底，
-            // 仍失败由 watch 判死限次重备。
-            // 隔离（2026-12-22 09:21 诊断）：2700 包
-            // 仍崩，面包屑停在「慢速首段完成」，
-            // 「首段完成挂备机调用/备机预load开始/
-            // 备机load调用」全缺——崩点在挂备机面包屑
-            // 之前或并发线程，Int.max 溢出说已证伪，
-            // secondary/500MB/2700 尚未被证明参与。
-            // 本轮只隔离：选项全不动，挂备机延后
-            // 5 秒，崩在延后期=与备机无关（查
-            // watch 置绿/预缓存恢复/正式引擎），
-            // 崩在挂载后=AE load 本体再摘选项。
-            // 2026-12-22 12:22 短集诊断仍崩且延后
-            // 面包屑未写：根因嫌疑转 RangeBlockFetcher
-            // 并发 delegate 队列回调乱序（尾片
-            // append 与 finish 快照并发写同一 Data），
-            // 已在 SparseMediaCache 按 fetcher 串行
-            // 回调+状态锁修复；延后保留作隔离证据。
-            try? await Task.sleep(
-                nanoseconds: 5_000_000_000)
-            guard !Task.isCancelled else { return false }
+                "\(source)串行首段\(fetched > 0 ? "完成就绪" : "0KB") 第\(index + 1)集 首段\(fetched / 1024)KB 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms "
+                + SparseMediaCache.shared.serialPullStageNote)
+            // 首段拉完立即挂备机：删除旧5秒隔离、挂载
+            // 健康复查20秒与续拉错峰15秒叠门。备机字幕
+            // advance=0，挂载后静默5秒再进200MB阶段。
+            SparseMediaCache.shared.beginSerialPullStage(
+                .standbyMount, key: serialKey,
+                reason: "第\(index + 1)集备机挂载")
             CrashLogStore.breadcrumb(
-                "首段完成挂备机调用 第\(index + 1)集")
+                "首段完成挂备机调用 第\(index + 1)集 "
+                + SparseMediaCache.shared.formalHealthNote)
             AetherPlayerSessionController.preloadStandby(
                 url: standbyURL, headers: headers,
                 subtitles: subtitles, source: source,
@@ -1957,21 +1809,31 @@ class DetailViewModel: ObservableObject {
                 "\(source)备机挂上秒切 第\(index + 1)集 \(kind) 起播点\(Int(standbyStart))s 首段\(fetched / 1024)KB secondary 领先门30s")
             CrashLogStore.breadcrumb(
                 "预载下一集备机挂上 第\(index + 1)集")
-            // 备机只管秒切，500MB 预缓存宿主续拉：
+            // 备机只管秒切，200MB 预缓存宿主续拉：
             // 在本预备任务内 await，切集消费/退出
             // 取消 prepareTasks 即停续拉，正式
             // 预缓存从已落盘前沿接管；续拉期间
             // 登记已可消费，点播不等续拉完成。
             preloadSucceeded = true
+            guard await SparseMediaCache.shared.waitSerialQuiet(
+                stage: .quietAfterStandby, key: serialKey)
+            else { return true }
+            gateReleased = true
+            SparseMediaCache.shared
+                .endPreloadPriority(generation: gate)
+            SparseMediaCache.shared.beginSerialPullStage(
+                .nextPrecache, key: serialKey,
+                reason: "第\(index + 1)集200MB爬坡")
             let continuationStartedAt = Date()
             let cacheAtStart =
                 SparseMediaCache.shared.totalCachedBytes()
             let cacheLimit =
                 PrebufferCacheService.shared.currentLimitBytes
             AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)宿主续拉下一集预缓存开始 第\(index + 1)集 \(kind) 目标\(continuationTarget / 1024 / 1024)MB封顶 让路正式播放 现有缓存\(cacheAtStart / 1024 / 1024)MB/上限\(cacheLimit / 1024 / 1024)MB\(isHLS || sparseIdentity != nil ? "" : " heads兜底封顶32MB")")
+                "\(source)串行下一集200MB预缓存开始 第\(index + 1)集 \(kind) 目标\(continuationTarget / 1024 / 1024)MB封顶 爬坡2→4→8→16→全速 现有缓存\(cacheAtStart / 1024 / 1024)MB/上限\(cacheLimit / 1024 / 1024)MB\(isHLS || sparseIdentity != nil ? "" : " heads兜底封顶32MB") "
+                + SparseMediaCache.shared.serialPullStageNote)
             CrashLogStore.breadcrumb(
-                "预载下一集宿主续拉开始 第\(index + 1)集")
+                "预载下一集串行200MB开始 第\(index + 1)集")
             // 续拉单独持保活租约：首段/备机闸门已
             // 释放，正式暂停切后台时续拉不被系统挂起。
             BackgroundKeepAlive.shared.begin(.preload)
@@ -1979,54 +1841,19 @@ class DetailViewModel: ObservableObject {
             // 旧防双拉监测到回退即取消续拉，百度
             // ep6 只备 16MB 首段，接管超时正式绕
             // 代理不吃已拉缓存卡顿。备机直连只缓冲
-            // 起播点附近就 pause、不拉满 500MB，
+            // 起播点附近就 pause、不拉满 200MB，
             // 防双拉是误判——改监测到回退取消不限
             // 速轮、重启单路限速 2MB/s 轮继续落盘
             // （已落盘块复用计数不重拉），让路门与
             // 备机 demand 真停同集续拉压竞争。只
             // 重启一次；外层取消（切集消费/退出）
             // 不重启；已达目标不重启。
-            var continued = 0
-            var pacedRestartDone = false
-            while true {
-                let paced = pacedRestartDone
-                let pullTask = Task {
-                    await continuationPull(
-                        pacedForDirectFallback: paced)
-                }
-                let fallbackMonitor: Task<Void, Never>? =
-                    paced ? nil : Task { @MainActor in
-                        while !Task.isCancelled {
-                            if AetherPlayerSessionController
-                                .standbyDirectFallback(
-                                    for: finalURL) {
-                                pullTask.cancel()
-                                break
-                            }
-                            try? await Task.sleep(
-                                nanoseconds: 1_000_000_000)
-                        }
-                    }
-                let roundBytes =
-                    await withTaskCancellationHandler {
-                        await pullTask.value
-                    } onCancel: {
-                        pullTask.cancel()
-                    }
-                fallbackMonitor?.cancel()
-                continued = max(continued, roundBytes)
-                guard !Task.isCancelled,
-                      !pacedRestartDone,
-                      continued < continuationTarget,
-                      AetherPlayerSessionController
-                        .standbyDirectFallback(for: finalURL)
-                else { break }
-                pacedRestartDone = true
-                AppDiagnosticStore.shared.appendPreloadNote(
-                    "\(source)宿主续拉恢复 第\(index + 1)集 备机已回退直连 不防双拉停拉 改单路限速2MB/s续拉 已备\(continued / 1024)KB")
-                CrashLogStore.breadcrumb(
-                    "预载下一集宿主续拉限速恢复 第\(index + 1)集")
-            }
+            // 备机回退直连不重启/不改档：200MB阶段统一
+            // 串行爬坡，正式demand独占/卡顿/lead见底
+            // 真让路，备机demand与宿主拉取同块单飞。
+            let continued = await serialPull(
+                limit: continuationTarget,
+                report: reportContinuation)
             BackgroundKeepAlive.shared.end(.preload)
             if var prepared = preparedPlaybacks[key] {
                 prepared.fetchedBytes =
@@ -2039,11 +1866,19 @@ class DetailViewModel: ObservableObject {
                 + " 地址形态\(PrebufferCacheService.isOwnProxyURL(finalURL) ? (SparseMediaCache.cacheKey(fromProxyURL: finalURL) != nil ? "自家缓存代理" : "自家纯转发代理无k") : "直连")"
                 + " @\(ISO8601DateFormatter().string(from: Date()))"
             AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)宿主续拉下一集预缓存\(Task.isCancelled ? "取消" : "结束") 第\(index + 1)集 已备\(continued / 1024)KB/目标\(continuationTarget / 1024 / 1024)MB封顶 现有缓存\(SparseMediaCache.shared.totalCachedBytes() / 1024 / 1024)MB/上限\(cacheLimit / 1024 / 1024)MB\(AetherPlayerSessionController.standbyDirectFallback(for: finalURL) ? " 备机直连限速续拉" : "") 耗时\(Int(Date().timeIntervalSince(continuationStartedAt) * 1000))ms")
+                "\(source)串行下一集200MB预缓存\(Task.isCancelled ? "取消" : "结束") 第\(index + 1)集 已备\(continued / 1024)KB/目标\(continuationTarget / 1024 / 1024)MB封顶 现有缓存\(SparseMediaCache.shared.totalCachedBytes() / 1024 / 1024)MB/上限\(cacheLimit / 1024 / 1024)MB\(AetherPlayerSessionController.standbyDirectFallback(for: finalURL) ? " 备机直连限速续拉" : "") 耗时\(Int(Date().timeIntervalSince(continuationStartedAt) * 1000))ms")
             CrashLogStore.breadcrumb(
-                "预载下一集宿主续拉\(Task.isCancelled ? "取消" : "结束") 第\(index + 1)集 已备\(continued / 1024)KB")
+                "预载下一集串行200MB\(Task.isCancelled ? "取消" : "结束") 第\(index + 1)集 已备\(continued / 1024)KB")
+            SparseMediaCache.shared.endSerialPullStage(
+                .nextPrecache, key: serialKey)
             return true
         }
+        SparseMediaCache.shared.beginSerialPullStage(
+            .detailStandby,
+            key: preparedIdentity.map {
+                PrebufferCacheService.cacheKey(for: $0)
+            },
+            reason: "第\(index + 1)集详情备机 无正式播放竞争")
         AetherPlayerSessionController.preloadStandby(
             url: standbyURL, headers: headers,
             subtitles: subtitles, source: source,

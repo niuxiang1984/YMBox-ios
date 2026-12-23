@@ -30,6 +30,9 @@ final class AppDiagnosticStore: ObservableObject {
     @Published var subtitleSection = "（未进播放页）"
     @Published var subtitleSecondarySection = "第二字幕 未加载"
     @Published var audioInsetNote = ""
+    /// 唱片旋转条件五值+图层状态（2026-12-23 竖屏封面
+    /// 不转、暂停再播不恢复，定性用）。
+    @Published var audioSpinNote = ""
     /// 画中画独立段：PiP 每步（点按/possible/start 结果/
     /// delegate 回调）追加记录，首帧/失败覆写 playbackSection
     /// 时不被冲掉——PiP 三轮无日志全靠猜，此段定性。
@@ -255,7 +258,7 @@ final class AppDiagnosticStore: ObservableObject {
         [拖动预览]\(seekPreviewNote.isEmpty ? "\n（无记录：未拖动或开关关）" : seekPreviewNote)
 
         [徽章]
-        \(badgeSection)\n\(audioInsetNote)
+        \(badgeSection)\n\(audioInsetNote)\n\(audioSpinNote)
 
         [海报]\n        \(heroSection)\(heroNote)\n\n        [崩溃]
         \(CrashLogStore.diagnosticSection())

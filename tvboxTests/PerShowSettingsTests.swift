@@ -121,7 +121,7 @@ final class PerShowSettingsTests: XCTestCase {
             duration: 0))
         XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: true,
-            duration: 60, remaining: 55, outroSeconds: 0))
+            duration: 60, remaining: 30, outroSeconds: 0))
         // 普通集预缓存未完成不放行。
         XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: true,
@@ -144,6 +144,15 @@ final class PerShowSettingsTests: XCTestCase {
         XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: true,
             duration: 2700, remaining: 743, outroSeconds: 143))
+        // 慢线临近片尾兜底：剩余=片尾+180放行。
+        XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
+            precacheFinished: false, prebufferEnabled: true,
+            duration: 2700, remaining: 323, outroSeconds: 143))
+        // 不可用/达上限：剩余=片尾+600放行。
+        XCTAssertTrue(DetailViewModel.nextPreloadQueueReady(
+            precacheFinished: false, prebufferEnabled: true,
+            duration: 2700, remaining: 743, outroSeconds: 143,
+            precacheUnavailableOrCapped: true))
         // 预缓冲关：短集也按剩余阈值，不提前抢起播。
         XCTAssertFalse(DetailViewModel.nextPreloadQueueReady(
             precacheFinished: false, prebufferEnabled: false,

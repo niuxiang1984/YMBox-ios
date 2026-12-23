@@ -32,62 +32,54 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
         XCTAssertEqual(
             SparseMediaCache.desiredConcurrency(
                 cap: 4, limit: 2, playing: false,
-                mode: "缓冲不足让路降速"),
-            2)
-    }
-
-    func testPreloadPaceCapAdaptsToFormalLead() {
-        // 2 倍速可达档位：领先 22 秒不再卡 0.75。
-        XCTAssertEqual(
-            SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: nil), 1.5)
-        XCTAssertEqual(
-            SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: 5), 0.75)
-        XCTAssertEqual(
-            SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: 10), 1.5)
-        XCTAssertEqual(
-            SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: 22), 4.0)
-        // 首段地板 2.5 快速起备机，高领先仍用高档。
-        XCTAssertEqual(
-            SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: 10, initialSegment: true), 2.5)
-        XCTAssertEqual(
-            SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: nil, initialSegment: true), 2.5)
-        XCTAssertEqual(
-            SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: 22, initialSegment: true), 4.0)
-        // 续拉等备机只短错峰，不再堵 20 秒。
-        XCTAssertEqual(
-            SparseMediaCache
-                .preloadContinuationStandbyWaitCap, 5)
-        // 正式未命中独占窗口预缓存收 1 路。
-        XCTAssertEqual(
-            SparseMediaCache.desiredConcurrency(
-                cap: 4, limit: 4, playing: true,
-                mode: "正式未命中让路"),
+                mode: "串行爬坡2MB/s"),
             1)
     }
 
-    func testNextEpisodePreloadPaceAndTarget() {
-        // 播放中下一集：80% 晚触发后首段单路
-        // 慢速 2MB/s、首段拉完即就绪挂备机
-        // 持续拉预缓存（对齐 UZN 闪电就绪）。
-        XCTAssertEqual(
-            SparseMediaCache
-                .nextEpisodePreloadPaceBytesPerSecond,
-            2 * 1024 * 1024)
+    func testSerialRampSlowToFullAndRetracts() {
+        XCTAssertEqual(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 0, aheadSeconds: 30,
+            struggling: false, playing: true,
+            recentFormalMiss: false), 2)
+        XCTAssertEqual(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 4, aheadSeconds: 30,
+            struggling: false, playing: true,
+            recentFormalMiss: false), 4)
+        XCTAssertEqual(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 8, aheadSeconds: 30,
+            struggling: false, playing: true,
+            recentFormalMiss: false), 8)
+        XCTAssertEqual(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 12, aheadSeconds: 30,
+            struggling: false, playing: true,
+            recentFormalMiss: false), 16)
+        XCTAssertNil(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 15, aheadSeconds: 30,
+            struggling: false, playing: true,
+            recentFormalMiss: false))
+        XCTAssertEqual(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 60, aheadSeconds: 3,
+            struggling: false, playing: true,
+            recentFormalMiss: false), 0.25)
+        XCTAssertEqual(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 60, aheadSeconds: 30,
+            struggling: true, playing: true,
+            recentFormalMiss: false), 0.25)
+        XCTAssertEqual(SparseMediaCache.serialRampRateMBps(
+            elapsedSeconds: 60, aheadSeconds: 30,
+            struggling: false, playing: true,
+            recentFormalMiss: true), 0.25)
+        XCTAssertEqual(SparseMediaCache.serialQuietSeconds, 5)
+    }
+
+    func testNextEpisodeCheckpointAndTarget() {
         XCTAssertEqual(
             PreloadProgressMath.nextEpisodeTargetBytes,
             PreloadProgressMath.headTargetBytes)
-        // 备机提前缓冲上限对齐 UZN 设置 500MB。
         XCTAssertEqual(
             PreloadProgressMath
                 .nextEpisodeStandbyBufferByteLimit,
-            500 * 1024 * 1024)
+            200 * 1024 * 1024)
     }
 
     func testPaceSuspendDelayInBlockTrueThrottling() {
@@ -285,15 +277,11 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
             SparseMediaCache.explorationDeferCapSeconds, 30)
     }
 
-    func testPreloadInitialSegmentSingleLane() {
-        // 首段单路：限速线多连接瓜分带宽整块凑
-        // 不满记 0KB；续拉 4 路冲 150MB 总量。
+    func testSerialRampInternalLaneCap() {
         XCTAssertEqual(
-            SparseMediaCache.preloadLanes(
-                initialSegment: true), 1)
+            SparseMediaCache.preloadLanes(rateMBps: 2), 1)
         XCTAssertEqual(
-            SparseMediaCache.preloadLanes(
-                initialSegment: false), 4)
+            SparseMediaCache.preloadLanes(rateMBps: nil), 4)
     }
 
     func testPartialBlockResumeOffset() {
@@ -403,45 +391,13 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
                 aheadSeconds: 20))
     }
 
-    func testPreloadYieldWaitCapInitialSegmentShort() {
-        // 首段短让路防短集整集被拖完，续拉长让路。
-        XCTAssertEqual(
-            SparseMediaCache.preloadYieldWaitCap(
-                initialSegment: true), 5)
-        XCTAssertEqual(
-            SparseMediaCache.preloadYieldWaitCap(
-                initialSegment: false), 30)
-        // 真卡顿中首段不短让路硬推。
-        XCTAssertEqual(
-            SparseMediaCache.preloadYieldWaitCap(
-                initialSegment: true, struggling: true), 30)
-        XCTAssertEqual(
-            SparseMediaCache.preloadYieldWaitCap(
-                initialSegment: true, struggling: false), 5)
-    }
-
-    func testPreloadMissHoldAndPaceCapRecentMiss() {
-        // 洞内未命中独占窗 10 秒，前沿前方（片尾
-        // 现拉）只短停预载 3 秒、不停预缓存。
+    func testPreloadMissHoldSeconds() {
         XCTAssertEqual(
             SparseMediaCache.preloadMissHoldSeconds(
                 armsExclusive: true), 10)
         XCTAssertEqual(
             SparseMediaCache.preloadMissHoldSeconds(
                 armsExclusive: false), 3)
-        // 近正式未命中封顶 0.75，首段地板同压。
-        XCTAssertEqual(
-            SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: 22,
-                recentFormalMiss: true), 0.75)
-        XCTAssertEqual(
-            SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: 22, initialSegment: true,
-                recentFormalMiss: true), 0.75)
-        XCTAssertEqual(
-            SparseMediaCache.preloadPaceCapMBps(
-                aheadSeconds: 22,
-                recentFormalMiss: false), 4.0)
     }
 
     func testDesiredConcurrencyYieldingDropsToOne() {
@@ -451,8 +407,8 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
         XCTAssertEqual(
             SparseMediaCache.desiredConcurrency(
                 cap: 4, limit: 4, playing: true,
-                mode: "缓冲不足让路降速"),
-            2)
+                mode: "串行爬坡2MB/s"),
+            1)
         for mode in ["卡顿让路降速", "低电量限速"] {
             XCTAssertEqual(
                 SparseMediaCache.desiredConcurrency(
@@ -462,8 +418,8 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
         XCTAssertEqual(
             SparseMediaCache.desiredConcurrency(
                 cap: 4, limit: 4, playing: true,
-                mode: "seek宽限限速"),
-            2)
+                mode: "串行爬坡2MB/s"),
+            1)
     }
 }
 
@@ -547,8 +503,8 @@ extension SparseMediaCacheConcurrencyTests {
         XCTAssertEqual(
             SparseMediaCache.desiredConcurrency(
                 cap: 4, limit: 4, playing: true,
-                mode: "预载恢复爬坡限速"),
-            2)
+                mode: "串行爬坡8MB/s"),
+            1)
     }
 }
 
@@ -750,8 +706,8 @@ extension SparseMediaCacheConcurrencyTests {
         XCTAssertEqual(
             SparseMediaCache.desiredConcurrency(
                 cap: 4, limit: 4, playing: true,
-                mode: "恢复播放提速"),
-            2)
+                mode: "串行爬坡4MB/s"),
+            1)
     }
 
     func testUnavailableBackoff() {
@@ -775,27 +731,32 @@ extension SparseMediaCacheConcurrencyTests {
         XCTAssertTrue(SparseMediaCache.prefetchFinishedForPreload(
             completed: true, frontier: 0.95, upper: 0.95,
             taskRunning: false, unavailable: false,
-            capStopped: false, playheadFraction: 0.5))
+            capStopped: false, playheadFraction: 0.5,
+            noHoles: true))
         // frontier 到终点且任务收尾放行。
         XCTAssertTrue(SparseMediaCache.prefetchFinishedForPreload(
             completed: false, frontier: 0.95, upper: 0.95,
             taskRunning: false, unavailable: false,
-            capStopped: false, playheadFraction: 0.5))
+            capStopped: false, playheadFraction: 0.5,
+            noHoles: true))
         // 还在拉不放行。
         XCTAssertFalse(SparseMediaCache.prefetchFinishedForPreload(
             completed: false, frontier: 0.95, upper: 0.95,
             taskRunning: true, unavailable: false,
-            capStopped: false, playheadFraction: 0.5))
+            capStopped: false, playheadFraction: 0.5,
+            noHoles: true))
         // 未拉满不放行。
         XCTAssertFalse(SparseMediaCache.prefetchFinishedForPreload(
             completed: false, frontier: 0.88, upper: 0.95,
             taskRunning: false, unavailable: false,
-            capStopped: false, playheadFraction: 0.5))
+            capStopped: false, playheadFraction: 0.5,
+            noHoles: true))
         // 不可用退避/达上限停不冒充完成。
         XCTAssertFalse(SparseMediaCache.prefetchFinishedForPreload(
             completed: false, frontier: 0.95, upper: 0.95,
             taskRunning: false, unavailable: true,
-            capStopped: false, playheadFraction: 0.5))
+            capStopped: false, playheadFraction: 0.5,
+            noHoles: true))
         XCTAssertFalse(SparseMediaCache.prefetchFinishedForPreload(
             completed: false, frontier: 0.95, upper: 0.95,
             taskRunning: false, unavailable: false,
@@ -804,8 +765,15 @@ extension SparseMediaCacheConcurrencyTests {
         XCTAssertFalse(SparseMediaCache.prefetchFinishedForPreload(
             completed: false, frontier: 0.95, upper: 0.95,
             taskRunning: false, unavailable: false,
-            capStopped: false, playheadFraction: 0.97))
+            capStopped: false, playheadFraction: 0.97,
+            noHoles: true))
     }
+        // frontier到终点但目标范围有洞：不算真正拉完。
+        XCTAssertFalse(SparseMediaCache.prefetchFinishedForPreload(
+            completed: true, frontier: 0.95, upper: 0.95,
+            taskRunning: false, unavailable: false,
+            capStopped: false, playheadFraction: 0.5,
+            noHoles: false))
 }
 
 /// 代理喂数优化（2026-12-21）：命中块 256KB 分片
@@ -940,7 +908,7 @@ extension SparseMediaCacheConcurrencyTests {
                 total: total, byteLimit: 16 * 1024 * 1024,
                 introSeconds: 300,
                 estimatedDurationSeconds: 2700),
-            [0, 255, 20, 21, 22, 23])
+            [26, 27, 28, 29, 0, 255])
         // 片头为 0/时长未知/时长不大于片头：锚点
         // 段退回连头，工作序头→尾→其余连头。
         for (intro, duration) in [(0, 2700.0), (300, 0.0),
@@ -950,7 +918,7 @@ extension SparseMediaCacheConcurrencyTests {
                     total: total, byteLimit: 16 * 1024 * 1024,
                     introSeconds: intro,
                     estimatedDurationSeconds: duration),
-                [0, 255, 1, 2, 3])
+                [0, 1, 2, 3, 255])
         }
         // 落点已在首段内（低码率）：不重复拉锚点块。
         XCTAssertEqual(
@@ -959,7 +927,7 @@ extension SparseMediaCacheConcurrencyTests {
                 byteLimit: 16 * 1024 * 1024,
                 introSeconds: 60,
                 estimatedDurationSeconds: 3600),
-            [0, 15, 1, 2, 3])
+            [0, 1, 2, 3, 15])
         // 短文件整集在首段内：不越尾不重复。
         XCTAssertEqual(
             SparseMediaCache.preloadInitialWorkIndices(
@@ -967,7 +935,7 @@ extension SparseMediaCacheConcurrencyTests {
                 byteLimit: 16 * 1024 * 1024,
                 introSeconds: 300,
                 estimatedDurationSeconds: 2700),
-            [0, 2, 1])
+            [0, 1, 2])
     }
 
     func testPreloadYieldCancelBackoffEscalates() {
@@ -1011,5 +979,121 @@ extension SparseMediaCacheConcurrencyTests {
             url: URL(string: "http://127.0.0.1:1234/direct?u=x")!)
         XCTAssertNil(RangeBlockFetcher.redirectRequest(
             request, headers: ["Range": "bytes=0-1"]))
+    }
+}
+
+/// 接管爬坡/近洞独占/备机挂载延后（2026-12-23）：
+/// 备机领先 34 媒体秒 2x 约 17 墙钟秒，接管重启
+/// 不再 seek 宽限全速 4 路；需求窗真洞媒体领先
+/// <60 独占；挂载前正式未健康且剩余充足才延后。
+extension SparseMediaCacheConcurrencyTests {
+    func testTakeoverRampActiveAndRate() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        XCTAssertFalse(SparseMediaCache.takeoverRampActive(
+            startedAt: nil, now: start,
+            mediaLeadSeconds: 34))
+        // 头 10 秒领先再高也爬坡。
+        XCTAssertTrue(SparseMediaCache.takeoverRampActive(
+            startedAt: start,
+            now: start.addingTimeInterval(5),
+            mediaLeadSeconds: 90))
+        // 满 10 秒领先 <60 继续 2 路限速。
+        XCTAssertTrue(SparseMediaCache.takeoverRampActive(
+            startedAt: start,
+            now: start.addingTimeInterval(20),
+            mediaLeadSeconds: 34))
+        // 满 10 秒领先达 60 结束；领先未知继续。
+        XCTAssertFalse(SparseMediaCache.takeoverRampActive(
+            startedAt: start,
+            now: start.addingTimeInterval(20),
+            mediaLeadSeconds: 60))
+        XCTAssertTrue(SparseMediaCache.takeoverRampActive(
+            startedAt: start,
+            now: start.addingTimeInterval(20),
+            mediaLeadSeconds: nil))
+        // 硬封顶 45 秒防长期压速。
+        XCTAssertFalse(SparseMediaCache.takeoverRampActive(
+            startedAt: start,
+            now: start.addingTimeInterval(45),
+            mediaLeadSeconds: 10))
+        XCTAssertEqual(
+            SparseMediaCache.takeoverRampRateMBps(
+                elapsedSeconds: 0), 4)
+        XCTAssertEqual(
+            SparseMediaCache.takeoverRampRateMBps(
+                elapsedSeconds: 4), 8)
+        XCTAssertEqual(
+            SparseMediaCache.takeoverRampRateMBps(
+                elapsedSeconds: 30), 16)
+        XCTAssertEqual(
+            SparseMediaCache.mediaLeadSeconds(
+                aheadWallSeconds: 17, rate: 2), 34)
+        XCTAssertNil(SparseMediaCache.mediaLeadSeconds(
+            aheadWallSeconds: nil, rate: 2))
+        XCTAssertEqual(
+            SparseMediaCache.desiredConcurrency(
+                cap: 4, limit: 4, playing: true,
+                mode: "串行爬坡16MB/s"), 1)
+    }
+
+    func testDemandMissExclusiveNearHoleMediaLead() {
+        let total: Int64 = 100 * SparseMediaCache.blockSize
+        // 需求窗真洞、墙钟领先健康但媒体领先 34<60：
+        // 独占真停，不等领先跌破 8 墙钟秒。
+        XCTAssertTrue(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 87, total: total, frontier: 0.94,
+                playheadFraction: 0.86,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 17, mediaLeadSeconds: 34))
+        // 媒体领先达 60 不独占，预缓存全速填洞。
+        XCTAssertFalse(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 87, total: total, frontier: 0.94,
+                playheadFraction: 0.86,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 30, mediaLeadSeconds: 60))
+        // 接管爬坡期文件头洞（块 1）也独占。
+        XCTAssertTrue(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 1, total: total, frontier: 0.14,
+                playheadFraction: 0.10,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 17, mediaLeadSeconds: 34,
+                takeoverRampActive: true))
+        // 非爬坡期文件头远读不独占（探索远读口径）。
+        XCTAssertFalse(
+            SparseMediaCache.demandMissArmsExclusiveHold(
+                missIndex: 1, total: total, frontier: 0.14,
+                playheadFraction: 0.10,
+                bufferAheadFraction: 0.02,
+                aheadSeconds: 17, mediaLeadSeconds: 34))
+    }
+
+    func testSerialNextHeadFallbacks() {
+        XCTAssertTrue(SparseMediaCache.shouldStartNextHead(
+            precacheFinished: true, prebufferEnabled: true,
+            precacheUnavailableOrCapped: false,
+            duration: 2700, remaining: 2000, outroSeconds: 120))
+        XCTAssertFalse(SparseMediaCache.shouldStartNextHead(
+            precacheFinished: false, prebufferEnabled: true,
+            precacheUnavailableOrCapped: false,
+            duration: 2700, remaining: 1000, outroSeconds: 120))
+        XCTAssertTrue(SparseMediaCache.shouldStartNextHead(
+            precacheFinished: false, prebufferEnabled: true,
+            precacheUnavailableOrCapped: false,
+            duration: 2700, remaining: 300, outroSeconds: 120))
+        XCTAssertTrue(SparseMediaCache.shouldStartNextHead(
+            precacheFinished: false, prebufferEnabled: true,
+            precacheUnavailableOrCapped: true,
+            duration: 2700, remaining: 720, outroSeconds: 120))
+        XCTAssertTrue(SparseMediaCache.shouldStartNextHead(
+            precacheFinished: false, prebufferEnabled: true,
+            precacheUnavailableOrCapped: false,
+            duration: 60, remaining: 30, outroSeconds: 0))
+        XCTAssertFalse(SparseMediaCache.shouldStartNextHead(
+            precacheFinished: true, prebufferEnabled: true,
+            precacheUnavailableOrCapped: false,
+            duration: 2700, remaining: 120, outroSeconds: 120))
     }
 }

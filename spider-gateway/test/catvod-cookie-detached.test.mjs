@@ -238,3 +238,170 @@ test('engine: dynamic import/createRequire/__dirname/cwd writes land in runtimeD
   await assert.rejects(
     readFile(path.join(process.cwd(), 'db.json'), 'utf8'));
 });
+
+// cookie 真身批（2026-12-23 15:54 诊断）：cwd 根
+// wexfnwconfig.json 键121 + .guazi-auth 键11 + 别仓
+// default.db.json 键11，凭据全无、脱钩候选0。真身是
+// bundle 自有状态文件，不是 db.json。
+function wexConfig(quark, baidu) {
+  return JSON.stringify({
+    config: { sites: { list: [
+      { key: 'nodejs_wogg', name: '玩偶', type: 3, enable: true }
+    ] } },
+    _meta: { updatedAt: 1 },
+    pan: {
+      quark: { config: JSON.stringify({ cookie: quark }) },
+      ...(baidu ? { baidu: { config: JSON.stringify(
+        { cookie: baidu }) } } : {}),
+      thunder: { config: JSON.stringify(
+        { deviceId: 'dev', deviceSign: 'sign' }) }
+    }
+  });
+}
+
+test('inventory: state files listed with topKeys+credentialKeys, cross labelled', async (t) => {
+  const { runtimeRoot, cwdRoot, legacyRoots } = await setup(t);
+  await writeFile(path.join(cwdRoot, 'wexfnwconfig.json'),
+    wexConfig('__pus=secret-quark; __puus=x', 'BDUSS=secret-baidu'));
+  await writeFile(path.join(cwdRoot, '.guazi-auth'),
+    JSON.stringify({ ucCookie: '__pus=secret-uc', v: 1 }));
+  const otherDir = path.join(runtimeRoot, 'digest9', 'bbbb2222');
+  await mkdir(otherDir, { recursive: true });
+  await writeFile(path.join(otherDir, 'default.db.json'),
+    JSON.stringify({ quarkCookie: '__pus=other-secret' }));
+  const inventory = await inventoryEngineConfig(runtimeRoot,
+    { configId: 'aaaa1111', legacyRoots });
+  const wex = inventory.detached.find(
+    item => item.name === 'wexfnwconfig.json');
+  assert.equal(wex.kind, 'unowned');
+  assert.deepEqual(wex.topKeys, ['config', '_meta', 'pan']);
+  assert.deepEqual(wex.credentialKeys.sort(),
+    ['baiduCookie', 'quarkCookie']);
+  const auth = inventory.detached.find(
+    item => item.name === '.guazi-auth');
+  assert.equal(auth.kind, 'unowned');
+  assert.deepEqual(auth.credentialKeys, ['ucCookie']);
+  // 别仓 default.db.json：桶判别仓、深扫标 cross，只盘点。
+  assert.equal(inventory.buckets.otherInterface.files, 1);
+  const other = inventory.deep.find(
+    item => item.name === 'default.db.json');
+  assert.equal(other.scope, 'cross');
+  assert.deepEqual(other.credentialKeys, ['quarkCookie']);
+  assert.ok(inventory.summary.includes(
+    'wexfnwconfig.json:键'));
+  assert.ok(inventory.summary.includes('顶键[config,_meta,pan]'));
+  assert.ok(inventory.summary.includes(
+    '凭据键[quarkCookie,baiduCookie]')
+    || inventory.summary.includes('凭据键[baiduCookie,quarkCookie]'));
+  assert.ok(!inventory.summary.includes('secret'));
+});
+
+test('rescue: wexfnwconfig merges credential subset only, source kept, marker claims', async (t) => {
+  const { runtimeRoot, cwdRoot, legacyRoots } = await setup(t);
+  const aDir = path.join(runtimeRoot, 'digest1', 'aaaa1111');
+  const bDir = path.join(runtimeRoot, 'digest1', 'bbbb2222');
+  await mkdir(aDir, { recursive: true });
+  await mkdir(bDir, { recursive: true });
+  await writeFile(path.join(cwdRoot, 'wexfnwconfig.json'),
+    wexConfig('__pus=q1; __puus=x', 'BDUSS=b1'));
+  await writeFile(path.join(cwdRoot, '.guazi-auth'),
+    JSON.stringify({ ucCookie: '__pus=u1' }));
+  const result = await migrateEngineConfig(runtimeRoot, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true, legacyRoots });
+  assert.equal(result.migrated, true);
+  assert.equal(result.stateCandidates, 2);
+  assert.equal(result.stateClaimed, 2);
+  const merged = JSON.parse(
+    await readFile(path.join(aDir, 'db.json'), 'utf8'));
+  // 只合并凭据键：sites/pan 结构不进 db.json，迅雷设备
+  // JSON 不当 token。
+  assert.deepEqual(merged, {
+    quarkCookie: '__pus=q1; __puus=x',
+    baiduCookie: 'BDUSS=b1',
+    ucCookie: '__pus=u1'
+  });
+  // 真身不改名封存，配置中心照常读写；认领标记在旁。
+  assert.ok(await readFile(
+    path.join(cwdRoot, 'wexfnwconfig.json'), 'utf8'));
+  assert.ok(await readFile(path.join(cwdRoot,
+    'wexfnwconfig.json.ym-claimed-aaaa1111'), 'utf8'));
+  // 别接口见标记判 claimed-other，不继承 cookie。
+  const forB = await migrateEngineConfig(runtimeRoot, bDir,
+    { configId: 'bbbb2222', claimConfirmed: true, legacyRoots });
+  assert.equal(forB.migrated, false);
+  assert.ok(forB.rejected.some(
+    item => item.includes('claimed-other')));
+  await assert.rejects(readFile(path.join(bDir, 'db.json'), 'utf8'));
+});
+
+test('rescue: state marker syncs update+delete, independent value kept', async (t) => {
+  const { runtimeRoot, cwdRoot, legacyRoots } = await setup(t);
+  const aDir = path.join(runtimeRoot, 'digest1', 'aaaa1111');
+  await mkdir(aDir, { recursive: true });
+  await writeFile(path.join(cwdRoot, 'wexfnwconfig.json'),
+    wexConfig('__pus=q1', 'BDUSS=b1'));
+  await migrateEngineConfig(runtimeRoot, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true, legacyRoots });
+  // 配置中心换夸克、删百度：同接口标记同步，不复活。
+  await writeFile(path.join(cwdRoot, 'wexfnwconfig.json'),
+    wexConfig('__pus=q2', null));
+  const synced = await migrateEngineConfig(runtimeRoot, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true, legacyRoots });
+  assert.equal(synced.migrated, true);
+  assert.deepEqual(JSON.parse(
+    await readFile(path.join(aDir, 'db.json'), 'utf8')),
+    { quarkCookie: '__pus=q2' });
+  // 目标仓独立写入的值哈希不符，真身不覆盖。
+  await writeFile(path.join(aDir, 'db.json'),
+    JSON.stringify({ quarkCookie: '__pus=independent' }));
+  await writeFile(path.join(cwdRoot, 'wexfnwconfig.json'),
+    wexConfig('__pus=q3', null));
+  await migrateEngineConfig(runtimeRoot, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true, legacyRoots });
+  assert.deepEqual(JSON.parse(
+    await readFile(path.join(aDir, 'db.json'), 'utf8')),
+    { quarkCookie: '__pus=independent' });
+});
+
+test('rescue: other-warehouse default.db.json cross only when switch on', async (t) => {
+  const { runtimeRoot, legacyRoots } = await setup(t);
+  const aDir = path.join(runtimeRoot, 'digest1', 'aaaa1111');
+  const otherDir = path.join(runtimeRoot, 'digest9', 'bbbb2222');
+  await mkdir(aDir, { recursive: true });
+  await mkdir(otherDir, { recursive: true });
+  await writeFile(path.join(otherDir, 'default.db.json'),
+    JSON.stringify({ quarkCookie: '__pus=other', sites: [1] }));
+  const off = await migrateEngineConfig(runtimeRoot, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true, legacyRoots });
+  assert.equal(off.migrated, false);
+  await assert.rejects(readFile(path.join(aDir, 'db.json'), 'utf8'));
+  const on = await migrateEngineConfig(runtimeRoot, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true,
+      allowCrossWarehouseRescue: true, legacyRoots });
+  assert.equal(on.migrated, true);
+  assert.deepEqual(JSON.parse(
+    await readFile(path.join(aDir, 'db.json'), 'utf8')),
+    { quarkCookie: '__pus=other' });
+  // 源仓文件原样保留、不写认领标记。
+  assert.ok(await readFile(
+    path.join(otherDir, 'default.db.json'), 'utf8'));
+  await assert.rejects(readFile(path.join(otherDir,
+    'default.db.json.ym-claimed-aaaa1111'), 'utf8'));
+});
+
+test('scopedPath: state file names redirect to runtimeDir', () => {
+  const runtimeDir = '/data/MobileSpiderConfig/runtime/d1/aaaa1111';
+  const cwdRoot = '/cache/TVBox/MobileSpider';
+  const bundleDir = '/cache/TVBox/MobileSpider/bundles/d1';
+  const scoped = createScopedPath({ runtimeDir, cwdRoot, bundleDir });
+  assert.equal(scoped('./wexfnwconfig.json'),
+    `${runtimeDir}/wexfnwconfig.json`);
+  assert.equal(scoped(`${cwdRoot}/wexfnwconfig.json`),
+    `${runtimeDir}/wexfnwconfig.json`);
+  assert.equal(scoped(`${cwdRoot}/.guazi-auth`),
+    `${runtimeDir}/.guazi-auth`);
+  assert.equal(scoped(`${bundleDir}/default.db.json`),
+    `${runtimeDir}/default.db.json`);
+  assert.equal(scoped(`${bundleDir}/.guazi-auth`),
+    `${runtimeDir}/.guazi-auth`);
+});

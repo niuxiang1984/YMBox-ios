@@ -340,10 +340,7 @@ final class PrebufferCacheService {
         byteLimit: Int, outroSeconds: Int = 0,
         introSeconds: Int = 0,
         yieldToFormalPlayback: Bool = false,
-        initialSegment: Bool = false,
-        pacePreload: Bool = true,
         stopAtCacheLimit: Bool = false,
-        yieldUntilHealthy: Bool = false,
         onProgress: (@Sendable (Int) -> Void)? = nil
     ) async -> Int {
         // 已是自家代理 playlist（预载先改写再预拉的
@@ -359,10 +356,7 @@ final class PrebufferCacheService {
                 outroSeconds: outroSeconds,
                 introSeconds: introSeconds,
                 yieldToFormalPlayback: yieldToFormalPlayback,
-                initialSegment: initialSegment,
-                pacePreload: pacePreload,
                 stopAtCacheLimit: stopAtCacheLimit,
-                yieldUntilHealthy: yieldUntilHealthy,
                 onProgress: onProgress)
         }
         if Self.isHLS(urlString),
@@ -373,17 +367,14 @@ final class PrebufferCacheService {
                 outroSeconds: outroSeconds,
                 introSeconds: introSeconds,
                 yieldToFormalPlayback: yieldToFormalPlayback,
-                initialSegment: initialSegment,
-                pacePreload: pacePreload,
                 stopAtCacheLimit: stopAtCacheLimit,
-                yieldUntilHealthy: yieldUntilHealthy,
                 onProgress: onProgress)
         }
         // 直链 heads 兜底同让路：整段 Range 一拉最高
         // 32MB，正式播放期不让路与直链首段同抢上游。
         if yieldToFormalPlayback {
             await Self.waitPreloadYield(
-                key: "", initialSegment: initialSegment)
+                key: "")
             if Task.isCancelled { return 0 }
         }
         // 直链（网盘原画等）：Range 预拉片头落盘+片尾
@@ -423,7 +414,7 @@ final class PrebufferCacheService {
                 yieldToFormalPlayback
                 ? { SparseMediaCache.shared
                         .preloadPaceRateBytesPerSecond(
-                            initialSegment: initialSegment) }
+    ) }
                 : nil
             guard let (http, data) = await RangeBlockFetcher
                 .fetch(request: request, cap: cap,
@@ -501,32 +492,28 @@ final class PrebufferCacheService {
         return max(durations.count - 1, 0)
     }
 
-    /// 预载让路等待（HLS 分片/heads 兜底共用，
-    /// 与直链块同口径）：正式卡顿/领先不足/未命中
-    /// 保持期暂停，单轮封顶防健康状态 stale 挂死。
-    static func waitPreloadYield(
-        key: String, initialSegment: Bool,
-        yieldUntilHealthy: Bool = false) async {
+    /// 预载让路等待（HLS分片/heads兜底共用）：串行
+    /// 模型真让路无封顶硬推，正式demand独占/真卡顿/
+    /// lead见底/正式预缓存阶段活跃时暂停，解除或取消
+    /// 才恢复；lead不足由爬坡速率收回。
+    static func waitPreloadYield(key: String) async {
         var waited: TimeInterval = 0
-        // 宿主续拉不设单轮封顶硬推（同直链块口径）：
-        // 等正式健康/本集预缓存完成/切集取消。
-        let waitCap = yieldUntilHealthy
-            ? TimeInterval.infinity
-            : SparseMediaCache.preloadYieldWaitCap(
-                initialSegment: initialSegment,
-                struggling: SparseMediaCache.shared
-                    .formalStruggling)
         while SparseMediaCache.shared
                 .shouldYieldPreloadContinuation(key: key),
-              waited < waitCap,
               !Task.isCancelled {
             if waited == 0 {
                 SparseMediaCache.shared.logYieldThrottled(
                     signature: "hlsPreloadYieldWait-\(key)",
-                    message: "HLS预载让路正式播放 暂停预拉")
+                    message: "串行拉取让路正式播放 HLS暂停预拉 "
+                        + SparseMediaCache.shared
+                            .serialPullStageNote)
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
             waited += 0.5
+        }
+        if waited > 0, !Task.isCancelled {
+            SparseMediaCache.shared.restartSerialPullRamp(
+                reason: "HLS让路解除")
         }
     }
 
@@ -534,10 +521,7 @@ final class PrebufferCacheService {
         playlistURL: URL, byteLimit: Int,
         outroSeconds: Int = 0, introSeconds: Int = 0,
         yieldToFormalPlayback: Bool = false,
-        initialSegment: Bool = false,
-        pacePreload: Bool = true,
         stopAtCacheLimit: Bool = false,
-        yieldUntilHealthy: Bool = false,
         onProgress: (@Sendable (Int) -> Void)? = nil
     ) async -> Int {
         let config = URLSessionConfiguration.ephemeral
@@ -576,10 +560,7 @@ final class PrebufferCacheService {
                 outroSeconds: outroSeconds,
                 introSeconds: introSeconds,
                 yieldToFormalPlayback: yieldToFormalPlayback,
-                initialSegment: initialSegment,
-                pacePreload: pacePreload,
                 stopAtCacheLimit: stopAtCacheLimit,
-                yieldUntilHealthy: yieldUntilHealthy,
                 onProgress: onProgress)
         }
         // 并行分片预取（4 路）：旧版串行逐片拉，采集源
@@ -611,7 +592,7 @@ final class PrebufferCacheService {
             introSeconds: introSeconds)
         if index >= endIndex { index = 0 }
         AppDiagnosticStore.shared.appendCacheNote(
-            "HLS预载锚点向前连续 起始片\(index)/\(segmentURLs.count) 片头\(introSeconds)s 目标\(byteLimit / 1024 / 1024)MB 首段\(initialSegment)")
+            "HLS预载锚点向前连续 起始片\(index)/\(segmentURLs.count) 片头\(introSeconds)s 目标\(byteLimit / 1024 / 1024)MB ")
         var consecutiveZeroWindows = 0
         var firstZeroStatuses: [Int] = []
         // 播放中下一集 HLS 首段慢速单路
@@ -624,8 +605,7 @@ final class PrebufferCacheService {
         // 正式卡顿/领先不足时暂停。
         let preloadKey = SparseMediaCache.cacheKey(
             fromProxyURL: playlistURL.absoluteString) ?? ""
-        let windowSize = (yieldToFormalPlayback
-            && pacePreload) ? 1 : 4
+        // 串行爬坡限速期内部单窗，全速后放开。
         while index < endIndex, fetched < byteLimit,
               !Task.isCancelled {
             if stopAtCacheLimit,
@@ -637,13 +617,13 @@ final class PrebufferCacheService {
                 break
             }
             if yieldToFormalPlayback {
-                await Self.waitPreloadYield(
-                    key: preloadKey,
-                    initialSegment: initialSegment,
-                    yieldUntilHealthy: yieldUntilHealthy)
+                await Self.waitPreloadYield(key: preloadKey)
                 if Task.isCancelled { break }
             }
             let windowStartedAt = Date()
+            let windowSize = yieldToFormalPlayback
+                ? SparseMediaCache.shared.serialPullLaneCap()
+                : 4
             let window = Array(segmentURLs[
                 index..<min(index + windowSize, endIndex)])
             index += window.count
@@ -655,7 +635,7 @@ final class PrebufferCacheService {
                         // 只计 2xx 非空分片：代理转上游拒绝
                         // 回 502 空体旧版计 0 尚可，带错误体
                         // 时会把错误页字节算成预拉进度。
-                        if yieldToFormalPlayback, pacePreload {
+                        if yieldToFormalPlayback {
                             var request = URLRequest(url: url)
                             request.timeoutInterval = 30
                             let result = await RangeBlockFetcher
@@ -666,9 +646,7 @@ final class PrebufferCacheService {
                                     onChunk: nil,
                                     paceRate: {
                                         SparseMediaCache.shared
-                                            .preloadPaceRateBytesPerSecond(
-                                                initialSegment:
-                                                    initialSegment)
+.preloadPaceRateBytesPerSecond()
                                     },
                                     countUpstream: false)
                             let status = result.http?
@@ -698,14 +676,14 @@ final class PrebufferCacheService {
             }
             fetched += windowResult.bytes
             onProgress?(fetched)
-            if yieldToFormalPlayback, pacePreload,
+            if yieldToFormalPlayback,
                windowResult.bytes > 0 {
                 let delay = SparseMediaCache.shared
                     .preloadPaceDelay(
                         bytes: Int64(windowResult.bytes),
                         elapsed: Date().timeIntervalSince(
                             windowStartedAt),
-                        initialSegment: initialSegment)
+)
                 if delay > 0 {
                     var remaining = delay
                     while remaining > 0, !Task.isCancelled {
