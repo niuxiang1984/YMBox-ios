@@ -73,6 +73,8 @@ export function validateInvokeRequest(body) {
   return { action: body.action, site, arguments: args,
     configId: validateConfigId(body.configId),
     committedConfigId: validateConfigId(body.committedConfigId),
+    // 跨仓救援开关：默认关，用户确认后 Swift 才传 true。
+    allowCrossWarehouseRescue: body.allowCrossWarehouseRescue === true,
     cloudConfig: validateCloudConfig(body.cloudConfig) };
 }
 
@@ -83,6 +85,8 @@ export function validateCatalogRequest(body) {
   return { bundle: requiredString(body.bundle, "bundle", 8192),
     configId: validateConfigId(body.configId),
     committedConfigId: validateConfigId(body.committedConfigId),
+    // 跨仓救援开关：默认关，用户确认后 Swift 才传 true。
+    allowCrossWarehouseRescue: body.allowCrossWarehouseRescue === true,
     cloudConfig: validateCloudConfig(body.cloudConfig) };
 }
 

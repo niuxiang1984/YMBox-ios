@@ -21,6 +21,17 @@ enum CloudDriveCredentialStore {
         ApiConfig.mirroredCurrentConfigId
     }
 
+    /// 跨仓一次性救援开关：默认关。cookie 只在配置中心配
+    /// 过、诊断却全无时，先看全仓盘点（presenceSummary 末
+    /// 行）确认数据在哪一桶；确属别仓且用户确认后，才打开
+    /// 此开关让网关把别仓缺项复制进本仓（只复制、不删源
+    /// 仓，仍须 committed 门确认）。无 UI 入口，确认后由
+    /// 维护者写入此 UserDefaults 键，用完应关回。
+    static var crossWarehouseRescueEnabled: Bool {
+        UserDefaults.standard.bool(
+            forKey: "ym_cross_warehouse_rescue")
+    }
+
     static func value(for credential: Credential) -> String {
         fileStore.values(configId: currentConfigId)[credential.rawValue] ?? ""
     }
@@ -145,13 +156,17 @@ enum CloudDriveCredentialStore {
         return score
     }
 
-    /// 诊断用凭据有无+来源（不含值）：区分原生设置保存与
-    /// 引擎配置页扫描补齐，定位「配了却读不到」卡在哪一层。
+    /// 诊断用凭据有无+来源（不含值）：单源口径——配置中心
+    /// （引擎 db.json）是唯一权威，App 设置原生桶只是历史
+    /// 兜底，用户没在设置里配过属正常，不必两边重复配。
+    /// 两边都报无而配置中心有值时，看末行全仓盘点判层：
+    /// 数据落在哪一桶（本仓/备份分仓/本仓封存/旧池/别仓/
+    /// 原生别桶），只报键数不报值。
     static var presenceSummary: String {
         let stored = fileStore.values(configId: currentConfigId)
         let engine = engineConfigValues()
         let merged = gatewayValues
-        return CloudDriveProvider.allCases.map { provider in
+        let providers = CloudDriveProvider.allCases.map { provider in
             let native = provider.credential
                 .flatMap { stored[$0.rawValue] }
             let scanned = engine[provider.gatewayKey]
@@ -169,8 +184,8 @@ enum CloudDriveCredentialStore {
             // 报实际选用来源（按完整度评分选出的那个），不是
             // 「原生有值就报原生」；两候选长度一并报，便于与
             // gateway 报错里的凭据长/键数对位。
-            let source = value == scanned ? "引擎db"
-                : (value == native ? "原生兜底" : "合并")
+            let source = value == scanned ? "配置中心引擎db"
+                : (value == native ? "设置原生兜底" : "合并")
             let missing = missingEssentialKeys(
                 in: value, for: provider.gatewayKey)
             let keys = cookieKeys(in: value)
@@ -180,6 +195,140 @@ enum CloudDriveCredentialStore {
                 + (missing.isEmpty ? "" : ",缺关键键\(missing.joined(separator: "/"))")
                 + ")"
         }.joined(separator: " ")
+        return providers + "\n全仓盘点(只报键数) "
+            + warehouseInventorySummary()
+    }
+
+    /// 全仓只读盘点：引擎 runtime 各仓 db 文件 + 原生各桶，
+    /// 只报文件数/键数不报值。与网关 inventoryEngineConfig
+    /// 同口径分类。配置中心有值而凭据报无时，靠此行定位
+    /// 数据落在哪一桶：本仓/备份分仓/本仓封存应已被扫描或
+    /// 网关认领覆盖；旧池待认领；别仓/别仓备份/封存别仓
+    /// 需用户确认后开跨仓救援开关；原生别桶同理不自动迁。
+    static func warehouseInventorySummary() -> String {
+        let fm = FileManager.default
+        let configId = currentConfigId
+        var buckets: [String: (files: Int, keys: Int)] = [:]
+        var inspected = 0
+        func record(_ bucket: String, file: URL) {
+            var stat = buckets[bucket] ?? (0, 0)
+            stat.files += 1
+            if inspected < 64,
+               let values = try? file.resourceValues(
+                   forKeys: [.fileSizeKey]),
+               let size = values.fileSize, size > 2,
+               size <= 64 * 1024 * 1024,
+               let data = try? Data(contentsOf: file),
+               let parsed = try? JSONSerialization.jsonObject(with: data),
+               let root = parsed as? [String: Any] {
+                inspected += 1
+                stat.keys += countJSONKeys(root)
+            }
+            buckets[bucket] = stat
+        }
+        func classify(name: String, owner: String?,
+                      inBackup: Bool) -> String? {
+            let sealedPrefix = "db.json.legacy-claimed-"
+            if name.hasPrefix(sealedPrefix) {
+                let ownerId = String(name.dropFirst(sealedPrefix.count))
+                guard ownerId.allSatisfy({ $0.isHexDigit && !$0.isUppercase }),
+                      (8...64).contains(ownerId.count) else {
+                    return "其他db文件"
+                }
+                return ownerId == configId ? "封存本仓" : "封存别仓"
+            }
+            guard name == "db.json"
+                    || name == "db.json.legacy-claimed" else {
+                return name.hasPrefix("db.json.") ? "其他db文件" : nil
+            }
+            if inBackup {
+                guard let owner else { return "备份根" }
+                return owner == configId ? "备份分仓" : "别仓备份"
+            }
+            guard let owner else { return "旧池" }
+            return owner == configId ? "本仓" : "别仓"
+        }
+        func scanDir(_ dir: URL, owner: String?, inBackup: Bool) {
+            let names = (try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.isDirectoryKey]))
+                ?? []
+            for file in names {
+                let isDir = (try? file.resourceValues(
+                    forKeys: [.isDirectoryKey]))?.isDirectory == true
+                if isDir {
+                    let sub = file.lastPathComponent
+                    // 接口子目录名是 hex configId，其余不扫。
+                    guard sub.allSatisfy({
+                        $0.isHexDigit && !$0.isUppercase
+                    }), (8...64).contains(sub.count) else { continue }
+                    scanDir(file, owner: sub, inBackup: inBackup)
+                } else if let bucket = classify(
+                    name: file.lastPathComponent.lowercased(),
+                    owner: owner, inBackup: inBackup) {
+                    record(bucket, file: file)
+                }
+            }
+        }
+        let runtimeRoots = [
+            fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+                .first?.appendingPathComponent(
+                    "TVBox/MobileSpiderConfig/runtime"),
+            fm.urls(for: .cachesDirectory, in: .userDomainMask)
+                .first?.appendingPathComponent("TVBox/MobileSpider/runtime"),
+            fm.urls(for: .cachesDirectory, in: .userDomainMask)
+                .first?.appendingPathComponent(
+                    "TVBox/SpiderGateway/runtime")
+        ].compactMap { $0 }
+        for root in runtimeRoots {
+            let digests = (try? fm.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: [.isDirectoryKey]))
+                ?? []
+            for digest in digests {
+                let isDir = (try? digest.resourceValues(
+                    forKeys: [.isDirectoryKey]))?.isDirectory == true
+                guard isDir else { continue }
+                scanDir(digest, owner: nil,
+                        inBackup: digest.lastPathComponent
+                            == ".config-backup")
+            }
+        }
+        let order = ["本仓", "备份分仓", "封存本仓", "旧池",
+                     "备份根", "别仓", "别仓备份", "封存别仓",
+                     "其他db文件"]
+        let engine = order.map { label in
+            let stat = buckets[label] ?? (0, 0)
+            return "\(label)\(stat.files)文件/键\(stat.keys)"
+        }.joined(separator: " ")
+        // 原生各桶：本仓键数/别桶个数与键数/旧扁平键数。
+        let native = fileStore.bucketKeyCounts()
+        var nativeCurrent = 0
+        var nativeOtherBuckets = 0
+        var nativeOtherKeys = 0
+        var nativeLegacy = 0
+        for (bucket, keys) in native {
+            if bucket == CloudDriveCredentialFileStore.legacyBucket {
+                nativeLegacy = keys
+            } else if bucket == configId {
+                nativeCurrent = keys
+            } else {
+                nativeOtherBuckets += 1
+                nativeOtherKeys += keys
+            }
+        }
+        let committed = ApiConfig.mirroredCommittedConfigId
+        return "引擎[\(engine)] 原生桶[本仓键\(nativeCurrent)"
+            + " 别桶\(nativeOtherBuckets)个/键\(nativeOtherKeys)"
+            + " 旧扁平键\(nativeLegacy)]"
+            + " 当前仓\(configId.isEmpty ? "空" : String(configId.prefix(8)))"
+            + " committed\(committed.isEmpty ? "空" : String(committed.prefix(8)))"
+            + " 跨仓开关\(crossWarehouseRescueEnabled ? "开" : "关")"
+    }
+
+    private static func countJSONKeys(_ object: [String: Any]) -> Int {
+        object.values.reduce(object.count) { total, value in
+            total + ((value as? [String: Any])
+                .map(countJSONKeys) ?? 0)
+        }
     }
 
     /// 引擎配置键别名（归一化后比较：小写、去 _/-/空格）。
@@ -248,7 +397,17 @@ enum CloudDriveCredentialStore {
     static func engineConfigValues(configId: String) -> [String: String] {
         guard !configId.isEmpty else { return [:] }
         let fm = FileManager.default
+        // 备份分仓在隐藏目录 .config-backup 下，枚举器
+        // skipsHiddenFiles 会整棵跳过——此前只写不读、扫描
+        // 候选0 的盲区之一。显式把同接口备份分仓加为根，
+        // 与网关认领候选同口径；别仓备份不扫（隔离）。
+        let backupRoot = fm.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?.appendingPathComponent(
+                "TVBox/MobileSpiderConfig/runtime/.config-backup/"
+                + configId)
         let roots = [
+            backupRoot,
             fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)
                 .first?.appendingPathComponent("TVBox/MobileSpiderConfig"),
             fm.urls(for: .cachesDirectory, in: .userDomainMask)
@@ -256,7 +415,8 @@ enum CloudDriveCredentialStore {
             fm.urls(for: .cachesDirectory, in: .userDomainMask)
                 .first?.appendingPathComponent("TVBox/SpiderGateway/runtime")
         ].compactMap { $0 }
-        var candidates: [(url: URL, size: Int, modified: Date, priority: Int)] = []
+        var candidates: [(url: URL, size: Int, modified: Date,
+                          priority: Int, isRescueCopy: Bool)] = []
         var stats = EngineScanStats()
         for root in roots {
             guard let enumerator = fm.enumerator(
@@ -281,11 +441,17 @@ enum CloudDriveCredentialStore {
                         stats.legacyPool += 1
                     }
                 }
-                // 接口隔离：路径必须含当前接口子目录段。
-                guard file.pathComponents.contains(configId) else { continue }
+                // 接口隔离：路径必须含当前接口子目录段；
+                // 本仓封存 db.json.legacy-claimed-<configId>
+                // 在 digest 目录下、无子目录段，此前扫描与
+                // 旧池计数都看不见，同接口副本纳入候选。
+                let isSealedCurrent =
+                    rawName == "db.json.legacy-claimed-\(configId)"
+                guard file.pathComponents.contains(configId)
+                        || isSealedCurrent else { continue }
                 let name = rawName
                 let ext = file.pathExtension.lowercased()
-                let isDB = name == "db.json"
+                let isDB = name == "db.json" || isSealedCurrent
                 guard isDB || name.hasPrefix("config")
                         || ["json", "db", "txt"].contains(ext),
                       let values = try? file.resourceValues(
@@ -299,9 +465,25 @@ enum CloudDriveCredentialStore {
                     if isDB { stats.oversized += 1 }
                     continue
                 }
+                // 备份分仓/本仓封存是救援副本，与网关认领
+                // 同口径受 mtime 守卫（见下），防删除复活。
+                let isRescueCopy = isSealedCurrent
+                    || file.pathComponents.contains(".config-backup")
                 candidates.append((file, size,
                                    values.contentModificationDate ?? .distantPast,
-                                   isDB ? 0 : (name.hasPrefix("config") ? 1 : 2)))
+                                   isDB ? 0 : (name.hasPrefix("config") ? 1 : 2),
+                                   isRescueCopy))
+            }
+        }
+        // 防删除复活：用户在配置中心删 cookie 后引擎落盘，
+        // 本仓 db 比救援副本新，副本里的旧值不许再被扫出；
+        // 本仓 db 缺失或副本不旧于本仓时才用副本救援。
+        let newestWarehouseDB = candidates
+            .filter { !$0.isRescueCopy && $0.priority == 0 }
+            .map(\.modified).max()
+        if let newestWarehouseDB {
+            candidates.removeAll {
+                $0.isRescueCopy && $0.modified < newestWarehouseDB
             }
         }
         // db.json 优先、同级新文件优先；上限 60 个候选防卡。
@@ -541,7 +723,12 @@ struct CloudDriveCredentialFileStore {
         try persist(all)
     }
 
-    private static let legacyBucket = "__legacy__"
+    static let legacyBucket = "__legacy__"
+
+    /// 全仓盘点用：各原生桶键数（不含值、不触发认领迁移）。
+    func bucketKeyCounts() -> [(bucket: String, keys: Int)] {
+        loadAll().map { (bucket: $0.key, keys: $0.value.count) }
+    }
 
     private func loadAll() -> [String: [String: String]] {
         guard let data = try? Data(contentsOf: fileURL) else { return [:] }

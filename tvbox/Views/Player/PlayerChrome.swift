@@ -828,6 +828,13 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     /// 片头/片尾标记与音频模式、设置滑杆共用同一键。
     @State private var skipIntroSeconds = 0
     @State private var skipOutroSeconds = 0
+    /// 片头/片尾设置成功提示：只显「片头已设为 xx:xx」/
+    /// 「片尾已设为 xx:xx」玻璃胶囊，居中上方四分之一
+    /// （弹幕区下方），1.8 秒后淡出。generation 计数
+    /// 驱动 .task(id:) 计时，连续设置（标记/步进连点）
+    /// 文案相同也刷新计时，不被旧计时提前清掉。
+    @State private var skipMarkToastText: String?
+    @State private var skipMarkToastGeneration = 0
     /// 缓冲花瓣宽限：isPreparing 持续满 1.2 秒才显示
     /// （对齐 YMBox），切集 1 秒内出画不闪花瓣。
     @State private var showBufferingPetal = false
@@ -840,6 +847,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     @AppStorage(HawkConfig.SUBTITLE_BOTTOM) private var subtitleBottom = 72.0
     @AppStorage(HawkConfig.SUBTITLE_BG) private var subtitleBG = 0.35
     @AppStorage(HawkConfig.SUBTITLE_DELAY) private var subtitleDelay = 0.0
+    @AppStorage(HawkConfig.SUBTITLE_MAIN_DELAY) private var subtitleMainDelay = 0.0
 
     private var isFullScreen: Bool { context?.isFullScreen == true }
     private var controlsHitTesting: Bool {
@@ -952,10 +960,49 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                                height: proxy.size.height, insets: insets)
                 }
             }
+            .overlay {
+                // 片头/片尾设置成功胶囊：挂弹窗之上（弹窗
+                // 内标记/步进不关窗也要看得见确认），居中
+                // 上方四分之一、弹幕区下方，不挡命中。
+                if let skipMarkToastText,
+                   delayedErrorMessage == nil {
+                    VStack(spacing: 0) {
+                        Spacer()
+                            .frame(height: max(
+                                proxy.size.height * 0.25 - 18,
+                                insets.top + 64))
+                        Text(skipMarkToastText)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .monospacedDigit()
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .glassCapsule(
+                                tint: Color(white: 0.18,
+                                            opacity: 0.55))
+                            .accessibilityLabel(skipMarkToastText)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+            }
             .animation(.easeInOut(duration: 0.25), value: state.showControls)
             .animation(.easeInOut(duration: 0.25), value: state.locked)
             .animation(.easeInOut(duration: 0.2), value: activePopup)
             .animation(.easeInOut(duration: 0.25), value: danmakuStatusToastText)
+            .animation(.easeOut(duration: 0.25), value: skipMarkToastText)
+            // 片头/片尾提示 1.8 秒后淡出：generation 变
+            // 即重计时，连续设置只认最后一次。
+            .task(id: skipMarkToastGeneration) {
+                guard skipMarkToastGeneration > 0 else { return }
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.25)) {
+                    skipMarkToastText = nil
+                }
+            }
             // 弹幕状态限时退场：加载中封顶 8 秒（抓取再慢也
             // 不挂屏，结果到达文案变化会重新闪现）、问题态
             // 6 秒、已加载等常规态 2.5 秒；文案清空立即退。
@@ -1665,7 +1712,8 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         case .quality:
             content += CGFloat(max(context?.qualityOptions.count ?? 1, 1)) * row
         case .skipMark:
-            content += 3 * row
+            // 标记行+时长行 ×2 + 分隔线。
+            content += 4 * row + 12
         case .video:
             if model.playScale != nil, actions.onSelectPlayScale != nil {
                 content += header + CGFloat(PlayScaleMode.allCases.count) * row
@@ -1764,6 +1812,13 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
                 subtitleBG = subtitleBG >= 0.7 ? 0 : subtitleBG + 0.175
                 actions.onInteract()
             }
+            popupRow(title: "主字幕偏移 "
+                     + String(format: "%+.1fs", subtitleMainDelay)
+                     + "（点按 +0.5）", selected: false) {
+                subtitleMainDelay = subtitleMainDelay >= 10 ? -10
+                    : subtitleMainDelay + 0.5
+                actions.onInteract()
+            }
             popupRow(title: "第二字幕延迟 "
                      + String(format: "%+.1fs", subtitleDelay)
                      + "（点按 +0.5）", selected: false) {
@@ -1786,33 +1841,160 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
         }
     }
 
+    /// 片头/片尾弹窗（用户截图口径）：标记片头 /
+    /// 片头时长 − 0s ＋ ×，分隔线，标记片尾 /
+    /// 片尾时长 − 0s ＋ ×。标记与步进都不关窗，
+    /// 标记后可直接 ±1s 微调，成功提示胶囊挂在
+    /// 弹窗之上确认；× 单独清除该项（旧版整行
+    /// 「清空片头/片尾」退役）。片尾值是距尾秒数，
+    /// 与存储/自动切集口径一致。
     @ViewBuilder
     private var skipMarkPopupRows: some View {
-        popupRow(title: "设为片头" + (skipIntroSeconds > 0
-                     ? "（当前 \(Self.clockText(Double(skipIntroSeconds)))）" : ""),
-                 selected: skipIntroSeconds > 0) {
-            skipIntroSeconds = min(max(Int(model.currentTime), 0), 300)
-            actions.onInteract()
-        }
-        popupRow(title: "设为片尾" + (skipOutroSeconds > 0
-                     ? "（当前距尾 \(Self.clockText(Double(skipOutroSeconds)))）" : ""),
-                 selected: skipOutroSeconds > 0) {
-            if model.duration > model.currentTime {
-                skipOutroSeconds = min(
-                    max(Int(model.duration - model.currentTime), 0), 300)
+        skipMarkSection(isIntro: true)
+        Divider().overlay(Color.white.opacity(0.15))
+            .padding(.vertical, 6)
+        skipMarkSection(isIntro: false)
+    }
+
+    @ViewBuilder
+    private func skipMarkSection(isIntro: Bool) -> some View {
+        let seconds = isIntro ? skipIntroSeconds : skipOutroSeconds
+        // 标记行：整行按钮按当前播放点标记。
+        Button {
+            markSkip(isIntro: isIntro)
+        } label: {
+            HStack(spacing: 8) {
+                Text(isIntro ? "标记片头" : "标记片尾")
+                    .font(.system(size: 15,
+                                  weight: seconds > 0
+                                      ? .semibold : .regular))
+                    .foregroundStyle(.white)
+                Spacer(minLength: 0)
+                if seconds > 0 {
+                    Text(Self.clockText(Double(seconds)))
+                        .font(.system(size: 13).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.6))
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(AppTheme.primary)
+                }
             }
-            actions.onInteract()
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(
+                seconds > 0
+                    ? Color.white.opacity(0.10) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 10,
+                                     style: .continuous))
+            .contentShape(Rectangle())
         }
-        popupRow(title: "清空片头/片尾", selected: false) {
-            skipIntroSeconds = 0
-            skipOutroSeconds = 0
+        .buttonStyle(.plain)
+        .accessibilityLabel(isIntro ? "标记片头" : "标记片尾")
+        // 时长行：− 值 ＋ ×，每点 ±1s，× 清除。
+        HStack(spacing: 4) {
+            Text(isIntro ? "片头时长" : "片尾时长")
+                .font(.system(size: 15))
+                .foregroundStyle(.white)
+            Spacer(minLength: 0)
+            skipMarkStepButton(
+                icon: "minus",
+                label: (isIntro ? "片头" : "片尾") + "时长减少1秒",
+                enabled: seconds > 0) {
+                adjustSkip(isIntro: isIntro, delta: -1)
+            }
+            Text("\(seconds)s")
+                .font(.system(size: 15, weight: .medium)
+                    .monospacedDigit())
+                .foregroundStyle(.white)
+                .frame(minWidth: 48)
+                .multilineTextAlignment(.center)
+                .accessibilityLabel(
+                    (isIntro ? "片头" : "片尾")
+                        + "时长\(seconds)秒")
+            skipMarkStepButton(
+                icon: "plus",
+                label: (isIntro ? "片头" : "片尾") + "时长增加1秒",
+                enabled: seconds < 300) {
+                adjustSkip(isIntro: isIntro, delta: 1)
+            }
+            skipMarkStepButton(
+                icon: "xmark",
+                label: "清除" + (isIntro ? "片头" : "片尾"),
+                enabled: seconds > 0) {
+                setSkip(isIntro: isIntro, seconds: 0,
+                        showToast: false)
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .frame(minHeight: 44)
+    }
+
+    private func skipMarkStepButton(
+        icon: String, label: String, enabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.3)
+        .accessibilityLabel(label)
+    }
+
+    /// 按当前播放点标记：片头取已播秒数、片尾取距尾
+    /// 秒数，均钳 0...300。片尾时长未知/已到尾不
+    /// 标记、不提示（旧版静默关窗，用户无从知晓）。
+    private func markSkip(isIntro: Bool) {
+        if isIntro {
+            setSkip(isIntro: true,
+                    seconds: min(max(Int(model.currentTime), 0),
+                                 300),
+                    showToast: true)
+        } else if model.duration > model.currentTime {
+            setSkip(isIntro: false,
+                    seconds: min(
+                        max(Int(model.duration
+                                - model.currentTime), 0),
+                        300),
+                    showToast: true)
+        } else {
             actions.onInteract()
         }
     }
 
+    private func adjustSkip(isIntro: Bool, delta: Int) {
+        let current = isIntro ? skipIntroSeconds
+            : skipOutroSeconds
+        let next = min(max(current + delta, 0), 300)
+        // 步进到 0 等同清除，不弹「已设为 00:00」。
+        setSkip(isIntro: isIntro, seconds: next,
+                showToast: next > 0)
+    }
+
+    private func setSkip(isIntro: Bool, seconds: Int,
+                         showToast: Bool) {
+        if isIntro {
+            skipIntroSeconds = seconds
+        } else {
+            skipOutroSeconds = seconds
+        }
+        actions.onInteract()
+        guard showToast else { return }
+        skipMarkToastText = (isIntro ? "片头已设为 " : "片尾已设为 ")
+            + Self.clockText(Double(seconds))
+        skipMarkToastGeneration += 1
+    }
+
     private static func clockText(_ seconds: Double) -> String {
-        let total = Int(seconds)
-        return String(format: "%d:%02d", total / 60, total % 60)
+        let total = max(0, Int(seconds))
+        return String(format: "%02d:%02d",
+                      total / 60, total % 60)
     }
 
     @ViewBuilder

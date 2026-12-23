@@ -361,6 +361,29 @@ final class PowerDiagnosticMonitor {
         level < 0 ? "未知" : "\(Int((level * 100).rounded()))%"
     }
 
+    /// 掉电速率口径（2026-12-23）：UIDevice 电量粒度粗
+    /// （约 5% 一跳），短会话里一格跳变外推成 299%/小时
+    /// 纯属假象。样本时长不足 10 分钟只报掉电格数、不算
+    /// 速率；充电/已充满时电量变化不代表耗电，同样不算。
+    private static let minimumRateMinutes = 10.0
+
+    private func drainRateText(drained: Double, minutes: Double) -> String {
+        let cells = "掉电\(String(format: "%.0f", drained))格"
+        #if os(iOS)
+        if UIDevice.current.batteryState == .charging
+            || UIDevice.current.batteryState == .full {
+            return cells + " 速率不计(充电中)"
+        }
+        #endif
+        guard minutes >= Self.minimumRateMinutes else {
+            return cells + " 速率样本不足(需≥"
+                + "\(Int(Self.minimumRateMinutes))分钟,现"
+                + "\(String(format: "%.1f", minutes))分钟)"
+        }
+        return cells + " 速率"
+            + "\(String(format: "%.1f", drained / minutes * 60))%/小时"
+    }
+
     private func context() -> Context {
         contextProvider?() ?? Context()
     }
@@ -410,8 +433,8 @@ final class PowerDiagnosticMonitor {
         var drainText = "掉电未知"
         if sessionStartLevel >= 0, level >= 0, minutes > 0.5 {
             let drained = Double(sessionStartLevel - level) * 100
-            drainText = "掉电\(String(format: "%.0f", drained))格"
-                + " 速率\(String(format: "%.1f", drained / minutes * 60))%/小时"
+            drainText = drainRateText(drained: drained,
+                                       minutes: minutes)
         }
         AppDiagnosticStore.shared.appendPowerNote(
             "会话结束 时长\(Int(minutes))分钟 电量\(levelText(level))"
@@ -441,10 +464,10 @@ final class PowerDiagnosticMonitor {
         var drainText = ""
         if let started = sessionStartedAt, sessionStartLevel >= 0,
            level >= 0 {
-            let hours = max(now.timeIntervalSince(started) / 3600, 0.01)
+            let minutes = now.timeIntervalSince(started) / 60
             let drained = Double(sessionStartLevel - level) * 100
-            drainText = " 累计掉电\(String(format: "%.0f", drained))格"
-                + " 速率\(String(format: "%.1f", drained / hours))%/小时"
+            drainText = " 累计"
+                + drainRateText(drained: drained, minutes: minutes)
         }
         AppDiagnosticStore.shared.appendPowerNote(
             "采样 电量\(levelText(level))\(drainText)"

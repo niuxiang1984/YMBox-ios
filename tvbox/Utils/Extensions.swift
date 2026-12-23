@@ -119,6 +119,8 @@ struct HawkConfig {
     static let SUBTITLE_BG = "player_subtitle_bg"
     /// 第二字幕延迟（秒）。
     static let SUBTITLE_DELAY = "player_subtitle_delay"
+    /// 主字幕偏移（秒，+ 提前显示，±10 步进 0.5）。
+    static let SUBTITLE_MAIN_DELAY = "player_subtitle_main_delay"
     /// assrt 在线字幕 token（用户自填，空则只查迅雷）。
     static let ASSRT_TOKEN = "player_assrt_token"
     /// 直播显示时间（默认关，对齐 Android 偏好设置）。

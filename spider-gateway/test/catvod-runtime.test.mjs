@@ -295,3 +295,131 @@ test('claim: rejected legacy files reported with reason', async (t) => {
   assert.equal(result.migrated, false);
   assert.ok(result.rejected.some(r => r.includes('parse-failed')));
 });
+
+test('rescue: same-interface backup warehouse restores missing db', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-rescue-backup-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const aDir = path.join(root, 'digest1', 'aaaa1111');
+  await mkdir(aDir, { recursive: true });
+  // 目标仓空壳，cookie 只在备份分仓（此前只写不读）。
+  await writeFile(path.join(aDir, 'db.json'),
+    JSON.stringify({ defaults: true }));
+  const backupDir = path.join(root, '.config-backup', 'aaaa1111');
+  await mkdir(backupDir, { recursive: true });
+  await writeFile(path.join(backupDir, 'db.json'),
+    JSON.stringify({ quarkCookie: 'backup-login' }));
+  // 别仓备份不许串进来。
+  const otherBackup = path.join(root, '.config-backup', 'bbbb2222');
+  await mkdir(otherBackup, { recursive: true });
+  await writeFile(path.join(otherBackup, 'db.json'),
+    JSON.stringify({ baiduCookie: 'other-login' }));
+  const result = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true });
+  assert.equal(result.migrated, true);
+  assert.deepEqual(JSON.parse(await readFile(path.join(aDir, 'db.json'), 'utf8')),
+    { defaults: true, quarkCookie: 'backup-login' });
+  // 备份源文件原样保留（不封存不删除）。
+  assert.ok(await readFile(path.join(backupDir, 'db.json'), 'utf8'));
+  assert.equal(result.inventory.buckets.backupCurrent.keys, 1);
+  assert.equal(result.inventory.buckets.backupOther.keys, 1);
+});
+
+test('rescue: sealed-current copy restores after target loss', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-rescue-sealed-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const digestDir = path.join(root, 'digest1');
+  const aDir = path.join(digestDir, 'aaaa1111');
+  await mkdir(aDir, { recursive: true });
+  await writeFile(path.join(digestDir, 'db.json.legacy-claimed-aaaa1111'),
+    JSON.stringify({ quarkCookie: 'sealed-login' }));
+  const result = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true });
+  assert.equal(result.migrated, true);
+  assert.deepEqual(JSON.parse(await readFile(path.join(aDir, 'db.json'), 'utf8')),
+    { quarkCookie: 'sealed-login' });
+  assert.ok(await readFile(
+    path.join(digestDir, 'db.json.legacy-claimed-aaaa1111'), 'utf8'));
+  assert.equal(result.inventory.buckets.sealedCurrent.keys, 1);
+});
+
+test('inventory: counts keys per bucket, never leaks values', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-inventory-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const digestDir = path.join(root, 'digest1');
+  await mkdir(path.join(digestDir, 'aaaa1111'), { recursive: true });
+  await mkdir(path.join(digestDir, 'bbbb2222'), { recursive: true });
+  await writeFile(path.join(digestDir, 'aaaa1111', 'db.json'),
+    JSON.stringify({ nested: { a: 1, b: 2 } }));
+  await writeFile(path.join(digestDir, 'bbbb2222', 'db.json'),
+    JSON.stringify({ quarkCookie: 'secret-value' }));
+  await writeFile(path.join(digestDir, 'db.json'),
+    JSON.stringify({ legacy: 1 }));
+  await mkdir(path.join(root, '.config-backup', 'aaaa1111'),
+    { recursive: true });
+  await writeFile(path.join(root, '.config-backup', 'aaaa1111', 'db.json'),
+    JSON.stringify({ quarkCookie: 'secret-value' }));
+  const { inventoryEngineConfig } = await import('../src/catvod-manager.mjs');
+  const inventory = await inventoryEngineConfig(root,
+    { configId: 'aaaa1111' });
+  assert.equal(inventory.buckets.current.keys, 3);
+  assert.equal(inventory.buckets.otherInterface.keys, 1);
+  assert.equal(inventory.buckets.legacyPool.keys, 1);
+  assert.equal(inventory.buckets.backupCurrent.keys, 1);
+  assert.ok(!inventory.summary.includes('secret-value'));
+  assert.ok(inventory.summary.includes('别仓1文件/键1'));
+});
+
+test('cross-warehouse rescue: off by default, copy-only when confirmed on', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-cross-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const digestDir = path.join(root, 'digest1');
+  const aDir = path.join(digestDir, 'aaaa1111');
+  const bDir = path.join(digestDir, 'bbbb2222');
+  await mkdir(aDir, { recursive: true });
+  await mkdir(bDir, { recursive: true });
+  await writeFile(path.join(bDir, 'db.json'),
+    JSON.stringify({ quarkCookie: 'b-login' }));
+  // 默认关：别仓只盘点不合并。
+  const off = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true });
+  assert.equal(off.migrated, false);
+  assert.equal(off.crossWarehouse.executed, false);
+  assert.equal(off.inventory.buckets.otherInterface.keys, 1);
+  await assert.rejects(readFile(path.join(aDir, 'db.json'), 'utf8'));
+  // 开关开但未确认：不执行。
+  const unconfirmed = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', allowCrossWarehouseRescue: true });
+  assert.equal(unconfirmed.migrated, false);
+  assert.equal(unconfirmed.crossWarehouse.executed, false);
+  // 开关开且已确认：复制缺项，源仓原样保留。
+  const on = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true,
+      allowCrossWarehouseRescue: true });
+  assert.equal(on.migrated, true);
+  assert.equal(on.crossWarehouse.candidates, 1);
+  assert.deepEqual(JSON.parse(await readFile(path.join(aDir, 'db.json'), 'utf8')),
+    { quarkCookie: 'b-login' });
+  assert.deepEqual(JSON.parse(await readFile(path.join(bDir, 'db.json'), 'utf8')),
+    { quarkCookie: 'b-login' });
+});
+
+test('rescue: newer target wins, deleted cookie not resurrected', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-rescue-mtime-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const aDir = path.join(root, 'digest1', 'aaaa1111');
+  await mkdir(aDir, { recursive: true });
+  const backupDir = path.join(root, '.config-backup', 'aaaa1111');
+  await mkdir(backupDir, { recursive: true });
+  await writeFile(path.join(backupDir, 'db.json'),
+    JSON.stringify({ quarkCookie: 'deleted-login' }));
+  // 用户在配置中心删除后引擎落盘：目标仓更新且无 cookie。
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await writeFile(path.join(aDir, 'db.json'),
+    JSON.stringify({ defaults: true }));
+  const result = await migrateEngineConfig(root, aDir,
+    { configId: 'aaaa1111', claimConfirmed: true });
+  assert.equal(result.migrated, false);
+  assert.deepEqual(JSON.parse(await readFile(path.join(aDir, 'db.json'), 'utf8')),
+    { defaults: true });
+  assert.ok(result.rejected.some(r => r.includes('older-than-target')));
+});

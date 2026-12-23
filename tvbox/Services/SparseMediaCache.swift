@@ -1256,6 +1256,75 @@ final class SparseMediaCache: @unchecked Sendable {
 
     private var demandMissLogAt = Date.distantPast
 
+    /// 预载让路取消日志去重状态（签名→上次日志时刻
+    /// +抑制条数）：同块 0 字节被领先见底/正式未命
+    /// 中反复真停时，取消日志十几条刷屏把真因冲掉
+    /// （项5b）。同签名 10 秒一条，下一条附抑制数。
+    private var yieldLogState: [String: (at: Date, suppressed: Int)] = [:]
+
+    /// 让路日志是否到期（纯函数）：无记录/满间隔才记。
+    static func yieldLogDue(lastLogAt: Date?, now: Date,
+                            interval: TimeInterval = 10) -> Bool {
+        guard let lastLogAt else { return true }
+        return now.timeIntervalSince(lastLogAt) >= interval
+    }
+
+    /// 同块 0 字节连取消退避（纯函数）：第一次取消
+    /// 多半是正式真需要上游，短退避 2 秒；连取消
+    /// 说明健康门与真停口径打架（预缓存已完成豁免
+    /// 让路、领先见底每 tick 真停），逐级拉长到
+    /// 30 秒封顶，不再刚重启就被掐、0 字节空转。
+    /// 退避中正式恢复健康/切集提升即提前结束
+    /// （preloadCancelBackoffShouldEnd），不拖预载。
+    static func preloadYieldCancelBackoff(
+        consecutiveZeroByteCancels: Int) -> TimeInterval {
+        switch consecutiveZeroByteCancels {
+        case ..<1: return 0
+        case 1: return 2
+        case 2: return 5
+        case 3: return 10
+        case 4: return 20
+        default: return 30
+        }
+    }
+
+    /// 让路取消/暂停日志节流：同签名 10 秒一条，
+    /// 抑制条数附在下一条尾部，诊断仍可对账次数。
+    func logYieldThrottled(signature: String, message: String) {
+        lock.lock()
+        let now = Date()
+        // 签名含集键+块号，长会话防无界增长：
+        // 满 256 条整表清，至多多记一条日志。
+        if yieldLogState[signature] == nil,
+           yieldLogState.count >= 256 {
+            yieldLogState.removeAll()
+        }
+        let state = yieldLogState[signature]
+        guard Self.yieldLogDue(lastLogAt: state?.at, now: now) else {
+            yieldLogState[signature] = (
+                at: state?.at ?? now,
+                suppressed: (state?.suppressed ?? 0) + 1)
+            lock.unlock()
+            return
+        }
+        let suppressed = state?.suppressed ?? 0
+        yieldLogState[signature] = (at: now, suppressed: 0)
+        lock.unlock()
+        log(message + (suppressed > 0
+            ? "（同类让路日志节流抑制\(suppressed)条）" : ""))
+    }
+
+    /// 同块退避提前结束判定：已切集提升为正式目标、
+    /// 正式已暂停、或正式领先恢复 >=8 秒且不卡顿
+    /// 时不再等退避，预载立即续拉。
+    private func preloadCancelBackoffShouldEnd(key: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if key == promotedPreloadKey { return true }
+        guard prefetchPlaying else { return true }
+        return !playbackStruggling
+            && (playbackBufferAheadSeconds ?? 0) >= 8
+    }
+
     /// 未命中是否武装独占窗口：三条件全满足才独占
     /// 让路（停远端预缓存+派发排到窗后+1 路
     /// 256KB/s）：
@@ -1417,6 +1486,23 @@ final class SparseMediaCache: @unchecked Sendable {
                     armsExclusive: armsExclusive))
             preloadYielding = true
         }
+        // 备机 demand 未命中（项3）：备机经代理 load
+        // 在片头落点等处未命中时，宿主续拉 4 路不限
+        // 速正抢同一 spider 单连接，备机块排队到
+        // No response 回退直连。备机需求优先于同集
+        // 续拉：真停同集预载块（未命中同块除外，
+        // demand 随后单飞加入该块不白取消）并短
+        // 保持让路 3 秒，备机缓冲完未命中停了续拉
+        // 自行恢复。已切集提升的集是正式播放，
+        // 不走此路（cancel 侧同样排除提升集）。
+        let isPreloadTargetMiss = formalKey != key
+            && key != promotedPreloadKey
+        if isPreloadTargetMiss {
+            preloadMissHoldUntil = max(
+                preloadMissHoldUntil,
+                Date().addingTimeInterval(3))
+            preloadYielding = true
+        }
         if armsExclusive {
             demandMissHoldUntil = Date().addingTimeInterval(10)
             // 预缓存派发节拍排到独占窗口后，防真停
@@ -1435,10 +1521,21 @@ final class SparseMediaCache: @unchecked Sendable {
         let isFormalKey = formalKey == key
         let playheadFraction = lastPrefetchRequest?.fraction
         lock.unlock()
+        if isPreloadTargetMiss {
+            let stopped = cancelPreloadOwnedFlights(
+                onlyKey: key, excludingIndex: index)
+            if stopped > 0 {
+                logYieldThrottled(
+                    signature: "standbyDemandMissYield",
+                    message: "备机未命中 宿主续拉让路真停\(stopped)块 块\(index)")
+            }
+        }
         if yieldsPreload, !armsExclusive {
             let stopped = cancelPreloadOwnedFlights()
             if stopped > 0 {
-                log("正式未命中 非独占 预载让路真停\(stopped)块 块\(index)")
+                logYieldThrottled(
+                    signature: "demandMissNonExclusiveYield",
+                    message: "正式未命中 非独占 预载让路真停\(stopped)块 块\(index)")
             }
         }
         if armsExclusive {
@@ -1461,8 +1558,10 @@ final class SparseMediaCache: @unchecked Sendable {
             let farStopped = cancelFarPrefetchFlights(
                 formalKey: key, missIndex: index)
             if stopped > 0 || farStopped > 0 {
-                log("正式未命中 独占上游 预载真停\(stopped)块"
-                    + " 远端预缓存真停\(farStopped)块 块\(index)")
+                logYieldThrottled(
+                    signature: "demandMissExclusiveYield",
+                    message: "正式未命中 独占上游 预载真停\(stopped)块"
+                        + " 远端预缓存真停\(farStopped)块 块\(index)")
             }
             if !extended {
                 startHoleFillIfNeeded(key: key, missIndex: index,
@@ -2209,8 +2308,13 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 预载 10% 全速起卡约 10 秒）。被取消的续拉在
     /// prefetchHeadBlocks 内识别为让路暂停、恢复后
     /// 重拉同块，不当失败断续拉。
+    /// onlyKey/excludingIndex：备机 demand 未命中只
+    /// 停同集续拉、且不取消未命中同块（demand 随
+    /// 后单飞加入该块，取消只会白重拉一遍）。
     @discardableResult
-    private func cancelPreloadOwnedFlights() -> Int {
+    private func cancelPreloadOwnedFlights(
+        onlyKey: String? = nil,
+        excludingIndex: Int64? = nil) -> Int {
         lock.lock()
         var tasks: [Task<BlockFetchOutcome, Never>] = []
         for (flightKey, flight) in inflightBlocks
@@ -2219,6 +2323,15 @@ final class SparseMediaCache: @unchecked Sendable {
             && !(promotedPreloadKey.map {
                 flightKey.hasPrefix($0 + "|")
             } ?? false) {
+            if let onlyKey,
+               !flightKey.hasPrefix(onlyKey + "|") {
+                continue
+            }
+            if let excludingIndex,
+               flightKey.split(separator: "|").last
+                   .flatMap({ Int64($0) }) == excludingIndex {
+                continue
+            }
             tasks.append(flight.task)
             inflightBlocks.removeValue(forKey: flightKey)
         }
@@ -2662,8 +2775,12 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 预载拉满切集仍缓冲（19:49 诊断第 2 集
     /// 窗口起始块 42、实际落点块 34/35）。
     /// 连头连续拉，落点在 150MB 内必然命中；
-    /// 首段 16MB 同样从头连续，续拉补齐到
-    /// 150MB（已落盘块复用计数不重拉）。
+    /// 首段 16MB 从头连续外加落点窗口 ±1 块
+    /// （项3：片头 300 秒落点远在 16MB 外，备机
+    /// load 落点现拉抢 spider No response；
+    /// 窗口只作首段补充不替代连头，估偏由续拉
+    /// 连头补齐兜底），续拉补齐到目标
+    /// （已落盘块复用计数不重拉）。
     /// 预载拉块路数：首段单路（限速线多连接瓜分
     /// 带宽、整块凑不满），续拉 4 路冲总量。
     static func preloadLanes(initialSegment: Bool) -> Int {
@@ -2677,6 +2794,61 @@ final class SparseMediaCache: @unchecked Sendable {
             (Int64(byteLimit) + blockSize - 1) / blockSize, 1)
         let lastIndex = (total - 1) / blockSize
         return Array(0..<min(budget, lastIndex + 1))
+    }
+
+    /// 首段落点窗口块（项3）：片头点字节位置按
+    /// 总长×片头秒/估算时长（本集时长估下一集）
+    /// 定位，取落点块 ±1。旧首段只连头拉 16MB，
+    /// 片头 300 秒落点远在 16MB 外，备机 load 在
+    /// 落点未命中现拉、与宿主续拉/正式播放抢
+    /// spider 单连接 No response 回退直连，续拉
+    /// 又被防双拉停掉只剩 16MB。落点窗口先落盘，
+    /// 备机 load 头/尾/落点全命中缓存不现拉。
+    /// 估算误差由 ±1 块（12MB 窗）吸收一部分，
+    /// 变码率大偏差仍可能偏出窗外，续拉补齐兜底；
+    /// 片头为 0/时长未知/落点已在首段内不加块。
+    static func preloadLandingBlockIndices(
+        total: Int64, introSeconds: Int,
+        estimatedDurationSeconds: Double) -> [Int64] {
+        guard total > 0, introSeconds > 0,
+              estimatedDurationSeconds > Double(introSeconds)
+        else { return [] }
+        let landingByte = Double(total)
+            * Double(introSeconds) / estimatedDurationSeconds
+        let landing = Int64(landingByte) / blockSize
+        let lastIndex = (total - 1) / blockSize
+        return [landing - 1, landing, landing + 1]
+            .filter { $0 >= 0 && $0 <= lastIndex }
+    }
+
+    /// 首段工作序（纯函数）：头块→尾块→落点窗口
+    /// →其余连头块。单路串行时切集提前消费也先
+    /// 有容器头/尾索引/起播落点；落点已在连头
+    /// 计划内时退回连头+尾块原序不重复拉。
+    static func preloadInitialWorkIndices(
+        total: Int64, byteLimit: Int, introSeconds: Int,
+        estimatedDurationSeconds: Double) -> [Int64] {
+        let base = preloadBlockIndices(
+            total: total, byteLimit: byteLimit)
+        guard total > 0, !base.isEmpty else { return base }
+        let lastIndex = (total - 1) / blockSize
+        let landing = preloadLandingBlockIndices(
+            total: total, introSeconds: introSeconds,
+            estimatedDurationSeconds: estimatedDurationSeconds)
+            .filter { !base.contains($0) && $0 != lastIndex }
+        guard !landing.isEmpty else {
+            return base.contains(lastIndex)
+                ? base : base + [lastIndex]
+        }
+        var work: [Int64] = []
+        func appendUnique(_ index: Int64) {
+            if !work.contains(index) { work.append(index) }
+        }
+        appendUnique(base[0])
+        appendUnique(lastIndex)
+        landing.forEach(appendUnique)
+        base.forEach(appendUnique)
+        return work
     }
 
     /// 预载片头走稀疏缓存块：已落盘块直接复用计数，
@@ -2694,6 +2866,8 @@ final class SparseMediaCache: @unchecked Sendable {
         endFraction: Double = 1,
         stopAtCacheLimit: Bool = false,
         yieldUntilHealthy: Bool = false,
+        introSeconds: Int = 0,
+        estimatedDurationSeconds: Double = 0,
         onProgress: (@Sendable (Int, Int64) -> Void)? = nil
     ) async -> Int {
         guard let upstream = URL(string: upstreamString) else { return 0 }
@@ -2720,19 +2894,28 @@ final class SparseMediaCache: @unchecked Sendable {
             ? Int(Double(total)
                   * min(max(endFraction, 0), 1))
             : byteLimit
+        let planByteLimit = min(byteLimit, max(endBytes, 0))
         let plan = Self.preloadBlockIndices(
-            total: total,
-            byteLimit: min(byteLimit, max(endBytes, 0)))
-        log("预载连头连续 计划块\(plan.count) 起始块0 目标\(byteLimit / 1024 / 1024)MB")
-        // 并行拉块（2026-12-21 18:47 诊断）：旧版
-        // 首段 4 块串行，百度单连接慢时 2 分钟没
-        // 拉完首段、片尾等待超时转正式解析。改
-        // 4 路并行（同预缓存并发），尾块并入计划
-        // 一起拉；让路真停仍可取消在途块，正式
-        // 不健康时各路回让路等待重拉。
-        var work = plan
-        let lastIndex = (total - 1) / Self.blockSize
-        if !work.contains(lastIndex) { work.append(lastIndex) }
+            total: total, byteLimit: planByteLimit)
+        // 首段加片头落点窗口（项3，见
+        // preloadInitialWorkIndices）：备机 load
+        // 落点命中缓存不现拉抢 spider；续拉仍连头
+        // 连续补齐，落点块已落盘复用计数不重拉。
+        var work: [Int64]
+        if initialSegment {
+            work = Self.preloadInitialWorkIndices(
+                total: total, byteLimit: planByteLimit,
+                introSeconds: introSeconds,
+                estimatedDurationSeconds:
+                    estimatedDurationSeconds)
+        } else {
+            work = plan
+            let lastIndex = (total - 1) / Self.blockSize
+            if lastIndex >= 0, !work.contains(lastIndex) {
+                work.append(lastIndex)
+            }
+        }
+        log("预载连头连续 计划块\(plan.count) 工作块\(work.count) 起始块0 目标\(byteLimit / 1024 / 1024)MB\(initialSegment && introSeconds > 0 ? " 片头落点\(introSeconds)s估时长\(Int(estimatedDurationSeconds))s" : "")")
         // 首段单路串行（20:35 诊断后用户定）：百度
         // 限速总带宽被多连接瓜分，118 秒无一整块
         // 落盘记 0KB。单路把全部带宽给块 0，首块
@@ -2871,6 +3054,9 @@ final class SparseMediaCache: @unchecked Sendable {
             onPartial?(storedPartialBytes())
         }
         var blockRounds = 0
+        // 同块 0 字节连取消计数（项5b）：有新字节
+        // 进账即清零，只对零进账空转退避。
+        var consecutiveZeroByteCancels = 0
         while true {
             if yieldToFormalPlayback {
                 var waited: TimeInterval = 0
@@ -2891,7 +3077,9 @@ final class SparseMediaCache: @unchecked Sendable {
                       waited < waitCap,
                       !Task.isCancelled {
                     if waited == 0 {
-                        log("预载续拉让路正式播放 暂停续拉")
+                        logYieldThrottled(
+                            signature: "preloadYieldWait-\(key)-\(index)",
+                            message: "预载续拉让路正式播放 暂停续拉 块\(index)")
                     }
                     try? await Task.sleep(
                         nanoseconds: 500_000_000)
@@ -2902,6 +3090,7 @@ final class SparseMediaCache: @unchecked Sendable {
                 return (storedPartialBytes(), nil, true)
             }
             let blockStartedAt = Date()
+            let bytesBeforeAttempt = storedPartialBytes()
             let (outcome, _) = await fetchBlock(
                 key: key, index: index, expected: expected,
                 upstream: upstream, headers: headers,
@@ -2922,9 +3111,44 @@ final class SparseMediaCache: @unchecked Sendable {
                 if Task.isCancelled || !yieldToFormalPlayback {
                     return (storedPartialBytes(), nil, true)
                 }
-                log("预载在途块被卡顿让路取消 块\(index) "
-                    + "已收\(outcome.data.count)/\(expected)字节 "
-                    + "部分块已存恢复后续拉")
+                // 项5b：同块 0 新字节反复被真停时旧版
+                // 立即 continue 重拉、健康 tick 再掐，
+                // 十几条取消日志刷屏且上游空转。日志
+                // 同块去重，零进账连取消逐级退避
+                // （2/5/10/20/30 秒），正式恢复健康/
+                // 切集提升提前结束退避；有新字节进账
+                // 说明上游在给数据，清零不退避。
+                let newBytes = max(
+                    Int64(outcome.data.count)
+                        - bytesBeforeAttempt, 0)
+                if newBytes == 0 {
+                    consecutiveZeroByteCancels += 1
+                } else {
+                    consecutiveZeroByteCancels = 0
+                }
+                let cancelBackoff =
+                    Self.preloadYieldCancelBackoff(
+                        consecutiveZeroByteCancels:
+                            consecutiveZeroByteCancels)
+                logYieldThrottled(
+                    signature: "preloadBlockYieldCancel-\(key)-\(index)",
+                    message: "预载在途块被卡顿让路取消 块\(index) "
+                        + "已收\(outcome.data.count)/\(expected)字节 "
+                        + "部分块已存恢复后续拉"
+                        + (consecutiveZeroByteCancels > 1
+                            ? " 同块0字节连取消\(consecutiveZeroByteCancels)次 退避\(Int(cancelBackoff))s"
+                            : ""))
+                if cancelBackoff > 0 {
+                    var slept: TimeInterval = 0
+                    while slept < cancelBackoff,
+                          !Task.isCancelled,
+                          !preloadCancelBackoffShouldEnd(
+                            key: key) {
+                        try? await Task.sleep(
+                            nanoseconds: 500_000_000)
+                        slept += 0.5
+                    }
+                }
                 continue
             }
             if Int64(outcome.data.count) == expected {
@@ -4231,7 +4455,9 @@ final class SparseMediaCache: @unchecked Sendable {
             // 全速续拉仍占同一上游，正式恢复被拖住。
             let stopped = cancelPreloadOwnedFlights()
             if stopped > 0 {
-                log("正式播放卡顿 预载在途块真停 \(stopped)块")
+                logYieldThrottled(
+                    signature: "strugglingPreloadStop",
+                    message: "正式播放卡顿 预载在途块真停 \(stopped)块")
             }
             schedulePrefetchResumeRetry()
             return
@@ -4243,7 +4469,9 @@ final class SparseMediaCache: @unchecked Sendable {
            let ahead = bufferAheadSeconds, ahead < 4 {
             let stopped = cancelPreloadOwnedFlights()
             if stopped > 0 {
-                log("正式领先见底 预载在途块真停 \(stopped)块 领先\(String(format: "%.1f", ahead))s")
+                logYieldThrottled(
+                    signature: "lowAheadPreloadStop",
+                    message: "正式领先见底 预载在途块真停 \(stopped)块 领先\(String(format: "%.1f", ahead))s")
             }
         }
         if changed, running {
@@ -5819,6 +6047,15 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
     /// 经自家代理拉分片时代理侧已计上游流量，
     /// 本地回环字节不再重复计（网速显示翻倍）。
     private let countUpstream: Bool
+    /// 原请求头（含 Range/UA/Cookie）：重定向时
+    /// 显式重新带上。spider 回环代理常 302 到
+    /// 百度 CDN，URLSession 跨域重定向可能丢手工
+    /// 头/Range，落点无头拒答或回 200 整文件被
+    /// require206 取消，表现即代理 Range 无响应；
+    /// DirectProxyStream 一直显式重带，本拉取器
+    /// 此前只靠系统保留、与类注释口径不符（项3
+    /// 代码层核查）。
+    let requestHeaders: [String: String]
     private var paceStartedAt: Date?
     private var paceSuspended = false
     private var task: URLSessionDataTask?
@@ -5849,13 +6086,32 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
                  expectedRangeStart: Int64? = nil,
                  onChunk: ((Data) -> Void)?,
                  paceRate: (() -> Double?)? = nil,
-                 countUpstream: Bool = true) {
+                 countUpstream: Bool = true,
+                 requestHeaders: [String: String] = [:]) {
         self.cap = cap
         self.require206 = require206
         self.expectedRangeStart = expectedRangeStart
         self.onChunk = onChunk
         self.paceRate = paceRate
         self.countUpstream = countUpstream
+        self.requestHeaders = requestHeaders
+    }
+
+    /// 重定向请求构造（纯函数）：落自家代理不跟
+    /// 随（防环）返回 nil；其余把原请求头含
+    /// Range 显式重带到落点，与 DirectProxyStream
+    /// 同口径。spider 回环落点正常放行。
+    static func redirectRequest(
+        _ request: URLRequest,
+        headers: [String: String]) -> URLRequest? {
+        guard !(request.url.map {
+            PrebufferCacheService.isOwnProxyURL($0.absoluteString)
+        } ?? false) else { return nil }
+        var redirected = request
+        for (name, value) in headers {
+            redirected.setValue(value, forHTTPHeaderField: name)
+        }
+        return redirected
     }
 
     static func fetch(request: URLRequest, cap: Int,
@@ -5905,7 +6161,8 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
             expectedRangeStart: expectedRangeStart,
             onChunk: onChunk,
             paceRate: paceRate,
-            countUpstream: countUpstream)
+            countUpstream: countUpstream,
+            requestHeaders: request.allHTTPHeaderFields ?? [:])
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let task = sharedSession.dataTask(with: request)
@@ -6110,13 +6367,8 @@ final class RangeBlockFetcher: NSObject, URLSessionDataDelegate,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        guard !(request.url.map {
-            PrebufferCacheService.isOwnProxyURL($0.absoluteString)
-        } ?? false) else {
-            completionHandler(nil)
-            return
-        }
-        completionHandler(request)
+        completionHandler(Self.redirectRequest(
+            request, headers: requestHeaders))
     }
 }
 
@@ -6180,10 +6432,12 @@ final class RangeBlockRouter: NSObject, URLSessionDataDelegate,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        guard !(request.url.map {
-            PrebufferCacheService.isOwnProxyURL($0.absoluteString)
-        } ?? false) else { completionHandler(nil); return }
-        completionHandler(request)
+        // 共享 session 的实际重定向回调在此：按
+        // task 找回 fetcher 原请求头重带（含
+        // Range），spider 302 到百度落点不丢头。
+        let headers = fetcher(for: task)?.requestHeaders ?? [:]
+        completionHandler(RangeBlockFetcher.redirectRequest(
+            request, headers: headers))
     }
 }
 

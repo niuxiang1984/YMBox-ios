@@ -77,9 +77,11 @@ struct CloudDriveSettingsView: View {
     /// 事实源，原生页不再编辑/保存，避免双轨凭据互相顶替。
     private func credentialRow(_ provider: CloudDriveProvider) -> some View {
         let _ = refreshToken
-        let presence = provider.credential == nil
-            ? (configured: false, source: "无需登录凭据")
-            : CloudDriveCredentialStore.presence(for: provider)
+        // 单源口径：含 123 在内都以配置中心引擎 db 为准
+        // 展示（此前 123 因无原生凭据字段恒报无需登录，
+        // 配置中心配了也看不见，与诊断口径不一致）。
+        let presence = CloudDriveCredentialStore.presence(
+            for: provider)
         return HStack {
             Text(provider.title)
                 .foregroundColor(.primary)

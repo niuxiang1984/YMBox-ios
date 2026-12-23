@@ -521,8 +521,9 @@ final class PrebufferCacheService {
               waited < waitCap,
               !Task.isCancelled {
             if waited == 0 {
-                AppDiagnosticStore.shared.appendCacheNote(
-                    "HLS预载让路正式播放 暂停预拉")
+                SparseMediaCache.shared.logYieldThrottled(
+                    signature: "hlsPreloadYieldWait-\(key)",
+                    message: "HLS预载让路正式播放 暂停预拉")
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
             waited += 0.5

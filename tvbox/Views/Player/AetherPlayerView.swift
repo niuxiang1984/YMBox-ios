@@ -15,7 +15,7 @@ import AppKit
 
 // MARK: - AetherEngine 内核（ae-trial 分支，替换 KSPlayer 2.3.4）
 //
-// AetherEngine 7.82.0：全 app 单例引擎（官方口径 one engine per
+// AetherEngine 7.85.0：全 app 单例引擎（官方口径 one engine per
 // app），内联/全屏/直播/下载共用同一引擎，控制器以 ownership
 // 区分当前会话。失败口径：单发直连，不照搬 KS 三级重试梯队/
 // 8 秒看门狗（重复消费一次性地址）；失败明确报错 + 诊断
@@ -48,6 +48,9 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published var subtitleTracks: [PlayerTrackChoice] = []
     @Published var selectedSubtitleTrackID: Int?
     @Published private(set) var subtitleCues: [SubtitleCue] = []
+    /// 字幕渲染时钟：source PTS 轴（cue 原始时间轴），
+    /// 与 currentTimeSeconds 的 presentation 轴不同。
+    @Published private(set) var subtitleSourceTime: Double = 0
     @Published var isAudioOnly = false
     /// 当前 load 已出首帧的地址（详情页据此确认播放成功才写继续观看）。
     @Published private(set) var firstFrameURLString: String?
@@ -100,10 +103,10 @@ final class AetherPlayerSessionController: ObservableObject {
     private var subtitleAutoNote = "自动选轨 未起播"
     /// 字幕诊断补层（2026-12-22）：轨首次发布时间（相对
     /// 本集 load 起点）、选轨结果。native 轨数/字体附件数
-    /// 在 updateSubtitleDiagnostic 现读引擎。AE 7.82 未
-    /// 暴露 isLoadingSubtitles/isSubtitleActive（7.81 包
-    /// 符号串无此二名），active 由当前轨推导、loading
-    /// 记未暴露，不编造。
+    /// 在 updateSubtitleDiagnostic 现读引擎。AE 7.85
+    /// 文档已暴露 $isLoadingSubtitles/$isSubtitleActive，
+    /// loading 现读引擎，active 仍由当前轨推导（与
+    /// 拦截清除口径一致）。
     private var subtitleTracksPublishedAt: Date?
     private var subtitleSelectNote = "选轨结果 未选"
     /// native 轨/字体附件计数：sink 传值存下再写诊断。
@@ -118,23 +121,73 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 偏好传空），迫使引擎 load 期枚举文本轨；我们备机
     /// 此前提前量 0+恒跳附件+偏好条件发，会话在错参数
     /// 下出生、接管后改回未必重新发布轨，轨恒 0 嫌疑。
-    /// 提前量取与正式路径一致的 30/10，不学 UZN 恒
+    /// 提前量 active 15（过滤正修后降下限，见
+    /// activeSubtitleCues），不学 UZN 恒
     /// 默认 60：第二 demuxer 领先减半，用户担心备机
     /// 卡顿，接入时机/续拉/让路一概不动。native 偏好
     /// 仅开字幕/有外挂时下发：它决定 DEFAULT=YES
     /// rendition，未开字幕也下发可能被 AVKit 自动渲染
     /// 破默认关、与宿主 overlay 双字幕；未开时传空学
-    /// ReelFlow，prepare 本身仍开作轨枚举刺激。eager
+    /// ReelFlow；prepare 后全关止血见下回归定性。eager
     /// 恒 false 学 ReelFlow，rendition 首次选中才填充，
-    /// load 期不预拉全部字幕 reader。直播不开 prepare：
-    /// 直播 HLS rendition 形态未验，不动直播链。
+    /// load 期不预拉全部字幕 reader。
+    /// AE 7.85 适配（2026-12-23 查官方 changelog/API）：
+    /// maximumSubtitleOffsetSeconds 与
+    /// skipsContainerAttachments 均未改名/移除，前者
+    /// 仍是引擎属性（同时设 delay/advance 两向、每边
+    /// 至少 15s，故未开档设 10 实际下限 15），15/10
+    /// 语义原样保留；后者仍是 LoadOptions 字段。
+    /// sharesSourceBytes（7.85 新增，默认关）正式+备机
+    /// VOD 恒开：字幕前向预取/native reader/附件读/
+    /// I-frame/重开与播放 reader 共享已拉字节，同一
+    /// 区间只过一次上游（官方 18Mbit/s 字幕+seek
+    /// 实测 290MB→210MB、卡顿 27.0s→9.2s）。内存
+    /// 上限 sourceByteStoreMemoryBytes 不设走默认
+    /// 64MiB/会话（iOS），淘汰块落 session 缓存目录
+    /// 占其预算、段优先；正式+备机并存最坏两份上限
+    /// 128MiB 常驻（备机暂停待命实际只占片头附近，
+    /// 后台 teardown 清空），真机盯内存峰值。直播
+    /// 文档明示忽略该选项，不下发免会话身份字段
+    /// 无谓变化（shares 是 load 身份字段，reload
+    /// 改它会被拒，两条 load 路径必须同口径）。
+    /// 字幕开/有外挂时 sourceTailPrefetchBytes 给
+    /// 512KiB（7.83 新增，默认尾读 64KB、上限
+    /// 4MB；官方口径 512KiB 覆盖 3 小时 1 关键帧/秒
+    /// 的 MKV Cues 索引），尾部索引与头并行拉，
+    /// 字幕 reader seek/预取少一次串行尾读；代价
+    /// 每次 open 多拉至多 512KiB 与头抢慢链路，
+    /// 故仅字幕 active 时开，未开走默认 64KB。
+    /// prepare 全关止血（2026-12-23 回归定性）：
+    /// e16ee37 字幕批正式+备机同开 prepareNative-
+    /// Subtitles 后备机全灭（详情/下一集/短剧/百度
+    /// 全 No response，正式经代理亦失败、绕代理
+    /// 直连 149ms）。prepare 把 AE 切 master 路由、
+    /// load 期并发 reader 变多，自家缓存代理探活
+    /// 无单飞/单飞锁/整块现拉不承受并发 demand；
+    /// UZN 同开 prepare 但备机直连引擎、无自家
+    /// 代理这一跳故不触发。关 prepare 只丢 native
+    /// rendition（PiP/AirPlay native 字幕暂缺，
+    /// 回 39a850e 现状），overlay 轨列表靠探针+
+    /// 提前量+偏好语言保留。代理并发修好前勿重开。
+    /// inactive 附件评估：native 偏好空
+    /// 时无 DEFAULT rendition、overlay 自动选轨被
+    /// sink 拦截，附件本身不触发渲染，不跳附件
+    /// 不破默认关；但官方明示跳附件只空
+    /// fontAttachments/封面，轨/索引/包不变，不跳
+    /// 无轨发现收益，只为中途开字幕预拉数十 MB
+    /// 字体（第二 reader 与播放抢链路）。故
+    /// inactive 保持跳附件省流量/电量，active
+    /// 不跳保 ASS 字体。
     struct SubtitleLoadPolicy: Equatable {
+        var isActive: Bool
         var advanceSeconds: Double
         var skipsContainerAttachments: Bool
         var preferredLanguages: [String]
         var nativePreferredLanguages: [String]
         var prepareNativeSubtitles: Bool
         var eagerNativeSubtitleReaders: Bool
+        var sharesSourceBytes: Bool
+        var sourceTailPrefetchBytes: Int?
     }
 
     nonisolated static func subtitleLoadPolicy(
@@ -143,12 +196,97 @@ final class AetherPlayerSessionController: ObservableObject {
         let active = wanted || hasExternal
         let languages = ["zh-Hans", "zh", "chi", "en"]
         return SubtitleLoadPolicy(
-            advanceSeconds: active ? 30 : 10,
+            isActive: active,
+            advanceSeconds: active ? 15 : 10,
             skipsContainerAttachments: !active,
             preferredLanguages: languages,
             nativePreferredLanguages: active ? languages : [],
-            prepareNativeSubtitles: !isLive,
-            eagerNativeSubtitleReaders: false)
+            prepareNativeSubtitles: false,
+            eagerNativeSubtitleReaders: false,
+            sharesSourceBytes: !isLive,
+            sourceTailPrefetchBytes:
+                active && !isLive ? 512 * 1024 : nil)
+    }
+
+    /// overlay 按时间过滤（2026-12-23 正修）：AE
+    /// subtitleCues 是含提前窗口的列表（cue 原始
+    /// source PTS），宿主必须按 sourceTime 过滤
+    /// start<=sourceTime+偏移<end 再渲染。旧版显
+    /// cues.last+7s 到期，显示的是窗口末端未来句
+    /// 或滞留旧句，用户实证与声音完全不对。内容
+    /// 身份去重防 seek 回放重发同句堆叠（同刻不同
+    /// 文本的双说话人保留）；bitmap 同口径，图片
+    /// 以 cgImage 身份判重。过滤正确后提前量只
+    /// 影响偏移可调范围，active 档降 15 下限省
+    /// 第二 reader 带宽。
+    nonisolated static func activeSubtitleCues(
+        _ cues: [SubtitleCue], sourceTime: Double,
+        offset: Double) -> [SubtitleCue] {
+        let keys = cues.map { cue -> String in
+            switch cue.body {
+            case .text, .richText:
+                return cue.text ?? ""
+            case .image(let image):
+                return "img\(ObjectIdentifier(image.cgImage))"
+            }
+        }
+        return activeCueIndices(
+            starts: cues.map(\.startTime),
+            ends: cues.map(\.endTime), bodyKeys: keys,
+            sourceTime: sourceTime, offset: offset)
+            .map { cues[$0] }
+    }
+
+    /// 过滤纯核（可测）：窗口内、按 start 排序、
+    /// 内容身份（start|end|body）去重保首个。
+    nonisolated static func activeCueIndices(
+        starts: [Double], ends: [Double], bodyKeys: [String],
+        sourceTime: Double, offset: Double) -> [Int] {
+        let t = sourceTime + offset
+        var seen = Set<String>()
+        return starts.indices
+            .filter { starts[$0] <= t && t < ends[$0] }
+            .sorted { starts[$0] < starts[$1] }
+            .filter {
+                seen.insert(
+                    "\(starts[$0])|\(ends[$0])|\(bodyKeys[$0])")
+                    .inserted
+            }
+    }
+
+    /// load 参数快照（诊断面包屑）：prepare/advance/
+    /// preferred/地址形态，No response 时判层用，
+    /// 不记地址本身防 token 入日志。
+    nonisolated static func loadParameterSnapshot(
+        policy: SubtitleLoadPolicy, url: URL) -> String {
+        "prepare\(policy.prepareNativeSubtitles)"
+            + " advance\(Int(policy.advanceSeconds))s"
+            + " preferred\(policy.preferredLanguages.count)语"
+            + " nativePref\(policy.nativePreferredLanguages.count)语"
+            + " shares\(policy.sharesSourceBytes)"
+            + " 形态\(addressForm(url.absoluteString))"
+    }
+
+    nonisolated static func addressForm(
+        _ urlString: String) -> String {
+        if PrebufferCacheService.isOwnProxyURL(urlString) {
+            return SparseMediaCache.cacheKey(
+                fromProxyURL: urlString) != nil
+                ? "自家缓存代理" : "自家纯转发代理无k"
+        }
+        return PrebufferCacheService.isLoopbackHost(
+            URL(string: urlString)?.host)
+            ? "spider回环直连" : "远程直连"
+    }
+
+    /// load 失败行 errorInfo 判层：kind + 抛出错误
+    /// domain/code（underlyingCode），No response
+    /// 分 AE loopback 与上游。
+    @MainActor static func loadFailureDetail(
+        engine: AetherEngine?, error: Error) -> String {
+        let ns = error as NSError
+        let kind = engine?.errorInfo.map { "\($0.kind)" } ?? "无"
+        return "kind=\(kind) underlyingCode=\(ns.domain):\(ns.code)"
     }
 
     /// 字幕诊断段汇总：按剧记忆/当前轨/来源/语言/偏移/
@@ -189,15 +327,36 @@ final class AetherPlayerSessionController: ObservableObject {
             + " 引擎轨\(subtitleTracks.count)条 [\(tracksText)]"
             + " 外挂声明 \(externalText)"
             + " 偏好语言 zh-Hans>zh>chi>en"
-            + " 主字幕偏移 0s(无偏移UI,提前量\(subtitleWanted || !currentSubtitles.isEmpty ? 30 : 10)s)"
+            + " 主字幕偏移\(String(format: "%+.1f", UserDefaults.standard.double(forKey: HawkConfig.SUBTITLE_MAIN_DELAY)))s(提前量\(subtitleWanted || !currentSubtitles.isEmpty ? 15 : 10)s)"
             + " 当前cue \(subtitleCues.count)条"
+            + subtitleTimingDiagnosticText()
             + " \(subtitleAutoNote)"
             + " native轨\(nativeSubtitleTrackCount)条"
             + " 字体附件\(fontAttachmentCount)个"
             + " 轨发布\(subtitleTracksPublishedText())"
             + " \(subtitleSelectNote)"
             + " active\(selectedSubtitleTrackID != nil)"
-            + " loading未暴露(7.82)"
+            + " loading\(engine?.isLoadingSubtitles == true)"
+    }
+
+    /// 字幕时序判读：sourceTime/active cue 起止/
+    /// lead（窗口末端 cue 距播放头），一眼分提前
+    /// 窗口未过滤与真错位。
+    private func subtitleTimingDiagnosticText() -> String {
+        let offset = UserDefaults.standard.double(
+            forKey: HawkConfig.SUBTITLE_MAIN_DELAY)
+        let active = Self.activeSubtitleCues(
+            subtitleCues, sourceTime: subtitleSourceTime,
+            offset: offset)
+        let activeText = active.isEmpty ? "无"
+            : active.map {
+                String(format: "%.1f-%.1f", $0.startTime, $0.endTime)
+            }.joined(separator: ",")
+        let lead = subtitleCues.map(\.startTime).max()
+            .map { $0 - subtitleSourceTime }
+        return " sourceTime\(String(format: "%.1f", subtitleSourceTime))s"
+            + " activeCue[\(activeText)]"
+            + " lead\(lead.map { String(format: "%.1f", $0) } ?? "无")s"
     }
 
     /// 轨首次发布相对本集 load 起点的耗时；未发布记未发布，
@@ -490,14 +649,8 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 备机真实数据诊断：就绪/在途/失败/起播点/缓冲到/
     /// 地址形态。No response 时与探活/片头状态对账。
     static var standbyDiagnosticLine: String {
-        let form = standbyURLString.map { url -> String in
-            if PrebufferCacheService.isOwnProxyURL(url) {
-                return SparseMediaCache.cacheKey(
-                    fromProxyURL: url) != nil
-                    ? "自家缓存代理" : "自家纯转发代理无k"
-            }
-            return PrebufferCacheService.isLoopbackHost(
-                URL(string: url)?.host) ? "spider回环直连" : "远程直连"
+        let form = standbyURLString.map {
+            addressForm($0)
         } ?? "无"
         return "备机 就绪\(standbyReady) 在途\(standbyInFlight)"
             + " 失败地址\(standbyFailedURLString != nil)"
@@ -623,7 +776,7 @@ final class AetherPlayerSessionController: ObservableObject {
                 // 预取第二 reader（远程容器按字节读、集群
                 // 含视频数据），备机期与正式播放+续拉并发
                 // 是新增一份读，真机盯 petal/续拉速率；
-                // 提前量 30/10 不取 60 即为压这份领先。
+                // 提前量 15/10 不取 60 即为压这份领先。
                 let subtitlePolicy = Self.subtitleLoadPolicy(
                     wanted: AppSettings.subtitleEnabled(
                         anyOf: showKeys) == true,
@@ -639,7 +792,24 @@ final class AetherPlayerSessionController: ObservableObject {
                     subtitlePolicy.nativePreferredLanguages
                 options.eagerNativeSubtitleReaders =
                     subtitlePolicy.eagerNativeSubtitleReaders
-                let profile = startupProfile(url: url, isLive: false)
+                // AE 7.85 sharesSourceBytes 备机同开（见
+                // subtitleLoadPolicy）：接管即成正式会话，
+                // 身份字段 load 时定死、reload 改不了，
+                // 备机不开接管后整集无共享。尾预取同理
+                // 字幕 active 才给；赋值用整数表达式
+                // 推断字段类型（同 sessionCacheByteBudget
+                // 口径，本机无 swiftc 不赌 Int/Int64）。
+                options.sharesSourceBytes =
+                    subtitlePolicy.sharesSourceBytes
+                options.sourceTailPrefetchBytes =
+                    subtitlePolicy.sourceTailPrefetchBytes == nil
+                    ? nil : 512 * 1024
+                // 备机探针与正式同档：此前不传
+                // subtitlesWanted，字幕开时备机仍
+                // 8MiB/5s 出生、接管后轨发现已定格。
+                let profile = startupProfile(
+                    url: url, isLive: false,
+                    subtitlesWanted: subtitlePolicy.isActive)
                 if let probesize = profile.probesize {
                     options.probesize = probesize
                 }
@@ -704,7 +874,7 @@ final class AetherPlayerSessionController: ObservableObject {
                     subtitlePolicy.skipsContainerAttachments
                 let startedAt = Date()
                 CrashLogStore.breadcrumb(
-                    "备机load调用 \(source) 窗\(options.forwardBufferSegments) secondary\(source == "预载下一集")")
+                    "备机load调用 \(source) 窗\(options.forwardBufferSegments) secondary\(source == "预载下一集") \(Self.loadParameterSnapshot(policy: subtitlePolicy, url: url))")
                 _ = try await engine.load(
                     url: url,
                     startPosition: standbyStartPosition > 0
@@ -787,15 +957,17 @@ final class AetherPlayerSessionController: ObservableObject {
                     "备机预load完成 \(source) 耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms 起播点\(Self.safeSeconds(standbyStartPosition))s 缓冲到\(Self.safeSeconds(engine.clock.bufferedPosition))s 切集只切换")
             } catch {
                 guard standbyGeneration == generation else { return }
+                let detail = Self.loadFailureDetail(
+                    engine: engine, error: error)
                 if retryDirectFallback(
-                    reason: error.localizedDescription) { return }
+                    reason: "\(error.localizedDescription) \(detail)") { return }
                 standbyReady = false
                 standbyInFlight = false
                 standbyFailedURLString = identity
                 standbyWatchdog?.cancel()
                 standbyWatchdog = nil
                 AppDiagnosticStore.shared.appendPreloadNote(
-                    "备机预load失败 \(source) \(error.localizedDescription) 回退预拉缓存路径")
+                    "备机预load失败 \(source) \(error.localizedDescription) \(detail) 回退预拉缓存路径")
             }
         }
     }
@@ -990,7 +1162,7 @@ final class AetherPlayerSessionController: ObservableObject {
     private func finishAdoptedStandby() {
         CrashLogStore.breadcrumb("备机接管收尾开始")
         // 备机 load 前已按 subtitleLoadPolicy 设提前量
-        // 30/10（不再恒 0 出生）；接管后再按正式口径
+        // 15/10（不再恒 0 出生）；接管后再按正式口径
         // 重申一次，防备机期 showKeys 与本集记忆不一致。
         engine?.maximumSubtitleOffsetSeconds =
             Self.subtitleLoadPolicy(
@@ -1161,13 +1333,14 @@ final class AetherPlayerSessionController: ObservableObject {
         // 偏好语言恒下发只为出轨列表，未开字幕的剧引擎
         // 自动选上后由 activeSubtitleTrackIndex sink
         // 立即 clear 拦截，默认关不变。prepareNative-
-        // Subtitles 开（直播除外）学 UZN/ReelFlow，迫使
-        // 引擎 load 期枚举文本轨；native 偏好仅开字幕/
+        // Subtitles 全关止血（见 subtitleLoadPolicy
+        // 回归定性：prepare×自家缓存代理致备机全灭）；
+        // native 偏好仅开字幕/
         // 有外挂时下发，防 DEFAULT rendition 自动渲染
         // 破默认关/与 overlay 双字幕（PiP 时 DEFAULT
         // rendition 供 AVKit 渲染，宿主 overlay 不进
-        // PiP；中途手动开字幕的集 native 偏好 load 时
-        // 为空，PiP 可能无字幕，内联 overlay 不受影响）。
+        // PiP；prepare 关后 PiP 无 native 字幕暂缺，
+        // 内联 overlay 不受影响）。
         // 提前量开字幕/有外挂 30s、未开 10s，恒 0 真机
         // 引擎轨 0 条；不取默认 60 减第二 demuxer 领先。
         let subtitlePolicy = Self.subtitleLoadPolicy(
@@ -1182,6 +1355,17 @@ final class AetherPlayerSessionController: ObservableObject {
             subtitlePolicy.nativePreferredLanguages
         options.eagerNativeSubtitleReaders =
             subtitlePolicy.eagerNativeSubtitleReaders
+        // AE 7.85 sharesSourceBytes 正式 VOD 开（见
+        // subtitleLoadPolicy 内存评估）：字幕/附件/
+        // I-frame 等侧 reader 不再二次下载同一区间；
+        // 直播策略为关（文档忽略直播）。尾预取仅
+        // 字幕 active 给 512KiB，赋值整数表达式
+        // 推断类型同备机口径。
+        options.sharesSourceBytes =
+            subtitlePolicy.sharesSourceBytes
+        options.sourceTailPrefetchBytes =
+            subtitlePolicy.sourceTailPrefetchBytes == nil
+            ? nil : 512 * 1024
         engine.maximumSubtitleOffsetSeconds =
             subtitlePolicy.advanceSeconds
         subtitleAutoNote = subtitleWanted
@@ -1189,13 +1373,15 @@ final class AetherPlayerSessionController: ObservableObject {
             : "自动选轨 未开(偏好已下发只为出轨列表,自动选上即拦截)"
         updateSubtitleDiagnostic()
         // 秒播口径（对照 ReelFlow 桥接显式传参形态，数值按
-        // AE 7.82 文档默认值收紧，非 ReelFlow 数值）：
+        // AE 7.85 文档默认值收紧，非 ReelFlow 数值）：
         // AE 默认探针预算 VOD 50MiB/60s、直播 50MiB/15s，
         // 稀疏远程大文件首帧要等探针读满才出画。探针
         // fail-open：预算内只要有流解析就起播，太紧只会
         // 丢晚解析的音轨/字幕轨，故分档保守收紧：
         // - 网盘原画/直链大文件：8MiB/5s（FFmpeg 常规量级，
-        //   多音轨 MKV 头部+首包足够解析主轨）；
+        //   多音轨 MKV 头部+首包足够解析主轨）；字幕
+        //   开/有外挂放宽 30MiB/15s 保晚解析字幕轨
+        //   （见 startupProfile，备机同档）；
         // - m3u8（采集远程/本地净化/预缓冲代理）：2MiB/2s，
         //   摄取/demux 优先，不走 nativeRemoteHLS。AE 刚换
         //   时摄取路径起播快；后加的 native 直交 AVPlayer
@@ -1249,7 +1435,8 @@ final class AetherPlayerSessionController: ObservableObject {
         startupProfileNote = profile.note
             + (forceIngest ? " · 回退摄取nativeRemoteHLS=关" : "")
         loadStartedAt = Date()
-        CrashLogStore.breadcrumb("起播load gen=\(generation)")
+        CrashLogStore.breadcrumb(
+            "起播load gen=\(generation) \(Self.loadParameterSnapshot(policy: subtitlePolicy, url: url))")
         loadReturnedAt = nil
         lastBadgeFactsRefreshAt = nil
         loadTask?.cancel()
@@ -1289,6 +1476,8 @@ final class AetherPlayerSessionController: ObservableObject {
             } catch {
                 guard let self, self.loadGeneration == generation,
                       self.isOwner else { return }
+                CrashLogStore.breadcrumb(
+                    "起播load失败 gen=\(generation) \(error.localizedDescription) \(Self.loadFailureDetail(engine: engine, error: error))")
                 self.reportFailure(message: error.localizedDescription)
             }
         }
@@ -1378,11 +1567,24 @@ final class AetherPlayerSessionController: ObservableObject {
                 maxAnalyzeDurationMicroseconds: 2_000_000,
                 note: "直链/网盘原画 预载命中降探测 probesize=2MiB analyze=2s")
         }
-        if preloadHit, subtitlesWanted {
+        if subtitlesWanted {
+            // 字幕开/有外挂探针放宽 30MiB 级（2026-12-23
+            // AE 7.85 批）：8MiB/5s 下晚解析字幕轨仍
+            // 0 条（2026-12-21 诊断），放宽到
+            // 30MiB/15s（AE 默认 50MiB/60s 的收紧
+            // 版，analyze 取直播默认量级防稀疏字幕包
+            // 被 5s 媒体窗截断），预载命中也不降探测。
+            // 探针多读的字节有 sharesSourceBytes
+            // 共享给字幕/附件 reader，不二次下载；
+            // 代价是字幕档首帧可能变慢（探针
+            // fail-open，有流解析即起播，太紧才丢轨），
+            // 真机对比字幕开/关首帧与轨数。HLS 字幕
+            // 走 playlist rendition 不在此放宽。
             return StartupProfile(
-                probesize: 8 * 1024 * 1024,
-                maxAnalyzeDurationMicroseconds: 5_000_000,
-                note: "直链/网盘原画 预载命中字幕禁用降探测 probesize=8MiB analyze=5s")
+                probesize: 30 * 1024 * 1024,
+                maxAnalyzeDurationMicroseconds: 15_000_000,
+                note: "直链/网盘原画 字幕探针放宽 probesize=30MiB analyze=15s"
+                    + (preloadHit ? " 预载命中不降探测" : ""))
         }
         return StartupProfile(
             probesize: 8 * 1024 * 1024,
@@ -1787,6 +1989,7 @@ final class AetherPlayerSessionController: ObservableObject {
         guard seconds.isFinite else { return }
         let target = durationSeconds > 0 ? min(max(seconds, 0), durationSeconds) : max(seconds, 0)
         currentTimeSeconds = target
+        subtitleSourceTime = target
         // seek 健康度清零：bufferedSeconds 还是旧位置，
         // 不清则上报缓冲领先 0、预缓存被误判让路降速，
         // 滑到新位置缓存很慢。清零后 ahead=未知不让路，
@@ -2705,6 +2908,18 @@ final class AetherPlayerSessionController: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+        engine.clock.$sourceTime
+            .sink { [weak self] time in
+                guard let self, self.isOwner, time.isFinite,
+                      time >= 0 else { return }
+                // 字幕时钟 0.1s 步进（cue 边界精度），
+                // 回退（seek）立即发布清旧句。
+                if abs(time - self.subtitleSourceTime) >= 0.1
+                    || time < self.subtitleSourceTime {
+                    self.subtitleSourceTime = time
+                }
+            }
+            .store(in: &cancellables)
         engine.clock.$bufferedPosition
             .sink { [weak self] buffered in
                 guard let self, self.isOwner else { return }
@@ -3112,7 +3327,7 @@ final class AetherPlayerSessionController: ObservableObject {
         地址 \(AppDiagnosticStore.maskedURL(urlString))
         起播 \(startupProfileNote) · progressiveSegmentDelivery=开 · forwardBufferSegments=6
         分段 \(AppDiagnosticStore.shared.startupTimingNote.isEmpty ? "解析段未记录（直连/下载/直播）" : AppDiagnosticStore.shared.startupTimingNote) · load调用→load返回 \(loadMs.map { "\($0)ms" } ?? "首帧先于load返回") · load返回→首帧 \(afterLoadMs.map { "\($0)ms" } ?? "—") · load→首帧 \(elapsedMs)ms
-        AetherEngine 7.82.0 · videoRoute=\(engine.map { "\($0.videoRoute.rawValue)" } ?? "无") · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无") · 尺寸 \(Int(videoSize.width))x\(Int(videoSize.height))
+        AetherEngine 7.85.0 · videoRoute=\(engine.map { "\($0.videoRoute.rawValue)" } ?? "无") · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无") · 尺寸 \(Int(videoSize.width))x\(Int(videoSize.height))
         \(nativeFallbackNote.isEmpty ? "原生HLS回退 未触发" : nativeFallbackNote + " · 回退后首帧成功")
         """
         // 首帧已出，补算被起播期推迟的徽章运行时事实。
@@ -3218,7 +3433,7 @@ final class AetherPlayerSessionController: ObservableObject {
         AppDiagnosticStore.shared.playbackSection = """
         地址 \(AppDiagnosticStore.maskedURL(urlString))
         阶段 \(stage) · 头 \(headerNote) · 键 \(currentHeaders.keys.sorted().joined(separator: ","))
-        AetherEngine 7.82.0 · state=\(engine.map { "\($0.state)" } ?? "无") · errorInfo.kind=\(kind) · videoRoute=\(route) · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无")
+        AetherEngine 7.85.0 · state=\(engine.map { "\($0.state)" } ?? "无") · errorInfo.kind=\(kind) · videoRoute=\(route) · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无")
         尺寸 \(Int(videoSize.width))x\(Int(videoSize.height)) · 音轨 \(audioTracks.count) · 字幕轨 \(subtitleTracks.count) · 倍速 \(playbackRate)x · prebuffer=\(AppSettings.prebufferToFile)
         起播 \(startupProfileNote) · progressiveSegmentDelivery=开 · forwardBufferSegments=\(AppSettings.prebufferToFile ? "预缓冲" : "6") · 首帧未到（load 后 \(loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1)ms 失败）
         分段 \(AppDiagnosticStore.shared.startupTimingNote.isEmpty ? "解析段未记录（直连/下载/直播）" : AppDiagnosticStore.shared.startupTimingNote) · load返回 \(loadReturnedAt == nil ? "未返回" : "已返回")
@@ -3377,22 +3592,28 @@ private final class AetherPiPDelegate: NSObject,
 #if canImport(AetherEngine)
 private struct AetherSubtitleOverlay: View {
     let cues: [SubtitleCue]
-    var currentTime: Double = 0
-    @State private var shownCueID: String?
-    @State private var shownAt: Double = 0
+    /// source PTS 时钟（cue 原始时间轴）。
+    var sourceTime: Double = 0
     var secondaryText: String? = nil
     @AppStorage(HawkConfig.SUBTITLE_SIZE) private var subtitleSize = 17.0
     @AppStorage(HawkConfig.SUBTITLE_BOTTOM)
     private var subtitleBottom = 72.0
     @AppStorage(HawkConfig.SUBTITLE_BG) private var subtitleBG = 0.35
+    /// 主字幕偏移（秒，+ 提前显示）：过滤口径
+    /// start<=sourceTime+偏移<end。
+    @AppStorage(HawkConfig.SUBTITLE_MAIN_DELAY)
+    private var mainDelay = 0.0
 
     var body: some View {
         VStack(spacing: 4) {
             Spacer()
-            // 只显当前一条：AE cues 会累积，整列渲染即上移堆叠
-            // 不消失；取最后一条，7 秒无新 cue 到期清除。
-            if let cue = cues.last,
-               shownCueID == nil || currentTime - shownAt <= 7 {
+            // 按时间过滤多行堆叠（双说话人同刻两条）；
+            // seek/片头/接管靠 sourceTime 跳变即时换句，
+            // 无状态残留。
+            ForEach(
+                AetherPlayerSessionController.activeSubtitleCues(
+                    cues, sourceTime: sourceTime, offset: mainDelay),
+                id: \.id) { cue in
                 cueView(cue)
             }
             if let secondaryText, !secondaryText.isEmpty {
@@ -3412,10 +3633,6 @@ private struct AetherSubtitleOverlay: View {
         .padding(.horizontal, 24)
         .padding(.bottom, subtitleBottom)
         .allowsHitTesting(false)
-        .onChange(of: cues.last?.id) { _, id in
-            shownCueID = id.map { "\($0)" }
-            shownAt = currentTime
-        }
     }
 
     @ViewBuilder
@@ -3609,7 +3826,7 @@ struct AetherPlayerContentView: View {
             if interactive, audioMode?.wrappedValue != true {
                 AetherSubtitleOverlay(
                     cues: controller.subtitleCues,
-                    currentTime: controller.currentTimeSeconds,
+                    sourceTime: controller.subtitleSourceTime,
                     secondaryText: ExternalSubtitleParser.activeText(
                         in: secondaryCues,
                         at: controller.currentTimeSeconds,

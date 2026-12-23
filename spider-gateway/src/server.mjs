@@ -121,7 +121,8 @@ export function createGateway(config, dependencies = {}) {
         const catalog = validateCatalogRequest(body);
         const artifact = { ...await nodeBundleCache.resolve(catalog.bundle),
           configId: catalog.configId,
-          committedConfigId: catalog.committedConfigId };
+          committedConfigId: catalog.committedConfigId,
+          allowCrossWarehouseRescue: catalog.allowCrossWarehouseRescue };
         sendJSON(response, 200, await catVod.ensureListen(artifact));
         return;
       }
@@ -129,7 +130,8 @@ export function createGateway(config, dependencies = {}) {
         const catalog = validateCatalogRequest(body);
         const artifact = { ...await nodeBundleCache.resolve(catalog.bundle),
           configId: catalog.configId,
-          committedConfigId: catalog.committedConfigId };
+          committedConfigId: catalog.committedConfigId,
+          allowCrossWarehouseRescue: catalog.allowCrossWarehouseRescue };
         sendJSON(response, 200, await catVod.restart(artifact));
         return;
       }
@@ -138,7 +140,8 @@ export function createGateway(config, dependencies = {}) {
         const catalog = validateCatalogRequest(body);
         const artifact = { ...await nodeBundleCache.resolve(catalog.bundle),
           configId: catalog.configId,
-          committedConfigId: catalog.committedConfigId };
+          committedConfigId: catalog.committedConfigId,
+          allowCrossWarehouseRescue: catalog.allowCrossWarehouseRescue };
         recordStage("目录bundle已解析");
         const result = await catVod.catalog(artifact);
         recordStage(`目录完成 站数${Array.isArray(result?.sites) ? result.sites.length : 0}`);
@@ -185,7 +188,8 @@ export function createGateway(config, dependencies = {}) {
         }
         const artifact = { ...await nodeBundleCache.resolve(invoke.site.jar),
           configId: invoke.configId,
-          committedConfigId: invoke.committedConfigId };
+          committedConfigId: invoke.committedConfigId,
+          allowCrossWarehouseRescue: invoke.allowCrossWarehouseRescue };
         if (invoke.action === "player" && isCatVodCloudEpisode(invoke.arguments.id)) {
           // The cat source parses cloud episodes itself, exactly as
           // in Arcane/ReelFlow: same interface, its own stored

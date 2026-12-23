@@ -674,6 +674,8 @@ final class SpiderGatewayService {
             arguments: .dict(arguments),
             configId: capturedConfigId,
             committedConfigId: ApiConfig.mirroredCommittedConfigId,
+            allowCrossWarehouseRescue:
+                CloudDriveCredentialStore.crossWarehouseRescueEnabled,
             cloudConfig: CloudDriveCredentialStore.gatewayValues(
                 for: capturedConfigId)
         )
@@ -1052,6 +1054,9 @@ private struct SpiderInvokeRequest: Encodable {
     /// 与 configId 相等才封存，未确认只合并读取。
     let configId: String
     let committedConfigId: String
+    /// 跨仓救援开关（默认关，用户确认后才开，见
+    /// CloudDriveCredentialStore.crossWarehouseRescueEnabled）。
+    let allowCrossWarehouseRescue: Bool
     let cloudConfig: [String: String]
 }
 
@@ -1061,6 +1066,7 @@ private struct CatVodCatalogRequest: Encodable {
     /// 此前成功加载的接口标识（网关认领封存门，见
     /// SpiderInvokeRequest 同名字段）。
     let committedConfigId: String
+    let allowCrossWarehouseRescue: Bool
     let cloudConfig: [String: String]
 
     init(bundle: String) {
@@ -1068,6 +1074,8 @@ private struct CatVodCatalogRequest: Encodable {
         let captured = ApiConfig.mirroredCurrentConfigId
         self.configId = captured
         self.committedConfigId = ApiConfig.mirroredCommittedConfigId
+        self.allowCrossWarehouseRescue =
+            CloudDriveCredentialStore.crossWarehouseRescueEnabled
         self.cloudConfig = CloudDriveCredentialStore.gatewayValues(
             for: captured)
     }

@@ -1643,6 +1643,10 @@ class DetailViewModel: ObservableObject {
             // 诊断明说），其余宿主续拉到 500MB。
             let effectiveTarget = byteLimit
             let outroSeconds = skipOutroSecondsMax
+            // 下一集时长估算：同剧集时长接近，用本集
+            // 时长估片头落点字节/片尾终点比例。
+            let estimatedDurationSeconds =
+                lastKnownDurationSeconds
             let reportProgress: @Sendable (Int, Int64) -> Void = {
                 [weak self] bytes, total in
                 Task { @MainActor in
@@ -1681,6 +1685,12 @@ class DetailViewModel: ObservableObject {
                             })
                 }
                 if let sparseIdentity {
+                    // 首段加片头落点窗口（项3）：片头
+                    // 秒+本集时长估下一集落点字节，
+                    // 备机 load 落点命中缓存不现拉抢
+                    // spider（百度 ep6 片头 300 秒落点
+                    // 远在 16MB 首段外、备机 No
+                    // response 回退直连即此）。
                     return await SparseMediaCache.shared
                         .prefetchHeadBlocks(
                             identity: sparseIdentity,
@@ -1690,6 +1700,9 @@ class DetailViewModel: ObservableObject {
                             yieldToFormalPlayback: true,
                             paceContinuation: true,
                             initialSegment: true,
+                            introSeconds: introSeconds,
+                            estimatedDurationSeconds:
+                                estimatedDurationSeconds,
                             onProgress: reportProgress)
                 }
                 return await PrebufferCacheService.shared
@@ -1740,8 +1753,18 @@ class DetailViewModel: ObservableObject {
                     _ = total
                 }
             }
-            let currentDuration = lastKnownDurationSeconds
-            func continuationPull() async -> Int {
+            let currentDuration = estimatedDurationSeconds
+            // pacedForDirectFallback（项3）：备机回退
+            // 直连后宿主续拉不再防双拉停拉，改单路
+            // 限速 2MB/s 继续落盘——备机直连只缓冲
+            // 起播点附近就 pause，不会拉满 500MB，
+            // 停拉只剩首段、接管超时正式绕代理不吃
+            // 缓存卡顿；限速+让路门（正式未命中真
+            // 停/备机 demand 真停同集续拉）压住双拉
+            // 竞争，缓存继续涨切集可命中。
+            func continuationPull(
+                pacedForDirectFallback: Bool = false
+            ) async -> Int {
                 if isHLS {
                     return await PrebufferCacheService.shared
                         .prefetchHead(
@@ -1752,7 +1775,7 @@ class DetailViewModel: ObservableObject {
                             introSeconds: introSeconds,
                             yieldToFormalPlayback: true,
                             initialSegment: false,
-                            pacePreload: false,
+                            pacePreload: pacedForDirectFallback,
                             stopAtCacheLimit: true,
                             yieldUntilHealthy: true,
                             onProgress: { bytes in
@@ -1775,7 +1798,8 @@ class DetailViewModel: ObservableObject {
                             headers: headers,
                             byteLimit: continuationTarget,
                             yieldToFormalPlayback: true,
-                            paceContinuation: false,
+                            paceContinuation:
+                                pacedForDirectFallback,
                             initialSegment: false,
                             endFraction: endFraction,
                             stopAtCacheLimit: true,
@@ -1791,7 +1815,7 @@ class DetailViewModel: ObservableObject {
                         introSeconds: introSeconds,
                         yieldToFormalPlayback: true,
                         initialSegment: false,
-                        pacePreload: false,
+                        pacePreload: pacedForDirectFallback,
                         stopAtCacheLimit: true,
                         onProgress: { bytes in
                             reportContinuation(bytes, 0)
@@ -1894,31 +1918,58 @@ class DetailViewModel: ObservableObject {
             // 续拉单独持保活租约：首段/备机闸门已
             // 释放，正式暂停切后台时续拉不被系统挂起。
             BackgroundKeepAlive.shared.begin(.preload)
-            let pullTask = Task { await continuationPull() }
-            // 备机回退直连监测：直连绕稀疏缓存，续拉
-            // 与备机双拉同一上游且不共享落盘，监测到
-            // 即取消续拉（在途块拉完落盘为止），切集
-            // 后正式预缓存从已落盘前沿接管。
-            let fallbackMonitor = Task { @MainActor in
-                while !Task.isCancelled {
-                    if AetherPlayerSessionController
-                        .standbyDirectFallback(for: finalURL) {
-                        pullTask.cancel()
-                        AppDiagnosticStore.shared
-                            .appendPreloadNote(
-                                "\(source)宿主续拉停拉 第\(index + 1)集 备机已回退直连防双拉")
-                        break
-                    }
-                    try? await Task.sleep(
-                        nanoseconds: 1_000_000_000)
+            // 备机回退直连后恢复宿主续拉（项3）：
+            // 旧防双拉监测到回退即取消续拉，百度
+            // ep6 只备 16MB 首段，接管超时正式绕
+            // 代理不吃已拉缓存卡顿。备机直连只缓冲
+            // 起播点附近就 pause、不拉满 500MB，
+            // 防双拉是误判——改监测到回退取消不限
+            // 速轮、重启单路限速 2MB/s 轮继续落盘
+            // （已落盘块复用计数不重拉），让路门与
+            // 备机 demand 真停同集续拉压竞争。只
+            // 重启一次；外层取消（切集消费/退出）
+            // 不重启；已达目标不重启。
+            var continued = 0
+            var pacedRestartDone = false
+            while true {
+                let paced = pacedRestartDone
+                let pullTask = Task {
+                    await continuationPull(
+                        pacedForDirectFallback: paced)
                 }
+                let fallbackMonitor: Task<Void, Never>? =
+                    paced ? nil : Task { @MainActor in
+                        while !Task.isCancelled {
+                            if AetherPlayerSessionController
+                                .standbyDirectFallback(
+                                    for: finalURL) {
+                                pullTask.cancel()
+                                break
+                            }
+                            try? await Task.sleep(
+                                nanoseconds: 1_000_000_000)
+                        }
+                    }
+                let roundBytes =
+                    await withTaskCancellationHandler {
+                        await pullTask.value
+                    } onCancel: {
+                        pullTask.cancel()
+                    }
+                fallbackMonitor?.cancel()
+                continued = max(continued, roundBytes)
+                guard !Task.isCancelled,
+                      !pacedRestartDone,
+                      continued < continuationTarget,
+                      AetherPlayerSessionController
+                        .standbyDirectFallback(for: finalURL)
+                else { break }
+                pacedRestartDone = true
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "\(source)宿主续拉恢复 第\(index + 1)集 备机已回退直连 不防双拉停拉 改单路限速2MB/s续拉 已备\(continued / 1024)KB")
+                CrashLogStore.breadcrumb(
+                    "预载下一集宿主续拉限速恢复 第\(index + 1)集")
             }
-            let continued = await withTaskCancellationHandler {
-                await pullTask.value
-            } onCancel: {
-                pullTask.cancel()
-            }
-            fallbackMonitor.cancel()
             BackgroundKeepAlive.shared.end(.preload)
             if var prepared = preparedPlaybacks[key] {
                 prepared.fetchedBytes =
@@ -1931,7 +1982,7 @@ class DetailViewModel: ObservableObject {
                 + " 地址形态\(PrebufferCacheService.isOwnProxyURL(finalURL) ? (SparseMediaCache.cacheKey(fromProxyURL: finalURL) != nil ? "自家缓存代理" : "自家纯转发代理无k") : "直连")"
                 + " @\(ISO8601DateFormatter().string(from: Date()))"
             AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)宿主续拉下一集预缓存\(Task.isCancelled ? "取消" : "结束") 第\(index + 1)集 已备\(continued / 1024)KB/目标\(continuationTarget / 1024 / 1024)MB封顶 现有缓存\(SparseMediaCache.shared.totalCachedBytes() / 1024 / 1024)MB/上限\(cacheLimit / 1024 / 1024)MB\(AetherPlayerSessionController.standbyDirectFallback(for: finalURL) ? " 备机直连停拉" : "") 耗时\(Int(Date().timeIntervalSince(continuationStartedAt) * 1000))ms")
+                "\(source)宿主续拉下一集预缓存\(Task.isCancelled ? "取消" : "结束") 第\(index + 1)集 已备\(continued / 1024)KB/目标\(continuationTarget / 1024 / 1024)MB封顶 现有缓存\(SparseMediaCache.shared.totalCachedBytes() / 1024 / 1024)MB/上限\(cacheLimit / 1024 / 1024)MB\(AetherPlayerSessionController.standbyDirectFallback(for: finalURL) ? " 备机直连限速续拉" : "") 耗时\(Int(Date().timeIntervalSince(continuationStartedAt) * 1000))ms")
             CrashLogStore.breadcrumb(
                 "预载下一集宿主续拉\(Task.isCancelled ? "取消" : "结束") 第\(index + 1)集 已备\(continued / 1024)KB")
             return true

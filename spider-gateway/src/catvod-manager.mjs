@@ -143,6 +143,116 @@ async function legacyPoolFiles(runtimeRoot) {
   return [...new Set(files)];
 }
 
+// 全仓盘点（2026-12-23）：诊断凭据全无、候选0、旧池0，但
+// 配置中心一直有 cookie——数据在，只是扫错地方。此前扫描
+// 盲区：.config-backup/<configId> 备份分仓（只写不读）、
+// 带归属后缀封存 db.json.legacy-claimed-<configId>（终局
+// 不扫）、别的接口仓（隔离不扫）。三处都不可见，诊断无从
+// 判层。盘点只读遍历 runtime 全仓分类计数，只报文件数与
+// 键数，绝不报值；备份分仓与本仓封存是同接口数据，纳入
+// 认领候选（见 migrateEngineConfig）；别仓只盘点不合并，
+// 跨仓一次性迁移开关 allowCrossWarehouseRescue 默认关，
+// 用户确认后才执行（且仍须 committed 门确认，只复制
+// 缺项、不封存不删除源仓）。
+const CONFIG_FILE_PATTERN =
+  /^db\.json(?:\.legacy-claimed(?:-([a-f0-9]{8,64}))?)?$/;
+const INVENTORY_MAX_FILES = 64;
+const INVENTORY_MAX_BYTES = 128 * 1024 * 1024;
+
+function classifyConfigFile(name, ownerId, configId, inBackup) {
+  const match = CONFIG_FILE_PATTERN.exec(name);
+  if (!match) return name.startsWith("db.json.") ? "otherFiles" : null;
+  const sealedOwner = match[1] || "";
+  if (sealedOwner) {
+    return sealedOwner === configId ? "sealedCurrent" : "sealedOther";
+  }
+  if (inBackup) {
+    if (!ownerId) return "backupRoot";
+    return ownerId === configId ? "backupCurrent" : "backupOther";
+  }
+  if (!ownerId) return "legacyPool";
+  return ownerId === configId ? "current" : "otherInterface";
+}
+
+// 遍历 runtime 两层：<digest>/[<configId>/]db* 与
+// .config-backup/[<configId>/]db*。返回 [{file, bucket}]，
+// 不读内容；内容键数由 inventoryEngineConfig 统计。
+async function walkConfigFiles(runtimeRoot, configId) {
+  const found = [];
+  const entries = await readdir(runtimeRoot, { withFileTypes: true })
+    .catch(() => []);
+  const scanDir = async (dir, ownerId, inBackup) => {
+    const names = await readdir(dir, { withFileTypes: true })
+      .catch(() => []);
+    for (const name of names) {
+      if (!name.isFile()) continue;
+      const bucket = classifyConfigFile(
+        name.name, ownerId, configId, inBackup);
+      if (bucket) found.push({ file: path.join(dir, name.name), bucket });
+    }
+  };
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(runtimeRoot, entry.name);
+    const inBackup = entry.name === CONFIG_BACKUP_DIR;
+    await scanDir(dir, "", inBackup);
+    const subEntries = await readdir(dir, { withFileTypes: true })
+      .catch(() => []);
+    for (const sub of subEntries) {
+      if (!sub.isDirectory()) continue;
+      // 接口子目录名是 hex configId；其余子目录不是仓，不扫。
+      if (!/^[a-f0-9]{8,64}$/.test(sub.name)) continue;
+      await scanDir(path.join(dir, sub.name), sub.name, inBackup);
+    }
+  }
+  return found;
+}
+
+const INVENTORY_LABELS = [
+  ["current", "本仓"], ["backupCurrent", "备份分仓"],
+  ["sealedCurrent", "封存本仓"], ["legacyPool", "旧池"],
+  ["backupRoot", "备份根"], ["otherInterface", "别仓"],
+  ["backupOther", "别仓备份"], ["sealedOther", "封存别仓"],
+  ["otherFiles", "其他db文件"]
+];
+
+// 只读盘点：每桶文件数/键数（拒收文件键数记 0 并计拒收）。
+// 返回值不含任何凭据值；summary 可直接进诊断面包屑。
+export async function inventoryEngineConfig(runtimeRoot, scope = {}) {
+  const configId = /^[a-f0-9]{8,64}$/.test(scope.configId || "")
+    ? scope.configId : "";
+  const files = await walkConfigFiles(runtimeRoot, configId);
+  const buckets = {};
+  for (const [bucket] of INVENTORY_LABELS) {
+    buckets[bucket] = { files: 0, keys: 0, rejected: 0 };
+  }
+  let inspectedBytes = 0;
+  let truncated = 0;
+  for (const [index, entry] of files.entries()) {
+    const stat = buckets[entry.bucket];
+    stat.files += 1;
+    if (entry.bucket === "otherFiles") continue;
+    if (index >= INVENTORY_MAX_FILES
+        || inspectedBytes > INVENTORY_MAX_BYTES) {
+      truncated += 1;
+      continue;
+    }
+    const inspected = await inspectConfigDB(entry.file);
+    inspectedBytes += inspected.size || 0;
+    if (inspected.ok) stat.keys += inspected.keys;
+    else if (inspected.reason !== "missing") stat.rejected += 1;
+  }
+  const summary = INVENTORY_LABELS
+    .map(([bucket, label]) => {
+      const stat = buckets[bucket];
+      return `${label}${stat.files}文件/键${stat.keys}`
+        + (stat.rejected ? `/拒收${stat.rejected}` : "");
+    }).join(" ")
+    + (truncated ? ` 截断${truncated}` : "");
+  return { configId: configId.slice(0, 8), buckets,
+    totalFiles: files.length, truncated, summary };
+}
+
 function claimBreadcrumb(message) {
   recordStage(`凭据认领 ${message}`);
   console.error(`CatVod config claim: ${message}`);
@@ -175,6 +285,25 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
   // committed 门：此前已成功加载（Swift 持久化 committed 与
   // 当前 configId 相等）才许封存；未确认只合并读取。
   const claimConfirmed = Boolean(configId) && scope.claimConfirmed === true;
+  // 跨仓一次性迁移开关：默认关。用户确认后才由 Swift 侧
+  // 打开（UserDefaults ym_cross_warehouse_rescue），且仍须
+  // committed 门确认；只复制缺项，源仓不封存不删除。
+  const crossWarehouseEnabled =
+    scope.allowCrossWarehouseRescue === true;
+  const crossWarehouse = crossWarehouseEnabled && claimConfirmed;
+  // 全仓盘点（只读、只报键数）：候选0 时也能判层——数据
+  // 在备份分仓/本仓封存/别仓哪一桶。合并前盘点，报的是
+  // 救援前状态。
+  const inventory = configId
+    ? await inventoryEngineConfig(runtimeRoot, { configId })
+    : null;
+  if (inventory) {
+    claimBreadcrumb(`目标仓${configId.slice(0, 8)} 全仓盘点 `
+      + inventory.summary
+      + ` 跨仓开关${crossWarehouseEnabled ? 1 : 0}`
+      + (crossWarehouseEnabled && !claimConfirmed
+        ? "(未确认不执行)" : ""));
+  }
   const target = path.join(runtimeDir, "db.json");
   const backupDir = configId
     ? path.join(runtimeRoot, CONFIG_BACKUP_DIR, configId)
@@ -215,6 +344,44 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
       }
     }
   }
+  let crossCandidates = 0;
+  if (configId) {
+    // 同接口救援候选：备份分仓（此前只写不读，目标仓丢
+    // 数据时备份永远回不来）与本仓封存（封存时键已全在
+    // 目标仓，目标仓后来丢失/变空壳时它是同接口副本）。
+    // 两者都不进 legacyCandidates：不封存、不改名，源
+    // 文件原样保留。别仓仅在跨仓开关开且已确认时加入。
+    const walked = await walkConfigFiles(runtimeRoot, configId);
+    for (const entry of walked) {
+      const sameInterface = entry.bucket === "backupCurrent"
+        || entry.bucket === "sealedCurrent";
+      const cross = crossWarehouse
+        && (entry.bucket === "otherInterface"
+          || entry.bucket === "backupOther"
+          || entry.bucket === "sealedOther");
+      if (!sameInterface && !cross) continue;
+      if (entry.file === target) continue;
+      const inspected = await inspectConfigDB(entry.file);
+      if (inspected.ok) {
+        // 防删除复活：备份/封存是旧副本，用户在配置中心
+        // 删掉 cookie 后引擎落盘使目标仓比副本新，此时
+        // 回填等于撤销删除。仅目标仓缺失/无效，或副本
+        // 不旧于目标仓（目标被回滚/截断）时才救援。跨仓
+        // 是用户确认的一次性动作，不受此守卫。
+        if (sameInterface && current
+            && inspected.mtimeMs < current.mtimeMs) {
+          rejected.push(`${entry.bucket}:older-than-target`);
+          continue;
+        }
+        candidates.push(inspected);
+        if (cross) crossCandidates += 1;
+      } else if (inspected.reason !== "missing") {
+        rejected.push(`${entry.bucket}:`
+          + `${path.basename(entry.file)}=${inspected.reason}`
+          + (inspected.size ? `(${inspected.size}B)` : ""));
+      }
+    }
+  }
   // 候选按内容分优先、时间次之：空壳新 db 不能赢
   // 过有凭据的旧 db。
   candidates.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
@@ -233,7 +400,9 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
     }
     return { migrated: false, backedUp: Boolean(current),
       candidates: 0, legacyCandidates: 0, sealed: 0,
-      claimConfirmed, rejected };
+      claimConfirmed, rejected, inventory,
+      crossWarehouse: { enabled: crossWarehouseEnabled,
+        executed: crossWarehouse, candidates: 0 } };
   }
   // 无条件深合并所有候选：当前 db 可能比候选大
   // （默认键+历史）但缺凭据键，分数门槛挡住
@@ -263,7 +432,9 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
       return { migrated: false, backedUp: false, failure,
         candidates: candidates.length,
         legacyCandidates: legacyCandidates.length, sealed: 0,
-        claimConfirmed, rejected };
+        claimConfirmed, rejected, inventory,
+        crossWarehouse: { enabled: crossWarehouseEnabled,
+          executed: crossWarehouse, candidates: crossCandidates } };
     }
     await backupCurrent(target);
   } else if (current) {
@@ -284,13 +455,16 @@ export async function migrateEngineConfig(runtimeRoot, runtimeDir, scope = {}) {
     claimBreadcrumb(`目标仓${configId.slice(0, 8)} 来源[${from}] `
       + `键${beforeKeys}->${countKeys(merged)} 新增${added ? 1 : 0} `
       + `确认${claimConfirmed ? 1 : 0} 封存${sealed}/${legacyCandidates.length}`
+      + (crossCandidates ? ` 跨仓候选${crossCandidates}` : "")
       + (unsealed.length ? ` 未封[${unsealed.join(",")}]` : "")
       + (rejected.length ? ` 拒收[${rejected.join(",")}]` : ""));
   }
   return { migrated: wrote, from: source.file, size: source.size,
     candidates: candidates.length,
     legacyCandidates: legacyCandidates.length, sealed, unsealed,
-    claimConfirmed, rejected,
+    claimConfirmed, rejected, inventory,
+    crossWarehouse: { enabled: crossWarehouseEnabled,
+      executed: crossWarehouse, candidates: crossCandidates },
     keysBefore: beforeKeys, keysAfter: countKeys(merged) };
 }
 
@@ -1295,7 +1469,10 @@ export class CatVodManager {
         // committed 门：此前成功加载过的接口才封存旧池；
         // 未确认只合并读取，catalog 成功后补封存。
         claimConfirmed: Boolean(artifact.configId)
-          && artifact.configId === artifact.committedConfigId
+          && artifact.configId === artifact.committedConfigId,
+        // 跨仓救援开关默认关，用户确认后 Swift 才传 true。
+        allowCrossWarehouseRescue:
+          artifact.allowCrossWarehouseRescue === true
       }).catch(error => {
         claimBreadcrumb(`目标仓${(artifact.configId || "").slice(0, 8)} `
           + `迁移异常(${error?.code || error?.message || "unknown"})未封存`);

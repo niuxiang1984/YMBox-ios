@@ -41,15 +41,24 @@ final class PlayerStartupProfileTests: XCTestCase {
             url: url, isLive: false)
         XCTAssertEqual(cold.probesize, 8 * 1024 * 1024)
         XCTAssertEqual(cold.maxAnalyzeDurationMicroseconds, 5_000_000)
-        // 开字幕/有外挂禁用降探测：保晚解析字幕轨
-        // 发现，预载命中也走冷起播 8MiB/5s。
+        // 开字幕/有外挂探针放宽 30MiB/15s：保晚解析
+        // 字幕轨发现，预载命中也不降探测（AE 7.85 批）。
         let subtitled = AetherPlayerSessionController.startupProfile(
             url: url, isLive: false, preloadHit: true,
             subtitlesWanted: true)
-        XCTAssertEqual(subtitled.probesize, 8 * 1024 * 1024)
+        XCTAssertEqual(subtitled.probesize, 30 * 1024 * 1024)
         XCTAssertEqual(
-            subtitled.maxAnalyzeDurationMicroseconds, 5_000_000)
-        XCTAssertTrue(subtitled.note.contains("字幕禁用降探测"))
+            subtitled.maxAnalyzeDurationMicroseconds, 15_000_000)
+        XCTAssertTrue(subtitled.note.contains("字幕探针放宽"))
+        // 冷起播字幕档同放宽，未开字幕冷档不变。
+        let coldSubtitled = AetherPlayerSessionController
+            .startupProfile(
+                url: URL(string: "https://d.pcs.example.test/file/movie.mkv")!,
+                isLive: false, subtitlesWanted: true)
+        XCTAssertEqual(coldSubtitled.probesize, 30 * 1024 * 1024)
+        XCTAssertEqual(
+            coldSubtitled.maxAnalyzeDurationMicroseconds,
+            15_000_000)
     }
 
     func testAudioOnlyAndLiveDefaults() {

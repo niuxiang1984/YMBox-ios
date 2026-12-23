@@ -921,3 +921,95 @@ extension SparseMediaCacheConcurrencyTests {
                        0.05, accuracy: 0.0001)
     }
 }
+
+/// 项3 首段落点窗口 + 项5b 让路取消退避/日志去重
+/// + 代理 Range 重定向保头（纯函数）。
+extension SparseMediaCacheConcurrencyTests {
+    func testPreloadInitialWorkIncludesLandingWindow() {
+        // 1GB/45 分钟、片头 300 秒：落点约 113MB
+        // 块 28，窗口 27-29；工作序头块→尾块→
+        // 落点窗口→其余连头块，备机 load 全命中。
+        let total: Int64 = 1024 * 1024 * 1024
+        XCTAssertEqual(
+            SparseMediaCache.preloadLandingBlockIndices(
+                total: total, introSeconds: 300,
+                estimatedDurationSeconds: 2700),
+            [27, 28, 29])
+        XCTAssertEqual(
+            SparseMediaCache.preloadInitialWorkIndices(
+                total: total, byteLimit: 16 * 1024 * 1024,
+                introSeconds: 300,
+                estimatedDurationSeconds: 2700),
+            [0, 255, 27, 28, 29, 1, 2, 3])
+        // 片头为 0/时长未知/时长不大于片头：不加
+        // 窗口，退回连头+尾块原序。
+        for (intro, duration) in [(0, 2700.0), (300, 0.0),
+                                  (300, 300.0)] {
+            XCTAssertEqual(
+                SparseMediaCache.preloadInitialWorkIndices(
+                    total: total, byteLimit: 16 * 1024 * 1024,
+                    introSeconds: intro,
+                    estimatedDurationSeconds: duration),
+                [0, 1, 2, 3, 255])
+        }
+        // 落点已在首段内（低码率）：不重复拉窗口块。
+        XCTAssertEqual(
+            SparseMediaCache.preloadInitialWorkIndices(
+                total: 64 * 1024 * 1024,
+                byteLimit: 16 * 1024 * 1024,
+                introSeconds: 60,
+                estimatedDurationSeconds: 3600),
+            [0, 1, 2, 3, 15])
+        // 短文件整集在首段内：不越尾不重复。
+        XCTAssertEqual(
+            SparseMediaCache.preloadInitialWorkIndices(
+                total: 10 * 1024 * 1024,
+                byteLimit: 16 * 1024 * 1024,
+                introSeconds: 300,
+                estimatedDurationSeconds: 2700),
+            [0, 1, 2])
+    }
+
+    func testPreloadYieldCancelBackoffEscalates() {
+        XCTAssertEqual(
+            SparseMediaCache.preloadYieldCancelBackoff(
+                consecutiveZeroByteCancels: 0), 0)
+        XCTAssertEqual(
+            [1, 2, 3, 4, 5, 9].map {
+                SparseMediaCache.preloadYieldCancelBackoff(
+                    consecutiveZeroByteCancels: $0)
+            },
+            [2, 5, 10, 20, 30, 30])
+    }
+
+    func testYieldLogDueThrottlesSameSignature() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        XCTAssertTrue(SparseMediaCache.yieldLogDue(
+            lastLogAt: nil, now: now))
+        XCTAssertFalse(SparseMediaCache.yieldLogDue(
+            lastLogAt: now.addingTimeInterval(-5), now: now))
+        XCTAssertTrue(SparseMediaCache.yieldLogDue(
+            lastLogAt: now.addingTimeInterval(-10), now: now))
+    }
+
+    func testRangeRedirectPreservesHeadersAndBlocksOwnProxy() {
+        // spider 302 到百度落点：Range/UA 显式重带。
+        var request = URLRequest(
+            url: URL(string: "https://cdn.example.com/a.mkv")!)
+        let redirected = RangeBlockFetcher.redirectRequest(
+            request,
+            headers: ["Range": "bytes=4194304-8388607",
+                      "User-Agent": "test-agent"])
+        XCTAssertEqual(
+            redirected?.value(forHTTPHeaderField: "Range"),
+            "bytes=4194304-8388607")
+        XCTAssertEqual(
+            redirected?.value(forHTTPHeaderField: "User-Agent"),
+            "test-agent")
+        // 落自家代理不跟随（防环）。
+        request = URLRequest(
+            url: URL(string: "http://127.0.0.1:1234/direct?u=x")!)
+        XCTAssertNil(RangeBlockFetcher.redirectRequest(
+            request, headers: ["Range": "bytes=0-1"]))
+    }
+}
