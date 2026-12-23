@@ -363,6 +363,45 @@ final class PrebufferCacheTests: XCTestCase {
         XCTAssertEqual(kept["user-agent"], "Custom/1.0")
         XCTAssertNil(kept["User-Agent"])
     }
+
+    func testCollectionHeadersAddsOkhttpOnlyWhenMissing() {
+        let filled = PrebufferCacheService.collectionHeaders([:])
+        XCTAssertEqual(filled["User-Agent"], "okhttp/3.15")
+        let kept = PrebufferCacheService.collectionHeaders(
+            ["User-Agent": "Custom/1.0"])
+        XCTAssertEqual(kept["User-Agent"], "Custom/1.0")
+    }
+
+    func testParseHeaderSuffixStripsTailIntoHeaders() {
+        let parsed = PrebufferCacheService.parseHeaderSuffix(
+            "https://cdn.example.com/v/index.m3u8@Referer=https://site.example/@User-Agent=okhttp/3.15")
+        XCTAssertEqual(parsed.url,
+                       "https://cdn.example.com/v/index.m3u8")
+        XCTAssertEqual(parsed.headers["Referer"],
+                       "https://site.example/")
+        XCTAssertEqual(parsed.headers["User-Agent"], "okhttp/3.15")
+        let plain = PrebufferCacheService.parseHeaderSuffix(
+            "https://cdn.example.com/v/index.m3u8?sign=abc")
+        XCTAssertEqual(plain.url,
+                       "https://cdn.example.com/v/index.m3u8?sign=abc")
+        XCTAssertTrue(plain.headers.isEmpty)
+    }
+
+    func testParseHeaderSuffixHeadersJSON() {
+        let parsed = PrebufferCacheService.parseHeaderSuffix(
+            "https://cdn.example.com/v.m3u8@Headers={\"Referer\":\"https://a/\",\"Cookie\":\"x=1\"}")
+        XCTAssertEqual(parsed.url, "https://cdn.example.com/v.m3u8")
+        XCTAssertEqual(parsed.headers["Referer"], "https://a/")
+        XCTAssertEqual(parsed.headers["Cookie"], "x=1")
+    }
+
+    func testHeadersFingerprintStableAcrossOrderAndCase() {
+        let a = PrebufferCacheService.headersFingerprint(
+            ["Referer": "https://a/", "User-Agent": "okhttp/3.15"])
+        let b = PrebufferCacheService.headersFingerprint(
+            ["user-agent": "okhttp/3.15", "referer": "https://a/"])
+        XCTAssertEqual(a, b)
+    }
 }
 
 /// 代理保活（2026-12-21 优化代理）：1.1 默认保活、

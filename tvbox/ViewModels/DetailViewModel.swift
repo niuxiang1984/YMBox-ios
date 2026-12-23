@@ -559,10 +559,47 @@ class DetailViewModel: ObservableObject {
     /// fail-open 重解析的新鲜地址也走本路径：净化/缓存
     /// 代理全保留，同集 cacheIdentity 不变，已落盘块
     /// 经总长/ETag 校验后复用，不再直连弃缓存。
+    /// 当前源是否采集（CMS，type≠3）。
+    private var isCollectionSource: Bool {
+        guard let key = vodInfo?.sourceKey,
+              let source = ApiConfig.shared.getSource(key: key)
+        else { return false }
+        return source.type != 3
+    }
+
+    /// 地址头后缀剥离+采集默认 okhttp UA（ReelFlow
+    /// 口径）：正式发布与预载预备共用。后缀显式头覆盖
+    /// 已有同名；采集无 UA 补 okhttp，配置/蜘蛛给了
+    /// 不覆盖，猫源网盘不动。
+    private func applyingHeaderSuffix(
+        url: String, headers: [String: String],
+        collection: Bool
+    ) -> (url: String, headers: [String: String]) {
+        let parsed = PrebufferCacheService.parseHeaderSuffix(url)
+        var merged = headers
+        for (name, value) in parsed.headers {
+            merged = merged.filter {
+                $0.key.lowercased() != name.lowercased()
+            }
+            merged[name] = value
+        }
+        if collection {
+            merged = PrebufferCacheService.collectionHeaders(merged)
+        }
+        return (parsed.url, merged)
+    }
+
     private func publishPlayUrl(_ url: String,
                                 localProxy: Bool = false,
                                 diagnostic: String? = nil,
                                 bypassCacheProxy: Bool = false) {
+        // 头后缀剥离须在一切发布前：rawPlayURL 存剥后
+        // 地址，失败链重试不再带垃圾尾巴。
+        let applied = applyingHeaderSuffix(
+            url: url, headers: playbackHeaders,
+            collection: isCollectionSource)
+        let url = applied.url
+        playbackHeaders = applied.headers
         if let diagnostic {
             AppDiagnosticStore.shared.resolveNote = diagnostic
         }
@@ -775,7 +812,12 @@ class DetailViewModel: ObservableObject {
            AetherPlayerSessionController.standbyFailed(for: current) {
             cacheRetryTried = true
         }
-        if allowSameAddressRetry,
+        // 采集（CMS）失败链瘦身（ReelFlow 口径）：无解析
+        // 环节，同址重试/绕代理/重解析拿回同一坏地址纯
+        // 空转（诊断独家2 转一圈仍 Cannot Open），直接
+        // 换线。猫源保留完整失败链。
+        let collection = isCollectionSource
+        if !collection, allowSameAddressRetry,
            retrySameAddressViaCache(
                progress: max(currentPlaybackSeconds(), 0)) {
             return true
@@ -784,7 +826,7 @@ class DetailViewModel: ObservableObject {
         // 回环代理/远程直链）一次。双层回环任一层对
         // Range/连接处理异常时本档可播；本档也失败则
         // 定性上游地址/线路问题，进重解析/换线。
-        if !directRetryTried, let raw = rawPlayURL, !raw.isEmpty,
+        if !collection, !directRetryTried, let raw = rawPlayURL, !raw.isEmpty,
            let current = playUrl,
            PrebufferCacheService.isOwnProxyURL(current),
            !PrebufferCacheService.isOwnProxyURL(raw) {
@@ -802,7 +844,7 @@ class DetailViewModel: ObservableObject {
         // fail-open 第二级：重新解析新鲜地址重试，跳过预载
         // 消费（预备地址可能已死），但净化/缓存代理全保留
         // （publishPlayUrl 正常改写，同集已落盘块复用）。
-        if !rawRetryTried, let episode = info.currentEpisode {
+        if !collection, !rawRetryTried, let episode = info.currentEpisode {
             // fail-open 同集重载必须保当前进度：宿主起播点
             // 只读 resumeSeconds，实时进度在 realtime 里，
             // 不回写就会从旧续播点（多为 0/片头）重播
@@ -1539,6 +1581,13 @@ class DetailViewModel: ObservableObject {
             artworkURL = result.artworkURL
             localProxy = result.localProxy
         }
+        // 预载同正式口径：头后缀剥离+采集 okhttp UA，
+        // 预载/正式同头同址 playlist 缓存才共享只拉一次。
+        let appliedPreload = applyingHeaderSuffix(
+            url: resolvedURL, headers: headers,
+            collection: isCollectionSource)
+        resolvedURL = appliedPreload.url
+        headers = appliedPreload.headers
         var finalURL = resolvedURL
         // 极速预备同正式口径走代理：净化（开关开时）+
         // 套缓存代理预拉分片落盘、百分比正常推进；

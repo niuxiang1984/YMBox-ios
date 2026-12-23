@@ -228,6 +228,111 @@ final class PrebufferCacheService {
         return result
     }
 
+    /// 采集（CMS）默认 UA：TVBox 安卓生态口径 okhttp，
+    /// 采集 CDN 多认这个；浏览器 UA 反被防盗链拒
+    /// （2026-12-23 ReelFlow 对照：其采集基本能播，
+    /// 默认 okhttp/3.15；我们浏览器 UA 批量 404）。
+    /// 配置/蜘蛛给了 UA 不覆盖，猫源网盘不动。
+    nonisolated static let collectionUserAgent = "okhttp/3.15"
+
+    nonisolated static func collectionHeaders(
+        _ headers: [String: String]
+    ) -> [String: String] {
+        var result = headers
+        if !result.keys.contains(where: {
+            $0.lowercased() == "user-agent"
+        }) {
+            result["User-Agent"] = collectionUserAgent
+        }
+        return result
+    }
+
+    /// TVBox 播放地址头后缀解析：采集蜘蛛/drpy 常把
+    /// @Referer=…/@User-Agent=…/@Cookie=…/@Headers={json}
+    /// 拼在地址尾巴，不解析等于丢头且 URL 带垃圾尾巴
+    /// 上游 404（ReelFlow 有此解析）。剥尾巴进 headers，
+    /// 后缀显式头覆盖已有同名头。无后缀原样返回。
+    nonisolated static func parseHeaderSuffix(
+        _ urlString: String
+    ) -> (url: String, headers: [String: String]) {
+        let keys = ["Referer", "User-Agent", "Cookie", "Headers"]
+        var earliest: (index: String.Index, key: String)?
+        for key in keys {
+            if let range = urlString.range(
+                of: "@\(key)=", options: .caseInsensitive),
+               earliest == nil || range.lowerBound < earliest!.index {
+                earliest = (range.lowerBound, key)
+            }
+        }
+        guard let first = earliest else { return (urlString, [:]) }
+        let cleanURL = String(urlString[..<first.index])
+        var rest = String(urlString[first.index...])
+        var headers: [String: String] = [:]
+        while rest.hasPrefix("@") {
+            var matched: String?
+            for key in keys where rest.lowercased()
+                .hasPrefix("@\(key.lowercased())=") {
+                matched = key
+                break
+            }
+            guard let key = matched else { break }
+            rest = String(rest.dropFirst(key.count + 2))
+            // 值到下一个 @Key= 或串尾；@Headers 的 JSON
+            // 值含 } 时按配平截取，防 JSON 内 @ 误切。
+            var valueEnd = rest.endIndex
+            if key == "Headers", rest.hasPrefix("{") {
+                var depth = 0
+                var idx = rest.startIndex
+                while idx < rest.endIndex {
+                    if rest[idx] == "{" { depth += 1 }
+                    if rest[idx] == "}" {
+                        depth -= 1
+                        if depth == 0 {
+                            valueEnd = rest.index(after: idx)
+                            break
+                        }
+                    }
+                    idx = rest.index(after: idx)
+                }
+            } else {
+                for next in keys {
+                    if let range = rest.range(
+                        of: "@\(next)=", options: .caseInsensitive),
+                       range.lowerBound < valueEnd {
+                        valueEnd = range.lowerBound
+                    }
+                }
+            }
+            let rawValue = String(rest[..<valueEnd])
+            let value = rawValue.removingPercentEncoding ?? rawValue
+            if key == "Headers" {
+                if let data = value.data(using: .utf8),
+                   let object = try? JSONSerialization
+                       .jsonObject(with: data) as? [String: Any] {
+                    for (name, item) in object {
+                        if let text = item as? String {
+                            headers[name] = text
+                        }
+                    }
+                }
+            } else {
+                headers[key] = value
+            }
+            rest = String(rest[valueEnd...])
+        }
+        return (cleanURL, headers)
+    }
+
+    /// headers 指纹（playlist 跨 token 缓存键用）：
+    /// 名小写排序+值拼接，只作字典键不落诊断。
+    nonisolated static func headersFingerprint(
+        _ headers: [String: String]
+    ) -> String {
+        effectiveHeaders(headers)
+            .map { "\($0.key.lowercased())=\($0.value)" }
+            .sorted().joined(separator: "&")
+    }
+
     /// HLS 地址改写为本地缓存代理地址；开关关/非 HLS/代理
     /// 起不来返回 nil，调用方回退原地址（绝不阻塞起播）。
     func proxiedPlaylistURL(for urlString: String,
@@ -789,14 +894,17 @@ final class PrebufferProxyServer: @unchecked Sendable {
             if let localContent {
                 localPlaylists[token] = localContent
             }
-            while sessionOrder.count > 32 {
+            // 会话保活：上限 32→128 且在用 token 请求时
+            // 触活移到队尾（touchSession），正式/备机在用
+            // 会话不被新注册挤掉丢 headers（2026-12-23
+            // 诊断半小时 standbyGen 到 31，旧上限正好挤掉
+            // 在用 token 播一阵突然失败）。playlist 缓存
+            // 跨 token 共享，不随会话淘汰清。
+            while sessionOrder.count > 128 {
                 let old = sessionOrder.removeFirst()
                 sessions.removeValue(forKey: old)
                 localPlaylists.removeValue(forKey: old)
                 sessionCacheKeys.removeValue(forKey: old)
-                playlistCache = playlistCache.filter {
-                    !$0.key.hasPrefix(old + "|")
-                }
             }
         }
         return token
@@ -1204,6 +1312,16 @@ final class PrebufferProxyServer: @unchecked Sendable {
                               keepAlive: request.keepAlive)
         }
         let portSnapshot = queue.sync { port }
+        // 会话触活：在用 token 移到淘汰队尾。
+        if let token = request.query["t"], !token.isEmpty {
+            queue.sync {
+                if sessions[token] != nil,
+                   let index = sessionOrder.firstIndex(of: token) {
+                    sessionOrder.remove(at: index)
+                    sessionOrder.append(token)
+                }
+            }
+        }
         if request.path == "/localplaylist.m3u8" {
             let token = request.query["t"] ?? ""
             let content = queue.sync { localPlaylists[token] }
@@ -1242,8 +1360,12 @@ final class PrebufferProxyServer: @unchecked Sendable {
         }
         let headers = queue.sync { sessions[request.query["t"] ?? ""] ?? [:] }
         if request.path == "/playlist.m3u8" {
-            let cacheID = (request.query["t"] ?? "")
-                + "|" + upstream
+            // 跨 token 共享：键 upstream+headers 指纹，
+            // 详情备机/预载/正式同地址同头只拉上游一次
+            // （旧键带 token 每次新注册不共享，一次性
+            // 签名首拉成功再拉 404，ReelFlow 同注册共享）。
+            let cacheID = upstream + "|"
+                + PrebufferCacheService.headersFingerprint(headers)
             let cachedPlaylist = queue.sync {
                 playlistCache[cacheID]
             }
@@ -1253,9 +1375,19 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 text = cachedPlaylist.text
                 baseURL = cachedPlaylist.base
             } else {
+                // 透传档（ReelFlow 口径）：上游非 2xx/防盗链
+                // HTML 原样透传状态与体，引擎看到真 404 走
+                // 失败链换线；旧版回 502 空体是死路且掩盖
+                // 真因。只有连响应都拿不到才回 502。
                 guard let (data, http) = await Self.fetch(
                         url: upstreamURL, headers: headers,
-                        route: "playlist"),
+                        route: "playlist", allowAnyStatus: true)
+                else {
+                    return response(
+                        status: 502, body: Data(),
+                        contentType: "text/plain")
+                }
+                guard (200..<300).contains(http.statusCode),
                       let fetchedText = String(
                         data: data, encoding: .utf8)
                         ?? String(data: data,
@@ -1265,12 +1397,12 @@ final class PrebufferProxyServer: @unchecked Sendable {
                         .hasPrefix("#EXTM3U")
                         || fetchedText.hasPrefix(
                             "\u{FEFF}#EXTM3U") else {
-                    // 上游 200 回防盗链 HTML 页也走这里：回 502
-                    // 让失败梯队绕代理/换线，不把 HTML 当
-                    // playlist 喂引擎报 sourceRefused 无从定性。
                     return response(
-                        status: 502, body: Data(),
-                        contentType: "text/plain")
+                        status: http.statusCode, body: data,
+                        contentType: http.value(
+                            forHTTPHeaderField: "Content-Type")
+                            ?? "text/plain",
+                        headOnly: request.method == "HEAD")
                 }
                 // 302 落点才是相对分片的基准：采集站 playlist
                 // 常 302 到 CDN 另一路径，旧版按原地址解析相对
@@ -1282,6 +1414,12 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 } ?? upstreamURL
                 queue.sync {
                     playlistCache[cacheID] = (text, baseURL)
+                    // 跨 token 共享后不再随会话清，设上限
+                    // 防长会话无界涨（文本小，128 份足够）。
+                    while playlistCache.count > 128,
+                          let oldest = playlistCache.keys.first {
+                        playlistCache.removeValue(forKey: oldest)
+                    }
                 }
             }
             if let key = queue.sync(execute: {
@@ -1567,7 +1705,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
 
     private static func fetch(url: URL,
                               headers: [String: String],
-                              route: String = "seg") async -> (Data, HTTPURLResponse)? {
+                              route: String = "seg",
+                              allowAnyStatus: Bool = false) async -> (Data, HTTPURLResponse)? {
         var request = URLRequest(url: url)
         request.timeoutInterval = route == "playlist" ? 15 : 30
         for (key, value) in PrebufferCacheService
@@ -1600,7 +1739,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
             let redirectedToLoopback =
                 PrebufferCacheService.isLoopbackHost(http.url?.host)
                 && !PrebufferCacheService.isLoopbackHost(url.host)
-            guard (200..<300).contains(http.statusCode),
+            guard (allowAnyStatus
+                   || (200..<300).contains(http.statusCode)),
                   !finalIsOwnProxy, !redirectedToLoopback
             else {
                 logFetchFailure(route: route, url: url,
