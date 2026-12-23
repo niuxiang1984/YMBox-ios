@@ -958,7 +958,7 @@ final class AetherPlayerSessionController: ObservableObject {
             } catch {
                 guard standbyGeneration == generation else { return }
                 let detail = Self.loadFailureDetail(
-                    engine: engine, error: error)
+                    engine: standbyEngine, error: error)
                 if retryDirectFallback(
                     reason: "\(error.localizedDescription) \(detail)") { return }
                 standbyReady = false
