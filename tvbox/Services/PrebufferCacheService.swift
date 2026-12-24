@@ -1527,9 +1527,11 @@ final class PrebufferProxyServer: @unchecked Sendable {
             let quarkUpstream = PrebufferCacheService
                 .isQuarkHost(upstreamURL.host)
             let cachedPlaylist = queue.sync { () -> (text: String, base: URL)? in
+                // 夸克同 60s TTL：43b 豁免后同 URL 重解析
+                // 恒命中旧表，表内分片签名过期 seg 恒 400
+                // 且永不重拉（2026-12-24 43b46c3）。
                 guard let entry = playlistCache[cacheID],
-                      quarkUpstream
-                        || Date().timeIntervalSince(entry.fetchedAt) < 60
+                      Date().timeIntervalSince(entry.fetchedAt) < 60
                 else {
                     playlistCache.removeValue(forKey: cacheID)
                     return nil
@@ -1727,16 +1729,12 @@ final class PrebufferProxyServer: @unchecked Sendable {
             }
             guard let data = fetchedData else {
                 // 分片上游拒绝多为签名过期：失效含该分片
-                // 的 playlist 缓存，下次拉表拿新鲜签名，
-                // 不再恒 serve 旧表全片 400。夸克极速
-                // 例外（1df 口径）：失效后重拉同一签名
-                // playlist 可能消费签名，不失效。
-                if !PrebufferCacheService.isQuarkHost(
-                    upstreamURL.host) {
-                    queue.sync {
-                        playlistCache = playlistCache.filter {
-                            !$0.value.text.contains(upstream)
-                        }
+                // 的 playlist 缓存，下次拉表拿新鲜签名。
+                // 夸克同失效：43b 豁免使旧表恒 serve、
+                // seg 恒 400 无自愈（2026-12-24）。
+                queue.sync {
+                    playlistCache = playlistCache.filter {
+                        !$0.value.text.contains(upstream)
                     }
                 }
                 return response(status: 502, body: Data(),

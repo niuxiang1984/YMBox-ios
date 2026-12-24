@@ -1973,6 +1973,15 @@ class DetailViewModel: ObservableObject {
                 .nextPrecache, key: serialKey)
             return true
         }
+        // 夸克极速详情不挂备机先拉：备机先拉分片
+        // 疑消费签名，正式同址再拉 seg400；只登记
+        // 预备地址，点播正式首拉（2026-12-24）。
+        if PrebufferCacheService.isQuarkSignedHLS(resolvedURL) {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "\(source)极速跳过备机先拉 第\(index + 1)集 只登记预备")
+            preloadSucceeded = true
+            return true
+        }
         SparseMediaCache.shared.beginSerialPullStage(
             .detailStandby,
             key: preparedIdentity.map {
