@@ -298,19 +298,9 @@ final class PrebufferCacheService {
            !isSpiderLoopbackCencURL(parsed.url) {
             merged = collectionHeaders(merged)
         }
-        // 夸克极速（quark.cn 签名 HLS）：蜘蛛给的
-        // 浏览器 UA+cookie/referer 带到 playlist/分片
-        // 上游全拒（2026-12-24 不管后缀都播不了，
-        // 3434897 只分片去头重试未生效——playlist
-        // 先被拒引擎根本拿不到分片）。源头摘头只留
-        // okhttp，净化/代理/预载/绕代理直连全同口径；
-        // 原画直链非 HLS 不动（cookie 可能真需要）。
-        if isHLSContent(parsed.url),
-           let host = validatedHTTPURL(parsed.url)?
-               .host?.lowercased(),
-           host == "quark.cn" || host.hasSuffix(".quark.cn") {
-            merged = ["User-Agent": collectionUserAgent]
-        }
+        // 夸克极速不源头摘头：d7794d2 摘到只剩
+        // okhttp 后 playlist/绕代理直连全 412，
+        // 签名需要原头组合；fetch 阶梯逐档试。
         return (parsed.url, merged)
     }
 
@@ -497,6 +487,40 @@ final class PrebufferCacheService {
             upstream: urlString, headers: headers, cacheKey: cacheKey),
               Self.isValidProxyURL(proxied) else { return nil }
         return proxied
+    }
+
+    /// 预载登记后立即暖 playlist：只 GET 自家代理
+    /// playlist 一次，上游拉取+缓存+分片清单登记在
+    /// 地址最新鲜时完成（同正式起播 resolve 后立即
+    /// 拉）。旧版等静默 5 秒后首段预拉才首拉，
+    /// getM3u8 类 time 签名已老化/被净化先拉消费，
+    /// 上游恒回 200 HTML 错误页、预载 0KB；正式
+    /// 重解析立即拉同址能播（2026-12-24 热播）。
+    /// 不拉分片，不破串行静默（静默防的是分片带宽
+    /// 竞争）；60 秒 TTL 内首段/备机命中缓存。
+    @discardableResult
+    func warmPlaylist(proxyURLString: String) async -> Bool {
+        guard Self.isOwnProxyURL(proxyURLString),
+              Self.isHLSContent(proxyURLString),
+              let url = URL(string: proxyURLString)
+        else { return false }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        guard let (data, response) = try? await session.data(
+                from: url),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8),
+              Self.isPlaylistText(text) else {
+            AppDiagnosticStore.shared.appendCacheNote(
+                "预载暖playlist失败 首段将现拉")
+            return false
+        }
+        AppDiagnosticStore.shared.appendCacheNote(
+            "预载暖playlist成功 \(data.count)B 已缓存")
+        return true
     }
 
     // MARK: - 片头预拉（详情预加载 / 预载下一集共用）
@@ -1550,7 +1574,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                         Task { @MainActor in
                             AppDiagnosticStore.shared
                                 .appendCacheNote(
-                                    "playlist非清单 HTTP\(http.statusCode) \(data.count)B 回502")
+                                    "playlist非清单 HTTP\(http.statusCode) \(data.count)B \(Self.nonPlaylistTitleNote(data)) 回502")
                         }
                         return response(
                             status: 502, body: Data(),
@@ -1875,69 +1899,113 @@ final class PrebufferProxyServer: @unchecked Sendable {
     /// 这套头能播）。记住后该 host 分片直接去头拉，
     /// 不再每片先吃一次 400。
     private static var strippedSegHosts: Set<String> = []
+    /// host+route 胜出头档下标，记住后直拉该档。
+    private static var winningVariant: [String: Int] = [:]
+
+    /// 头组合阶梯：原样 → 换 okhttp UA 保 cookie/
+    /// referer → 原 UA 摘 cookie/referer → 只 okhttp。
+    /// 412=前置条件失败（签名绑头），400=头被拒，
+    /// 两头都试才定性；去重保序。
+    nonisolated static func headerVariants(
+        _ headers: [String: String]
+    ) -> [[String: String]] {
+        func pick(_ names: [String]) -> [String: String] {
+            headers.filter { names.contains($0.key.lowercased()) }
+        }
+        var swapped = headers
+        for key in swapped.keys where key.lowercased() == "user-agent" {
+            swapped[key] = nil
+        }
+        swapped["User-Agent"] = collectionUserAgent
+        let all = [headers, swapped,
+                   pick(["user-agent"]),
+                   ["User-Agent": collectionUserAgent]]
+        var seen = Set<String>(); var out: [[String: String]] = []
+        for v in all {
+            let fp = v.map { "\($0.key.lowercased())=\($0.value)" }
+                .sorted().joined(separator: "&")
+            if seen.insert(fp).inserted { out.append(v) }
+        }
+        return out
+    }
+
+    /// 阶梯胜出判定：playlist 路由 2xx 还须是真清单。
+    /// 热播 getM3u8 上游对错头档回 HTTP200 HTML 错误
+    /// 页（3397B 定长），旧版见 2xx 即胜出返回、阶梯
+    /// 后面档位永不试，调用方只剩去头一档重试仍
+    /// HTML 回 502，预载恒 0KB（2026-12-24）。
+    nonisolated static func fetchAcceptable(
+        route: String, status: Int, data: Data) -> Bool {
+        guard (200..<300).contains(status) else { return false }
+        guard route == "playlist" else { return true }
+        guard let text = String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .isoLatin1)
+        else { return false }
+        return PrebufferCacheService.isPlaylistText(text)
+    }
+
+    /// 非清单体定性只记 <title>（截 40 字）：3397B
+    /// 是防盗链页还是签名过期页，下份诊断一眼分。
+    /// 不记正文/地址参数。
+    nonisolated static func nonPlaylistTitleNote(
+        _ data: Data) -> String {
+        guard let text = String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .isoLatin1)
+        else { return "无标题" }
+        let lower = text.lowercased()
+        guard let open = lower.range(of: "<title"),
+              let close = lower.range(
+                of: "</title>", range: open.upperBound..<lower.endIndex),
+              let tagEnd = text.range(
+                of: ">", range: open.upperBound..<close.lowerBound)
+        else { return "无标题" }
+        let title = text[tagEnd.upperBound..<close.lowerBound]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? "无标题"
+            : "标题「\(String(title.prefix(40)))」"
+    }
 
     private static func fetch(url: URL,
                               headers: [String: String],
                               route: String = "seg",
                               allowAnyStatus: Bool = false) async -> (Data, HTTPURLResponse)? {
         let host = url.host?.lowercased() ?? ""
-        let minimal = ["User-Agent":
-            PrebufferCacheService.collectionUserAgent]
+        let variants = PrebufferCacheService.headerVariants(headers)
+        let key = host + "|" + route
         fetchLogLock.lock()
-        let knownStripped = strippedSegHosts.contains(host)
+        let known = winningVariant[key]
         fetchLogLock.unlock()
-        if knownStripped {
-            return await fetchOnce(url: url, headers: minimal,
-                                   route: route,
-                                   allowAnyStatus: allowAnyStatus)
+        var order = Array(variants.indices)
+        if let known, variants.indices.contains(known) {
+            order = [known] + order.filter { $0 != known }
         }
-        if let result = await fetchOnce(
-            url: url, headers: headers, route: route,
-            allowAnyStatus: allowAnyStatus) {
-            // playlist 透传档 allowAnyStatus 非 2xx 也
-            // 返回非 nil，旧版去头重试只挂 seg 且只在
-            // nil 时触发，playlist 被拒永远走不到
-            // （3434897 极速仍全灭）。非 2xx 落到下方
-            // 去头重试，仍失败回原结果透传真状态。
-            if route != "playlist"
-                || (200..<300).contains(result.1.statusCode) {
+        var last: (Data, HTTPURLResponse)?
+        for idx in order {
+            guard let result = await fetchOnce(
+                url: url, headers: variants[idx], route: route,
+                allowAnyStatus: allowAnyStatus) else { continue }
+            if fetchAcceptable(route: route,
+                               status: result.1.statusCode,
+                               data: result.0) {
+                // 胜出档含原样档一并记：旧胜出档失效后
+                // 不再每拉先吃一次失败。
+                fetchLogLock.lock()
+                winningVariant[key] = idx
+                fetchLogLock.unlock()
+                if idx != 0 {
+                    Task { @MainActor in
+                        AppDiagnosticStore.shared.appendCacheNote(
+                            "\(route)头档\(idx)成功 host已记")
+                    }
+                }
                 return result
             }
-            guard headers.keys.contains(where: {
-                      ["cookie", "referer"].contains(
-                          $0.lowercased())
-                  }) || PrebufferCacheService
-                      .userAgentKindNote(headers) == "浏览器",
-                  let retry = await fetchOnce(
-                      url: url, headers: minimal, route: route,
-                      allowAnyStatus: allowAnyStatus),
-                  (200..<300).contains(retry.1.statusCode)
-            else { return result }
-            fetchLogLock.lock()
-            strippedSegHosts.insert(host)
-            fetchLogLock.unlock()
-            Task { @MainActor in
-                AppDiagnosticStore.shared.appendCacheNote(
-                    "playlist去头重试成功 host已记")
-            }
-            return retry
+            last = result
+            // 非清单路由非 2xx 不逐档（采集换线口径）；
+            // playlist/seg 签名绑头才逐档试。
+            if route != "playlist" && route != "seg" { break }
         }
-        // 分片/清单被拒重试去头档：只留 okhttp UA，摘
-        // cookie/referer/浏览器 UA。采集站真需要原头
-        // 时首拉已成功不会走到这；首拉失败去头再试
-        // 一次无副作用。成功记住 host。
-        guard headers.keys.contains(where: {
-                  ["cookie", "referer"].contains($0.lowercased())
-              }) || PrebufferCacheService
-                .userAgentKindNote(headers) == "浏览器"
-        else { return nil }
-        guard let retry = await fetchOnce(
-            url: url, headers: minimal, route: route,
-            allowAnyStatus: allowAnyStatus) else { return nil }
-        fetchLogLock.lock()
-        strippedSegHosts.insert(host)
-        fetchLogLock.unlock()
-        return retry
+        return last
     }
 
     private static func fetchOnce(url: URL,

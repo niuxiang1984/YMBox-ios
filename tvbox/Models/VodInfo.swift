@@ -67,21 +67,42 @@ struct VodInfo: Codable, Identifiable {
         // playFrom 格式: "线路1$$$线路2$$$线路3"
         // playUrl  格式: "第1集$url1#第2集$url2$$$第1集$url3#第2集$url4"
         // 不过滤空段再 zip：空 flag 段过滤会让后续
-        // 线路与 urls 错位串线。逐段对齐，空名跳过。
+        // 线路与 urls 错位串线。逐段对齐。
         let flags = playFrom.components(separatedBy: "$$$")
         let urls = playUrl.components(separatedBy: "$$$")
         var parsedRoutes: [(flag: String, episodes: [Episode], directScore: Int)] = []
-        for (i, rawFlag) in flags.enumerated() {
-            let flag = rawFlag.trimmingCharacters(
+        // 搜索聚合站 detail 形态不齐：vod_play_from
+        // 为空只回 vod_play_url、或 flag 段为空而 url
+        // 段有集。旧版空 flag 整段跳过，playFlags 空
+        // 详情显示无内容。url 段有集就合成线路名保留，
+        // 不因 flag 缺失丢整条资源。
+        for i in urls.indices {
+            let rawFlag = i < flags.count ? flags[i] : ""
+            let trimmedFlag = rawFlag.trimmingCharacters(
                 in: .whitespacesAndNewlines)
-            if !flag.isEmpty, i < urls.count {
-                let episodes = urls[i].components(separatedBy: "#").compactMap { item -> Episode? in
-                    guard let separator = item.firstIndex(of: "$") else { return nil }
-                    let name = String(item[..<separator]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let url = String(item[item.index(after: separator)...])
+            let flag = trimmedFlag.isEmpty
+                ? (urls.count > 1 ? "线路\(i + 1)" : "播放")
+                : trimmedFlag
+            do {
+                let episodes = urls[i].components(separatedBy: "#")
+                    .enumerated().compactMap { index, item -> Episode? in
+                    let trimmed = item.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return nil }
+                    guard let separator = trimmed.firstIndex(of: "$") else {
+                        // 无 $ 分隔的裸地址段（聚合站直接
+                        // 回分享链接）：URL 形态才收，集名
+                        // 合成；纯文本段不是地址丢弃。
+                        guard trimmed.contains("://") else { return nil }
+                        return Episode(name: "第\(index + 1)集", url: trimmed)
+                    }
+                    let name = String(trimmed[..<separator]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let url = String(trimmed[trimmed.index(after: separator)...])
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !name.isEmpty, !url.isEmpty else { return nil }
-                    return Episode(name: name, url: url)
+                    guard !url.isEmpty else { return nil }
+                    return Episode(
+                        name: name.isEmpty ? "第\(index + 1)集" : name,
+                        url: url)
                 }
                 parsedRoutes.append((
                     flag: flag,
@@ -120,6 +141,35 @@ struct VodInfo: Codable, Identifiable {
             ?? info.playFlags.first ?? ""
 
         return info
+    }
+
+    /// vod_play_from/vod_play_url 全形态提取：字符串
+    /// 原样，数组按 $$$ 拼段（部分聚合蜘蛛回数组），
+    /// 数字转字符串，其余空。旧版只认 String，数组
+    /// 形态整表丢弃、详情无内容。
+    static func playField(_ value: Any?) -> String {
+        switch value {
+        case let text as String:
+            return text
+        case let array as [Any]:
+            return array.map { playField($0) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "$$$")
+        case let number as NSNumber:
+            return number.stringValue
+        default:
+            return ""
+        }
+    }
+
+    /// detail 字典里按候选键取 play 字段（聚合站
+    /// 偶用 vod_play_urls/play_url 等变体键）。
+    static func playField(in dict: [String: Any], keys: [String]) -> String {
+        for key in keys {
+            let value = playField(dict[key])
+            if !value.isEmpty { return value }
+        }
+        return ""
     }
 
     private static func directPlaybackScore(flag: String, episodes: [Episode]) -> Int {

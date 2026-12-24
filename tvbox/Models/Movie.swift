@@ -43,6 +43,15 @@ struct Movie: Codable {
         var last: String = ""
         /// 播放来源信息（部分接口会复用该字段）。
         var dt: String = ""
+        /// vod_tag 原值。盘搜等搜索聚合站回 "folder"
+        /// 表示目录项：点击应以 type_id 走 category
+        /// 下一层，detail 只回无集占位（2026-12-24
+        /// 本地包实证 group-category）。
+        var tag: String = ""
+
+        var isFolder: Bool {
+            tag == "folder" && !tid.isEmpty
+        }
         
         init(id: String = UUID().uuidString, name: String = "", pic: String = "",
              note: String = "", sourceKey: String = "") {
@@ -73,11 +82,21 @@ struct Movie: Codable {
         /// 自定义解码以兼容多源字段类型差异（如 `vod_id` / `type_id` 可能是 Int 或 String）。
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            // 支持 String 或 Int 类型的 id
+            // vod_id 全形态：盘搜/TG搜等搜索聚合站的
+            // vod_id 常是编码了分享链接/提取码的对象或
+            // 数组（JS 蜘蛛直接回对象，其它壳 JSON 化后
+            // 原样喂 detail）。旧版只认 String/Int，其余
+            // 落随机 UUID，搜索能显示、点进 detail 拿
+            // UUID 去解必然回空（无内容）。对象/数组
+            // JSON 化保真传递，detail 侧蜘蛛自行解析。
             if let intId = try? container.decode(Int.self, forKey: .id) {
                 self.id = String(intId)
+            } else if let stringId = try? container.decode(String.self, forKey: .id),
+                      !stringId.isEmpty {
+                self.id = stringId
             } else {
-                self.id = (try? container.decode(String.self, forKey: .id)) ?? UUID().uuidString
+                self.id = (try? container.decode(AnyCodableValue.self, forKey: .id))?
+                    .stringValue ?? UUID().uuidString
             }
             self.name = (try? container.decode(String.self, forKey: .name)) ?? ""
             self.pic = (try? container.decode(String.self, forKey: .pic)) ?? ""
@@ -99,6 +118,8 @@ struct Movie: Codable {
             }()
             self.last = (try? container.decode(String.self, forKey: .last)) ?? ""
             self.dt = (try? container.decode(String.self, forKey: .dt)) ?? ""
+            self.tag = (try? decoder.container(keyedBy: FallbackKeys.self))
+                .flatMap { try? $0.decode(String.self, forKey: .vodTag) } ?? ""
             self.sourceKey = (try? container.decode(String.self, forKey: .sourceKey)) ?? ""
         }
 

@@ -99,6 +99,10 @@ final class M3u8PurifierTests: XCTestCase {
             "https://cdn.example.com/url=abc/a.m3u8"))
         XCTAssertFalse(M3u8Purifier.shouldPurify(
             "https://cdn.example.com:99999/a.m3u8"))
+        // getM3u8 time 签名中转免净化（先拉消费签名，
+        // 预载静默后代理再拉恒回 HTML）。
+        XCTAssertFalse(M3u8Purifier.shouldPurify(
+            "http://cdn.example.com/nby/m3u8/getM3u8?name=x&time=1"))
         defaults.set(false, forKey: HawkConfig.M3U8_PURIFY)
         XCTAssertFalse(M3u8Purifier.shouldPurify("https://cdn.example.com/a.m3u8"))
     }

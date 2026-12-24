@@ -81,6 +81,13 @@ enum M3u8Purifier {
            host == "quark.cn" || host.hasSuffix(".quark.cn") {
             return false
         }
+        // getM3u8 类 time 签名中转免净化：净化先拉
+        // 一遍消费短时效签名，预载静默 5 秒后代理
+        // 再拉恒回 200 HTML 错误页 0KB；正式重解析
+        // 立即拉能播（2026-12-24 热播线路二）。
+        if url.path.lowercased().contains("getm3u8") {
+            return false
+        }
         // 解析转发地址（query 带 url= 参数）不净化。
         let queryNames = URLComponents(url: url,
                                        resolvingAgainstBaseURL: false)?

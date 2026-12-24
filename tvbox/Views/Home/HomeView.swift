@@ -182,7 +182,11 @@ struct HomeView: View {
             ))
             .enableSwipeBack()
             .navigationDestination(for: Movie.Video.self) { video in
-                DetailView(video: video)
+                if video.isFolder {
+                    FolderListView(video: video)
+                } else {
+                    DetailView(video: video)
+                }
             }
             .navigationDestination(for: HomeHistoryRoute.self) { _ in
                 HistoryView()

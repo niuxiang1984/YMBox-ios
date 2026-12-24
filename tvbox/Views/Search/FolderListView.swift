@@ -1,0 +1,86 @@
+import SwiftUI
+
+/// 搜索聚合站目录项（vod_tag=folder，如盘搜按网盘
+/// 分组的搜索结果）下一层：以 type_id 走 category
+/// 列资源，点资源再进详情。detail 对目录项只回
+/// 无集占位，不能直达详情（2026-12-24 本地包实证）。
+struct FolderListView: View {
+    let video: Movie.Video
+    @State private var videos: [Movie.Video] = []
+    @State private var isLoading = true
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Group {
+            if isLoading && videos.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let errorMessage, videos.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.largeTitle).foregroundStyle(AppTheme.primary)
+                    Text(errorMessage)
+                        .font(.system(size: 14)).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("重试") { Task { await load() } }
+                        .buttonStyle(.borderedProminent)
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if videos.isEmpty {
+                Text("暂无内容")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(videos, id: \.resourceID) { item in
+                    NavigationLink {
+                        if item.isFolder {
+                            FolderListView(video: item)
+                        } else {
+                            DetailView(video: item)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.name)
+                                .font(.system(size: 15, weight: .semibold))
+                                .lineLimit(2)
+                            if !item.note.isEmpty {
+                                Text(item.note)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+                .listStyle(.plain)
+            }
+        }
+        .background(FlowingLightBackground())
+        .navigationTitle(video.name)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .task { await load() }
+    }
+
+    private func load() async {
+        isLoading = true
+        defer { isLoading = false }
+        guard let source = ApiConfig.shared.getSource(key: video.sourceKey) else {
+            errorMessage = "该来源已移除，请重新搜索"
+            return
+        }
+        do {
+            let sort = MovieSort.SortData(id: video.tid, name: video.name)
+            videos = try await SourceService.shared.getList(
+                sourceBean: source, sortData: sort, page: 1)
+            errorMessage = nil
+            CrashLogStore.breadcrumb(
+                "folder下一层 站\(source.name) 列表\(videos.count)")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}

@@ -314,7 +314,12 @@ class DetailViewModel: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             if let info = detail {
-                DetailInfoCache.store(key: cacheKey, info: info)
+                // 空集详情不入缓存：聚合站 detail 偶发
+                // 回空（上游抖动/凭据未就绪），缓存住后
+                // 再点恒无内容、后台刷新又只认有集结果。
+                if !info.playFlags.isEmpty {
+                    DetailInfoCache.store(key: cacheKey, info: info)
+                }
                 applyDetail(info)
                 if info.currentEpisode == nil {
                     errorMessage = "该资源未返回剧集，请返回资源列表重试或选择其他来源"
@@ -1618,6 +1623,15 @@ class DetailViewModel: ObservableObject {
                         fileURLString: finalURL, headers: headers,
                         cacheIdentity: preparedIdentity) {
             finalURL = proxied
+        }
+        // 登记后立即暖 playlist（不拉分片）：地址
+        // 最新鲜时上游拉取入缓存，静默 5 秒后首段/
+        // 备机命中；旧版静默后首拉 getM3u8 签名已
+        // 老化恒回 HTML、预载 0KB（2026-12-24 热播）。
+        if PrebufferCacheService.isOwnProxyURL(finalURL),
+           PrebufferCacheService.isHLSContent(finalURL) {
+            _ = await PrebufferCacheService.shared
+                .warmPlaylist(proxyURLString: finalURL)
         }
         // 直链预载也走本机 direct 代理：片头/片尾缓存由
         // 代理喂引擎，load 不等网盘。代理起不来回退直连

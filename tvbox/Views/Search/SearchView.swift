@@ -215,10 +215,15 @@ struct SearchView: View {
 
     /// 搜索结果行点击直达详情，不再经资源检查列表中间页；
     /// 点击同时后台启动该资源检查（不阻塞跳转），已就绪的详情直接作 initialInfo。
+    @ViewBuilder
     private func detailDestination(_ video: Movie.Video) -> some View {
-        let state = resourceChecks.states[video.resourceID]
-        return DetailView(video: video, initialInfo: state?.detail,
-                          initialInfoCheckedAt: state?.checkedAt)
+        if video.isFolder {
+            FolderListView(video: video)
+        } else {
+            let state = resourceChecks.states[video.resourceID]
+            DetailView(video: video, initialInfo: state?.detail,
+                       initialInfoCheckedAt: state?.checkedAt)
+        }
     }
 
     @ViewBuilder
@@ -834,7 +839,9 @@ struct SearchView: View {
         }
         .simultaneousGesture(TapGesture().onEnded {
             CrashLogStore.breadcrumb("搜索点卡进详情")
-            resourceChecks.startChecking([video])
+            if !video.isFolder {
+                resourceChecks.startChecking([video])
+            }
         })
         .buttonStyle(.plain)
     }

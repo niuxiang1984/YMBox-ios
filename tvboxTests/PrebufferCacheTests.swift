@@ -390,15 +390,21 @@ final class PrebufferCacheTests: XCTestCase {
             url: "https://pan.example.com/movie.mkv",
             headers: [:], collection: false)
         XCTAssertNil(direct.headers["User-Agent"])
-        // 夸克极速签名 HLS 源头摘头只留 okhttp；
-        // 原画直链同 host 非 HLS 不动。
+        // 夸克极速签名 HLS 保原头（摘头全 412），
+        // fetch 阶梯逐档试；原画直链不动。
         let quarkHLS = PrebufferCacheService.playbackHeaders(
             url: "https://video-play.example.drive.quark.cn/qv/x/media.m3u8?auth_key=1",
             headers: ["User-Agent": "Mozilla/5.0",
                       "Cookie": "a=b", "Referer": "https://a/"],
             collection: false)
-        XCTAssertEqual(quarkHLS.headers,
-                       ["User-Agent": "okhttp/3.15"])
+        XCTAssertEqual(quarkHLS.headers["Cookie"], "a=b")
+        let variants = PrebufferCacheService.headerVariants(
+            quarkHLS.headers)
+        XCTAssertEqual(variants.count, 4)
+        XCTAssertEqual(variants[1]["User-Agent"], "okhttp/3.15")
+        XCTAssertEqual(variants[1]["Cookie"], "a=b")
+        XCTAssertNil(variants[2]["Cookie"])
+        XCTAssertEqual(variants[3], ["User-Agent": "okhttp/3.15"])
         let quarkDirect = PrebufferCacheService.playbackHeaders(
             url: "https://drive.quark.cn/movie.mkv",
             headers: ["Cookie": "a=b"], collection: false)
@@ -443,6 +449,27 @@ final class PrebufferCacheTests: XCTestCase {
             "<pre>error</pre>\n<html>no</html>",
             base: URL(string: "http://127.0.0.1/playlist.m3u8")!)
         XCTAssertTrue(parsed.urls.isEmpty)
+    }
+
+    func testFetchAcceptablePlaylistRejectsHTML200() {
+        // 热播 getM3u8 错头档回 200 HTML：阶梯不许
+        // 见 2xx 就胜出，须继续试下一档。
+        XCTAssertFalse(PrebufferProxyServer.fetchAcceptable(
+            route: "playlist", status: 200,
+            data: Data("<html><title>error</title></html>".utf8)))
+        XCTAssertTrue(PrebufferProxyServer.fetchAcceptable(
+            route: "playlist", status: 200,
+            data: Data("#EXTM3U\n#EXTINF:2,\na.ts".utf8)))
+        XCTAssertFalse(PrebufferProxyServer.fetchAcceptable(
+            route: "playlist", status: 412,
+            data: Data("#EXTM3U".utf8)))
+        XCTAssertTrue(PrebufferProxyServer.fetchAcceptable(
+            route: "seg", status: 200, data: Data([0x47])))
+        XCTAssertEqual(PrebufferProxyServer.nonPlaylistTitleNote(
+            Data("<html><head><title>签名过期</title></head>".utf8)),
+            "标题「签名过期」")
+        XCTAssertEqual(PrebufferProxyServer.nonPlaylistTitleNote(
+            Data("<pre>x</pre>".utf8)), "无标题")
     }
 
     func testHeadersFingerprintStableAcrossOrderAndCase() {

@@ -383,15 +383,33 @@ final class SpiderGatewayService {
             "ids": .array([.string(id)]),
             "verifyResource": .bool(verifyResource)
         ])
-        guard let first = (object["list"] as? [[String: Any]])?.first,
+        // detail 形态：协议 list[0]；聚合蜘蛛偶直接回
+        // vod 对象本身或 data 包裹，只认 list 时整条
+        // 详情丢弃显示无内容。
+        let first = (object["list"] as? [[String: Any]])?.first
+            ?? ((object["data"] as? [String: Any])?["list"] as? [[String: Any]])?.first
+            ?? (object["vod_id"] != nil ? object : nil)
+        guard let first,
               let data = try? JSONSerialization.data(withJSONObject: first),
               var video = try? JSONDecoder().decode(Movie.Video.self, from: data) else {
+            CrashLogStore.breadcrumb(
+                "蜘蛛detail空 站\(source.name) 原始[\(Self.rawShape(object))]")
             return nil
         }
         video.sourceKey = source.key
-        let playFrom = first["vod_play_from"] as? String ?? ""
-        let playURL = first["vod_play_url"] as? String ?? ""
-        return VodInfo.from(video: video, playFrom: playFrom, playUrl: playURL)
+        let playFrom = VodInfo.playField(
+            in: first, keys: ["vod_play_from", "vod_play_froms", "play_from"])
+        let playURL = VodInfo.playField(
+            in: first, keys: ["vod_play_url", "vod_play_urls", "play_url"])
+        let info = VodInfo.from(video: video, playFrom: playFrom, playUrl: playURL)
+        if info.playFlags.isEmpty {
+            // 只记形态不记地址：下份诊断能分清是蜘蛛
+            // 回空、字段变体还是集段解析丢弃。
+            CrashLogStore.breadcrumb(
+                "蜘蛛detail无集 站\(source.name) 键\(first.keys.sorted().joined(separator: ",")) "
+                + "from长\(playFrom.count) url长\(playURL.count) id长\(id.count)")
+        }
+        return info
     }
 
     func search(source: SourceBean, keyword: String, page: Int = 1) async throws -> [Movie.Video] {

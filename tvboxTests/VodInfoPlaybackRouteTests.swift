@@ -43,6 +43,43 @@ final class VodInfoPlaybackRouteTests: XCTestCase {
         XCTAssertEqual(info.currentEpisode?.url, "https://example.com/play/opaque-id")
     }
 
+    func testEmptyPlayFromSynthesizesRoute() {
+        // 盘搜类聚合站 detail 只回 vod_play_url：
+        // 空 flag 不再整段丢弃显示无内容。
+        let info = VodInfo.from(
+            video: Movie.Video(id: "1"),
+            playFrom: "",
+            playUrl: "夸克$https://pan.quark.cn/s/abc#百度$https://pan.baidu.com/s/xyz")
+        XCTAssertEqual(info.playFlags, ["播放"])
+        XCTAssertEqual(info.currentEpisodes.count, 2)
+    }
+
+    func testBareURLSegmentsBecomeEpisodes() {
+        let info = VodInfo.from(
+            video: Movie.Video(id: "1"),
+            playFrom: "盘搜",
+            playUrl: "https://pan.quark.cn/s/abc#https://pan.baidu.com/s/xyz")
+        XCTAssertEqual(info.currentEpisodes.map(\.name), ["第1集", "第2集"])
+        XCTAssertEqual(info.currentEpisode?.url, "https://pan.quark.cn/s/abc")
+    }
+
+    func testPlayFieldArrayFormJoinsSegments() {
+        XCTAssertEqual(
+            VodInfo.playField(["夸克原画", "夸克极速"] as [Any]),
+            "夸克原画$$$夸克极速")
+        XCTAssertEqual(VodInfo.playField(nil), "")
+    }
+
+    func testObjectVodIdPreservedAsJSON() throws {
+        // 聚合站 vod_id 回对象：JSON 化保真，不落
+        // 随机 UUID（detail 拿 UUID 解必然回空）。
+        let json = #"{"vod_id":{"url":"https://pan.quark.cn/s/abc","pwd":"1234"},"vod_name":"测试"}"#
+        let video = try JSONDecoder().decode(
+            Movie.Video.self, from: Data(json.utf8))
+        XCTAssertTrue(video.id.contains("pan.quark.cn"))
+        XCTAssertTrue(video.id.contains("1234"))
+    }
+
     func testDollarCharactersInsidePlaybackURLArePreserved() {
         let info = VodInfo.from(
             video: Movie.Video(id: "1"),

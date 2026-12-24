@@ -503,8 +503,10 @@ class SourceService {
                var video = try? decoder.decode(Movie.Video.self, from: itemData) {
                 video.sourceKey = sourceKey
                 
-                let playFrom = first["vod_play_from"] as? String ?? ""
-                let playUrl = first["vod_play_url"] as? String ?? ""
+                let playFrom = VodInfo.playField(
+                    in: first, keys: ["vod_play_from", "vod_play_froms", "play_from"])
+                let playUrl = VodInfo.playField(
+                    in: first, keys: ["vod_play_url", "vod_play_urls", "play_url"])
                 
                 return VodInfo.from(video: video, playFrom: playFrom, playUrl: playUrl)
             }
