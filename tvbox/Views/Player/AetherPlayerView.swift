@@ -4478,6 +4478,8 @@ struct AetherPlayerContentView: View {
     var danmakuSeason: Int = 0
     var danmakuEpisodeNumber: Int = 0
     var danmakuSiteEnabled: Bool = true
+    /// TheOtherDB 会话（服务器预览优先，本地抽帧兜底）。
+    var theOtherDB: TheOtherDBSession? = nil
     var audioMode: Binding<Bool>? = nil
     var audioInfo: AudioModeInfo? = nil
     var onShowAudioMode: (() -> Void)? = nil
@@ -4500,6 +4502,8 @@ struct AetherPlayerContentView: View {
     @State private var scrubPreviewSeconds: Double?
     @State private var scrubSessionBuckets: Set<Int> = []
     @State private var scrubPreviewImage: PlatformImage?
+    /// 服务器图已上屏的 5 秒桶：本地抽帧不覆盖同桶服务器图。
+    @State private var serverPreviewBucket: Int?
     @State private var scrubTask: Task<Void, Never>?
     /// 在途抽帧的 5 秒桶：松手不取消、跑完进桶，
     /// 同桶再拖复用在途任务不重启抽帧。
@@ -5099,6 +5103,19 @@ struct AetherPlayerContentView: View {
         let fallbackOK = SeekPreviewThumbnailProvider
             .fallbackEligible(urlString: urlString)
             && !PrebufferCacheService.isHLSContent(urlString)
+        // 服务器雪碧图优先：命中直接上屏，本地抽帧
+        // 照常并行作兜底（服务器图在手不被本地覆盖，
+        // 见下方上屏守卫）。
+        if let theOtherDB, theOtherDB.hasSprite {
+            Task { @MainActor in
+                if let image = await theOtherDB.previewImage(
+                    seconds: seconds),
+                   scrubPreviewSeconds == seconds {
+                    scrubPreviewImage = image
+                    serverPreviewBucket = Int(seconds / 5)
+                }
+            }
+        }
         let bucket = Int(seconds / 5)
         // 诊断去重汇总：一次拖动只记首请求，结束记桶数，
         // 逐桶请求不再刷屏。
@@ -5123,7 +5140,8 @@ struct AetherPlayerContentView: View {
             // 结果已进桶；仅仍在拖同一桶才上屏，松手后
             // 跑完的不显示、不留旧图给下次拖动。
             if let image, let current = scrubPreviewSeconds,
-               Int(current / 5) == bucket {
+               Int(current / 5) == bucket,
+               serverPreviewBucket != bucket {
                 scrubPreviewImage = image
             }
             if scrubTaskBucket == bucket {

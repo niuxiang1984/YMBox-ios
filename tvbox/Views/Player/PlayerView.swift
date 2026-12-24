@@ -152,6 +152,8 @@ struct PlayerView: View {
     var danmakuEpisodeNumber: Int = 0
     /// 站点配置 danmaku=0 时关该站弹幕。
     var danmakuSiteEnabled: Bool = true
+    /// TheOtherDB 身份（TMDB+季集）；nil 不查社区数据。
+    var theOtherDBIdentity: TheOtherDBIdentity? = nil
     /// 音频模式（唱片页）开关与宿主信息；nil 无音频入口（下载等）。
     var audioMode: Binding<Bool>? = nil
     var audioInfo: AudioModeInfo? = nil
@@ -185,6 +187,10 @@ struct PlayerView: View {
     @State private var outroRetryAt = Date.distantPast
     /// 已请求自动换线的地址（播放中断每地址只请求一次）。
     @State private var autoLineRequestedURL: String?
+    /// TheOtherDB 会话（标记+雪碧图，与起播并行查询）。
+    @StateObject private var theOtherDB = TheOtherDBSession()
+    /// 社区片头已跳地址（每集只跳一次，用户拖回不重跳）。
+    @State private var communityIntroSkippedURL: String?
 
     private var preferredEngine: PlayerEngine {
         let defaults = UserDefaults.standard
@@ -237,15 +243,54 @@ struct PlayerView: View {
         if abs(seconds - lastKnownPosition) > 1 {
             lastKnownPosition = seconds
         }
+        if let duration, duration > 0 {
+            theOtherDB.updateDuration(duration)
+        }
+        checkCommunityIntro(seconds: seconds)
         checkSkipOutro(seconds: seconds, duration: duration)
         onProgressChanged?(seconds, duration)
+    }
+
+    /// 社区片头跳过：手动片头优先（起播点已落片头尾），
+    /// 手动未设且 TheOtherDB intro 标记迟到/在播时，
+    /// 进度仍在片头区间内才跳到片头尾，每集一次；
+    /// 续播点已过片头不回跳。
+    private func checkCommunityIntro(seconds: Double) {
+        guard skipMarks.intro == 0,
+              communityIntroSkippedURL != urlString,
+              let introEnd = theOtherDB.introEnd,
+              introEnd > 5, introEnd <= 600,
+              seconds >= 0.5, seconds < introEnd - 2,
+              startPosition < introEnd - 2
+        else { return }
+        communityIntroSkippedURL = urlString
+        AppDiagnosticStore.shared.appendSeekPreviewNote(
+            "TheOtherDB社区片头跳过 \(Int(seconds))s→\(Int(introEnd))s")
+        if let aetherController {
+            aetherController.seek(to: introEnd)
+        } else if let player = systemController?.player {
+            player.seek(
+                to: CMTime(seconds: introEnd, preferredTimescale: 600),
+                toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+    }
+
+    /// 有效片尾秒数：手动标记优先，未设用社区 credits
+    /// 起点换算距尾（须在后半程、距尾 5...600s）。
+    private func effectiveOutroSeconds(duration: Double) -> Double {
+        let manual = Double(skipMarks.outro)
+        if manual > 0 { return manual }
+        guard let credits = theOtherDB.creditsStart,
+              credits > duration * 0.5 else { return 0 }
+        let outro = duration - credits
+        return (5...600).contains(outro) ? outro : 0
     }
 
     /// 跳过片尾（播放设置）：距尾达片尾点时走与播完相同的 onPlaybackEnded
     /// 通道切集（自动连播关闭时详情页忽略，播到自然结束）。每集只触发一次；
     /// 片尾点距片头不足 10 秒（短视频）不触发，避免起播即切集。
     private func checkSkipOutro(seconds: Double, duration: Double?) {
-        let outro = Double(skipMarks.outro)
+        let outro = duration.map { effectiveOutroSeconds(duration: $0) } ?? 0
         // 不要求 seconds<duration：2 倍速/卡顿后时钟
         // 可从片尾点前直接跳到集尾，旧版越过即永不触发；
         // 宿主拒绝（解析中/身份不符）不消费触发，2 秒
@@ -371,6 +416,7 @@ struct PlayerView: View {
                     danmakuSeason: danmakuSeason,
                     danmakuEpisodeNumber: danmakuEpisodeNumber,
                     danmakuSiteEnabled: danmakuSiteEnabled,
+                    theOtherDB: theOtherDB,
                     audioMode: audioMode,
                     audioInfo: audioInfo,
                     onShowAudioMode: onShowAudioMode,
@@ -397,6 +443,7 @@ struct PlayerView: View {
                     danmakuSeason: danmakuSeason,
                     danmakuEpisodeNumber: danmakuEpisodeNumber,
                     danmakuSiteEnabled: danmakuSiteEnabled,
+                    theOtherDB: theOtherDB,
                     audioMode: audioMode,
                     audioInfo: audioInfo,
                     onShowAudioMode: onShowAudioMode,
@@ -415,7 +462,11 @@ struct PlayerView: View {
             if lastKnownURL == nil {
                 lastKnownURL = urlString
             }
+            theOtherDB.configure(identity: theOtherDBIdentity)
             stopOtherEngines()
+        }
+        .onChange(of: theOtherDBIdentity) { _, identity in
+            theOtherDB.configure(identity: identity)
         }
         .onChange(of: selectedEngine) { _, _ in
             stopOtherEngines()
@@ -431,6 +482,7 @@ struct PlayerView: View {
             lastKnownURL = urlString
             outroArmedURL = nil
             outroTriggeredURL = nil
+            communityIntroSkippedURL = nil
             outroRetryAt = .distantPast
             autoLineRequestedURL = nil
         }
@@ -482,6 +534,8 @@ struct AVPlayerContentView: View {
     var danmakuSeason: Int = 0
     var danmakuEpisodeNumber: Int = 0
     var danmakuSiteEnabled: Bool = true
+    /// TheOtherDB 会话（服务器预览优先，本地抽帧兜底）。
+    var theOtherDB: TheOtherDBSession? = nil
     var audioMode: Binding<Bool>? = nil
     var audioInfo: AudioModeInfo? = nil
     var onShowAudioMode: (() -> Void)? = nil
@@ -495,6 +549,8 @@ struct AVPlayerContentView: View {
     @StateObject private var danmakuLoader = DanmakuLoader()
     @StateObject private var chrome = PlayerChromeState()
     @StateObject private var seekPreview = SeekPreviewThumbnailProvider()
+    @State private var serverPreviewImage: PlatformImage?
+    @State private var serverPreviewTask: Task<Void, Never>?
     @State private var player: AVPlayer?
     @State private var playbackEndObserver: NSObjectProtocol?
     @State private var playbackFailedObserver: NSObjectProtocol?
@@ -582,6 +638,22 @@ struct AVPlayerContentView: View {
         AppSettings.setPlayAspect(shows: aspectShowNames,
                                   scale: playScaleRaw, ratio: playAspectRatioRaw)
     }
+    /// 服务器雪碧图预览：命中优先显示，未命中保持本地图。
+    private func requestServerPreview(seconds: Double?) {
+        serverPreviewTask?.cancel()
+        guard seekPreviewThumbnail, let seconds,
+              let theOtherDB, theOtherDB.hasSprite else {
+            if seconds == nil { serverPreviewImage = nil }
+            return
+        }
+        serverPreviewTask = Task { @MainActor in
+            if let image = await theOtherDB.previewImage(
+                seconds: seconds),
+               scrubPreviewSeconds == seconds {
+                serverPreviewImage = image
+            }
+        }
+    }
     private var playScale: PlayScaleMode { PlayScaleMode.from(raw: playScaleRaw) }
     /// 画面比例（PLAY_ASPECT_RATIO）：原始/16:9/4:3/21:9，与适配方式组合。
     @State private var playAspectRatioRaw = 0
@@ -649,6 +721,7 @@ struct AVPlayerContentView: View {
                     seekPreview.request(
                         seconds: seconds,
                         enabled: seekPreviewThumbnail && duration > 0)
+                    requestServerPreview(seconds: seconds)
                 },
                 onSeekCommit: { seek(to: $0) },
                 onDoubleTap: handleDoubleTap,
@@ -662,7 +735,7 @@ struct AVPlayerContentView: View {
                 onLongPressEnd: endBoost,
                 isLocked: chrome.locked,
                 seekPreviewImage: seekPreviewThumbnail
-                    ? seekPreview.image : nil,
+                    ? serverPreviewImage ?? seekPreview.image : nil,
                 seekPreviewEnabled: seekPreviewThumbnail,
                 controlsVisible: chrome.showControls,
                 popupPresented: chrome.popupPresented,

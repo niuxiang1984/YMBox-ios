@@ -3929,6 +3929,26 @@ struct DetailView: View {
                 .seasonNumber ?? 0,
             danmakuEpisodeNumber: tmdbEpisodeByIndex[
                 viewModel.selectedEpisodeIndex]?.episodeNumber ?? 0,
+            theOtherDBIdentity: tmdbMatch.map { match in
+                TheOtherDBIdentity(
+                    tmdbId: match.id,
+                    mediaType: match.mediaType,
+                    season: match.mediaType == "movie" ? 0
+                        : (tmdbEpisodeByIndex[
+                            viewModel.selectedEpisodeIndex]?
+                            .seasonNumber
+                           ?? parsedEpisodeRef(
+                            index: viewModel.selectedEpisodeIndex)?
+                            .season ?? 1),
+                    episode: match.mediaType == "movie" ? 0
+                        : (tmdbEpisodeByIndex[
+                            viewModel.selectedEpisodeIndex]?
+                            .episodeNumber
+                           ?? parsedEpisodeRef(
+                            index: viewModel.selectedEpisodeIndex)?
+                            .episode
+                           ?? viewModel.selectedEpisodeIndex + 1))
+            },
             flagName: viewModel.selectedFlag,
             flags: viewModel.flags,
             episodes: viewModel.currentEpisodes,
@@ -4536,6 +4556,9 @@ struct FullScreenHostContext {
     var danmakuCorrectedTitle: String = ""
     var danmakuSeason: Int = 0
     var danmakuEpisodeNumber: Int = 0
+    /// TheOtherDB 身份（TMDB ID+类型+季集；无匹配 nil，
+    /// 社区标记/雪碧图不查，手动标记与本地抽帧照常）。
+    var theOtherDBIdentity: TheOtherDBIdentity? = nil
     var flagName: String
     var flags: [String]
     var episodes: [VodInfo.Episode]
@@ -4719,6 +4742,7 @@ struct FullScreenPlayerView: View {
                 danmakuSeason: hostContext?.danmakuSeason ?? 0,
                 danmakuEpisodeNumber: hostContext?.danmakuEpisodeNumber ?? 0,
                 danmakuSiteEnabled: danmakuSiteEnabled,
+                theOtherDBIdentity: hostContext?.theOtherDBIdentity,
                 audioMode: audioMode,
                 audioInfo: audioInfo,
                 onShowAudioMode: {
