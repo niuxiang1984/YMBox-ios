@@ -1189,12 +1189,17 @@ struct DetailView: View {
                   let updated = note.userInfo?["match"] as? TmdbMatch,
                   key == TmdbService.cacheKey(name: displayName,
                                               year: displayYear,
-                                              altName: displayAltName),
-                  updated.logoPath != nil else { return }
+                                              altName: displayAltName)
+            else { return }
             if var current = tmdbMatch, current.id == updated.id,
                current.mediaType == updated.mediaType {
                 current.logoPath = updated.logoPath
-                current.logoCheckedAt = nil
+                current.logoCheckedAt = updated.logoCheckedAt
+                current.posterPaths = updated.posterPaths
+                current.textlessPosterPaths =
+                    updated.textlessPosterPaths
+                current.backdropPath = updated.backdropPath
+                current.backdropPaths = updated.backdropPaths
                 tmdbMatch = current
             } else if tmdbMatch == nil {
                 tmdbMatch = updated

@@ -66,12 +66,10 @@ struct HawkConfig {
     /// 进入详情后预加载：0 始终开启 / 1 仅 Wi-Fi / 2 始终关闭
     /// （临时默认 2，见 M3U8_PURIFY）。
     static let DETAIL_PRELOAD_MODE = "detail_preload_mode"
-    /// 拖动时预览画面（默认开，对齐 Rex 进度预览组）。
+    /// 拖动时预览画面（默认开；服务器雪碧图优先，
+    /// 无数据/失败回落本地抽帧，单开关管两条链）。
     static let SEEK_PREVIEW_THUMBNAIL = "seek_preview_thumbnail"
-    /// TheOtherDB 拖动时预览画面缩略图（默认开，对齐 Rex
-    /// 进度预览来源；无数据回落本地抽帧）。
-    static let THEOTHERDB_SERVER_PREVIEW = "theotherdb_server_preview"
-    /// TheOtherDB 自动片头片尾标记（默认开；手动标记优先）。
+    /// 自动片头片尾标记（默认开；手动标记优先）。
     static let THEOTHERDB_MARKERS = "theotherdb_markers"
     /// 长按倍速（2...4，默认 3；倍速档位对齐 Rex 最高 4 倍。
     /// KS 2.3.4 代码层不钳倍速：FFmpeg 引擎 timePitch 上限 32，
@@ -419,17 +417,12 @@ enum AppSettings {
         boolDefaultTrue(HawkConfig.PLAY_AUTO_RESUME_FOREGROUND)
     }
 
-    /// 拖动时预览画面（默认开）。
+    /// 拖动时预览画面（默认开；服务器优先本地兜底）。
     static var seekPreviewThumbnail: Bool {
         boolDefaultTrue(HawkConfig.SEEK_PREVIEW_THUMBNAIL)
     }
 
-    /// TheOtherDB 拖动时预览画面缩略图（默认开）。
-    static var theOtherDBServerPreview: Bool {
-        boolDefaultTrue(HawkConfig.THEOTHERDB_SERVER_PREVIEW)
-    }
-
-    /// TheOtherDB 自动片头片尾标记（默认开，手动优先）。
+    /// 自动片头片尾标记（默认开，手动优先）。
     static var theOtherDBMarkers: Bool {
         boolDefaultTrue(HawkConfig.THEOTHERDB_MARKERS)
     }

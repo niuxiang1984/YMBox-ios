@@ -132,6 +132,7 @@ struct AnimatedMistBackground: View, Equatable {
                 // 已因进度≤0.01 暂停，淡入同帧恢复漂移。
                 if scrollMists, heroColor != nil {
                     FlowingLightMists(paused: animationPaused)
+                        .equatable()
                         .opacity(heroProgress)
                 }
             }
@@ -344,7 +345,11 @@ private struct RasterizedIfNeeded: ViewModifier {
 /// 全屏不规则游走互不重叠，30fps 驱动，Reduce Motion 静止。
 /// 其它页经 FlowingLightBackground 带底色用；首页/详情上滑后
 /// 终点背景上单独叠它并随进度淡入。
-struct FlowingLightMists: View {
+struct FlowingLightMists: View, Equatable {
+    static func == (lhs: FlowingLightMists, rhs: FlowingLightMists) -> Bool {
+        lhs.paused == rhs.paused && lhs.rasterized == rhs.rasterized
+            && lhs.scheme == rhs.scheme
+    }
     var paused: Bool = false
     var rasterized: Bool = false
     var scheme: ColorScheme? = nil

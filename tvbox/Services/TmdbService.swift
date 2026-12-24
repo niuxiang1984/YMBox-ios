@@ -48,10 +48,13 @@ static var preferTextlessPoster: Bool { true }
 /// 海报跟随默认（无字优先），忽略旧版本存值。
 /// 选图签名含选图/匹配逻辑版本位（尾部 v2）：logo 四项修
 /// （vod_en 别名候选、alternative_titles、SVG logo 不再丢弃、
-/// nil logo 负缓存 TTL）上线后，旧落盘表里的错 ID / nil logo
-/// 条目因签名不同自动失效重匹配，不再永久毒化；旧条目由
-/// diskEntry 首次加载时 prune，不占表。以后选图/匹配口径
-/// 再变，递增版本位即可整表自愈。
+/// nil logo 负缓存 TTL）上线后，新匹配写新签名键。旧签名
+/// 条目不 prune 删除：重匹配不保证成功（TMDB 改名/搜索索引
+/// 变化时站源名可能搜不到，如「以他人之名」TMDB 中文别名
+/// 已是「以他之名」、搜索零结果），删掉旧条目就把已缓存的
+/// 高清海报/logo 路径一并丢了，图片文件还在也无从引用。
+/// 旧条目作 fallback 种子先出图，命中时迁移到新键并后台
+/// 刷新选图/logo；刷新失败保留旧图，不负缓存遮蔽。
 static var selectionSignature: String { "sel|1|0|v2" }
 
 static var customApiKey: String {
@@ -266,7 +269,7 @@ table = newTable
 }
 
 extension Notification.Name {
-/// 后台补到 logo（缓存条目 logoPath 由 nil 变非 nil）时
+/// 后台刷新选图（logo/海报组/无字组/背景变化）时
 /// 广播：userInfo["cacheKey"] 为匹配缓存键、
 /// userInfo["match"] 为更新后的 TmdbMatch。详情/Hero
 /// 已上屏的旧状态据此回刷，不必退出重进。
@@ -283,7 +286,16 @@ year: String, altName: String = "") -> TmdbMatch? {
 guard TmdbSettings.isActive,
 let prepared = prepareQuery(name: name, year: year, altName: altName)
 else { return nil }
-return TmdbDiskSnapshot.shared.match(forKey: prepared.cacheKey)
+if let exact = TmdbDiskSnapshot.shared.match(
+forKey: prepared.cacheKey) {
+return exact
+}
+// 旧签名条目 fallback：首帧先出已缓存高清图/logo，
+// 迁移与后台刷新由 matchPoster/match 命中时触发。
+return legacyMatch(
+in: TmdbDiskSnapshot.shared.loadedTable(),
+baseKey: prepared.baseKey, tvOnly: prepared.tvOnly,
+excluding: prepared.cacheKey)
 }
 
 /// 匹配缓存键（详情/Hero 收到 logo 回刷通知时比对自己
@@ -303,6 +315,8 @@ var altQuery: String
 var year: Int
 var tvOnly: Bool
 var cacheKey: String
+/// 归一化片名|年份：旧签名/异别名条目 fallback 查找前缀。
+var baseKey: String
 }
 nonisolated static func prepareQuery(name: String, year: String,
 altName: String) -> PreparedQuery? {
@@ -311,7 +325,8 @@ guard !query.isEmpty else { return nil }
 let altQuery = cleanTitle(altName)
 let yearInt = Int(year.prefix(4)) ?? 0
 let tvOnly = hasSeasonMarker(name) || hasSeasonMarker(altName)
-var key = normalize(query) + "|" + String(yearInt)
+let baseKey = normalize(query) + "|" + String(yearInt)
+var key = baseKey
 if tvOnly { key += "|tv" }
 let altNormalized = normalize(altQuery)
 if !altQuery.isEmpty, altNormalized != normalize(query) {
@@ -319,7 +334,47 @@ key += "|alt:" + altNormalized
 }
 key += "|" + TmdbSettings.selectionSignature
 return PreparedQuery(query: query, altQuery: altQuery,
-year: yearInt, tvOnly: tvOnly, cacheKey: key)
+year: yearInt, tvOnly: tvOnly, cacheKey: key,
+baseKey: baseKey)
+}
+
+/// 旧签名/异别名落盘条目 fallback 挑选：同归一化片名+年份
+/// 前缀、非当前键的条目里，优先有 logo、有无字海报组、
+/// 全量结果、海报多的。季号条目只认带 tv 标记的旧键，
+/// 防同名电影旧条目顶替剧集；非季号优先非 tv 键。
+nonisolated static func legacyMatch(
+in table: [String: TmdbMatch], baseKey: String,
+tvOnly: Bool, excluding currentKey: String) -> TmdbMatch? {
+let prefix = baseKey + "|"
+let candidates = table.filter {
+$0.key != currentKey && $0.key.hasPrefix(prefix)
+}
+guard !candidates.isEmpty else { return nil }
+func isTVKey(_ key: String) -> Bool {
+key.split(separator: "|").contains("tv")
+}
+let pool: [String: TmdbMatch]
+if tvOnly {
+pool = candidates.filter { isTVKey($0.key) }
+guard !pool.isEmpty else { return nil }
+} else {
+let nonTV = candidates.filter { !isTVKey($0.key) }
+pool = nonTV.isEmpty ? candidates : nonTV
+}
+func rank(_ match: TmdbMatch) -> [Int] {
+[
+match.logoPath != nil ? 0 : 1,
+match.textlessPosterPaths != nil ? 0 : 1,
+match.isPosterOnly == true ? 1 : 0,
+-match.posterPaths.count,
+-(match.backdropPaths?.count ?? 0),
+]
+}
+return pool.sorted { a, b in
+let ra = rank(a.value), rb = rank(b.value)
+if ra != rb { return ra.lexicographicallyPrecedes(rb) }
+return a.key < b.key
+}.first?.value
 }
 
 /// 季号标记（第X季 / Season X / SxxEyy）：带季号的
@@ -401,14 +456,15 @@ let query = prepared.query
 let yearInt = prepared.year
 let cacheKey = prepared.cacheKey
 if let cached = memoryCache[cacheKey], let cached {
-revalidateInBackground(cached, cacheKey: cacheKey)
+revalidateInBackground(cached, cacheKey: cacheKey,
+forceLogo: true)
 return cached
 }
 // 快速路径已有好结果时作 seed：只补 detail，不再重复
 // search/images；后台补全失败也不遮蔽这份好结果。
 var seed = posterCache[cacheKey]
 var seedImagesApplied = imagesApplied(cacheKey: cacheKey, seed: seed)
-if seed == nil, let disk = diskEntry(cacheKey) {
+if seed == nil, let disk = diskOrLegacyEntry(prepared) {
 if disk.isPosterOnly == true {
 seed = disk
 posterCache[cacheKey] = disk
@@ -418,7 +474,10 @@ posterImagesApplied.insert(cacheKey)
 seedImagesApplied = imagesApplied(cacheKey: cacheKey, seed: seed)
 } else {
 memoryCache[cacheKey] = disk
-revalidateInBackground(disk, cacheKey: cacheKey)
+// 进详情是明确观看意图：logo 为 nil 时本会话强刷一次，
+// 不被 7 天负缓存挡住（TMDB 后补 logo 能自动出来）。
+revalidateInBackground(disk, cacheKey: cacheKey,
+forceLogo: true)
 return disk
 }
 }
@@ -441,12 +500,16 @@ return result ?? posterCache[cacheKey]
 }
 
 /// 快速路径选图是否可视为已完成：images 成功但 logo
-/// 为 nil 且负缓存已过期（或旧缓存无时间戳）时不算
-/// 完成，后台补全须重拉 images 补 logo；旧版只看
-/// images 成功就钉死，nil logo 永不补拉。
+/// 为 nil 时，只有刚查过（1 小时内，含本轮快速路径
+/// 刚落的负缓存时间戳）才算完成，避免补全立刻重复
+/// 拉 /images；超过 1 小时/旧缓存无时间戳不算完成，
+/// 后台补全重拉 images 补 logo，不被 7 天负缓存钉死
+/// （TMDB 后补 logo 时下次进首页/详情自动刷出）。
 private func imagesApplied(cacheKey: String, seed: TmdbMatch?) -> Bool {
 guard let seed, posterImagesApplied.contains(cacheKey) else { return false }
-return seed.logoPath != nil || !Self.logoNegativeExpired(seed)
+if seed.logoPath != nil { return true }
+guard let checkedAt = seed.logoCheckedAt else { return false }
+return Date().timeIntervalSince(checkedAt) < 3600
 }
 
 /// 海报快速匹配（Hero/卡片）：只走 search+images 两请求，
@@ -463,7 +526,10 @@ let query = prepared.query
 let yearInt = prepared.year
 let cacheKey = prepared.cacheKey
 if let cached = memoryCache[cacheKey], let cached {
-revalidateInBackground(cached, cacheKey: cacheKey)
+// Hero 当前/邻页 logo 为 nil 时本会话强刷一次，
+// 不等 7 天负缓存过期；卡片不强刷防请求风暴。
+revalidateInBackground(cached, cacheKey: cacheKey,
+forceLogo: priority >= .neighbor)
 return cached
 }
 // 已有快速好结果先返回，后台补全失败/负缓存都不遮蔽它。
@@ -471,7 +537,7 @@ if let cached = posterCache[cacheKey] {
 startFullMatchInBackground(prepared: prepared, cacheKey: cacheKey)
 return cached
 }
-if let disk = diskEntry(cacheKey) {
+if let disk = diskOrLegacyEntry(prepared) {
 if disk.isPosterOnly == true {
 // 冷启动同步命中快速结果出图，后台只补 detail。
 posterCache[cacheKey] = disk
@@ -482,7 +548,8 @@ startFullMatchInBackground(prepared: prepared, cacheKey: cacheKey)
 return disk
 }
 memoryCache[cacheKey] = disk
-revalidateInBackground(disk, cacheKey: cacheKey)
+revalidateInBackground(disk, cacheKey: cacheKey,
+forceLogo: priority >= .neighbor)
 return disk
 }
 if isNegativeFresh(cacheKey) { return nil }
@@ -783,7 +850,8 @@ if let seed {
 hit = seed
 } else {
 let prepared = PreparedQuery(query: query, altQuery: altQuery,
-year: year, tvOnly: tvOnly, cacheKey: cacheKey)
+year: year, tvOnly: tvOnly, cacheKey: cacheKey,
+baseKey: Self.normalize(query) + "|" + String(year))
 guard let found = await searchHit(prepared: prepared,
 priority: priority) else {
 return nil
@@ -869,12 +937,15 @@ return match
 }
 
 private var revalidating: Set<String> = []
-private func revalidateInBackground(_ match: TmdbMatch, cacheKey: String) {
+private func revalidateInBackground(_ match: TmdbMatch, cacheKey: String,
+forceLogo: Bool = false) {
 let needsDetail = match.isPosterOnly == true
 || (match.releaseDate == nil && match.seasons == nil
 && match.networks == nil && match.originalLanguage == nil)
-// logo 负缓存 TTL 内不补拉；过期/旧缓存无时间戳才补。
-let needsLogo = Self.logoNegativeExpired(match)
+// logo 负缓存 TTL 内默认不补拉；Hero 当前/邻页与详情
+// 强刷时本会话补拉一次（logoRevalidated 防重复）。
+let needsLogo = match.logoPath == nil
+&& (forceLogo || Self.logoNegativeExpired(match))
 && !logoRevalidated.contains(cacheKey)
 // 旧缓存图片排序自愈：无无字海报组字段说明是无字优先口径之前落盘的，
 // backdrop 可能带字排前，后台补拉 /images 重选回写。
@@ -885,7 +956,8 @@ guard needsDetail || needsLogo || needsImages,
 revalidating.insert(cacheKey)
 Task { [weak self] in
 guard let self else { return }
-_ = await self.revalidate(match, cacheKey: cacheKey)
+_ = await self.revalidate(match, cacheKey: cacheKey,
+forceLogo: forceLogo)
 await self.finishRevalidate(cacheKey)
 }
 }
@@ -893,7 +965,8 @@ private func finishRevalidate(_ cacheKey: String) { revalidating.remove(cacheKey
 
 /// 旧缓存自愈：无 Logo 补拉 Logo；无元数据增项（日期/季/平台等，
 /// 增项批之前落盘的缓存）重拉详情合并回写，装新包不用清缓存。
-private func revalidate(_ match: TmdbMatch, cacheKey: String) async -> TmdbMatch {
+private func revalidate(_ match: TmdbMatch, cacheKey: String,
+forceLogo: Bool = false) async -> TmdbMatch {
 var current = match
 if current.isPosterOnly == true
 || (current.releaseDate == nil && current.seasons == nil
@@ -953,11 +1026,14 @@ posterCache[cacheKey] = current
 storeDisk(cacheKey, current)
 }
 }
-return await revalidateLogo(current, cacheKey: cacheKey)
+return await revalidateLogo(current, cacheKey: cacheKey,
+forceLogo: forceLogo)
 }
 
-private func revalidateLogo(_ match: TmdbMatch, cacheKey: String) async -> TmdbMatch {
-guard Self.logoNegativeExpired(match),
+private func revalidateLogo(_ match: TmdbMatch, cacheKey: String,
+forceLogo: Bool = false) async -> TmdbMatch {
+guard match.logoPath == nil,
+forceLogo || Self.logoNegativeExpired(match),
 !logoRevalidated.contains(cacheKey) else { return match }
 let fetched = await fetchLogoPath(mediaType: match.mediaType, id: match.id)
 switch fetched {
@@ -1181,10 +1257,13 @@ if let hit = Self.pickBest(data, names: names,
 year: prepared.year, tvOnly: prepared.tvOnly) {
 return .some(hit)
 }
-// pickBest 失败：前 2 候选查 alternative_titles，
-// 别名与主名/ vod_en 任一归一化相等即认（Android 同口径）。
+// pickBest 失败：前 5 候选查 alternative_titles，
+// 别名与主名/ vod_en 任一归一化相等即认。旧版只查前 2
+// （Android 口径）：vod_en=Proxies 时同名片排第 3、
+// 真身 alternative_titles 含 Proxies 却查不到，整片无匹配。
+// 只在 pickBest 失败时多发至多 3 请求，仍受 4 路限流。
 for candidate in Self.topCandidates(data, tvOnly: prepared.tvOnly,
-limit: 2) {
+limit: 5) {
 let candidateKey = candidate.mediaType + "|\(candidate.id)"
 guard triedAlternativeIDs.insert(candidateKey).inserted
 else { continue }
@@ -1604,21 +1683,27 @@ private var diskPersistGeneration = 0
 private func diskEntry(_ key: String) -> TmdbMatch? {
 if diskCacheMemory == nil {
 // 与同步快照共用一次解码结果，整表全程只解码一次。
-var table = TmdbDiskSnapshot.shared.loadedTable()
-// 旧选图/匹配逻辑签名条目 prune：签名版本位递增后
-// 旧条目（可能含错 ID / nil logo 毒化）永不命中，
-// 留着只占表；清掉并回写落盘与同步快照。
-let signature = TmdbSettings.selectionSignature
-let pruned = table.filter { $0.key.hasSuffix(signature) }
-if pruned.count != table.count {
-table = pruned
-TmdbDiskSnapshot.shared.replaceAll(table)
-diskCacheMemory = table
-scheduleDiskPersist()
-}
-diskCacheMemory = table
+// 旧签名条目不 prune：作 fallback 种子保留（见
+// selectionSignature 注释），重匹配失败不丢已缓存图。
+diskCacheMemory = TmdbDiskSnapshot.shared.loadedTable()
 }
 return diskCacheMemory?[key]
+}
+
+/// 精确键命中优先；未命中时旧签名/异别名条目 fallback，
+/// 并把该条目迁移写到当前键（后续命中走新键、后台
+/// revalidate 刷新选图/logo）。迁移只复制不删旧条目，
+/// 刷新失败时旧图仍在，不必删缓存重来。
+private func diskOrLegacyEntry(
+_ prepared: PreparedQuery) -> TmdbMatch? {
+if let exact = diskEntry(prepared.cacheKey) { return exact }
+guard let table = diskCacheMemory,
+let legacy = Self.legacyMatch(
+in: table, baseKey: prepared.baseKey,
+tvOnly: prepared.tvOnly,
+excluding: prepared.cacheKey) else { return nil }
+storeDisk(prepared.cacheKey, legacy)
+return legacy
 }
 
 private func storeDisk(_ key: String, _ match: TmdbMatch) {
@@ -1629,16 +1714,22 @@ if match.isPosterOnly == true,
 let existing = cache[key], existing.isPosterOnly != true {
 return
 }
-let hadPreviousEntry = cache[key] != nil
-let previousLogo = cache[key]?.logoPath
+let previous = cache[key]
 cache[key] = match
 diskCacheMemory = cache
 TmdbDiskSnapshot.shared.set(match, forKey: key)
 scheduleDiskPersist()
-// 后台补到 logo（已有条目 logo 由 nil 变非 nil）广播
-// 回刷：详情/Hero 已上屏的旧状态不必退出重进才出
-// logo。首次落盘不广播（等待中的调用方直接拿结果）。
-if hadPreviousEntry, previousLogo == nil, match.logoPath != nil {
+// 后台刷新选图（logo 补到/海报组/无字组/背景变化）广播
+// 回刷：详情/Hero 已上屏的旧状态不必退出重进才换高清图
+// 与 logo。首次落盘不广播（等待中的调用方直接拿结果）。
+let imageSelectionChanged = previous.map {
+$0.logoPath != match.logoPath
+|| $0.posterPaths != match.posterPaths
+|| $0.textlessPosterPaths != match.textlessPosterPaths
+|| $0.backdropPath != match.backdropPath
+|| $0.backdropPaths != match.backdropPaths
+} ?? false
+if previous != nil, imageSelectionChanged {
 NotificationCenter.default.post(
 name: .tmdbLogoUpdated, object: nil,
 userInfo: ["cacheKey": key, "match": match])

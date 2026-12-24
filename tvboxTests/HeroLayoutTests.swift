@@ -257,6 +257,30 @@ final class HeroLayoutTests: XCTestCase {
             relative: -1, dragOffset: 10), 1)
     }
 
+    // caption 独立层全速跟手（2026-12-24 纠正）：当前
+    // caption 移满 dragOffset（海报只移一半），邻页在
+    // ±页宽+dragOffset 连续横移，不被海报硬边覆盖。
+    func testCaptionLayerFullSpeedOffsets() {
+        let width: CGFloat = 400
+        XCTAssertEqual(HeroCarouselView.captionOffset(
+            relative: 0, dragOffset: -100, pageWidth: width), -100)
+        XCTAssertEqual(HeroCarouselView.captionOffset(
+            relative: 1, dragOffset: -100, pageWidth: width), 300)
+        XCTAssertEqual(HeroCarouselView.captionOffset(
+            relative: -1, dragOffset: -100, pageWidth: width), -500)
+        XCTAssertEqual(HeroCarouselView.captionOffset(
+            relative: 0, dragOffset: 100, pageWidth: width), 100)
+        XCTAssertEqual(HeroCarouselView.captionOffset(
+            relative: -1, dragOffset: 100, pageWidth: width), -300)
+        // 落位点与新当前页同位（提交下标无跳变）、钳位。
+        XCTAssertEqual(HeroCarouselView.captionOffset(
+            relative: 1, dragOffset: -400, pageWidth: width), 0)
+        XCTAssertEqual(HeroCarouselView.captionOffset(
+            relative: 0, dragOffset: -999, pageWidth: width), -400)
+        XCTAssertEqual(HeroCarouselView.captionOffset(
+            relative: 0, dragOffset: 0, pageWidth: width), 0)
+    }
+
     func testSettleStepDecision() {
         let width: CGFloat = 400
         XCTAssertEqual(HeroCarouselView.settleStep(

@@ -191,6 +191,11 @@ struct PlayerView: View {
     @StateObject private var theOtherDB = TheOtherDBSession()
     /// 社区片头已跳地址（每集只跳一次，用户拖回不重跳）。
     @State private var communityIntroSkippedURL: String?
+    /// TheOtherDB 身份所属播放地址：同址身份瞬时变 nil
+    /// （TMDB 重匹配/详情重载）保留会话不清空已选版
+    /// 雪碧图，换集且无身份才清（2026-12-24 诊断
+    /// 选版雪碧图有、拖动整段走本地）。
+    @State private var theOtherDBIdentityURL: String?
 
     private var preferredEngine: PlayerEngine {
         let defaults = UserDefaults.standard
@@ -462,11 +467,23 @@ struct PlayerView: View {
             if lastKnownURL == nil {
                 lastKnownURL = urlString
             }
+            if theOtherDBIdentity != nil {
+                theOtherDBIdentityURL = urlString
+            }
             theOtherDB.configure(identity: theOtherDBIdentity)
             stopOtherEngines()
         }
         .onChange(of: theOtherDBIdentity) { _, identity in
-            theOtherDB.configure(identity: identity)
+            if let identity {
+                theOtherDBIdentityURL = urlString
+                theOtherDB.configure(identity: identity)
+            } else if theOtherDBIdentityURL != urlString {
+                theOtherDB.configure(identity: nil)
+            } else {
+                AppDiagnosticStore.shared
+                    .appendSeekPreviewNote(
+                        "TheOtherDB身份瞬时为空 同址保留会话")
+            }
         }
         .onChange(of: selectedEngine) { _, _ in
             stopOtherEngines()
@@ -485,6 +502,15 @@ struct PlayerView: View {
             communityIntroSkippedURL = nil
             outroRetryAt = .distantPast
             autoLineRequestedURL = nil
+            // 换集/换线：身份仍在则会话随新址续用（同集
+            // 换线雪碧图不重查），无身份清旧集会话防
+            // 错位预览。
+            if theOtherDBIdentity != nil {
+                theOtherDBIdentityURL = urlString
+            } else {
+                theOtherDBIdentityURL = nil
+                theOtherDB.configure(identity: nil)
+            }
         }
         .onChange(of: hostReloadToken) { _, token in
             // 同地址经缓存重试：url 不变，强制重建引擎
@@ -550,6 +576,7 @@ struct AVPlayerContentView: View {
     @StateObject private var chrome = PlayerChromeState()
     @StateObject private var seekPreview = SeekPreviewThumbnailProvider()
     @State private var serverPreviewImage: PlatformImage?
+    @State private var serverPreviewBucket: Int?
     @State private var serverPreviewTask: Task<Void, Never>?
     @State private var player: AVPlayer?
     @State private var playbackEndObserver: NSObjectProtocol?
@@ -643,13 +670,24 @@ struct AVPlayerContentView: View {
         serverPreviewTask?.cancel()
         guard seekPreviewThumbnail, let seconds,
               let theOtherDB, theOtherDB.hasSprite else {
-            if seconds == nil { serverPreviewImage = nil }
+            if seconds == nil {
+                serverPreviewImage = nil
+                serverPreviewBucket = nil
+            }
             return
         }
+        let bucket = Int(seconds / 5)
+        if serverPreviewBucket != bucket {
+            serverPreviewImage = nil
+            serverPreviewBucket = bucket
+        }
         serverPreviewTask = Task { @MainActor in
+            // 桶相等即可上屏：旧版要求拖动秒数精确相等，
+            // 持续拖动时图回来秒数已变、恒被丢弃。
             if let image = await theOtherDB.previewImage(
                 seconds: seconds),
-               scrubPreviewSeconds == seconds {
+               let current = scrubPreviewSeconds,
+               Int(current / 5) == bucket {
                 serverPreviewImage = image
             }
         }
@@ -965,7 +1003,7 @@ struct AVPlayerContentView: View {
         #endif
         model.seekPreviewEnabled = seekPreviewThumbnail
         model.seekPreviewImage = seekPreviewThumbnail
-            ? seekPreview.image : nil
+            ? serverPreviewImage ?? seekPreview.image : nil
         return model
     }
 
@@ -983,6 +1021,8 @@ struct AVPlayerContentView: View {
             seekPreview.request(
                 seconds: seconds,
                 enabled: seekPreviewThumbnail && duration > 0)
+            // 服务器雪碧图优先，本地抽帧兜底（同手势面）。
+            requestServerPreview(seconds: seconds)
         }
         actions.onSelectRate = { setPlaybackRate($0) }
         actions.onToggleFullScreen = onToggleFullScreen

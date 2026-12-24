@@ -23,6 +23,30 @@ final class TheOtherDBServiceTests: XCTestCase {
         XCTAssertEqual(cues[1].crop.origin.x, 352)
     }
 
+    func testStoryboardParsingThreeSecondAbsoluteWebpCues() {
+        // 爱奇艺形态（2026-12-24 心诉 S1E4 实测）：3 秒
+        // 一帧、绝对 webp 雪碧图地址带 xywh。
+        let vtt = """
+        WEBVTT
+
+        00:00:00.000 --> 00:00:03.000
+        https://preimage1.iqiyipic.com/preimage/a_1.webp#xywh=0,0,400,225
+
+        00:45:36.000 --> 00:45:39.000
+        https://preimage1.iqiyipic.com/preimage/a_31.webp#xywh=4800,0,400,225
+        """
+        let cues = TheOtherDBService.parseStoryboard(
+            vtt,
+            baseURL: URL(
+                string: "https://playback.theotherdb.org/asset/sprite/x.vtt?v=1")!)
+        XCTAssertEqual(cues.count, 2)
+        XCTAssertEqual(cues[0].end, 3)
+        XCTAssertEqual(cues[1].start, 2736)
+        XCTAssertEqual(cues[1].crop.origin.x, 4800)
+        XCTAssertTrue(cues[0].imageURL.absoluteString
+            .hasSuffix("a_1.webp"))
+    }
+
     func testVersionMarkersPickIntroEndAndCreditsStart() {
         let version = TheOtherDBVersion(
             runtime: 2700,

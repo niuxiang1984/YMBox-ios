@@ -671,8 +671,13 @@ struct HomeView: View {
                             }
                         },
                         onSlideStateChange: { sliding in
-                            if heroSliding != sliding {
-                                heroSliding = sliding
+                            // 停顶时红绿雾本就暂停/不可见，
+                            // 不为横滑翻 heroSliding 触发整首页
+                            // body + 背景层重算（起滑一顿）；
+                            // 上滑后雾可见才暂停漂移。
+                            let effective = sliding && scrollOffset > 8
+                            if heroSliding != effective {
+                                heroSliding = effective
                             }
                         }
                     )
@@ -1204,6 +1209,9 @@ private struct HeroBackdropBackground: View {
             AnimatedMistBackground.heroEndpointColor(dark: dark),
             fraction: progress)
         let (r, g, b) = AnimatedMistBackground.components(of: resolved)
-        return HomeHeroTint(red: r, green: g, blue: b)
+        // 量化到根状态阈值同档：跟手变色时 preference 值
+        // 多数步不变，不逐帧向根视图传播。
+        func q(_ v: Double) -> Double { (v * 50).rounded() / 50 }
+        return HomeHeroTint(red: q(r), green: q(g), blue: q(b))
     }
 }

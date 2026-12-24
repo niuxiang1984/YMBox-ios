@@ -2,11 +2,11 @@ import XCTest
 @testable import TVBox
 
 /// 共享控制栏状态：单击显隐、锁定只留解锁钮、暂停不自动隐藏的同步部分。
-/// 自动隐藏时长对齐 Android idleHideMillis=10s，锁定钮 3s，OSD 1s。
+/// 自动隐藏时长 5s（用户定版，与音频模式同口径），锁定钮 3s，OSD 1s。
 @MainActor
 final class PlayerChromeStateTests: XCTestCase {
-    func testAutoHideIntervalsAlignAndroid() {
-        XCTAssertEqual(PlayerChromeState.autoHideInterval, 10)
+    func testAutoHideIntervals() {
+        XCTAssertEqual(PlayerChromeState.autoHideInterval, 5)
         XCTAssertEqual(PlayerChromeState.lockButtonHideInterval, 3)
         XCTAssertEqual(PlayerChromeState.osdInterval, 1)
     }

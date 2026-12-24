@@ -203,13 +203,31 @@ final class TheOtherDBSession: ObservableObject {
     private var sheetCache: [URL: CGImage] = [:]
     private var sheetOrder: [URL] = []
     private var fetchTask: Task<Void, Never>?
+    private var spriteTask: Task<Void, Never>?
     private var loggedSelection = false
+    /// 最近真实时长：候选版本迟到时立即选版，不等下一
+    /// 进度 tick（暂停起播/备机接管后 tick 稀疏时选版
+    /// 与雪碧图会被无限推迟，2026-12-24 诊断）。
+    private var lastDuration: Double = 0
+    /// 候选版本 VTT 预拉缓存（按 VTT 地址）：查询完成
+    /// 即并行预拉，选版通过直接发布，不再选版后串行
+    /// 等一轮 VTT 网络（拖动时 hasSprite 仍假、整段
+    /// 走本地抽帧的根源之一）。
+    private var prefetchedCues: [URL: [TheOtherDBSpriteCue]] = [:]
+    private var loggedSheetFailures: Set<URL> = []
+    private var inFlightSpriteURLs: Set<URL> = []
 
     /// 身份变化（切集/TMDB 迟到）重查；同身份不重复。
     func configure(identity: TheOtherDBIdentity?) {
         guard identity != self.identity else { return }
         self.identity = identity
         fetchTask?.cancel()
+        spriteTask?.cancel()
+        spriteTask = nil
+        lastDuration = 0
+        prefetchedCues.removeAll()
+        loggedSheetFailures.removeAll()
+        inFlightSpriteURLs.removeAll()
         versions = []
         selected = nil
         cues = []
@@ -221,7 +239,7 @@ final class TheOtherDBSession: ObservableObject {
         loggedSelection = false
         guard let identity, identity.isValid,
               AppSettings.theOtherDBMarkers
-                || AppSettings.theOtherDBServerPreview
+                || AppSettings.seekPreviewThumbnail
         else { return }
         fetchTask = Task { [weak self] in
             let fetched = await TheOtherDBService
@@ -233,6 +251,10 @@ final class TheOtherDBSession: ObservableObject {
                 "TheOtherDB查询 tmdb\(identity.tmdbId) "
                 + "\(identity.mediaType) S\(identity.season)"
                 + "E\(identity.episode) 候选版本\(fetched.count)")
+            self.prefetchSprites(identity: identity)
+            if self.lastDuration > 60 {
+                self.updateDuration(self.lastDuration)
+            }
         }
     }
 
@@ -240,6 +262,7 @@ final class TheOtherDBSession: ObservableObject {
     /// max(120s, 时长 10%) 判版本不符整版不用；无
     /// runtime 的版本仅在单候选时可用。
     func updateDuration(_ duration: Double) {
+        if duration > 60 { lastDuration = duration }
         guard selected == nil, duration > 60,
               !versions.isEmpty else { return }
         let tolerance = max(120, duration * 0.1)
@@ -269,25 +292,132 @@ final class TheOtherDBSession: ObservableObject {
             + "片头尾\(introEnd.map { "\(Int($0))s" } ?? "无") "
             + "片尾始\(creditsStart.map { "\(Int($0))s" } ?? "无") "
             + "雪碧图\(best.spriteVTTURL == nil ? "无" : "有")")
-        if AppSettings.theOtherDBServerPreview,
+        if AppSettings.seekPreviewThumbnail,
            let vttURL = best.spriteVTTURL {
-            let identity = self.identity
+            publishSprite(vttURL: vttURL)
+        }
+    }
+
+    /// 选版雪碧图发布：预拉命中直接就绪，未命中启动
+    /// 带重试/超时/失败日志的拉取（旧版静默 return，
+    /// 诊断只见选版不见就绪、无从判读）。
+    private func publishSprite(vttURL: URL) {
+        if let cached = prefetchedCues[vttURL], !cached.isEmpty {
+            cues = cached
+            hasSprite = true
+            AppDiagnosticStore.shared.appendSeekPreviewNote(
+                "TheOtherDB雪碧图就绪 cue\(cached.count) 预拉命中")
+            return
+        }
+        loadSprite(vttURL: vttURL, identity: identity)
+    }
+
+    /// 候选版本 VTT 预拉（至多 3 版）：与等时长选版
+    /// 并行，选版后零等待；未选版的 cue 只进缓存不
+    /// 发布，不会错位上屏。
+    private func prefetchSprites(identity: TheOtherDBIdentity) {
+        guard AppSettings.seekPreviewThumbnail else { return }
+        let urls = versions.prefix(3).compactMap(\.spriteVTTURL)
+        for vttURL in urls
+        where prefetchedCues[vttURL] == nil
+            && !inFlightSpriteURLs.contains(vttURL) {
+            inFlightSpriteURLs.insert(vttURL)
             Task { [weak self] in
-                guard let (data, response) = try? await URLSession
-                    .shared.data(from: vttURL),
-                    (response as? HTTPURLResponse)?.statusCode == 200,
-                    let text = String(data: data, encoding: .utf8)
+                let (parsed, failure) = await Self.fetchCues(
+                    vttURL: vttURL)
+                guard let self, self.identity == identity
                 else { return }
-                let parsed = TheOtherDBService.parseStoryboard(
-                    text, baseURL: vttURL)
-                guard let self, self.identity == identity,
-                      !parsed.isEmpty else { return }
-                self.cues = parsed
-                self.hasSprite = true
-                AppDiagnosticStore.shared.appendSeekPreviewNote(
-                    "TheOtherDB雪碧图就绪 cue\(parsed.count)")
+                self.inFlightSpriteURLs.remove(vttURL)
+                if parsed.isEmpty {
+                    AppDiagnosticStore.shared
+                        .appendSeekPreviewNote(
+                            "TheOtherDB雪碧图预拉失败 "
+                            + "\(failure ?? "解析0cue")")
+                    return
+                }
+                self.prefetchedCues[vttURL] = parsed
+                if self.selected?.spriteVTTURL == vttURL,
+                   !self.hasSprite {
+                    self.cues = parsed
+                    self.hasSprite = true
+                    AppDiagnosticStore.shared
+                        .appendSeekPreviewNote(
+                            "TheOtherDB雪碧图就绪 "
+                            + "cue\(parsed.count) 预拉完成")
+                }
             }
         }
+    }
+
+    private func loadSprite(
+        vttURL: URL, identity: TheOtherDBIdentity?
+    ) {
+        // 预拉在途则等它完成发布，不双拉同一 VTT。
+        guard !inFlightSpriteURLs.contains(vttURL) else {
+            return
+        }
+        inFlightSpriteURLs.insert(vttURL)
+        spriteTask?.cancel()
+        spriteTask = Task { [weak self] in
+            let (parsed, failure) = await Self.fetchCues(
+                vttURL: vttURL)
+            guard !Task.isCancelled, let self else { return }
+            self.inFlightSpriteURLs.remove(vttURL)
+            guard self.identity == identity else {
+                AppDiagnosticStore.shared.appendSeekPreviewNote(
+                    "TheOtherDB雪碧图丢弃 身份已变化")
+                return
+            }
+            guard !parsed.isEmpty else {
+                AppDiagnosticStore.shared.appendSeekPreviewNote(
+                    "TheOtherDB雪碧图失败 "
+                    + "\(failure ?? "解析0cue") 本地抽帧兜底")
+                return
+            }
+            self.prefetchedCues[vttURL] = parsed
+            self.cues = parsed
+            self.hasSprite = true
+            AppDiagnosticStore.shared.appendSeekPreviewNote(
+                "TheOtherDB雪碧图就绪 cue\(parsed.count)")
+        }
+    }
+
+    /// VTT 拉取：8 秒超时、失败重试一次，失败原因
+    /// 带回写诊断（HTTP 码/网络错误/非 UTF-8/解析 0）。
+    private static func fetchCues(
+        vttURL: URL
+    ) async -> ([TheOtherDBSpriteCue], String?) {
+        var failure = "未知"
+        for _ in 0..<2 {
+            if Task.isCancelled { return ([], "已取消") }
+            var request = URLRequest(url: vttURL)
+            request.timeoutInterval = 8
+            do {
+                let (data, response) = try await URLSession
+                    .shared.data(for: request)
+                let status = (response as? HTTPURLResponse)?
+                    .statusCode ?? -1
+                guard status == 200 else {
+                    failure = "HTTP\(status)"
+                    continue
+                }
+                guard let text = String(
+                    data: data, encoding: .utf8) else {
+                    failure = "非UTF-8 \(data.count)字节"
+                    continue
+                }
+                let parsed = TheOtherDBService.parseStoryboard(
+                    text, baseURL: vttURL)
+                if parsed.isEmpty {
+                    failure = "解析0cue \(data.count)字节"
+                    continue
+                }
+                return (parsed, nil)
+            } catch {
+                failure = "网络\((error as NSError).code)"
+            }
+        }
+        return ([], failure)
     }
 
     /// 服务器预览图（优先于本地抽帧）；无 cue/拉图失败
@@ -300,7 +430,14 @@ final class TheOtherDBSession: ObservableObject {
         }
         let cropped: CGImage?
         if cue.crop.width > 0, cue.crop.height > 0 {
-            cropped = sheet.cropping(to: cue.crop)
+            // 末张雪碧图可能窄于 xywh 声明，交集裁剪
+            // 防 cropping 越界回 nil 整图丢弃。
+            let bounds = CGRect(
+                x: 0, y: 0, width: sheet.width,
+                height: sheet.height)
+            let rect = cue.crop.intersection(bounds)
+            cropped = rect.width > 0 && rect.height > 0
+                ? sheet.cropping(to: rect) : nil
         } else {
             cropped = sheet
         }
@@ -334,14 +471,27 @@ final class TheOtherDBSession: ObservableObject {
 
     private func sheetImage(_ url: URL) async -> CGImage? {
         if let cached = sheetCache[url] { return cached }
-        guard let (data, response) = try? await URLSession.shared
-            .data(from: url),
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        let fetched = try? await URLSession.shared
+            .data(for: request)
+        guard let (data, response) = fetched,
             (response as? HTTPURLResponse)?.statusCode == 200,
             let source = CGImageSourceCreateWithData(
                 data as CFData, nil),
             let image = CGImageSourceCreateImageAtIndex(
                 source, 0, nil)
-        else { return nil }
+        else {
+            if loggedSheetFailures.insert(url).inserted {
+                let status = (fetched?.1 as? HTTPURLResponse)?
+                    .statusCode
+                AppDiagnosticStore.shared.appendSeekPreviewNote(
+                    "TheOtherDB雪碧图分片失败 "
+                    + "\(status.map { "HTTP\($0)" } ?? "网络/解码")"
+                    + " 本地抽帧兜底")
+            }
+            return nil
+        }
         sheetCache[url] = image
         sheetOrder.append(url)
         while sheetOrder.count > 4 {

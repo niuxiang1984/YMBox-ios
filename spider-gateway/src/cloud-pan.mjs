@@ -5,6 +5,7 @@ import { GatewayError } from "./errors.mjs";
 const CLOUD_PAN_API = "/spider/cloudpan/3";
 const DEFAULT_SEARCH_ENDPOINT = "https://so.252035.xyz/api/search";
 const VIDEO_EXTENSIONS = new Set(["mp4", "mkv", "mov", "m4v", "avi", "ts", "m2ts", "webm", "flv"]);
+const AUDIO_EXTENSIONS = new Set(["mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "ape", "wma"]);
 const PAN123_DOMAINS = new Set(["123pan.com", "www.123pan.com", "123684.com", "www.123684.com", "123865.com", "www.123865.com"]);
 const QUARK_DOMAINS = new Set(["pan.quark.cn"]);
 // Cat-source shape (catvodopen quark.js, the spider Arcane/ReelFlow
@@ -252,7 +253,13 @@ export function normalizeCloudCookie(raw) {
     const pair = part.trim();
     const eq = pair.indexOf("=");
     if (eq <= 0) continue;
-    seen.set(pair.slice(0, eq).trim(), pair);
+    // A scanned credential can carry control/non-ASCII bytes
+    // (flattened JSON, nickname fields); fetch rejects the whole
+    // Cookie header with a bare TypeError. Drop only the bad pair.
+    if (/[^\x20-\x7e]/.test(pair)) continue;
+    const key = pair.slice(0, eq).trim();
+    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(key)) continue;
+    seen.set(key, pair);
   }
   if (seen.size > 0) cookie = [...seen.values()].join("; ");
   return cookie;
@@ -321,10 +328,18 @@ async function quarkJSON(pathValue, {
   if (stripped !== cookie) {
     forms.push({ cookie: stripped, label: "去__puus" });
   }
+  // Share token/detail are public reads (verified anonymous);
+  // a stored cookie fetch rejects outright (bare TypeError,
+  // e.g. oversized/invalid header in NodeMobile) must not block
+  // listing a public share. Anonymous is only reached on that
+  // TypeError, never as an auth fallback for save/play.
+  const shareRead = ["share/sharepage/token", "share/sharepage/detail"].includes(step);
+  if (shareRead && cookie) forms.push({ cookie: "", label: "匿名分享读取", anonymousRetry: true });
   const tried = [];
   for (let formIndex = 0; formIndex < forms.length; formIndex += 1) {
     const form = forms[formIndex];
     let response;
+    let anonymousRetry = false;
     // The reference spider retries HTTP 429 (Quark rate-limits bursts
     // such as detail→save→task→play) instead of failing outright.
     for (let attempt = 0; ; attempt += 1) {
@@ -337,12 +352,24 @@ async function quarkJSON(pathValue, {
           ...(body === undefined ? {} : { body: JSON.stringify(body) })
         });
       } catch (error) {
-        throw new Error(`${cfg.label}${step}请求网络错误：${error?.name || "fetch"}`);
+        if (shareRead && form.cookie && error?.name === "TypeError"
+            && forms.some((candidate) => candidate.anonymousRetry)) {
+          anonymousRetry = true;
+          break;
+        }
+        const cause = String(error?.cause?.message || error?.message || "")
+          .replace(/[A-Za-z0-9_+/=-]{40,}/g, "***").slice(0, 120);
+        throw new Error(`${cfg.label}${step}请求网络错误：${error?.name || "fetch"}${cause ? `（${cause}）` : ""}`);
       }
       updateQuarkCookie(credentials, response, cfg);
       if (response.status !== 429 || attempt >= 2) break;
       await response.body?.cancel().catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    if (anonymousRetry) {
+      tried.push(`${form.label} TypeError`);
+      formIndex = forms.findIndex((candidate) => candidate.anonymousRetry) - 1;
+      continue;
     }
     let value = null, failureCode;
     try {
@@ -354,7 +381,8 @@ async function quarkJSON(pathValue, {
     }
     const authRejected = [401, 403].includes(response.status)
       || QUARK_AUTH_CODES.includes(Number(failureCode));
-    if (authRejected && formIndex + 1 < forms.length) {
+    if (authRejected && formIndex + 1 < forms.length
+        && !forms[formIndex + 1].anonymousRetry) {
       tried.push(`${form.label} HTTP ${response.status}`
         + `${failureCode !== undefined ? ` code ${failureCode}` : ""}`);
       continue;
@@ -437,12 +465,16 @@ async function collectQuarkVideos(share, stoken, credentials, fetchValue, target
       if (file?.dir === true || Number(file?.dir) === 1) {
         queue.push({ id: file.fid, prefix: `${folder.prefix}${cleanText(file.file_name)}/` });
       } else if (
-        file?.obj_category === "video"
+        file?.obj_category === "video" || file?.obj_category === "audio"
         || VIDEO_EXTENSIONS.has(String(file?.file_name || "").split(".").pop()?.toLowerCase())
+        || AUDIO_EXTENSIONS.has(String(file?.file_name || "").split(".").pop()?.toLowerCase())
       ) {
-        // The 5MB floor filters detail listings; a source-chosen target
-        // episode must survive re-listing regardless of size.
-        if (Number(file?.size || 0) < 5 * 1024 * 1024
+        // The 5MB floor filters video detail listings; audio
+        // shares (FLAC albums) and a source-chosen target episode
+        // must survive regardless of that floor.
+        const isAudio = file?.obj_category === "audio"
+          || AUDIO_EXTENSIONS.has(String(file?.file_name || "").split(".").pop()?.toLowerCase());
+        if (!isAudio && Number(file?.size || 0) < 5 * 1024 * 1024
             && file.fid !== targetFileId) continue;
         videos.push({
           displayName: `${folder.prefix}${cleanText(file.file_name)}`,
@@ -534,6 +566,9 @@ async function cachedQuarkSourceFile(file, resource, credentials, fetchValue) {
 }
 
 async function detailQuark(payload, credentials, fetchValue, cfg = QUARK_CFG) {
+  if (credentials?.[cfg.cookieKey]) {
+    credentials[cfg.cookieKey] = normalizeCloudCookie(credentials[cfg.cookieKey]);
+  }
   const share = parseQuarkShare(payload, cfg);
   const stoken = await quarkShareToken(share, credentials, fetchValue, cfg);
   const videos = await collectQuarkVideos(share, stoken, credentials, fetchValue, undefined, cfg);
@@ -718,7 +753,24 @@ async function quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue, c
   ));
   const selected = qualityVideos[0];
   const playbackURL = selected?.video_info?.url;
-  if (!playbackURL) throw new Error(`${cfg.label}网盘没有返回可播放地址（请求被拒或文件不可用）`);
+  if (!playbackURL) {
+    // Audio shares have no transcode list; play the saved
+    // original file instead of failing after listing episodes.
+    const download = await quarkJSON(`file/download?${cfg.query}`, {
+      body: { fids: [savedFileId] }, credentials, fetchValue, cfg
+    });
+    const entries = Array.isArray(download?.data) ? download.data : [];
+    const entry = entries.find((item) => item?.fid === savedFileId)
+      || (entries.length === 1 ? entries[0] : undefined);
+    const url = new URL(entry?.download_url || "");
+    if (url.protocol !== "https:" || url.username || url.password) {
+      throw new Error(`${cfg.label}网盘没有返回可播放地址（请求被拒或文件不可用）`);
+    }
+    return {
+      parse: 0, jx: 0, url: url.toString(),
+      header: quarkPlaybackHeaders(url.toString(), credentials[cfg.cookieKey], cfg)
+    };
+  }
   return {
     parse: 0,
     jx: 0,

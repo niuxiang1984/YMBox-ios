@@ -507,5 +507,16 @@ extension PrebufferCacheTests {
             "https://v.example.quark.cn/a/movie.mp4"))
         XCTAssertFalse(PrebufferCacheService.isQuarkSignedHLS(
             "https://cdn.example.com/a/media.m3u8"))
+        // 直交实验只认夸克签名 HLS：mp3 形态
+        // 极速与原画直链不进实验口径。
+        XCTAssertTrue(PrebufferCacheService
+            .shouldDirectHandoffQuarkHLS(
+                "https://v.example.quark.cn/a/media.m3u8?sign=1"))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldDirectHandoffQuarkHLS(
+                "https://v.example.quark.cn/a/movie.mp3?sign=1"))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldDirectHandoffQuarkHLS(
+                "https://cdn.example.com/a/media.m3u8"))
     }
 }

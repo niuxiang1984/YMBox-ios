@@ -208,6 +208,26 @@ final class PrebufferCacheService {
         return isHLS(urlString)
     }
 
+    /// 极速下一步实验（2026-12-24 22:02 诊断）：
+    /// 对齐头（裸 okhttp+identity+cookie/referer
+    /// 原样）经自家代理单拉，playlist 能拉、
+    /// 分片仍恒 400；同集直切原画出画，极速#02
+    /// 为 mp3 形态 Cannot Open（参考壳同败）。
+    /// 头组合已试尽，下一步只剩拉取形态判别：
+    /// 新鲜解析地址首拉直交 AE ingest（UZN
+    /// 形态），不经自家代理、不暖 playlist、
+    /// 不挂备机、宿主预缓存与下一集预载停拉，
+    /// 全程只有 AE 一个拉取者。直交出画 =
+    /// 自家代理拉取口径（URLSession 指纹/
+    /// ephemeral 会话/改写）问题；直交仍败 =
+    /// 签名在解析侧已被消费或 AE 版本差异，
+    /// 再查解析链多拉。实验期极速无落盘预缓存/
+    /// 缓存条/秒切，判读后再定永久口径。
+    nonisolated static func shouldDirectHandoffQuarkHLS(
+        _ urlString: String) -> Bool {
+        isQuarkSignedHLS(urlString)
+    }
+
     /// 是否应套自家 playlist 缓存代理：HLS 内容且不是自家
     /// 代理地址（防套自己成环）。spider 回环 HLS 要套：
     /// 分片经 /seg 落盘、预缓存按分片拉；净化层另有回环

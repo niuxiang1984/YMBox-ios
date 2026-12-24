@@ -213,6 +213,9 @@ class DetailViewModel: ObservableObject {
     private var nextPreloadZeroKBReprepares = 0
     private var nextPreloadZeroKBGaveUpKey: String?
     private var nextPreloadDeferLogAt: Date?
+    /// 极速下一集预载停拉面包屑已记 key（防进度
+    /// 回调每 tick 刷屏）。
+    private var quarkNextPreloadSkipLoggedKey: String?
     /// 百分比 100% 判定在途 key：已预备但百分比模型被清
     /// 时可重起 watch 恢复显示，不重复起多个轮询。
     private var preloadWatchKeys: Set<String> = []
@@ -639,13 +642,19 @@ class DetailViewModel: ObservableObject {
         purifyTask?.cancel()
         let token = UUID()
         purifyToken = token
-        // 夸克极速同其它 HLS 走自家缓存代理落盘预缓存
-        // （2026-12-21 用户定：直连无落盘/无缓存条，
-        // 改回代理；分片上游拒绝时失败链绕代理直连档
-        // 兜底、预载 0KB 回退直连地址，不卡死）。
+        // 夸克极速实验首拉直交 AE（见
+        // shouldDirectHandoffQuarkHLS）：对齐头经
+        // 自家代理仍 seg400（2026-12-24 22:02），
+        // 新鲜地址不经代理/净化，AE 单拉判别
+        // 代理拉取口径。2026-12-21 代理落盘定版
+        // 实验期暂停，判读后定永久口径。
         // 绕代理直连档必须真绕：旧版 bypass 只挡直链代理，
         // HLS 仍净化+套缓存代理，采集线代理层失败时
         // 直连档与上一档同路必再失败。
+        let quarkDirectHandoff = PrebufferCacheService
+            .shouldDirectHandoffQuarkHLS(url)
+        let bypassCacheProxy = bypassCacheProxy
+            || quarkDirectHandoff
         let needsPurify = !bypassCacheProxy
             && M3u8Purifier.shouldPurify(url, flag: selectedFlag)
         let needsProxy = !bypassCacheProxy
@@ -670,6 +679,12 @@ class DetailViewModel: ObservableObject {
             AppDiagnosticStore.shared.startupTimingNote =
                 "解析\(resolveElapsedMs.map { "\($0)ms" } ?? "—")"
                 + " · 净化/代理0ms（直连）"
+            if quarkDirectHandoff {
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "极速实验 AE直交原址 UA=okhttp "
+                    + "不经自家代理 宿主预缓存停 "
+                    + "下一集预载停 单拉判别")
+            }
             AppDiagnosticStore.shared.appendCacheNote(
                 "地址发布 直连"
                 + " 绕代理\(bypassCacheProxy)"
@@ -850,27 +865,24 @@ class DetailViewModel: ObservableObject {
         // 空转（诊断独家2 转一圈仍 Cannot Open），直接
         // 换线。猫源保留完整失败链。
         let collection = isCollectionSource
-        // 夸克极速签名分片被拒（seg400）时同址/绕代理/
-        // 重解析都是同一上游签名口径，真机 #01 三档
-        // 全 400、#02 同 cookie 同后缀出画（2026-12-24
-        // 16:23《心诉》），逐档空转约 50 秒才轮到换线。
-        // 有未试兄弟极速线时跳三档直切兄弟线；无兄弟
-        // 线保留完整失败链。
-        let quarkFastSibling = !collection
-            && (rawPlayURL.map {
-                PrebufferCacheService.isQuarkSignedHLS($0)
-            } ?? false)
-            && info.playFlags.contains {
-                $0 != selectedFlag
-                    && $0.contains("极速")
-                    && !autoSwitchTriedFlags.contains($0)
-            }
-        if quarkFastSibling {
+        // 夸克极速失败时同址/绕代理/重解析都是同一
+        // 上游签名口径：代理 seg400（22:02 #01）、
+        // 直交实验失败、mp3 形态 Cannot Open
+        // （22:02 #02，参考壳同败）逐档空转数十秒
+        // 才轮到换线。极速线一律跳三档直切下一线
+        // （通用顺序，可能是原画，不必先试兄弟
+        // 极速再空转一轮）。
+        let quarkFastLine = !collection
+            && (selectedFlag.contains("极速")
+                || (rawPlayURL.map {
+                    PrebufferCacheService.isQuarkSignedHLS($0)
+                } ?? false))
+        if quarkFastLine {
             cacheRetryTried = true
             directRetryTried = true
             rawRetryTried = true
             AppDiagnosticStore.shared.appendPreloadNote(
-                "极速分片被拒 跳同址/绕代理/重解析 直切兄弟极速线")
+                "极速失败 跳同址/绕代理/重解析 直切下一线")
         }
         if !collection, allowSameAddressRetry,
            retrySameAddressViaCache(
@@ -1242,6 +1254,20 @@ class DetailViewModel: ObservableObject {
               duration > 0, seconds > 0,
               queueReady,
               let info = vodInfo else { return }
+        // 极速实验单拉：下一集预载经代理首段拉
+        // 分片恒 seg400/0KB，还与正式直交抢上游
+        // 污染判别；实验期整线停预载，切集正式
+        // 解析直交。判读后若直交成立再设计备机
+        // 直交秒切。
+        if selectedFlag.contains("极速") {
+            let skipKey = "\(selectedFlag)|\(selectedEpisodeIndex)"
+            if quarkNextPreloadSkipLoggedKey != skipKey {
+                quarkNextPreloadSkipLoggedKey = skipKey
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "极速实验 下一集预载停拉 单拉判别")
+            }
+            return
+        }
         let episodes = info.playUrlMap[selectedFlag] ?? []
         let nextIndex = selectedEpisodeIndex + 1
         guard episodes.indices.contains(nextIndex) else { return }

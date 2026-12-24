@@ -2,7 +2,7 @@ import XCTest
 @testable import TVBox
 
 /// Logo 四项修回归：vod_en 别名候选 / alternative_titles /
-/// SVG logo 不过滤 / nil logo 负缓存 TTL / 缓存签名版本位。
+/// SVG logo 不过滤 / nil logo 负缓存 TTL / 旧签名条目 fallback。
 /// 本机无 Swift 编译器，未运行（见交付说明）。
 final class TmdbLogoMatchingTests: XCTestCase {
 
@@ -204,6 +204,50 @@ final class TmdbLogoMatchingTests: XCTestCase {
         // 已有 logo 不算负缓存。
         match.logoPath = "/logo.png"
         XCTAssertFalse(TmdbService.logoNegativeExpired(match, now: now))
+    }
+
+    // MARK: 旧签名条目 fallback（不 prune 丢高清图/logo）
+
+    func testLegacyMatchPicksLogoEntryAndIgnoresExactKey() {
+        var withLogo = makeMatch(logoPath: "/logo.png")
+        withLogo.id = 41
+        var noLogo = makeMatch(logoPath: nil)
+        noLogo.id = 42
+        let table = [
+            "某片|2024|sel|1|0|": noLogo,
+            "某片|2024|alt:somefilm|sel|1|0|": withLogo,
+            "某片|2025|sel|1|0|": withLogo,
+            "别片|2024|sel|1|0|": withLogo,
+        ]
+        let legacy = TmdbService.legacyMatch(
+            in: table, baseKey: "某片|2024", tvOnly: false,
+            excluding: "某片|2024|sel|1|0|v2")
+        XCTAssertEqual(legacy?.id, 41)
+        XCTAssertEqual(legacy?.logoPath, "/logo.png")
+        // 当前键本身不算 legacy。
+        XCTAssertNil(TmdbService.legacyMatch(
+            in: ["某片|2024|sel|1|0|v2": withLogo],
+            baseKey: "某片|2024", tvOnly: false,
+            excluding: "某片|2024|sel|1|0|v2"))
+    }
+
+    func testLegacyMatchTvOnlyRequiresTvKey() {
+        var movie = makeMatch(logoPath: "/m.png")
+        movie.id = 51
+        var show = makeMatch(logoPath: nil)
+        show.id = 52
+        show.mediaType = "tv"
+        let table = [
+            "某剧|2024|sel|1|0|": movie,
+            "某剧|2024|tv|sel|1|0|": show,
+        ]
+        XCTAssertEqual(TmdbService.legacyMatch(
+            in: table, baseKey: "某剧|2024", tvOnly: true,
+            excluding: "某剧|2024|tv|sel|1|0|v2")?.id, 52)
+        // 非季号优先非 tv 旧条目。
+        XCTAssertEqual(TmdbService.legacyMatch(
+            in: table, baseKey: "某剧|2024", tvOnly: false,
+            excluding: "某剧|2024|sel|1|0|v2")?.id, 51)
     }
 
     private func makeMatch(logoPath: String?) -> TmdbMatch {

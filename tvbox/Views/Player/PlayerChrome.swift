@@ -209,8 +209,8 @@ extension View {
 /// 双内核共用的控制栏状态：显隐/锁定/OSD 与各自计时，避免两份复制。
 @MainActor
 final class PlayerChromeState: ObservableObject {
-    /// Android idleHideMillis = 10_000。
-    static let autoHideInterval: TimeInterval = 10
+    /// 视频控制栏无操作 5 秒自动隐藏（用户 2026-12-24 定版，与音频模式同口径）。
+    static let autoHideInterval: TimeInterval = 5
     /// Android LOCK_HIDE_DELAY_MS = 3_000。
     static let lockButtonHideInterval: TimeInterval = 3
     /// Android seek/slide hint delay = 1_000。
@@ -221,7 +221,7 @@ final class PlayerChromeState: ObservableObject {
     /// 倍速/画面自绘弹窗是否打开。打开期间宿主停用手势层
     /// （弹窗选项伸进手势区，单击手势会抢点把控制栏切掉、
     /// 弹窗跟着关，表现为选项要点多次），且暂停自动隐藏
-    /// （旧系统 Menu 打开不重置计时，10 秒到点控制栏隐藏
+    /// （旧系统 Menu 打开不重置计时，5 秒到点控制栏隐藏
     /// 会把弹窗锚点一起拆掉）。
     @Published var popupPresented = false
     @Published var lockButtonVisible = false

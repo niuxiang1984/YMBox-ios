@@ -106,11 +106,10 @@ struct SettingsView: View {
     /// 进入详情后预加载：0 始终开启 / 1 仅 Wi-Fi / 2 始终关闭
     /// （临时默认 2，播放安全模式）。
     @AppStorage(HawkConfig.DETAIL_PRELOAD_MODE) private var detailPreloadMode = 2
-    /// 拖动时预览画面（默认开，对齐 Rex 进度预览组）。
+    /// 拖动时预览画面（默认开；服务器雪碧图优先，
+    /// 无数据/失败回落本地抽帧，单开关管两条链）。
     @AppStorage(HawkConfig.SEEK_PREVIEW_THUMBNAIL) private var seekPreviewThumbnail = true
-    /// TheOtherDB 拖动时预览画面缩略图（默认开，来源同 Rex）。
-    @AppStorage(HawkConfig.THEOTHERDB_SERVER_PREVIEW) private var theOtherDBServerPreview = true
-    /// TheOtherDB 自动片头片尾（默认开，手动标记优先）。
+    /// 自动片头片尾（默认开，手动标记优先）。
     @AppStorage(HawkConfig.THEOTHERDB_MARKERS) private var theOtherDBMarkers = true
     /// TMDB 启用状态（配置管理入口行显示，子页同键）。
     @AppStorage(TmdbSettings.enableKey) private var tmdbEnabled = true
@@ -1172,14 +1171,8 @@ struct SettingsView: View {
                     )
                     Divider().background(Color.primary.opacity(0.1))
                     SettingsToggleRow(
-                        icon: "photo.on.rectangle.angled",
-                        title: "拖动时预览画面（TheOtherDB）",
-                        isOn: $theOtherDBServerPreview
-                    )
-                    Divider().background(Color.primary.opacity(0.1))
-                    SettingsToggleRow(
                         icon: "forward.end.alt.fill",
-                        title: "自动片头片尾（TheOtherDB）",
+                        title: "自动片头片尾",
                         isOn: $theOtherDBMarkers
                     )
                     Divider().background(Color.primary.opacity(0.1))

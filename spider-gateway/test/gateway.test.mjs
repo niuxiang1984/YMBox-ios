@@ -730,6 +730,31 @@ test("Quark detail lists nested videos without initializing the legacy cloud bun
   assert.equal(requests.length, 3);
 });
 
+test("Quark push detail retries share reads anonymously when cookie fetch throws TypeError", async () => {
+  const fetchValue = async (url, options) => {
+    if (options.headers.cookie) throw new TypeError("fetch failed");
+    const value = new URL(url);
+    if (value.pathname.endsWith("/share/sharepage/token")) {
+      return jsonResponse({ code: 0, data: { stoken: "share-token" } });
+    }
+    return jsonResponse({ code: 0, data: { list: [{
+      file: true, fid: "song", share_fid_token: "song-token",
+      file_name: "窗外.flac", obj_category: "audio", size: 30 * 1024 * 1024
+    }] }, metadata: { _total: 1 } });
+  };
+  const id = cloudPanTestSupport.encodePayload({
+    provider: "quark", url: "https://pan.quark.cn/s/demo",
+    password: "", note: "网盘推送", image: ""
+  });
+  const result = await handleCloudPanAction({
+    action: "detail",
+    argumentsValue: { ids: [id], verifyResource: true },
+    credentials: { quarkCookie: "__pus=abc; bad=中文\nvalue" },
+    fetchValue
+  });
+  assert.match(result.list[0].vod_play_url, /窗外\.flac\$/);
+});
+
 test("Quark detail replaces an expired indexed share with a working same-title share", async () => {
   const requests = [];
   const fetchValue = async (url, options) => {

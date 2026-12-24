@@ -2277,6 +2277,21 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     private func startCachePrefetch(forceRestart: Bool = false) {
+        // 极速直交实验单拉：宿主预缓存经代理拉
+        // 分片恒 seg400 且与 AE 直交抢上游，
+        // 实验期停拉（无缓存条，判读后定口径）。
+        if let currentURLString,
+           PrebufferCacheService
+               .shouldDirectHandoffQuarkHLS(currentURLString) {
+            if prefetchStartBreadcrumbGeneration
+                != loadGeneration {
+                prefetchStartBreadcrumbGeneration
+                    = loadGeneration
+                CrashLogStore.breadcrumb(
+                    "极速实验 正式预缓存停拉 gen=\(loadGeneration)")
+            }
+            return
+        }
         guard !currentIsLive, durationSeconds > 0,
               firstFrameRecordedGeneration == loadGeneration
         else { return }
@@ -2311,7 +2326,14 @@ final class AetherPlayerSessionController: ObservableObject {
         // 泄漏恢复后自动重启。旧版只在地址变化时启动
         // 一次，被预载优先停掉后永不恢复、缓存条不动。
         reportCachePlaybackHealth()
+        // 极速直交实验：轮询自愈同样不重启宿主
+        // 预缓存（见 startCachePrefetch）。
+        let quarkDirectHandoff = currentURLString.map {
+            PrebufferCacheService
+                .shouldDirectHandoffQuarkHLS($0)
+        } ?? false
         if isOwner, !currentIsLive, durationSeconds > 0,
+           !quarkDirectHandoff,
            firstFrameRecordedGeneration == loadGeneration,
            currentURLString != nil, playbackError == nil {
             continuousCacheURL = currentURLString
@@ -5108,9 +5130,13 @@ struct AetherPlayerContentView: View {
         // 见下方上屏守卫）。
         if let theOtherDB, theOtherDB.hasSprite {
             Task { @MainActor in
+                // 桶相等即可上屏：旧版要求拖动秒数精确
+                // 相等，持续拖动时服务器图回来秒数已变、
+                // 恒被丢弃，本地抽帧反而先上屏。
                 if let image = await theOtherDB.previewImage(
                     seconds: seconds),
-                   scrubPreviewSeconds == seconds {
+                   let current = scrubPreviewSeconds,
+                   Int(current / 5) == Int(seconds / 5) {
                     scrubPreviewImage = image
                     serverPreviewBucket = Int(seconds / 5)
                 }
