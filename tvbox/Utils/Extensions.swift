@@ -1324,7 +1324,8 @@ final class ImageLoader {
         // 1) 自有文件缓存命中：本地读 + 解码，零网络。
         if let data = await readImageFile(named: fileName) {
             if let image = try await Self.decodeImage(
-                data: data, maxPixelSize: maxPixelSize) {
+                data: data, maxPixelSize: maxPixelSize,
+                svgCacheKey: fileName) {
                 fileCacheHits += 1
                 return image
             }
@@ -1345,7 +1346,8 @@ final class ImageLoader {
            }) ?? true,
            cached.data.count <= Self.maximumImagePayloadBytes,
            let image = try await Self.decodeImage(
-               data: cached.data, maxPixelSize: maxPixelSize) {
+               data: cached.data, maxPixelSize: maxPixelSize,
+               svgCacheKey: fileName) {
             legacyCacheHits += 1
             if generation == fileCacheGeneration {
                 await writeImageFile(named: fileName, data: cached.data)
@@ -1397,7 +1399,8 @@ final class ImageLoader {
                 
                 guard let image = try await Self.decodeImage(
                     data: data,
-                    maxPixelSize: maxPixelSize
+                    maxPixelSize: maxPixelSize,
+                    svgCacheKey: fileName
                 ) else {
                     throw ImageLoadError.invalidData
                 }
@@ -1500,8 +1503,22 @@ final class ImageLoader {
     
     private static func decodeImage(
         data: Data,
-        maxPixelSize: CGFloat
+        maxPixelSize: CGFloat,
+        svgCacheKey: String
     ) async throws -> PlatformImage? {
+        // SVG 数据（TMDB logo 多为 SVG）原生解码不支持：
+        // 图片加载层统一接 BadgeSVGRenderer 渲染成位图，
+        // 详情/Hero/播放器所有 CachedAsyncImage 渲染点
+        // 自动可显，不逐点改。原始 SVG 数据照常落文件
+        // 缓存，渲染图另有渲染器磁盘缓存。
+        if BadgeSVGRenderer.looksLikeSVG(data) {
+            let image = await BadgeSVGRenderer.shared.image(
+                forSVGData: data,
+                cacheKey: "svgimg:\(svgCacheKey)|\(Int(maxPixelSize))",
+                maxLongEdge: maxPixelSize)
+            try Task.checkCancellation()
+            return image
+        }
         let decodeTask = Task.detached(priority: maxPixelSize >= 800 ? .userInitiated : .utility) { () -> SendableCGImage? in
             guard !Task.isCancelled,
                   let source = CGImageSourceCreateWithData(data as CFData, nil) else {

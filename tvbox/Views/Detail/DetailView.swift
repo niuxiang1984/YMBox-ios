@@ -829,6 +829,12 @@ struct DetailView: View {
         let year = (info?.year ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return year.isEmpty ? effectiveVideo.year : year
     }
+    /// vod_en 别名（TMDB 匹配第二候选名）：详情数据优先，
+    /// 无则列表条目带入的 en。
+    private var displayAltName: String {
+        let en = (info?.en ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return en.isEmpty ? effectiveVideo.en : en
+    }
     private var isFollowing: Bool { followStore.isFollowing(effectiveVideo) }
 
     var body: some View {
@@ -1166,11 +1172,33 @@ struct DetailView: View {
                 .captureDetailSnapshot()
             #endif
         }
-        .task(id: displayName + "|" + displayYear) {
+        .task(id: displayName + "|" + displayYear + "|" + displayAltName) {
             guard TmdbSettings.isActive else { tmdbMatch = nil; return }
-            tmdbMatch = await TmdbService.shared.match(name: displayName, year: displayYear)
+            tmdbMatch = await TmdbService.shared.match(
+                name: displayName, year: displayYear, altName: displayAltName)
             // 备机按片头点预 load 需试 TMDB 名口径的片头标记。
             viewModel.tmdbTitleForSkipMarks = tmdbMatch?.title ?? ""
+        }
+        // 后台补到 logo 回刷：已上屏的详情不必退出重进
+        // 才出 logo（旧版 .task 只 await 一次，补到只写
+        // 缓存不通知界面）。
+        .onReceive(NotificationCenter.default
+            .publisher(for: .tmdbLogoUpdated)
+            .receive(on: DispatchQueue.main)) { note in
+            guard let key = note.userInfo?["cacheKey"] as? String,
+                  let updated = note.userInfo?["match"] as? TmdbMatch,
+                  key == TmdbService.cacheKey(name: displayName,
+                                              year: displayYear,
+                                              altName: displayAltName),
+                  updated.logoPath != nil else { return }
+            if var current = tmdbMatch, current.id == updated.id,
+               current.mediaType == updated.mediaType {
+                current.logoPath = updated.logoPath
+                current.logoCheckedAt = nil
+                tmdbMatch = current
+            } else if tmdbMatch == nil {
+                tmdbMatch = updated
+            }
         }
         // 海报样式=轮播：仅详情头图 10 秒交叉淡入轮换 TMDB 海报组（交叉淡入淡出）；
         // 固定/随机档不启动。Reduce Motion 不自动轮换。

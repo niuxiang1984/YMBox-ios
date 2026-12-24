@@ -132,11 +132,52 @@ final class BadgeSVGRenderer {
         return image
     }
 
+    /// TMDB SVG logo 渲染入口（图片加载层统一调用，
+    /// 详情/Hero/播放器 logo 渲染点自动可显 SVG）：
+    /// 按长边 maxLongEdge 定画布（徽章的 66 高/归一化
+    /// 裁边口径不适用于 logo 大图），不裁边不归一化，
+    /// 透明底原样。cacheKey 须含尺寸档位防串档。
+    func image(forSVGData data: Data, cacheKey: String,
+               maxLongEdge: CGFloat) async -> PlatformImage? {
+        if let cached = memoryCache[cacheKey] { return cached }
+        if let disk = Self.readDiskCache(key: cacheKey) {
+            memoryCache[cacheKey] = disk
+            return disk
+        }
+        let aspect = Self.aspectRatio(svgData: data)
+        let cappedAspect = min(max(aspect, 0.1), 16)
+        let height = aspect > 1
+            ? max(48, maxLongEdge / cappedAspect)
+            : maxLongEdge
+        return await renderQueued(data: data, cacheKey: cacheKey,
+                                  normalize: false,
+                                  targetHeight: height,
+                                  maxAspect: 16)
+    }
+
+    /// 手动清图片缓存时一并清 SVG 渲染图（内存 + 磁盘）：
+    /// 本地徽章下次取图重渲染，远程徽章/logo 重下载。
+    func clearRenderedCache() {
+        memoryCache.removeAll()
+        failedAt.removeAll()
+        lastOutcomes.removeAll()
+        guard let caches = FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask).first
+        else { return }
+        let dir = caches.appendingPathComponent("BadgeSVG",
+                                                isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+    }
+
     /// 串行渲染一段 SVG/位图数据（渲染逐个进行，不并发抢
     /// WebView）；成功写内存 + 磁盘缓存，失败重试一次。
+    /// targetHeight/maxAspect 默认徽章口径（高 66、宽上限
+    /// 高×6），logo 入口传大图口径。
     private func renderQueued(data: Data,
                               cacheKey: String,
-                              normalize: Bool = true) async -> PlatformImage? {
+                              normalize: Bool = true,
+                              targetHeight: CGFloat = BadgeSVGRenderer.renderHeight,
+                              maxAspect: CGFloat = BadgeSVGRenderer.maxAspect) async -> PlatformImage? {
         if let cached = memoryCache[cacheKey] { return cached }
         // 个别包 imageURL 实际是位图：能直接解码就直出。
         if !Self.looksLikeSVG(data), let raw = PlatformImage(data: data),
@@ -159,7 +200,9 @@ final class BadgeSVGRenderer {
                     try? await Task.sleep(nanoseconds: 200_000_000)
                 }
                 if let image = await self.renderOnce(svgData: data,
-                                                     normalize: normalize) {
+                                                     normalize: normalize,
+                                                     targetHeight: targetHeight,
+                                                     maxAspect: maxAspect) {
                     self.memoryCache[cacheKey] = image
                     Self.writeDiskCache(key: cacheKey, image: image)
                     return image
@@ -293,11 +336,13 @@ final class BadgeSVGRenderer {
     // MARK: - 单次渲染
 
     private func renderOnce(svgData data: Data,
-                            normalize: Bool = true) async -> PlatformImage? {
+                            normalize: Bool = true,
+                            targetHeight: CGFloat = BadgeSVGRenderer.renderHeight,
+                            maxAspect: CGFloat = BadgeSVGRenderer.maxAspect) async -> PlatformImage? {
         let aspect = Self.aspectRatio(svgData: data)
-        let width = min(max(Self.renderHeight * aspect, 12),
-                        Self.renderHeight * Self.maxAspect)
-        let webView = makeWebView(width: width)
+        let width = min(max(targetHeight * aspect, 12),
+                        targetHeight * maxAspect)
+        let webView = makeWebView(width: width, height: targetHeight)
         if webView.superview == nil {
             // 全屏转场中可能暂无 key window：等窗口就绪再挂，
             // 未挂载快照必空白且会被误判渲染失败。
@@ -336,7 +381,7 @@ final class BadgeSVGRenderer {
         try? await Task.sleep(nanoseconds: 60_000_000)
         let config = WKSnapshotConfiguration()
         config.rect = CGRect(x: 0, y: 0, width: width,
-                             height: Self.renderHeight)
+                             height: targetHeight)
         config.snapshotWidth = NSNumber(value: Double(width))
         config.afterScreenUpdates = true
         // 快照加 3s 超时：takeSnapshot 回调偶发不回时旧版
@@ -483,12 +528,13 @@ final class BadgeSVGRenderer {
         return false
     }
 
-    private func makeWebView(width: CGFloat) -> WKWebView {
+    private func makeWebView(width: CGFloat,
+                             height: CGFloat = BadgeSVGRenderer.renderHeight) -> WKWebView {
         // 框在窗口内原点、压在 app UI 之下（见 attach）：旧版
         // 放到屏幕外 x=-2000，WKWebView 对屏外区域快照可能
         // 直接给空白图。
         let frame = CGRect(x: 0, y: 0, width: width,
-                           height: Self.renderHeight)
+                           height: height)
         if let webView {
             webView.frame = frame
             attach(webView)
@@ -577,7 +623,7 @@ final class BadgeSVGRenderer {
         return Data(out.utf8)
     }
 
-    private nonisolated static func looksLikeSVG(_ data: Data) -> Bool {
+    nonisolated static func looksLikeSVG(_ data: Data) -> Bool {
         let head = data.prefix(2048)
         guard let text = String(data: head, encoding: .utf8) else {
             return false

@@ -57,6 +57,7 @@ final class CMSXMLResponseParser: NSObject, XMLParserDelegate {
         if elementName == "video", let fields = videoFields {
             if let id = fields["id"], !id.isEmpty, let name = fields["name"], !name.isEmpty {
                 var video = Movie.Video(id: id, name: name, pic: fields["pic"] ?? "", note: fields["note"] ?? fields["remarks"] ?? "", sourceKey: sourceKey)
+                video.en = fields["en"] ?? ""
                 video.year = fields["year"] ?? ""
                 video.area = fields["area"] ?? ""
                 video.type = fields["type"] ?? ""

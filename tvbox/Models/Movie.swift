@@ -19,6 +19,9 @@ struct Movie: Codable {
         var id: String
         /// 片名。
         var name: String = ""
+        /// 英文名/别名（vod_en）：TMDB 匹配第二候选名
+        /// （对齐 Android video.en 作 altName），缺失为空。
+        var en: String = ""
         /// 海报地址。
         var pic: String = ""
         /// 备注（如“更新至第20集”）。
@@ -79,6 +82,7 @@ struct Movie: Codable {
         enum CodingKeys: String, CodingKey {
             case id = "vod_id"
             case name = "vod_name"
+            case en = "vod_en"
             case pic = "vod_pic"
             case note = "vod_remarks"
             case year = "vod_year"
@@ -114,6 +118,7 @@ struct Movie: Codable {
                     .stringValue ?? UUID().uuidString
             }
             self.name = (try? container.decode(String.self, forKey: .name)) ?? ""
+            self.en = (try? container.decode(String.self, forKey: .en)) ?? ""
             self.pic = (try? container.decode(String.self, forKey: .pic)) ?? ""
             self.note = (try? container.decode(String.self, forKey: .note)) ?? ""
             self.year = (try? container.decode(String.self, forKey: .year))

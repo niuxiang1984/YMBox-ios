@@ -6,6 +6,8 @@ struct VodInfo: Codable, Identifiable {
     var id: String
     /// 标题。
     var name: String = ""
+    /// 英文名/别名（vod_en）：TMDB 匹配第二候选名。
+    var en: String = ""
     /// 海报地址。
     var pic: String = ""
     /// 备注（更新状态等）。
@@ -53,6 +55,7 @@ struct VodInfo: Codable, Identifiable {
     static func from(video: Movie.Video, playFrom: String, playUrl: String) -> VodInfo {
         var info = VodInfo(id: video.id)
         info.name = video.name
+        info.en = video.en
         info.pic = video.pic
         info.note = video.note
         info.year = video.year

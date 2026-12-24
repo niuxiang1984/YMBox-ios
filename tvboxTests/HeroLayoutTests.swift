@@ -223,4 +223,54 @@ final class HeroLayoutTests: XCTestCase {
         XCTAssertEqual(HeroCarouselView.imageSizeTier(pixelWidth: 700),
                        "w780")
     }
+
+    // Rex 层叠滑动（2026-12-24 对齐）：当前页 0.5 视差、
+    // 进场页全速覆盖、另一邻页停屏外；松手过半或快甩切张。
+    func testLayeredSlideOffsets() {
+        let width: CGFloat = 400
+        // 左滑 100：当前页慢退 50，下一张自右入剩 300，
+        // 上一张停屏外。
+        XCTAssertEqual(HeroCarouselView.pageOffset(
+            relative: 0, dragOffset: -100, pageWidth: width), -50)
+        XCTAssertEqual(HeroCarouselView.pageOffset(
+            relative: 1, dragOffset: -100, pageWidth: width), 300)
+        XCTAssertEqual(HeroCarouselView.pageOffset(
+            relative: -1, dragOffset: -100, pageWidth: width), -400)
+        // 右滑 100：上一张自左入。
+        XCTAssertEqual(HeroCarouselView.pageOffset(
+            relative: 0, dragOffset: 100, pageWidth: width), 50)
+        XCTAssertEqual(HeroCarouselView.pageOffset(
+            relative: -1, dragOffset: 100, pageWidth: width), -300)
+        XCTAssertEqual(HeroCarouselView.pageOffset(
+            relative: 1, dragOffset: 100, pageWidth: width), 400)
+        // 静止与钳位。
+        XCTAssertEqual(HeroCarouselView.pageOffset(
+            relative: 0, dragOffset: 0, pageWidth: width), 0)
+        XCTAssertEqual(HeroCarouselView.pageOffset(
+            relative: 1, dragOffset: -999, pageWidth: width), 0)
+        // 进场页压上层。
+        XCTAssertEqual(HeroCarouselView.pageZIndex(
+            relative: 1, dragOffset: -10), 1)
+        XCTAssertEqual(HeroCarouselView.pageZIndex(
+            relative: -1, dragOffset: -10), -1)
+        XCTAssertEqual(HeroCarouselView.pageZIndex(
+            relative: -1, dragOffset: 10), 1)
+    }
+
+    func testSettleStepDecision() {
+        let width: CGFloat = 400
+        XCTAssertEqual(HeroCarouselView.settleStep(
+            dragOffset: -201, velocityX: 0, pageWidth: width), 1)
+        XCTAssertEqual(HeroCarouselView.settleStep(
+            dragOffset: 201, velocityX: 0, pageWidth: width), -1)
+        XCTAssertEqual(HeroCarouselView.settleStep(
+            dragOffset: -100, velocityX: -600, pageWidth: width), 1)
+        XCTAssertEqual(HeroCarouselView.settleStep(
+            dragOffset: 100, velocityX: 600, pageWidth: width), -1)
+        XCTAssertEqual(HeroCarouselView.settleStep(
+            dragOffset: -100, velocityX: 0, pageWidth: width), 0)
+        // 快甩但几乎没拖出：不切，防误触。
+        XCTAssertEqual(HeroCarouselView.settleStep(
+            dragOffset: -10, velocityX: -900, pageWidth: width), 0)
+    }
 }

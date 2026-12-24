@@ -61,6 +61,9 @@ struct HeroCarouselView: View {
     @State private var currentIndex: Int = 0
     /// 跟手/吸附滑动偏移（pt，负为向左推入下一张）。
     @State private var dragOffset: CGFloat = 0
+    /// 起滑时 dragOffset 基准（吸附途中抓回时从当时偏移续跟，
+    /// pan translation 从 0 起叠加）。
+    @State private var dragBaseOffset: CGFloat = 0
     /// 页宽（GeometryReader 实测），吸附目标与阈值都按它算。
     @State private var pageWidth: CGFloat = 0
     /// 吸附代次：快速连滑/中途抓回时作废上一轮的落位结算。
@@ -403,13 +406,19 @@ struct HeroCarouselView: View {
             // 0.8px）；caption 随各自页走、旧 caption 被覆盖，
             // 圆点/下方内容不动，整页底色随滑动进度在两页取色
             // 间连续插值。
-            // iOS 原生分页滚动（TabView .page = UIScrollView paging）：
-            // 跟手/吸附/惯性全系统，不再自绘 pan+offset。
-            TabView(selection: $currentIndex) {
-                ForEach(Array(videos.enumerated()), id: \.offset) { index, video in
+            // 自绘 pan + 三页层叠（用户 2026-12-24 拍板对齐
+            // Rex，推翻 TabView .page 整页推挤）：只渲染当前
+            // ±1 三页，当前页垫底 dragOffset×0.5 视差慢退，
+            // 进场页压上层跟手滑入覆盖（硬边交界），另一邻页
+            // 停屏外；松手按位移/速度吸附，底色跟手插值
+            // （reportBlendedColor）。页身份按片 id，落位轮换
+            // 不重建图层（见 RenderedPage）。
+            ZStack {
+                ForEach(renderedPagesCache.isEmpty
+                        ? makeRenderedPages() : renderedPagesCache) { page in
                     HeroPageView(
-                        video: video,
-                        data: pageData(for: video),
+                        video: page.video,
+                        data: pageData(for: page.video),
                         width: geometry.size.width,
                         height: height,
                         captionColor: captionColor,
@@ -428,25 +437,53 @@ struct HeroCarouselView: View {
                         clipExtra: clipExtra,
                         reduceMotion: reduceMotion,
                         dragGate: dragGate,
-                        loadHD: Self.isNearCurrent(
-                            index: index, current: currentIndex,
-                            count: videos.count),
+                        loadHD: true,
                         onTap: onTap
                     )
                     .equatable()
-                    .tag(index)
+                    .offset(x: Self.pageOffset(
+                        relative: page.relative,
+                        dragOffset: dragOffset,
+                        pageWidth: geometry.size.width))
+                    .zIndex(Self.pageZIndex(
+                        relative: page.relative,
+                        dragOffset: dragOffset))
+                    // 只有当前页可点（进场页覆盖途中点按由
+                    // pan 探针的 tap 转发当前片，见下）。
+                    .allowsHitTesting(page.relative == 0)
                 }
             }
-            #if os(iOS)
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            #endif
             .frame(width: geometry.size.width, height: height)
             #if os(iOS)
-            // 原生分页容器默认 clipsToBounds，下拉海报上移
-            // 溢出分页盒顶会被裁（详情页无分页容器不裁）；
-            // 只放开分页 scrollView 及其子视图裁剪，分页
-            // 滚动/吸附仍全原生，海报不裁剪。
-            .background(HeroPagingClipProbe())
+            // UIKit pan 探针覆盖 Hero 盒：与外层纵滚并行识别，
+            // 8pt/45° 方向锁（DirectionLockTuning 同口径）定
+            // 横滑后停纵滚、纵滑停自己让纵滚走；tap 转发
+            // 当前片进搜索。SwiftUI DragGesture 在纵滚内会被
+            // 取消（真机两次滑不动），故不用。
+            .overlay {
+                if videos.count > 1 {
+                    HeroPanProbe(
+                        onDragChanged: { handleDragChanged($0) },
+                        onDragEnded: { handleDragEnded(
+                            translationX: $0, velocityX: $1) },
+                        onDragCancelled: { handleDragCancelled() },
+                        onTap: {
+                            guard !dragGate.isDragging,
+                                  let video = currentVideo else { return }
+                            onTap(video)
+                        })
+                }
+            }
+            #else
+            .gesture(
+                DragGesture(minimumDistance: 8)
+                    .onChanged { handleDragChanged($0.translation.width) }
+                    .onEnded {
+                        handleDragEnded(
+                            translationX: $0.translation.width,
+                            velocityX: $0.predictedEndTranslation.width
+                                - $0.translation.width)
+                    })
             #endif
             .clipShape(TopExtendedClip(extra: clipExtra,
                                        bottomExtra: layout.featherExtension))
@@ -499,6 +536,7 @@ struct HeroCarouselView: View {
             colorPrecomputeGeneration += 1
             currentIndex = 0
             dragOffset = 0
+            dragBaseOffset = 0
             setDragging(false)
             isSettling = false
             pendingTmdbCache = [:]
@@ -534,6 +572,29 @@ struct HeroCarouselView: View {
             reportHeroDiagnostic()
         }
         .onChange(of: tmdbCache) { _, _ in refreshPageData() }
+        // 后台补到 logo 回刷对应页（旧版非 posterOnly
+        // 不重拉，补到的 logo 要退出重进才显）。
+        .onReceive(NotificationCenter.default
+            .publisher(for: .tmdbLogoUpdated)
+            .receive(on: DispatchQueue.main)) { note in
+            guard let key = note.userInfo?["cacheKey"] as? String,
+                  let updated = note.userInfo?["match"] as? TmdbMatch,
+                  updated.logoPath != nil else { return }
+            for video in videos
+            where TmdbService.cacheKey(name: video.name,
+                                       year: video.year,
+                                       altName: video.en) == key {
+                if var current = tmdbCache[video.resourceID],
+                   current.id == updated.id,
+                   current.mediaType == updated.mediaType {
+                    current.logoPath = updated.logoPath
+                    current.logoCheckedAt = nil
+                    tmdbCache[video.resourceID] = current
+                } else if tmdbCache[video.resourceID] == nil {
+                    tmdbCache[video.resourceID] = updated
+                }
+            }
+        }
         .onChange(of: containerWidth) { _, _ in refreshPageData() }
         .onChange(of: containerHeight) { _, _ in refreshPageData() }
         .onChange(of: displayScale) { _, _ in refreshPageData() }
@@ -604,18 +665,171 @@ struct HeroCarouselView: View {
 
 
 
-    /// 滑动到目标页后落位结算：下标取模回绕、偏移归零（无动画跳变，
-    /// 因目标页已整页推入、与新当前页同位）。
-    private func slide(by step: Int, duration: Double) {
-        guard videos.count > 1 else { return }
-        let next = (currentIndex + step + videos.count) % videos.count
-        reportColor(for: next, animationDuration: duration)
-        withAnimation(.easeInOut(duration: duration)) {
-            currentIndex = next
+    /// 层叠偏移（Rex 口径）：当前页 dragOffset×0.5 视差
+    /// 慢退；进场页（左滑的下一张/右滑的上一张）自屏外
+    /// 按 dragOffset 全速滑入覆盖；另一邻页停屏外不动。
+    static func pageOffset(relative: Int, dragOffset: CGFloat,
+                           pageWidth: CGFloat) -> CGFloat {
+        guard pageWidth > 0 else { return 0 }
+        let drag = min(max(dragOffset, -pageWidth), pageWidth)
+        switch relative {
+        case 0:
+            return drag * 0.5
+        case 1:
+            return drag < 0 ? pageWidth + drag : pageWidth
+        case -1:
+            return drag > 0 ? -pageWidth + drag : -pageWidth
+        default:
+            return CGFloat(relative) * pageWidth
         }
-        applyPendingTmdb()
-        loadTmdb(deferred: true)
-        scheduleNeighborColorPrecompute(delay: 0.7)
+    }
+
+    /// 层叠序：进场页压上层覆盖当前页，另一邻页垫底。
+    static func pageZIndex(relative: Int,
+                           dragOffset: CGFloat) -> Double {
+        if relative == 0 { return 0 }
+        let incoming = dragOffset < 0 ? 1 : -1
+        return relative == incoming ? 1 : -1
+    }
+
+    /// 松手吸附判定：位移过半切张；未过半但甩动速度够快
+    /// 且已拖出一段也切张（Rex 跟手吸附手感）；其余弹回。
+    /// 返回 +1 下一张 / -1 上一张 / 0 弹回。
+    static func settleStep(dragOffset: CGFloat, velocityX: CGFloat,
+                           pageWidth: CGFloat) -> Int {
+        guard pageWidth > 0 else { return 0 }
+        if dragOffset < -pageWidth / 2 { return 1 }
+        if dragOffset > pageWidth / 2 { return -1 }
+        if velocityX < -500, dragOffset < -40 { return 1 }
+        if velocityX > 500, dragOffset > 40 { return -1 }
+        return 0
+    }
+
+    /// 跟手横滑（pan 方向锁判定横滑后逐帧回调，translation
+    /// 已扣判定前位移）：偏移钳一页宽，底色跟手插值，
+    /// TMDB/预取/取色排期全部延后不抢帧。
+    private func handleDragChanged(_ translationX: CGFloat) {
+        guard videos.count > 1, pageWidth > 0 else { return }
+        if !isDragging {
+            // 吸附/自动轮播途中抓回：作废上一轮落位结算，
+            // 从当前偏移续跟（不跳变回当前页）。
+            settleGeneration += 1
+            deferredLoadGeneration += 1
+            colorPrecomputeGeneration += 1
+            dragBaseOffset = dragOffset
+            isSettling = false
+            setDragging(true)
+            onSlideStateChange(true)
+        }
+        dragOffset = min(max(dragBaseOffset + translationX,
+                             -pageWidth), pageWidth)
+        reportBlendedColor()
+    }
+
+    /// 松手吸附：按位移/速度定切张或弹回，动画把
+    /// dragOffset 推到目标（∓页宽/0），底色同长过渡到
+    /// 目标色；落位后提交下标、偏移归零（进场页已整页
+    /// 覆盖、与新当前页同位，无跳变）。
+    private func handleDragEnded(translationX: CGFloat,
+                                 velocityX: CGFloat) {
+        guard isDragging, videos.count > 1, pageWidth > 0 else {
+            handleDragCancelled()
+            return
+        }
+        let step = Self.settleStep(dragOffset: dragOffset,
+                                   velocityX: velocityX,
+                                   pageWidth: pageWidth)
+        let target: CGFloat = step == 0 ? 0
+            : (step > 0 ? -pageWidth : pageWidth)
+        let distance = abs(target - dragOffset)
+        let duration = min(max(Double(distance) / 1400, 0.18), 0.45)
+        settle(step: step, target: target, duration: duration,
+               curve: .easeOut(duration: duration))
+    }
+
+    /// 手势取消（纵滑判定/系统打断）：未真正横滑直接收尾，
+    /// 已横滑则按弹回处理，不留半截偏移。
+    private func handleDragCancelled() {
+        guard isDragging else { return }
+        if dragOffset == 0 {
+            setDragging(false)
+            onSlideStateChange(false)
+            dragEndCount += 1
+            return
+        }
+        let duration = min(max(Double(abs(dragOffset)) / 1400,
+                               0.18), 0.45)
+        settle(step: 0, target: 0, duration: duration,
+               curve: .easeOut(duration: duration))
+    }
+
+    /// 吸附/自动轮播共用落位：动画推 dragOffset，代次
+    /// 守卫防中途抓回后旧结算误提交；落位提交下标并
+    /// 同步刷新三页（防一帧空白），其余收尾（TMDB 挂起
+    /// 应用、延后预取、邻页取色、计时重启）走 onChange
+    /// currentIndex 或弹回分支。
+    private func settle(step: Int, target: CGFloat,
+                        duration: Double, curve: Animation) {
+        settleGeneration += 1
+        let generation = settleGeneration
+        isSettling = true
+        if step != 0 {
+            let next = (currentIndex + step + videos.count)
+                % videos.count
+            reportColor(for: next, animationDuration: duration)
+        } else {
+            reportColor(for: currentIndex,
+                        animationDuration: duration)
+        }
+        lastBlendedColorStep = ""
+        withAnimation(curve) {
+            dragOffset = target
+        }
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: UInt64(duration * 1_000_000_000))
+            guard settleGeneration == generation else { return }
+            isSettling = false
+            setDragging(false)
+            onSlideStateChange(false)
+            if step != 0 {
+                currentIndex = (currentIndex + step + videos.count)
+                    % videos.count
+                refreshRenderedPages()
+                dragOffset = 0
+                dragBaseOffset = 0
+                // onChange currentIndex 收尾：loadTmdb 延后、
+                // 挂起应用、取色排期、dragEndCount 重启计时。
+            } else {
+                dragOffset = 0
+                dragBaseOffset = 0
+                dragEndCount += 1
+                applyPendingTmdb()
+                loadTmdb(deferred: true)
+                scheduleNeighborColorPrecompute(delay: 0.7)
+            }
+        }
+    }
+
+    /// 自动轮播：同手动层叠滑动（进场页覆盖、当前页
+    /// 0.5 视差、底色同长过渡），不再整页推挤。
+    private func slide(by step: Int, duration: Double) {
+        guard videos.count > 1, pageWidth > 0, !isDragging else {
+            return
+        }
+        if reduceMotion {
+            currentIndex = (currentIndex + step + videos.count)
+                % videos.count
+            refreshRenderedPages()
+            reportColor()
+            return
+        }
+        setDragging(true)
+        onSlideStateChange(true)
+        settle(step: step,
+               target: step > 0 ? -pageWidth : pageWidth,
+               duration: duration,
+               curve: .easeInOut(duration: duration))
     }
 
     /// Hero 图源（Rex 取图口径，2026-12-18 截图实证）：
@@ -870,7 +1084,8 @@ struct HeroCarouselView: View {
             let video = videos[index]
             guard tmdbCache[video.resourceID] == nil,
                   let match = TmdbService.synchronousDiskMatch(
-                    name: video.name, year: video.year) else { continue }
+                    name: video.name, year: video.year,
+                    altName: video.en) else { continue }
             tmdbCache[video.resourceID] = match
         }
     }
@@ -907,14 +1122,20 @@ struct HeroCarouselView: View {
         for (index, priority) in prioritized where seenIndices.insert(index).inserted {
             let video = videos[index]
             // 落盘种子是快速结果时仍要走 matchPoster 触发
-            // 后台补 detail（其本身同步命中不发 API 请求）。
-            guard tmdbCache[video.resourceID] == nil
-                    || tmdbCache[video.resourceID]?.isPosterOnly == true,
+            // 后台补 detail（其本身同步命中不发 API 请求）；
+            // 全量结果 logo 为 nil 且负缓存过期时同样要走，
+            // 触发后台补拉 logo（补到经通知回刷本页）。
+            let cachedMatch = tmdbCache[video.resourceID]
+            guard cachedMatch == nil
+                    || cachedMatch?.isPosterOnly == true
+                    || (cachedMatch.map {
+                        TmdbService.logoNegativeExpired($0)
+                    } ?? false),
                   pendingTmdbCache[video.resourceID] == nil else { continue }
             Task { @MainActor in
                 guard let match = await TmdbService.shared.matchPoster(
                     name: video.name, year: video.year,
-                    priority: priority) else {
+                    altName: video.en, priority: priority) else {
                     if noMatchNoted.insert(video.resourceID).inserted {
                         AppDiagnosticStore.shared.appendHeroNote(
                             "匹配无结果 第\(index + 1)张 \(video.name)")
@@ -1125,8 +1346,9 @@ struct HeroCarouselView: View {
         guard let rgb else { return }
         let color = Color(.sRGB, red: rgb.0, green: rgb.1, blue: rgb.2, opacity: 1)
         colorCache[key] = color
-        if isDragging {
+        if isDragging, !isSettling {
             // 跟手途中补算到达：按当时进度插值续报，不跳变。
+            // 吸附途中底色已带动画过渡到目标色，不再插值打断。
             reportBlendedColor()
         } else if displayIndex == reportIndex {
             hasReportedColor = true
@@ -1700,76 +1922,186 @@ private struct HeroCaptionView: View, Equatable {
 
 
 #if os(iOS)
-/// 放开原生分页容器裁剪：TabView .page 内部 UIScrollView
-/// 及其 cell 默认 clipsToBounds，下拉时海报上移溢出盒顶
-/// 被裁露出底色。只关裁剪，不动分页滚动本身。
-private struct HeroPagingClipProbe: UIViewRepresentable {
+/// Hero 自绘 pan 探针（对齐 Rex boardPan 形态）：透明层
+/// 覆盖 Hero 盒，pan 与外层纵滚并行识别，8pt/45° 方向锁
+/// （DirectionLockTuning 与详情横向行同口径）——锁横滑停
+/// 纵滚 pan 并还原判定前漂移、逐帧回调跟手位移（扣判定
+/// 前位移，起滑不跳）；锁纵滑停自己让纵滚走；左缘右滑
+/// 让系统返回。tap 转发当前片（覆盖层挡住页内 Button）。
+/// 结束/取消/拆除每条路径恢复纵滚 pan，不留死状态。
+private struct HeroPanProbe: UIViewRepresentable {
+    var onDragChanged: (CGFloat) -> Void
+    var onDragEnded: (CGFloat, CGFloat) -> Void
+    var onDragCancelled: () -> Void
+    var onTap: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> ProbeView {
         let view = ProbeView()
-        view.isUserInteractionEnabled = false
         view.backgroundColor = .clear
+        view.coordinator = context.coordinator
+        context.coordinator.attach(to: view)
         return view
     }
-    func updateUIView(_ view: ProbeView, context: Context) {
-        view.unclip()
-        DispatchQueue.main.async { [weak view] in view?.unclip() }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        context.coordinator.onDragChanged = onDragChanged
+        context.coordinator.onDragEnded = onDragEnded
+        context.coordinator.onDragCancelled = onDragCancelled
+        context.coordinator.onTap = onTap
     }
 
-    /// 布局时反复放开裁剪：分页 cell 复用/新建后 clipsToBounds
-    /// 会被系统重置，只在 make/update 时处理一次不够（真机
-    /// 下拉海报整块下移、顶部露底色即此因）。
+    static func dismantleUIView(_ uiView: ProbeView,
+                                coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
     final class ProbeView: UIView {
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            unclip()
-            DispatchQueue.main.async { [weak self] in self?.unclip() }
+        weak var coordinator: Coordinator?
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onDragChanged: (CGFloat) -> Void = { _ in }
+        var onDragEnded: (CGFloat, CGFloat) -> Void = { _, _ in }
+        var onDragCancelled: () -> Void = {}
+        var onTap: () -> Void = {}
+
+        private weak var hostView: UIView?
+        private weak var verticalScrollView: UIScrollView?
+        private var pan: UIPanGestureRecognizer?
+        private var tap: UITapGestureRecognizer?
+        private enum DirectionLock { case undecided, horizontal, vertical }
+        private var directionLock: DirectionLock = .undecided
+        /// 锁横滑时 pan 已走的位移，跟手回调扣除它起滑不跳。
+        private var lockTranslationX: CGFloat = 0
+        private var startVerticalOffset: CGPoint = .zero
+        private var startAtLeftEdge = false
+        private static let leftEdgeWidth: CGFloat = 24
+        private var disabledVerticalPan = false
+
+        func attach(to view: UIView) {
+            hostView = view
+            let pan = UIPanGestureRecognizer(
+                target: self, action: #selector(handlePan(_:)))
+            pan.delegate = self
+            pan.cancelsTouchesInView = false
+            pan.delaysTouchesBegan = false
+            pan.delaysTouchesEnded = false
+            view.addGestureRecognizer(pan)
+            self.pan = pan
+            let tap = UITapGestureRecognizer(
+                target: self, action: #selector(handleTap))
+            tap.delegate = self
+            tap.cancelsTouchesInView = false
+            view.addGestureRecognizer(tap)
+            self.tap = tap
         }
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            unclip()
+
+        func detach() {
+            restoreVerticalPan()
+            if let pan { hostView?.removeGestureRecognizer(pan) }
+            if let tap { hostView?.removeGestureRecognizer(tap) }
+            pan = nil
+            tap = nil
         }
-        func unclip() {
-            // 探针与 TabView 同挂 Hero 盒内：向上找到外层纵滚
-            // 为根，再向下找原生分页 scrollView。
-            var root: UIView? = self
-            var outerScroll: UIScrollView?
-            while let parent = root?.superview {
-                root = parent
-                if let scroll = parent as? UIScrollView {
-                    outerScroll = scroll
-                    break
-                }
+
+        private func restoreVerticalPan() {
+            if disabledVerticalPan {
+                verticalScrollView?.panGestureRecognizer.isEnabled = true
+                disabledVerticalPan = false
             }
-            guard let root else { return }
-            func findPaging(_ v: UIView) -> UIScrollView? {
-                if let sv = v as? UIScrollView, sv.isPagingEnabled { return sv }
-                for sub in v.subviews {
-                    if let found = findPaging(sub) { return found }
-                }
-                return nil
-            }
-            guard let paging = findPaging(root) else { return }
-            func walk(_ v: UIView) {
-                if v.clipsToBounds { v.clipsToBounds = false }
-                if v.layer.masksToBounds { v.layer.masksToBounds = false }
-                v.subviews.forEach(walk)
-            }
-            // 分页子树全放开（cell/hosting 层裁海报上移溢出）。
-            walk(paging)
-            // 关键差异（对照详情页）：详情海报直挂纵滚，offset
-            // 上移只受纵滚 bounds（屏顶）约束；首页海报与纵滚
-            // 之间还隔着 TabView 容器等中间层，任一层裁剪都会
-            // 把上移盖屏顶的海报切回盒顶、整块看似下移露底。
-            // 故分页到外层纵滚（不含）之间的全部祖先一并放开；
-            // 纵滚本身 bounds 即屏幕，保留裁剪不露屏外内容。
-            var node = paging.superview
-            while let current = node, current !== outerScroll {
-                if current.clipsToBounds { current.clipsToBounds = false }
-                if current.layer.masksToBounds {
-                    current.layer.masksToBounds = false
+        }
+
+        private func findVerticalScrollView() -> UIScrollView? {
+            var node = hostView?.superview
+            while let current = node {
+                if let scroll = current as? UIScrollView {
+                    return scroll
                 }
                 node = current.superview
             }
+            return nil
+        }
+
+        @objc private func handleTap() {
+            guard directionLock != .horizontal else { return }
+            onTap()
+        }
+
+        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let hostView else { return }
+            let translation = recognizer.translation(in: hostView)
+            switch recognizer.state {
+            case .began:
+                directionLock = .undecided
+                lockTranslationX = 0
+                verticalScrollView = findVerticalScrollView()
+                startVerticalOffset =
+                    verticalScrollView?.contentOffset ?? .zero
+                startAtLeftEdge =
+                    recognizer.location(in: nil).x <= Self.leftEdgeWidth
+            case .changed:
+                switch directionLock {
+                case .undecided:
+                    guard hypot(translation.x, translation.y)
+                        >= DirectionLockTuning.decisionDistance else {
+                        return
+                    }
+                    if startAtLeftEdge && translation.x > 0 {
+                        // 左缘右滑让系统返回：停自己，不碰纵滚。
+                        directionLock = .vertical
+                        recognizer.isEnabled = false
+                        recognizer.isEnabled = true
+                        onDragCancelled()
+                    } else if DirectionLockTuning.isHorizontal(
+                        dx: translation.x, dy: translation.y) {
+                        directionLock = .horizontal
+                        lockTranslationX = translation.x
+                        if let verticalScrollView {
+                            verticalScrollView.panGestureRecognizer
+                                .isEnabled = false
+                            disabledVerticalPan = true
+                            verticalScrollView.setContentOffset(
+                                startVerticalOffset, animated: false)
+                        }
+                        onDragChanged(0)
+                    } else {
+                        // 纵滑：停自己（重置手势），纵滚照常。
+                        directionLock = .vertical
+                        recognizer.isEnabled = false
+                        recognizer.isEnabled = true
+                        onDragCancelled()
+                    }
+                case .horizontal:
+                    onDragChanged(translation.x - lockTranslationX)
+                case .vertical:
+                    break
+                }
+            case .ended:
+                let wasHorizontal = directionLock == .horizontal
+                restoreVerticalPan()
+                directionLock = .undecided
+                if wasHorizontal {
+                    onDragEnded(
+                        translation.x - lockTranslationX,
+                        recognizer.velocity(in: hostView).x)
+                }
+            case .cancelled, .failed:
+                let wasHorizontal = directionLock == .horizontal
+                restoreVerticalPan()
+                directionLock = .undecided
+                if wasHorizontal { onDragCancelled() }
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            true
         }
     }
 }
