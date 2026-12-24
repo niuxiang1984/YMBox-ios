@@ -275,6 +275,12 @@ final class PrebufferCacheService {
         return result
     }
 
+    nonisolated static func headerVariants(
+        _ headers: [String: String]
+    ) -> [[String: String]] {
+        PrebufferProxyServer.headerVariants(headers)
+    }
+
     /// 发布/预备共用头处理：@后缀全源解析剥尾巴；
     /// 采集站或 HLS 线无 UA 补 okhttp（蜘蛛采集线
     /// 同样吃到），已有 UA 不覆盖；非 HLS 直链
@@ -1916,10 +1922,10 @@ final class PrebufferProxyServer: @unchecked Sendable {
         for key in swapped.keys where key.lowercased() == "user-agent" {
             swapped[key] = nil
         }
-        swapped["User-Agent"] = collectionUserAgent
+        swapped["User-Agent"] = PrebufferCacheService.collectionUserAgent
         let all = [headers, swapped,
                    pick(["user-agent"]),
-                   ["User-Agent": collectionUserAgent]]
+                   ["User-Agent": PrebufferCacheService.collectionUserAgent]]
         var seen = Set<String>(); var out: [[String: String]] = []
         for v in all {
             let fp = v.map { "\($0.key.lowercased())=\($0.value)" }
