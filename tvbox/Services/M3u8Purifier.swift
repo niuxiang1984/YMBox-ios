@@ -74,6 +74,13 @@ enum M3u8Purifier {
                 .validatedHTTPURL(urlString),
               !PrebufferCacheService.isLoopbackHost(url.host),
               PrebufferCacheService.isHLS(urlString) else { return false }
+        // 夸克极速签名清单免净化：无广告分片，净化
+        // 先拉一遍可能消费一次性/短时效签名，代理
+        // 再拉即被拒（2026-12-24 极速全后缀播不了）。
+        if let host = url.host?.lowercased(),
+           host == "quark.cn" || host.hasSuffix(".quark.cn") {
+            return false
+        }
         // 解析转发地址（query 带 url= 参数）不净化。
         let queryNames = URLComponents(url: url,
                                        resolvingAgainstBaseURL: false)?

@@ -6073,8 +6073,9 @@ final class SparseMediaCache: @unchecked Sendable {
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard let text = String(data: data, encoding: .utf8)
-                ?? String(data: data, encoding: .isoLatin1) else {
-            return ([], [], "HTTP\(status) 非文本\(data.count)B")
+                ?? String(data: data, encoding: .isoLatin1),
+              PrebufferCacheService.isPlaylistText(text) else {
+            return ([], [], "HTTP\(status) 非清单\(data.count)B")
         }
         let parsed = Self.parsePlaylistLines(text, base: url)
         // 空清单带 HTTP 状态/字节数定性：502=代理转上游
@@ -6125,7 +6126,11 @@ final class SparseMediaCache: @unchecked Sendable {
                 }
                 continue
             }
-            guard !trimmed.isEmpty, !trimmed.hasPrefix("#")
+            // HTML 错误页行（<pre> 等）不是分片地址，
+            // 混入清单会成假分片全 400（2026-12-24
+            // 热播预载 0KB）；真分片行不以 < 开头。
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
+                  !trimmed.hasPrefix("<")
             else { continue }
             urls.append(URL(
                 string: PrebufferProxyServer

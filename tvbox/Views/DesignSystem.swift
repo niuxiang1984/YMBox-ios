@@ -1133,6 +1133,33 @@ final class NativeMistUIView: UIView {
             // 光碟退场闪一下）；resumeClock 回拨
             // beginTime 使本地时钟从冻结帧续走。
         }
+        // 运行态自愈（2026-12-24 红绿雾偶发定格、
+        // 重启才好）：应运行却时钟被冻、动画
+        // 被系统摘掉、或动画 beginTime 落在本地时钟
+        // 未来（fillMode both 钉死首帧，本地时钟要
+        // 追赶暂停累计时长才动）时重组装。正常运行
+        // 三项皆不成立，不触发；重组装后 beginTime
+        // 锚本地时钟（见 keyframes），不会自循环。
+        if !paused, !reduceMotion,
+           bounds.width > 0, bounds.height > 0,
+           !blobLayers.isEmpty {
+            let localNow = layer.convertTime(
+                CACurrentMediaTime(), from: nil)
+            let broken = layer.speed == 0
+                || blobLayers.contains { blob in
+                    guard let anim = blob.layer
+                        .animation(forKey: "position")
+                    else { return true }
+                    return anim.beginTime > localNow + 0.5
+                }
+            if broken {
+                if layer.speed == 0, !layer.resumeClock() {
+                    // resumeClock 失败已重置恒等时钟。
+                }
+                configKey = key
+                build()
+            }
+        }
     }
 
     override func layoutSubviews() {
@@ -1190,7 +1217,19 @@ final class NativeMistUIView: UIView {
             NSNumber(value: Double($0) / Double(count))
         }
         anim.duration = duration
-        anim.beginTime = CACurrentMediaTime() - phaseOffset
+        // beginTime 是图层本地时钟口径，不是媒体时钟
+        // （2026-12-24 红绿雾偶发定格）：freeze/resume
+        // 后本地时钟落后媒体时钟一个暂停累计时长，
+        // 暂停中或恢复后重组装（改尺寸/深浅色/弹窗
+        // detent/回前台布局）若仍按媒体时钟设
+        // beginTime，begin 落在本地时钟未来，
+        // fillMode both 钉死首帧，要等本地时钟追赶
+        // 「暂停累计 − 相位偏移」才动，长暂停后可
+        // 定格数分钟、重启才好。锚本地时钟：运行中
+        // 本地此刻减偏移即当前相位；冻结中 convert
+        // 回冻结值，begin 在冻结帧之前，恢复即续走。
+        anim.beginTime = layer.convertTime(
+            CACurrentMediaTime(), from: nil) - phaseOffset
         anim.repeatCount = .infinity
         anim.calculationMode = cubic ? .cubic : .linear
         anim.fillMode = .both
@@ -1456,7 +1495,10 @@ final class NativeShimmerUIView: UIView {
                        NSNumber(value: Double(width * 1.3))]
         anim.keyTimes = [0, 1]
         anim.duration = period
-        anim.beginTime = CACurrentMediaTime() - offset
+        // 同雾效：beginTime 锚图层本地时钟，暂停/恢复
+        // 后重组装不落本地时钟未来钉死首帧。
+        anim.beginTime = layer.convertTime(
+            CACurrentMediaTime(), from: nil) - offset
         anim.repeatCount = .infinity
         anim.calculationMode = .linear
         anim.fillMode = .both

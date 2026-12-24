@@ -298,6 +298,19 @@ final class PrebufferCacheService {
            !isSpiderLoopbackCencURL(parsed.url) {
             merged = collectionHeaders(merged)
         }
+        // 夸克极速（quark.cn 签名 HLS）：蜘蛛给的
+        // 浏览器 UA+cookie/referer 带到 playlist/分片
+        // 上游全拒（2026-12-24 不管后缀都播不了，
+        // 3434897 只分片去头重试未生效——playlist
+        // 先被拒引擎根本拿不到分片）。源头摘头只留
+        // okhttp，净化/代理/预载/绕代理直连全同口径；
+        // 原画直链非 HLS 不动（cookie 可能真需要）。
+        if isHLSContent(parsed.url),
+           let host = validatedHTTPURL(parsed.url)?
+               .host?.lowercased(),
+           host == "quark.cn" || host.hasSuffix(".quark.cn") {
+            merged = ["User-Agent": collectionUserAgent]
+        }
         return (parsed.url, merged)
     }
 
@@ -694,13 +707,19 @@ final class PrebufferCacheService {
               (playlistResponse as? HTTPURLResponse).map({
                   (200..<300).contains($0.statusCode)
               }) ?? false,
-              let text = String(data: data, encoding: .utf8) else {
+              let text = String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .isoLatin1),
+              Self.isPlaylistText(text) else {
             // 0KB 定性：playlist 拉不到（代理 502=上游
             // 一次性签名二次拉被拒）与分片拉不到分开记。
+            // 上游 200 回 HTML 错误页旧版被当清单解析，
+            // HTML 行成 23 个假分片全 400 扫完才 0KB
+            // （2026-12-24 热播线路二，分片路径=/<pre>）。
             let status = (playlistFetch?.1 as? HTTPURLResponse)?
                 .statusCode ?? 0
+            let bytes = playlistFetch?.0.count ?? 0
             AppDiagnosticStore.shared.appendCacheNote(
-                "HLS片头预拉0KB playlist HTTP\(status)")
+                "HLS片头预拉0KB playlist非清单 HTTP\(status) \(bytes)B")
             return 0
         }
         // 主 playlist：先跟随第一个变体（同样经代理改写）。
@@ -882,6 +901,15 @@ final class PrebufferCacheService {
         }
         // 同上：首段完成不淘汰扫盘。
         return fetched
+    }
+
+    /// playlist 文本判定：容 BOM/首尾空白，首行须
+    /// #EXTM3U。HTML 错误页/防盗链页不算清单。
+    nonisolated static func isPlaylistText(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("#EXTM3U")
+            || trimmed.hasPrefix("\u{FEFF}#EXTM3U")
     }
 
     nonisolated static func cacheKey(for urlString: String) -> String {
@@ -1462,7 +1490,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 // HTML 原样透传状态与体，引擎看到真 404 走
                 // 失败链换线；旧版回 502 空体是死路且掩盖
                 // 真因。只有连响应都拿不到才回 502。
-                guard let (data, http) = await Self.fetch(
+                guard var (data, http) = await Self.fetch(
                         url: upstreamURL, headers: headers,
                         route: "playlist", allowAnyStatus: true)
                 else {
@@ -1470,22 +1498,60 @@ final class PrebufferProxyServer: @unchecked Sendable {
                         status: 502, body: Data(),
                         contentType: "text/plain")
                 }
+                func playlistText(_ body: Data) -> String? {
+                    guard let decoded = String(
+                            data: body, encoding: .utf8)
+                            ?? String(data: body,
+                                      encoding: .isoLatin1),
+                          PrebufferCacheService
+                            .isPlaylistText(decoded)
+                    else { return nil }
+                    return decoded
+                }
+                // 上游 2xx 回 HTML 错误页（热播 getM3u8
+                // 预载期恒回、正式重解析能播）：去头
+                // 重试一次探因，同分片去头口径只留
+                // okhttp UA；仍非清单不透传 200——
+                // 预拉把 HTML 行当假分片全 400、备机
+                // Invalid data（2026-12-24）。
+                if (200..<300).contains(http.statusCode),
+                   playlistText(data) == nil,
+                   (headers.keys.contains(where: {
+                       ["cookie", "referer"].contains(
+                           $0.lowercased())
+                   }) || PrebufferCacheService
+                       .userAgentKindNote(headers) == "浏览器"),
+                   let retry = await Self.fetch(
+                       url: upstreamURL,
+                       headers: ["User-Agent":
+                           PrebufferCacheService
+                               .collectionUserAgent],
+                       route: "playlist", allowAnyStatus: true),
+                   (200..<300).contains(retry.1.statusCode),
+                   playlistText(retry.0) != nil {
+                    (data, http) = retry
+                    Task { @MainActor in
+                        AppDiagnosticStore.shared.appendCacheNote(
+                            "playlist非清单去头重试成功")
+                    }
+                }
                 guard (200..<300).contains(http.statusCode),
-                      let fetchedText = String(
-                        data: data, encoding: .utf8)
-                        ?? String(data: data,
-                                  encoding: .isoLatin1),
-                      fetchedText.trimmingCharacters(
-                        in: .whitespacesAndNewlines)
-                        .hasPrefix("#EXTM3U")
-                        || fetchedText.hasPrefix(
-                            "\u{FEFF}#EXTM3U") else {
+                      let fetchedText = playlistText(data) else {
                     // spider 回环上游失败回 502 快失败
                     // （上一版口径）：透传 HTML/404 给
                     // 备机引擎会挂 No response 等满
                     // 领先门（4127934 短集回归）。
+                    // 2xx 非清单同回 502 快失败触发重解析，
+                    // 不透传 200 HTML 冒充清单；非 2xx
+                    // 仍透传真状态供引擎换线。
                     if PrebufferCacheService.isLoopbackHost(
-                        upstreamURL.host) {
+                            upstreamURL.host)
+                        || (200..<300).contains(http.statusCode) {
+                        Task { @MainActor in
+                            AppDiagnosticStore.shared
+                                .appendCacheNote(
+                                    "playlist非清单 HTTP\(http.statusCode) \(data.count)B 回502")
+                        }
                         return response(
                             status: 502, body: Data(),
                             contentType: "text/plain")
@@ -1820,7 +1886,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
         fetchLogLock.lock()
         let knownStripped = strippedSegHosts.contains(host)
         fetchLogLock.unlock()
-        if route == "seg", knownStripped {
+        if knownStripped {
             return await fetchOnce(url: url, headers: minimal,
                                    route: route,
                                    allowAnyStatus: allowAnyStatus)
@@ -1828,14 +1894,39 @@ final class PrebufferProxyServer: @unchecked Sendable {
         if let result = await fetchOnce(
             url: url, headers: headers, route: route,
             allowAnyStatus: allowAnyStatus) {
-            return result
+            // playlist 透传档 allowAnyStatus 非 2xx 也
+            // 返回非 nil，旧版去头重试只挂 seg 且只在
+            // nil 时触发，playlist 被拒永远走不到
+            // （3434897 极速仍全灭）。非 2xx 落到下方
+            // 去头重试，仍失败回原结果透传真状态。
+            if route != "playlist"
+                || (200..<300).contains(result.1.statusCode) {
+                return result
+            }
+            guard headers.keys.contains(where: {
+                      ["cookie", "referer"].contains(
+                          $0.lowercased())
+                  }) || PrebufferCacheService
+                      .userAgentKindNote(headers) == "浏览器",
+                  let retry = await fetchOnce(
+                      url: url, headers: minimal, route: route,
+                      allowAnyStatus: allowAnyStatus),
+                  (200..<300).contains(retry.1.statusCode)
+            else { return result }
+            fetchLogLock.lock()
+            strippedSegHosts.insert(host)
+            fetchLogLock.unlock()
+            Task { @MainActor in
+                AppDiagnosticStore.shared.appendCacheNote(
+                    "playlist去头重试成功 host已记")
+            }
+            return retry
         }
-        // 分片被拒重试去头档：只留 okhttp UA，摘
+        // 分片/清单被拒重试去头档：只留 okhttp UA，摘
         // cookie/referer/浏览器 UA。采集站真需要原头
         // 时首拉已成功不会走到这；首拉失败去头再试
         // 一次无副作用。成功记住 host。
-        guard route == "seg",
-              headers.keys.contains(where: {
+        guard headers.keys.contains(where: {
                   ["cookie", "referer"].contains($0.lowercased())
               }) || PrebufferCacheService
                 .userAgentKindNote(headers) == "浏览器"

@@ -390,6 +390,19 @@ final class PrebufferCacheTests: XCTestCase {
             url: "https://pan.example.com/movie.mkv",
             headers: [:], collection: false)
         XCTAssertNil(direct.headers["User-Agent"])
+        // 夸克极速签名 HLS 源头摘头只留 okhttp；
+        // 原画直链同 host 非 HLS 不动。
+        let quarkHLS = PrebufferCacheService.playbackHeaders(
+            url: "https://video-play.example.drive.quark.cn/qv/x/media.m3u8?auth_key=1",
+            headers: ["User-Agent": "Mozilla/5.0",
+                      "Cookie": "a=b", "Referer": "https://a/"],
+            collection: false)
+        XCTAssertEqual(quarkHLS.headers,
+                       ["User-Agent": "okhttp/3.15"])
+        let quarkDirect = PrebufferCacheService.playbackHeaders(
+            url: "https://drive.quark.cn/movie.mkv",
+            headers: ["Cookie": "a=b"], collection: false)
+        XCTAssertEqual(quarkDirect.headers["Cookie"], "a=b")
         XCTAssertEqual(PrebufferCacheService.userAgentKindNote(
             ["User-Agent": "okhttp/3.15"]), "okhttp")
         XCTAssertEqual(PrebufferCacheService.userAgentKindNote(
@@ -417,6 +430,19 @@ final class PrebufferCacheTests: XCTestCase {
         XCTAssertEqual(parsed.url, "https://cdn.example.com/v.m3u8")
         XCTAssertEqual(parsed.headers["Referer"], "https://a/")
         XCTAssertEqual(parsed.headers["Cookie"], "x=1")
+    }
+
+    func testIsPlaylistTextRejectsHTMLErrorPage() {
+        XCTAssertTrue(PrebufferCacheService.isPlaylistText(
+            "#EXTM3U\n#EXTINF:2,\na.ts"))
+        XCTAssertTrue(PrebufferCacheService.isPlaylistText(
+            "\u{FEFF}#EXTM3U\n#EXTINF:2,\na.ts"))
+        XCTAssertFalse(PrebufferCacheService.isPlaylistText(
+            "<pre>error</pre>"))
+        let parsed = SparseMediaCache.parsePlaylistLines(
+            "<pre>error</pre>\n<html>no</html>",
+            base: URL(string: "http://127.0.0.1/playlist.m3u8")!)
+        XCTAssertTrue(parsed.urls.isEmpty)
     }
 
     func testHeadersFingerprintStableAcrossOrderAndCase() {
