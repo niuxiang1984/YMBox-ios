@@ -4887,8 +4887,16 @@ final class SparseMediaCache: @unchecked Sendable {
         prefetchHealthGateArmed = false
         prefetchRampUntil = .distantPast
         seekGraceUntil = Date().addingTimeInterval(15)
+        // 同集非seek重启（播放点越前沿/轮询续拉）
+        // 不重置爬坡计时：拉速跟不上时重启清零
+        // 恒回2MB/s起步，越重启越跟不上。seek/
+        // 换集才慢速起步。
+        if !(serialPullStage == .formalPrecache
+             && serialPullStageKey == key
+             && !forceRestart) {
+            serialPullStageStartedAt = Date()
+        }
         serialPullStage = .formalPrecache
-        serialPullStageStartedAt = Date()
         serialPullStageKey = key
         serialRampTierLogged = ""
         let startMode = throttleModeLocked()
@@ -5240,8 +5248,12 @@ final class SparseMediaCache: @unchecked Sendable {
         default:
             guard mode.hasPrefix("串行爬坡"),
                   let rateMBps else { return 1 }
-            if rateMBps >= 8 { return min(effective, 3) }
-            if rateMBps >= 4 { return min(effective, 2) }
+            // 网盘单连接常只有1-2MB/s：2MB/s档单路
+            // 拉不满档位、2倍速必掉lead。聚合仍由
+            // 派发节拍封顶，路数只补单连接短板。
+            if rateMBps >= 8 { return min(effective, 4) }
+            if rateMBps >= 4 { return min(effective, 3) }
+            if rateMBps >= 2 { return min(effective, 2) }
             return 1
         }
     }
@@ -5879,6 +5891,10 @@ final class SparseMediaCache: @unchecked Sendable {
                  success: Bool, attempt: Int).self
         ) { group in
             var inFlight = 0
+            // 分片均字节（派发节拍名义字节）：首片按
+            // 4MB 估，之后按本轮实拉均值校正。
+            var fetchedSegBytes: Int64 = 0
+            var fetchedSegCount = 0
             while true {
                 while !stopped, !Task.isCancelled,
                       inFlight < desiredPrefetchConcurrency(
@@ -5936,10 +5952,17 @@ final class SparseMediaCache: @unchecked Sendable {
                         break
                     }
                     // HLS正式预缓存同串行爬坡派发节拍：
-                    // 分片大小未知按4MB名义字节排队，拉完
-                    // 后 throttleIfPlaying 按真实字节校正。
+                    // 名义字节=本轮分片均值（首片4MB估）。
+                    // 只派发节拍一处限速：旧版拉完再
+                    // throttleIfPlaying 在同一虚拟时间轴
+                    // 二次排队，实际速率只有档位一半
+                    // （分片2MB时更低），2倍速跟不上。
+                    let paceBytes = fetchedSegCount > 0
+                        ? max(fetchedSegBytes
+                            / Int64(fetchedSegCount), 1)
+                        : 4 * 1024 * 1024
                     guard await pacePrefetchDispatch(
-                        bytes: 4 * 1024 * 1024) else {
+                        bytes: paceBytes) else {
                         releasePrefetchReservation(
                             bytes: 8 * 1024 * 1024)
                         stopped = true
@@ -5955,7 +5978,6 @@ final class SparseMediaCache: @unchecked Sendable {
                     attempts[index] = attempt
                     inFlight += 1
                     group.addTask { [weak self] in
-                        let startedAt = Date()
                         let result = try? await session.data(
                             from: url)
                         self?.releasePrefetchReservation(
@@ -5971,11 +5993,6 @@ final class SparseMediaCache: @unchecked Sendable {
                             && !data.isEmpty
                         let fetched = success
                             ? Int64(data.count) : 0
-                        if fetched > 0 {
-                            await self.throttleIfPlaying(
-                                fetchedBytes: fetched,
-                                startedAt: startedAt)
-                        }
                         return (index, fetched, http.statusCode,
                                 success, attempt)
                     }
@@ -6008,6 +6025,8 @@ final class SparseMediaCache: @unchecked Sendable {
                     // 重复记（旧版双记，占用虚高提前
                     // 触发淘汰）。这里只记拉取均速口径。
                     notePrefetchFetched(bytes: result.fetched)
+                    fetchedSegBytes += result.fetched
+                    fetchedSegCount += 1
                     notePrefetchSuccess(cap: cap)
                     markCompleted(result.index)
                     continue

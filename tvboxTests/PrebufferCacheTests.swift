@@ -499,4 +499,13 @@ extension PrebufferCacheTests {
         XCTAssertTrue(PrebufferProxyServer.shouldKeepAlive(
             httpVersion: "HTTP/1.0", connection: "Keep-Alive"))
     }
+
+    func testQuarkSignedHLSDetection() {
+        XCTAssertTrue(PrebufferCacheService.isQuarkSignedHLS(
+            "https://v.example.quark.cn/a/media.m3u8?sign=1"))
+        XCTAssertFalse(PrebufferCacheService.isQuarkSignedHLS(
+            "https://v.example.quark.cn/a/movie.mp4"))
+        XCTAssertFalse(PrebufferCacheService.isQuarkSignedHLS(
+            "https://cdn.example.com/a/media.m3u8"))
+    }
 }

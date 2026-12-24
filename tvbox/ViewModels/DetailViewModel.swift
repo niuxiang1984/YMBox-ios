@@ -584,6 +584,30 @@ class DetailViewModel: ObservableObject {
             url: url, headers: headers, collection: collection)
     }
 
+    /// 正式解析地址登记为最近消费预备：退出几分钟
+    /// 再点播免重解析（旧版只登记预载命中消费，
+    /// 正式起播退出后无预备、详情预载再解析一轮，
+    /// 续播等很久）。fetchedBytes 置 1 表已真实起播，
+    /// 地址失效由 fail-open 兜底。
+    private func recordFormalPrepared(finalURL: String,
+                                      rawURL: String) {
+        guard let episode = vodInfo?.currentEpisode else { return }
+        let key = preparedKey(flag: selectedFlag,
+                              index: selectedEpisodeIndex,
+                              episodeID: episode.url)
+        lastConsumedPrepared = (key, PreparedPlayback(
+            flag: selectedFlag, index: selectedEpisodeIndex,
+            episodeID: episode.url, playURL: finalURL,
+            headers: playbackHeaders, subtitles: sourceSubtitles,
+            notice: playbackNotice, spiderQualityOptions: [],
+            qualityBaseURL: rawURL, diagnostic: nil,
+            artworkURL: playbackArtworkURL, fetchedBytes: 1,
+            prewarmed: true,
+            standbyStartPosition: max(resumeSeconds,
+                                      currentPlaybackSeconds()),
+            localProxy: lastLocalProxy))
+    }
+
     private func publishPlayUrl(_ url: String,
                                 localProxy: Bool = false,
                                 diagnostic: String? = nil,
@@ -648,6 +672,7 @@ class DetailViewModel: ObservableObject {
                 + " HLS\(PrebufferCacheService.isHLS(url))"
                 + " 头名=\(PrebufferCacheService.headerNamesNote(playbackHeaders))"
                 + " 地址\(AppDiagnosticStore.maskedURL(url))")
+            recordFormalPrepared(finalURL: url, rawURL: url)
             assignPlayUrl(url)
             endResolveTracking(outcome: "地址发布")
             return
@@ -721,6 +746,8 @@ class DetailViewModel: ObservableObject {
                 "地址发布 \(stage)"
                 + " k\(SparseMediaCache.cacheKey(fromProxyURL: finalURL) != nil)"
                 + " 地址\(AppDiagnosticStore.maskedURL(finalURL))")
+            self.recordFormalPrepared(finalURL: finalURL,
+                                      rawURL: url)
             self.assignPlayUrl(finalURL)
             self.endResolveTracking(outcome: "地址发布")
             PrebufferCacheService.shared.evictIfNeeded()
@@ -1034,6 +1061,8 @@ class DetailViewModel: ObservableObject {
             let desiredStart = max(
                 prepared.standbyStartPosition, resumeSeconds)
             guard resumeSeconds > 2,
+                  prepared.fetchedBytes == 0,
+                  !prepared.prewarmed,
                   abs(desiredStart
                       - prepared.standbyStartPosition) > 2
             else {
@@ -1628,8 +1657,11 @@ class DetailViewModel: ObservableObject {
         // 最新鲜时上游拉取入缓存，静默 5 秒后首段/
         // 备机命中；旧版静默后首拉 getM3u8 签名已
         // 老化恒回 HTML、预载 0KB（2026-12-24 热播）。
+        // 夸克极速不暖：多拉一次签名 playlist 可能
+        // 消费签名（1df 无暖能播，见 isQuarkSignedHLS）。
         if PrebufferCacheService.isOwnProxyURL(finalURL),
-           PrebufferCacheService.isHLSContent(finalURL) {
+           PrebufferCacheService.isHLSContent(finalURL),
+           !PrebufferCacheService.isQuarkSignedHLS(resolvedURL) {
             _ = await PrebufferCacheService.shared
                 .warmPlaylist(proxyURLString: finalURL)
         }
@@ -2009,7 +2041,14 @@ class DetailViewModel: ObservableObject {
         if let last = lastConsumedPrepared,
            Date().timeIntervalSince(last.prepared.preparedAt) < 1800,
            preparedPlaybacks[last.key] == nil {
-            preparedPlaybacks[last.key] = last.prepared
+            var restored = last.prepared
+            // 备机点对齐退出进度：旧版保留旧备机点，
+            // 详情预载见续播点差>2s 作废恢复的预备
+            // 重新解析，续播白等一轮。
+            restored.standbyStartPosition = max(
+                resumeSeconds, currentPlaybackSeconds(),
+                restored.standbyStartPosition)
+            preparedPlaybacks[last.key] = restored
             AppDiagnosticStore.shared.appendPreloadNote(
                 "退出恢复预备地址 备好\(Int(Date().timeIntervalSince(last.prepared.preparedAt)))s前 短时再点播免解析")
         }

@@ -838,7 +838,8 @@ struct SearchView: View {
             .contextMenu { videoMenu(video, isFavorite: isFavorite) }
         }
         .simultaneousGesture(TapGesture().onEnded {
-            CrashLogStore.breadcrumb("搜索点卡进详情")
+            CrashLogStore.breadcrumb(
+                "搜索点卡进详情 folder=\(video.isFolder) tag=\(video.tag) tid长\(video.tid.count) id长\(video.id.count)")
             if !video.isFolder {
                 resourceChecks.startChecking([video])
             }

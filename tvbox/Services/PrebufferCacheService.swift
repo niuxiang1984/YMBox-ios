@@ -185,6 +185,29 @@ final class PrebufferCacheService {
         return text.contains("/spider/") && text.contains("cenc")
     }
 
+    /// 夸克极速签名 HLS：昨晚 1df4a1f 非 mp3 后缀
+    /// 走自家代理原头单拉能播（用户 2026-12-24
+    /// 纠正，撤「代理一直没通」判读）。783 后
+    /// seg 400，343 去头重试+失效旧表、d779 源头
+    /// 摘头（412）、aa 头档阶梯都在同一签名
+    /// playlist/分片上反复试错头/重拉，签名疑似
+    /// 一次性/绑头组合，试错即消费。该线恢复
+    /// 1df 口径：原头单拉、不阶梯、不暖 playlist、
+    /// playlist 缓存不 TTL 失效、分片失败不失效
+    /// 旧表；仍走代理落盘，不绕直连。
+    nonisolated static func isQuarkHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+        return host == "quark.cn" || host.hasSuffix(".quark.cn")
+    }
+
+    nonisolated static func isQuarkSignedHLS(
+        _ urlString: String) -> Bool {
+        guard let url = validatedHTTPURL(urlString),
+              isQuarkHost(url.host)
+        else { return false }
+        return isHLS(urlString)
+    }
+
     /// 是否应套自家 playlist 缓存代理：HLS 内容且不是自家
     /// 代理地址（防套自己成环）。spider 回环 HLS 要套：
     /// 分片经 /seg 落盘、预缓存按分片拉；净化层另有回环
@@ -1501,9 +1524,12 @@ final class PrebufferProxyServer: @unchecked Sendable {
             // 时效短，旧版无 TTL 恒 serve 旧表，分片全
             // 400、预载 0KB（2026-12-24 热播线路二，
             // 正式重解析 time 参数变了才绕开缓存）。
+            let quarkUpstream = PrebufferCacheService
+                .isQuarkHost(upstreamURL.host)
             let cachedPlaylist = queue.sync { () -> (text: String, base: URL)? in
                 guard let entry = playlistCache[cacheID],
-                      Date().timeIntervalSince(entry.fetchedAt) < 60
+                      quarkUpstream
+                        || Date().timeIntervalSince(entry.fetchedAt) < 60
                 else {
                     playlistCache.removeValue(forKey: cacheID)
                     return nil
@@ -1544,7 +1570,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 // okhttp UA；仍非清单不透传 200——
                 // 预拉把 HTML 行当假分片全 400、备机
                 // Invalid data（2026-12-24）。
-                if (200..<300).contains(http.statusCode),
+                if !quarkUpstream,
+                   (200..<300).contains(http.statusCode),
                    playlistText(data) == nil,
                    (headers.keys.contains(where: {
                        ["cookie", "referer"].contains(
@@ -1701,10 +1728,15 @@ final class PrebufferProxyServer: @unchecked Sendable {
             guard let data = fetchedData else {
                 // 分片上游拒绝多为签名过期：失效含该分片
                 // 的 playlist 缓存，下次拉表拿新鲜签名，
-                // 不再恒 serve 旧表全片 400。
-                queue.sync {
-                    playlistCache = playlistCache.filter {
-                        !$0.value.text.contains(upstream)
+                // 不再恒 serve 旧表全片 400。夸克极速
+                // 例外（1df 口径）：失效后重拉同一签名
+                // playlist 可能消费签名，不失效。
+                if !PrebufferCacheService.isQuarkHost(
+                    upstreamURL.host) {
+                    queue.sync {
+                        playlistCache = playlistCache.filter {
+                            !$0.value.text.contains(upstream)
+                        }
                     }
                 }
                 return response(status: 502, body: Data(),
@@ -1907,6 +1939,13 @@ final class PrebufferProxyServer: @unchecked Sendable {
     private static var strippedSegHosts: Set<String> = []
     /// host+route 胜出头档下标，记住后直拉该档。
     private static var winningVariant: [String: Int] = [:]
+    /// playlist 上下文（Set-Cookie + playlist 地址）：
+    /// 极速分片四档头全 400、无胜出面包屑，签名可能
+    /// 绑 playlist 响应 cookie 或 Referer=playlist，
+    /// 每拉独立 ephemeral 会话把它们丢了（引擎直连
+    /// 同会话能播）。seg 拉取带上再试（2026-12-24）。
+    private static var playlistContext:
+        [String: (cookie: String?, referer: String)] = [:]
 
     /// 头组合阶梯：原样 → 换 okhttp UA 保 cookie/
     /// referer → 原 UA 摘 cookie/referer → 只 okhttp。
@@ -1976,7 +2015,45 @@ final class PrebufferProxyServer: @unchecked Sendable {
                               route: String = "seg",
                               allowAnyStatus: Bool = false) async -> (Data, HTTPURLResponse)? {
         let host = url.host?.lowercased() ?? ""
-        let variants = PrebufferCacheService.headerVariants(headers)
+        // 夸克极速恢复 1df 原头单拉：阶梯逐档试错头
+        // 会消费同一签名分片/清单（见 isQuarkSignedHLS）。
+        if PrebufferCacheService.isQuarkHost(host),
+           route == "playlist" || route == "seg" {
+            return await fetchOnce(
+                url: url, headers: headers, route: route,
+                allowAnyStatus: allowAnyStatus)
+        }
+        var variants = PrebufferCacheService.headerVariants(headers)
+        if route == "seg" {
+            fetchLogLock.lock()
+            // 分片 host 常与 playlist 不同子域：同注册域
+            // （末两段）兜底取最近上下文。
+            let suffix = host.split(separator: ".")
+                .suffix(2).joined(separator: ".")
+            let ctx = playlistContext[host]
+                ?? playlistContext.first {
+                    $0.key.hasSuffix(suffix)
+                }?.value
+            fetchLogLock.unlock()
+            if let ctx {
+                // 带 playlist cookie/Referer 的两档追加
+                // 在四档后：原 UA 与 okhttp 各一。
+                for base in [headers,
+                             ["User-Agent": PrebufferCacheService
+                                 .collectionUserAgent]] {
+                    var v = base
+                    v = v.filter {
+                        !["cookie", "referer"].contains(
+                            $0.key.lowercased())
+                    }
+                    if let cookie = ctx.cookie {
+                        v["Cookie"] = cookie
+                    }
+                    v["Referer"] = ctx.referer
+                    if !variants.contains(v) { variants.append(v) }
+                }
+            }
+        }
         let key = host + "|" + route
         fetchLogLock.lock()
         let known = winningVariant[key]
@@ -1986,10 +2063,18 @@ final class PrebufferProxyServer: @unchecked Sendable {
             order = [known] + order.filter { $0 != known }
         }
         var last: (Data, HTTPURLResponse)?
+        var tried: [String] = []
         for idx in order {
             guard let result = await fetchOnce(
                 url: url, headers: variants[idx], route: route,
-                allowAnyStatus: allowAnyStatus) else { continue }
+                // playlist/seg 阶梯内看真状态定档；
+                // seg 全败下方回 nil 不喂错误体。
+                allowAnyStatus: allowAnyStatus
+                    || route == "playlist" || route == "seg") else {
+                tried.append("\(idx):无响应")
+                continue
+            }
+            tried.append("\(idx):\(result.1.statusCode)")
             if fetchAcceptable(route: route,
                                status: result.1.statusCode,
                                data: result.0) {
@@ -2011,6 +2096,16 @@ final class PrebufferProxyServer: @unchecked Sendable {
             // playlist/seg 签名绑头才逐档试。
             if route != "playlist" && route != "seg" { break }
         }
+        if route == "seg" || route == "playlist" {
+            // 全档失败汇总（旧日志 10 秒节流只剩原头
+            // 一条，看不出阶梯试没试）：每档状态一览。
+            let note = "\(route)头档全失败 [\(tried.joined(separator: ","))]"
+            Task { @MainActor in
+                AppDiagnosticStore.shared.appendCacheNote(note)
+            }
+        }
+        // seg 全败回 nil：错误体不许当分片喂引擎。
+        if route == "seg" { return nil }
         return last
     }
 
@@ -2061,6 +2156,16 @@ final class PrebufferProxyServer: @unchecked Sendable {
                                 detail: "HTTP \(http.statusCode)",
                                 headers: headers)
                 return nil
+            }
+            if route == "playlist",
+               (200..<300).contains(http.statusCode),
+               let host = url.host?.lowercased() {
+                let cookie = http.value(
+                    forHTTPHeaderField: "Set-Cookie")
+                    .map { String($0.split(separator: ";").first ?? "") }
+                fetchLogLock.lock()
+                playlistContext[host] = (cookie, url.absoluteString)
+                fetchLogLock.unlock()
             }
             SparseMediaCache.shared
                 .noteUpstreamReceived(bytes: Int64(data.count))

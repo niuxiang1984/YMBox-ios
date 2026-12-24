@@ -115,10 +115,10 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
         // 下限档放宽路数（聚合节拍封顶不变）。
         XCTAssertEqual(SparseMediaCache.desiredConcurrency(
             cap: 4, limit: 4, playing: true,
-            mode: "串行爬坡5.2MB/s", rateMBps: floor), 2)
+            mode: "串行爬坡5.2MB/s", rateMBps: floor), 3)
         XCTAssertEqual(SparseMediaCache.desiredConcurrency(
             cap: 4, limit: 4, playing: true,
-            mode: "串行爬坡2MB/s", rateMBps: 2), 1)
+            mode: "串行爬坡2MB/s", rateMBps: 2), 2)
     }
 
     func testNextEpisodeCheckpointAndTarget() {

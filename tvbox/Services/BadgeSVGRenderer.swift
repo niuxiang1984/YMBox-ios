@@ -86,7 +86,8 @@ final class BadgeSVGRenderer {
                 lastOutcomes[key] = "本地内置·磁盘缓存命中"
                 return disk
             }
-            if let image = await renderQueued(data: data, cacheKey: localKey) {
+            if let image = await renderQueued(data: data, cacheKey: localKey,
+                                              normalize: false) {
                 lastOutcomes[key] = "本地内置·渲染成功"
                 return image
             }
@@ -134,11 +135,13 @@ final class BadgeSVGRenderer {
     /// 串行渲染一段 SVG/位图数据（渲染逐个进行，不并发抢
     /// WebView）；成功写内存 + 磁盘缓存，失败重试一次。
     private func renderQueued(data: Data,
-                              cacheKey: String) async -> PlatformImage? {
+                              cacheKey: String,
+                              normalize: Bool = true) async -> PlatformImage? {
         if let cached = memoryCache[cacheKey] { return cached }
         // 个别包 imageURL 实际是位图：能直接解码就直出。
-        if !Self.looksLikeSVG(data), let image = PlatformImage(data: data),
-           Self.hasVisiblePixels(image) {
+        if !Self.looksLikeSVG(data), let raw = PlatformImage(data: data),
+           Self.hasVisiblePixels(raw) {
+            let image = normalize ? Self.normalizedForDisplay(raw) : raw
             memoryCache[cacheKey] = image
             Self.writeDiskCache(key: cacheKey, image: image)
             return image
@@ -155,7 +158,8 @@ final class BadgeSVGRenderer {
                     // 再试，旧版立即重试同样条件再失败一次。
                     try? await Task.sleep(nanoseconds: 200_000_000)
                 }
-                if let image = await self.renderOnce(svgData: data) {
+                if let image = await self.renderOnce(svgData: data,
+                                                     normalize: normalize) {
                     self.memoryCache[cacheKey] = image
                     Self.writeDiskCache(key: cacheKey, image: image)
                     return image
@@ -288,7 +292,8 @@ final class BadgeSVGRenderer {
 
     // MARK: - 单次渲染
 
-    private func renderOnce(svgData data: Data) async -> PlatformImage? {
+    private func renderOnce(svgData data: Data,
+                            normalize: Bool = true) async -> PlatformImage? {
         let aspect = Self.aspectRatio(svgData: data)
         let width = min(max(Self.renderHeight * aspect, 12),
                         Self.renderHeight * Self.maxAspect)
@@ -356,7 +361,92 @@ final class BadgeSVGRenderer {
             discardWebView()
             return nil
         }
-        return image
+        // 本地成套徽章等高画布已统一（同 UZN 固定集口径），
+        // 不裁边；只裁远程未知徽章的留白。
+        return normalize ? Self.normalizedForDisplay(image) : image
+    }
+
+
+    /// 统一视觉字号：远程徽章 SVG 画布留白/字号各异，
+    /// 等高缩放后纯字徽章（如中文字幕）字明显小于自绘
+    /// 白框徽章。按 alpha 内容裁边后重排到高 66 画布：
+    /// 带框徽章框高对齐自绘框（60），纯字/标志内容高
+    /// 对齐自绘字高（37，font 40/72×66）；宽度随之等比，
+    /// 上限高×6。裁边后内容已达目标高时近乎原样。
+    nonisolated static func normalizedForDisplay(
+        _ image: PlatformImage
+    ) -> PlatformImage {
+        #if os(macOS)
+        var rect = CGRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &rect,
+                                          context: nil, hints: nil)
+        else { return image }
+        #else
+        guard let cgImage = image.cgImage else { return image }
+        #endif
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0,
+              let context = CGContext(
+                data: nil, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return image }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0,
+                                         width: width, height: height))
+        guard let pixels = context.data else { return image }
+        let buffer = pixels.bindMemory(to: UInt8.self,
+                                       capacity: width * height * 4)
+        var minX = width, minY = height, maxX = -1, maxY = -1
+        for y in 0..<height {
+            for x in 0..<width where buffer[(y * width + x) * 4 + 3] > 8 {
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return image }
+        // 带框判定：内容顶/底行 alpha 覆盖大半宽度（框的
+        // 上下边），纯字徽章顶行只有笔画。
+        func rowCoverage(_ y: Int) -> Double {
+            var count = 0
+            for x in minX...maxX
+            where buffer[(y * width + x) * 4 + 3] > 8 { count += 1 }
+            return Double(count) / Double(maxX - minX + 1)
+        }
+        let boxed = rowCoverage(minY) > 0.6 && rowCoverage(maxY) > 0.6
+        let contentW = CGFloat(maxX - minX + 1)
+        let contentH = CGFloat(maxY - minY + 1)
+        let targetH: CGFloat = boxed ? 60 : 37
+        let scale = targetH / contentH
+        let canvasH = 66
+        let canvasW = max(12, min(canvasH * 6,
+                                  Int((contentW * scale).rounded()) + 6))
+        guard let cropped = cgImage.cropping(to: CGRect(
+                x: minX, y: minY, width: Int(contentW),
+                height: Int(contentH))),
+              let out = CGContext(
+                data: nil, width: canvasW, height: canvasH,
+                bitsPerComponent: 8, bytesPerRow: canvasW * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return image }
+        let drawW = min(CGFloat(canvasW - 6), contentW * scale)
+        let drawH = drawW * contentH / contentW
+        out.interpolationQuality = .high
+        out.draw(cropped, in: CGRect(
+            x: (CGFloat(canvasW) - drawW) / 2,
+            y: (CGFloat(canvasH) - drawH) / 2,
+            width: drawW, height: drawH))
+        guard let result = out.makeImage() else { return image }
+        #if os(macOS)
+        return NSImage(cgImage: result,
+                       size: NSSize(width: canvasW, height: canvasH))
+        #else
+        return UIImage(cgImage: result)
+        #endif
     }
 
     /// 图里是否有可见像素（抽样 alpha 通道；全透明 = 空白）。
@@ -542,10 +632,12 @@ final class BadgeSVGRenderer {
         let dir = caches.appendingPathComponent("BadgeSVG", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir,
                                                  withIntermediateDirectories: true)
-        // v2：CJK 字体回退注入前渲染的中文徽章是豆腐块，
+        // v3：内容裁边统一视觉字号前渲染的远程徽章留白多、
+        // 字偏小（如中文字幕）；v2 为 CJK 字体回退注入前
+        // 渲染的中文徽章是豆腐块，
         // 旧磁盘缓存按 URL 命中会永久顶替；换哈希命名空间
         // 让旧缓存自然失效重渲染。
-        let hash = SHA256.hash(data: Data(("v2:" + key).utf8))
+        let hash = SHA256.hash(data: Data(("v4:" + key).utf8))
             .map { String(format: "%02x", $0) }.joined()
         return dir.appendingPathComponent("\(hash).png")
     }

@@ -49,8 +49,22 @@ struct Movie: Codable {
         /// 本地包实证 group-category）。
         var tag: String = ""
 
+        /// 目录项下一层 category 的 tid：优先 type_id，
+        /// 部分接口（9280 盘搜/全盘）只把分组 JSON 放
+        /// vod_id、不填 type_id，旧版 isFolder 要求 tid
+        /// 非空被挡，仍直达 detail 回无集占位
+        /// （2026-12-24 真机 aa95115 仍不显示）。
+        var folderTid: String { tid.isEmpty ? id : tid }
+
         var isFolder: Bool {
-            tag == "folder" && !tid.isEmpty
+            let normalized = tag.trimmingCharacters(
+                in: .whitespacesAndNewlines).lowercased()
+            if normalized == "folder" { return !folderTid.isEmpty }
+            // 无 vod_tag 兜底：vod_id/type_id 是分组 JSON
+            // （mode 含 group-category）且类型名为目录。
+            let payload = folderTid
+            return payload.contains("group-category")
+                || (type.contains("目录") && payload.hasPrefix("{"))
         }
         
         init(id: String = UUID().uuidString, name: String = "", pic: String = "",
@@ -76,6 +90,7 @@ struct Movie: Codable {
             case tid = "type_id"
             case last = "vod_time"
             case dt = "vod_play_from"
+            case tag = "vod_tag"
             case sourceKey
         }
         
@@ -118,8 +133,7 @@ struct Movie: Codable {
             }()
             self.last = (try? container.decode(String.self, forKey: .last)) ?? ""
             self.dt = (try? container.decode(String.self, forKey: .dt)) ?? ""
-            self.tag = (try? decoder.container(keyedBy: FallbackKeys.self))
-                .flatMap { try? $0.decode(String.self, forKey: .vodTag) } ?? ""
+            self.tag = (try? container.decode(String.self, forKey: .tag)) ?? ""
             self.sourceKey = (try? container.decode(String.self, forKey: .sourceKey)) ?? ""
         }
 
