@@ -143,10 +143,20 @@ enum TheOtherDBService {
                 in: .whitespacesAndNewlines)
             if line.contains("-->") {
                 let parts = line.components(separatedBy: "-->")
+                // 结束时间前有空格（" --> 00:00:03.000"），
+                // 先去空白再取首段（其后可能带 cue 设置）；
+                // 直接按空格拆首段为空串，vttTime 恒 nil，
+                // 全部 cue 被丢弃（2026-12-25 诊断解析
+                // 0cue/127538字节，实测同文件应出 900 cue）。
+                let endText = parts.count == 2
+                    ? parts[1].trimmingCharacters(
+                        in: .whitespaces)
+                        .components(separatedBy: .whitespaces)
+                        .first { !$0.isEmpty } ?? ""
+                    : ""
                 if parts.count == 2,
                    let start = vttTime(parts[0]),
-                   let end = vttTime(
-                    parts[1].components(separatedBy: " ").first ?? "") {
+                   let end = vttTime(endText) {
                     pending = (start, end)
                 } else {
                     pending = nil

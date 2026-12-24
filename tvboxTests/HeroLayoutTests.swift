@@ -224,30 +224,30 @@ final class HeroLayoutTests: XCTestCase {
                        "w780")
     }
 
-    // Rex 层叠滑动（2026-12-24 对齐）：当前页 0.5 视差、
-    // 进场页全速覆盖、另一邻页停屏外；松手过半或快甩切张。
+    // 层叠滑动（2026-12-25 纠正）：当前页 0.5 视差慢退，
+    // 进场页本体静止在落位坐标（offset 恒 0），靠裁切段
+    // 扩张揭露覆盖，不是整页自屏外移进来。
     func testLayeredSlideOffsets() {
         let width: CGFloat = 400
-        // 左滑 100：当前页慢退 50，下一张自右入剩 300，
-        // 上一张停屏外。
+        // 左滑 100：当前页慢退 50，进场/另一邻页均静止。
         XCTAssertEqual(HeroCarouselView.pageOffset(
             relative: 0, dragOffset: -100, pageWidth: width), -50)
         XCTAssertEqual(HeroCarouselView.pageOffset(
-            relative: 1, dragOffset: -100, pageWidth: width), 300)
+            relative: 1, dragOffset: -100, pageWidth: width), 0)
         XCTAssertEqual(HeroCarouselView.pageOffset(
-            relative: -1, dragOffset: -100, pageWidth: width), -400)
-        // 右滑 100：上一张自左入。
+            relative: -1, dragOffset: -100, pageWidth: width), 0)
+        // 右滑 100：上一张静止揭露。
         XCTAssertEqual(HeroCarouselView.pageOffset(
             relative: 0, dragOffset: 100, pageWidth: width), 50)
         XCTAssertEqual(HeroCarouselView.pageOffset(
-            relative: -1, dragOffset: 100, pageWidth: width), -300)
+            relative: -1, dragOffset: 100, pageWidth: width), 0)
         XCTAssertEqual(HeroCarouselView.pageOffset(
-            relative: 1, dragOffset: 100, pageWidth: width), 400)
+            relative: 1, dragOffset: 100, pageWidth: width), 0)
         // 静止与钳位。
         XCTAssertEqual(HeroCarouselView.pageOffset(
             relative: 0, dragOffset: 0, pageWidth: width), 0)
         XCTAssertEqual(HeroCarouselView.pageOffset(
-            relative: 1, dragOffset: -999, pageWidth: width), 0)
+            relative: 0, dragOffset: -999, pageWidth: width), -200)
         // 进场页压上层。
         XCTAssertEqual(HeroCarouselView.pageZIndex(
             relative: 1, dragOffset: -10), 1)
@@ -279,6 +279,87 @@ final class HeroLayoutTests: XCTestCase {
             relative: 0, dragOffset: -999, pageWidth: width), -400)
         XCTAssertEqual(HeroCarouselView.captionOffset(
             relative: 0, dragOffset: 0, pageWidth: width), 0)
+    }
+
+    // caption 条几何（2026-12-25 双视频逐帧对照 Rex）：
+    // 相邻 caption 中心距恒一页宽，Logo 宽上限 70% 页宽，
+    // 故两 Logo 永不交叉重叠；旧 Logo 右缘恒在进场海报
+    // 硬边左侧 15% 页宽、新 Logo 左缘恒在硬边右侧 15%，
+    // 透明 caption 不会被硬边裁、也不透到进场海报上，
+    // 与 Rex 不透明 caption 底硬边盖旧 caption 等效。
+    func testCaptionStripNeverOverlapsOrCrossesPosterEdge() {
+        let width: CGFloat = 400
+        let logoHalf = width * 0.70 / 2
+        for drag in [CGFloat(-320), -200, -80, 80, 200, 320] {
+            let incoming = drag < 0 ? 1 : -1
+            let currentCenter = width / 2 + HeroCarouselView
+                .captionOffset(relative: 0, dragOffset: drag,
+                               pageWidth: width)
+            let incomingCenter = width / 2 + HeroCarouselView
+                .captionOffset(relative: incoming, dragOffset: drag,
+                               pageWidth: width)
+            XCTAssertEqual(abs(incomingCenter - currentCenter), width)
+            // 进场海报硬边：进场页静止揭露，左滑硬边在
+            // 页宽+drag、右滑在 drag。
+            let posterEdge = drag < 0 ? width + drag : drag
+            if drag < 0 {
+                XCTAssertEqual(posterEdge - (currentCenter + logoHalf),
+                               width * 0.15, accuracy: 0.001)
+                XCTAssertEqual((incomingCenter - logoHalf) - posterEdge,
+                               width * 0.15, accuracy: 0.001)
+            } else {
+                XCTAssertEqual((currentCenter - logoHalf) - posterEdge,
+                               width * 0.15, accuracy: 0.001)
+                XCTAssertEqual(posterEdge - (incomingCenter + logoHalf),
+                               width * 0.15, accuracy: 0.001)
+            }
+        }
+    }
+
+    // 海报互裁+揭露（2026-12-25）：左滑硬边屏 x=300
+    // （页宽 400、drag -100），当前页 offset -50 可见
+    // 本地段 x=50 宽 300；进场页静止落位，可见段是其
+    // 最终坐标的 x=300 宽 100（右段先揭露，内容不动），
+    // 两段拼满屏宽不重叠；右滑镜像，进场段 x=0 宽 100。
+    func testPosterPagesClipAtIncomingEdge() {
+        let width: CGFloat = 400
+        var rect = HeroCarouselView.pageVisibleRect(
+            relative: 0, dragOffset: -100, pageWidth: width)
+        XCTAssertEqual(rect.x, 50)
+        XCTAssertEqual(rect.width, 300)
+        rect = HeroCarouselView.pageVisibleRect(
+            relative: 1, dragOffset: -100, pageWidth: width)
+        XCTAssertEqual(rect.x, 300)
+        XCTAssertEqual(rect.width, 100)
+        rect = HeroCarouselView.pageVisibleRect(
+            relative: -1, dragOffset: -100, pageWidth: width)
+        XCTAssertEqual(rect.width, 0)
+
+        rect = HeroCarouselView.pageVisibleRect(
+            relative: 0, dragOffset: 100, pageWidth: width)
+        XCTAssertEqual(rect.x, 50)
+        XCTAssertEqual(rect.width, 300)
+        rect = HeroCarouselView.pageVisibleRect(
+            relative: -1, dragOffset: 100, pageWidth: width)
+        XCTAssertEqual(rect.x, 0)
+        XCTAssertEqual(rect.width, 100)
+
+        // 静止当前页整页、落位点进场页整页当前页归零。
+        rect = HeroCarouselView.pageVisibleRect(
+            relative: 0, dragOffset: 0, pageWidth: width)
+        XCTAssertEqual(rect.x, 0)
+        XCTAssertEqual(rect.width, 400)
+        rect = HeroCarouselView.pageVisibleRect(
+            relative: 1, dragOffset: -400, pageWidth: width)
+        XCTAssertEqual(rect.x, 0)
+        XCTAssertEqual(rect.width, 400)
+        rect = HeroCarouselView.pageVisibleRect(
+            relative: -1, dragOffset: 400, pageWidth: width)
+        XCTAssertEqual(rect.x, 0)
+        XCTAssertEqual(rect.width, 400)
+        rect = HeroCarouselView.pageVisibleRect(
+            relative: 0, dragOffset: -400, pageWidth: width)
+        XCTAssertEqual(rect.width, 0)
     }
 
     func testSettleStepDecision() {

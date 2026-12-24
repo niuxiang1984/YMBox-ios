@@ -47,6 +47,30 @@ final class TheOtherDBServiceTests: XCTestCase {
             .hasSuffix("a_1.webp"))
     }
 
+    func testStoryboardEndTimeLeadingSpaceAndCueSettings() {
+        // 回归（2026-12-25）：时间行 " --> " 结束时间前
+        // 的空格曾使按空格拆分的首段为空串，整表 0 cue。
+        let vtt = """
+        WEBVTT
+
+        00:00:00.000 --> 00:00:03.000
+        https://cdn.example.com/sheet_1.jpg#xywh=0,0,400,225
+
+        00:00:03.000 --> 00:00:06.000 align:start
+        https://cdn.example.com/sheet_1.jpg#xywh=400,0,400,225
+        """
+        let cues = TheOtherDBService.parseStoryboard(
+            vtt,
+            baseURL: URL(
+                string: "https://example.com/sprite.vtt")!)
+        XCTAssertEqual(cues.count, 2)
+        XCTAssertEqual(cues[0].start, 0)
+        XCTAssertEqual(cues[0].end, 3)
+        XCTAssertEqual(cues[1].start, 3)
+        XCTAssertEqual(cues[1].end, 6)
+        XCTAssertEqual(cues[1].crop.origin.x, 400)
+    }
+
     func testVersionMarkersPickIntroEndAndCreditsStart() {
         let version = TheOtherDBVersion(
             runtime: 2700,

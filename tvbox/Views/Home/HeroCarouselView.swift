@@ -17,8 +17,9 @@ import UIKit
 /// caption 层、压在海报层之上按 dragOffset 全速跟手（连续
 /// 横移条），不随海报 0.5 视差被慢慢覆盖（用户 2026-12-24
 /// 纠正 Rex/Noctra 形态：海报视差层叠、信息层跟手全速）；
-/// 海报页自带不透明取色背板（羽化蒙版底部 alpha 渐隐，
-/// 背板垫底使进场页底不透旧页），
+/// 海报两页按进场硬边互裁、羽化区只露单层融合底色
+/// （不垫每页取色背板，否则 caption 下方左右底色硬分界，
+/// 看起来仍像信息嵌在页内被裁，2026-12-25 录屏），
 /// 圆点固定同步选中态，取色底随切张过渡；点击进
 /// 搜索页按片名搜索（用户 2026-12-12 纠正：热门推荐条目无详情
 /// id，不进详情/跨源兜底，直接取片名聚合搜索）。
@@ -84,7 +85,8 @@ struct HeroCarouselView: View {
     /// 垫底，之后保持上一张取色等新色算好，滑动途中不闪种子红。
     @State private var hasReportedColor = false
     /// 跟手底色已回传的量化步（进场页+进度步）：进度量化
-    /// 1/36 步回传，背景层三团径向渐变不逐 pan 事件重栅格，
+    /// 1/18 步回传（回传触发整首页重算，步数减半
+    /// 少抢跟手帧，色阶在深色底上仍不可见），背景层三团径向渐变不逐 pan 事件重栅格，
     /// 色阶步进在深色底上不可见。
     @State private var lastBlendedColorStep: String = ""
     /// 吸附滑动动画进行中：期间 TMDB 结果先挂起、预取延后，
@@ -414,65 +416,95 @@ struct HeroCarouselView: View {
             // 自绘 pan + 三页层叠（用户 2026-12-24 拍板对齐
             // Rex，推翻 TabView .page 整页推挤）：只渲染当前
             // ±1 三页，当前页垫底 dragOffset×0.5 视差慢退，
-            // 进场页压上层跟手滑入覆盖（硬边交界），另一邻页
+            // 进场页静止落位、裁切随硬边扩张揭露覆盖，另一邻页
             // 停屏外；松手按位移/速度吸附，底色跟手插值
             // （reportBlendedColor）。页身份按片 id，落位轮换
             // 不重建图层（见 RenderedPage）。
             ZStack {
-                // 海报层：当前页 0.5 视差慢退、进场页全速
-                // 硬边覆盖（pageOffset）。每页垫不透明取色
-                // 背板：海报羽化蒙版底部 alpha 渐隐到 0，
-                // 无背板时进场页下半截透出旧页（用户
-                // 2026-12-24 问海报图底为何半透明——羽化
-                // 本身 + 取色未算好时背板缺失 + 上滑
-                // imageAlpha 淡出三者叠加）。背板静止时随
-                // imageAlpha 与上滑变色同淡，横滑起滑
-                // 24pt 内升到不透明，进场页整页盖住旧页。
+                // 海报层：当前页 0.5 视差慢退、进场页静止
+                // 裁切揭露覆盖（pageOffset 恒 0）。两页按进场硬边
+                // 互裁（pageVisibleRect）：当前页只露硬边
+                // 一侧、进场页只露另一侧，海报羽化底部
+                // alpha 渐隐处只露首页单层融合底色，不再
+                // 垫每页不透明取色背板——背板会让 caption
+                // 下方左右底色在硬边处分界，信息层虽已
+                // 独立全速，观感仍像嵌在页内被裁
+                // （2026-12-25 录屏逐帧）。互裁后旧海报
+                // 不会从进场页羽化区透出，底色随进度
+                // 连续融合（reportBlendedColor）。
                 ForEach(renderedPagesCache.isEmpty
                         ? makeRenderedPages() : renderedPagesCache) { page in
-                    ZStack {
-                        Rectangle()
-                            .fill(pageTint(for: page.video))
-                            .frame(width: geometry.size.width,
-                                   height: height)
-                            .opacity(max(imageAlpha,
-                                         min(abs(dragOffset) / 24, 1)))
-                            .allowsHitTesting(false)
-                        HeroPageView(
-                            video: page.video,
-                            data: pageData(for: page.video),
+                    let visible = Self.pageVisibleRect(
+                        relative: page.relative,
+                        dragOffset: dragOffset,
+                        pageWidth: geometry.size.width)
+                    let poster = HeroPageView(
+                        video: page.video,
+                        data: pageData(for: page.video),
+                        width: geometry.size.width,
+                        height: height,
+                        bottomPadding: videos.count > 1
+                            ? layout.captionBottomPadding : 10,
+                        layout: layout,
+                        decodePixelSize: decodePixelSize,
+                        parallax: parallax,
+                        blurRadius: blurRadius,
+                        imageAlpha: imageAlpha,
+                        pullDistance: pullDistance,
+                        pullSafety: pullSafety,
+                        clipExtra: clipExtra,
+                        reduceMotion: reduceMotion,
+                        dragGate: dragGate,
+                        loadHD: true,
+                        onTap: onTap
+                    )
+                    let posterOpacity: Double =
+                        page.relative == 0 || dragOffset == 0
+                        || (dragOffset < 0) == (page.relative > 0)
+                        ? 1 : 0
+                    #if os(iOS)
+                    // 图层平移下沉：页内容托管在 UIKit 层里，
+                    // 跟手逐帧只改 layer transform + mask
+                    // frame（进场页 transform 恒 0、只扩 mask
+                    // 揭露），不走 SwiftUI clip/offset diff 与
+                    // 蒙版重栅格；内容输入不变不重设 rootView。
+                    HeroLayeredView(
+                        content: poster,
+                        size: CGSize(
                             width: geometry.size.width,
-                            height: height,
-                            bottomPadding: videos.count > 1
-                                ? layout.captionBottomPadding : 10,
-                            layout: layout,
-                            decodePixelSize: decodePixelSize,
-                            parallax: parallax,
-                            blurRadius: blurRadius,
-                            imageAlpha: imageAlpha,
-                            pullDistance: pullDistance,
-                            pullSafety: pullSafety,
-                            clipExtra: clipExtra,
-                            reduceMotion: reduceMotion,
-                            dragGate: dragGate,
-                            loadHD: true,
-                            onTap: onTap
-                        )
-                        .equatable()
-                    }
+                            height: height + clipExtra
+                                + layout.featherExtension),
+                        contentHeight: height,
+                        topInset: clipExtra,
+                        translation: CGPoint(
+                            x: Self.pageOffset(
+                                relative: page.relative,
+                                dragOffset: dragOffset,
+                                pageWidth: geometry.size.width),
+                            y: 0),
+                        clipRect: CGRect(
+                            x: visible.x, y: 0,
+                            width: visible.width,
+                            height: height + clipExtra
+                                + layout.featherExtension),
+                        alpha: posterOpacity)
+                    .frame(width: geometry.size.width, height: height)
+                    #else
+                    poster
+                    .equatable()
+                    .clipShape(HeroPageVisibleClip(
+                        x: visible.x, width: visible.width,
+                        topExtra: clipExtra,
+                        bottomExtra: layout.featherExtension))
                     .offset(x: Self.pageOffset(
                         relative: page.relative,
                         dragOffset: dragOffset,
                         pageWidth: geometry.size.width))
+                    .opacity(posterOpacity)
+                    #endif
                     .zIndex(Self.pageZIndex(
                         relative: page.relative,
                         dragOffset: dragOffset))
-                    // 非进场邻页整页停屏外：滑动中透明化让
-                    // 合成器剔除其大图蒙版层，只合成当前+
-                    // 进场两页（静止恢复，起滑任一方向都备好）。
-                    .opacity(page.relative == 0 || dragOffset == 0
-                             || (dragOffset < 0) == (page.relative > 0)
-                             ? 1 : 0)
                     // 只有当前页可点（进场页覆盖途中点按由
                     // pan 探针的 tap 转发当前片，见下）。
                     .allowsHitTesting(page.relative == 0)
@@ -482,14 +514,19 @@ struct HeroCarouselView: View {
                 // 条：当前 caption 移 dragOffset、邻页在
                 // ±页宽+dragOffset），不随海报视差、也不被
                 // 进场海报硬边裁切覆盖——Rex/Noctra 形态
-                // （用户 2026-12-24 纠正）。吸附/自动轮播
-                // 同走 dragOffset 动画，落位与海报层同帧
-                // 提交下标、无跳变。
+                // （用户 2026-12-24 纠正）。相邻 caption 中心
+                // 距恒一页宽、Logo 宽上限 70% 页宽，两 Logo
+                // 永不交叉，旧/新 Logo 边缘恒距进场海报硬边
+                // 15% 页宽（2026-12-25 双视频逐帧对照：Rex
+                // 靠不透明 caption 底硬边盖旧 caption，我们
+                // 几何自清、透明层等效，不加底板改静止观感）。
+                // 吸附/自动轮播同走 dragOffset 动画，落位与
+                // 海报层同帧提交下标、无跳变。
                 ForEach(renderedPagesCache.isEmpty
                         ? makeRenderedPages() : renderedPagesCache,
                         id: \.captionID) { page in
                     let data = pageData(for: page.video)
-                    HeroCaptionView(
+                    let caption = HeroCaptionView(
                         video: page.video,
                         logoURL: data.logoURL,
                         yearText: data.yearText,
@@ -500,9 +537,39 @@ struct HeroCarouselView: View {
                         bottomPadding: videos.count > 1
                             ? layout.captionBottomPadding : 10
                     )
+                    let captionOpacity: Double =
+                        page.relative == 0 || dragOffset == 0
+                        || (dragOffset < 0) == (page.relative > 0)
+                        ? 1 : 0
+                    #if os(iOS)
+                    // caption 同样下沉图层平移：全速跟手只改
+                    // layer transform，Logo 阴影/文字栅格一次
+                    // 后整层平移，不逐帧重排重栅格。
+                    HeroLayeredView(
+                        content: caption,
+                        size: CGSize(
+                            width: geometry.size.width,
+                            height: height + clipExtra
+                                + layout.featherExtension),
+                        contentHeight: height,
+                        topInset: clipExtra,
+                        translation: CGPoint(
+                            x: Self.captionOffset(
+                                relative: page.relative,
+                                dragOffset: dragOffset,
+                                pageWidth: geometry.size.width),
+                            y: contentHoldOffset),
+                        clipRect: CGRect(
+                            x: 0, y: 0,
+                            width: geometry.size.width,
+                            height: height + clipExtra
+                                + layout.featherExtension),
+                        alpha: captionOpacity,
+                        bottomAligned: true)
+                    .frame(width: geometry.size.width, height: height)
+                    #else
+                    caption
                     .equatable()
-                    // Logo 阴影/文字先合成一层，横滑只平移
-                    // 纹理，不逐帧重栅格阴影。
                     .compositingGroup()
                     .frame(width: geometry.size.width,
                            height: height, alignment: .bottom)
@@ -511,12 +578,11 @@ struct HeroCarouselView: View {
                         dragOffset: dragOffset,
                         pageWidth: geometry.size.width),
                         y: contentHoldOffset)
+                    .opacity(captionOpacity)
+                    #endif
                     .zIndex(10 + Self.pageZIndex(
                         relative: page.relative,
                         dragOffset: dragOffset))
-                    .opacity(page.relative == 0 || dragOffset == 0
-                             || (dragOffset < 0) == (page.relative > 0)
-                             ? 1 : 0)
                     .allowsHitTesting(false)
                 }
             }
@@ -709,9 +775,8 @@ struct HeroCarouselView: View {
         let id: String
         /// caption 独立层身份（与海报层同 ZStack 不撞 id）。
         var captionID: String { "caption|" + id }
-        /// 层叠偏移：当前页 dragOffset×0.5 视差慢退（Rex
-        /// 录屏逐帧实测速率比 0.500），进场页按 dragOffset
-        /// 自屏外滑入覆盖。
+        /// 层叠偏移：当前页 dragOffset×0.5 视差慢退，进场页
+        /// 静止落位靠裁切揭露（offset 恒 0）。
         var offset: CGFloat = 0
     }
 
@@ -743,23 +808,48 @@ struct HeroCarouselView: View {
 
 
 
-    /// 层叠偏移（Rex 口径）：当前页 dragOffset×0.5 视差
-    /// 慢退；进场页（左滑的下一张/右滑的上一张）自屏外
-    /// 按 dragOffset 全速滑入覆盖；另一邻页停屏外不动。
+    /// 层叠偏移：当前页 dragOffset×0.5 视差慢退；进场页
+    /// 本体静止在落位坐标（offset 恒 0），只靠可见裁切段
+    /// 随硬边扩张揭露覆盖——不是整页自屏外移进来
+    /// （用户 2026-12-25 纠正：进场海报应覆盖揭露，
+    /// 内容不动、硬边走）。另一邻页同样静止垫底，
+    /// 靠裁切宽 0 + 透明化隐藏。
     static func pageOffset(relative: Int, dragOffset: CGFloat,
                            pageWidth: CGFloat) -> CGFloat {
-        guard pageWidth > 0 else { return 0 }
+        guard pageWidth > 0, relative == 0 else { return 0 }
         let drag = min(max(dragOffset, -pageWidth), pageWidth)
-        switch relative {
-        case 0:
-            return drag * 0.5
-        case 1:
-            return drag < 0 ? pageWidth + drag : pageWidth
-        case -1:
-            return drag > 0 ? -pageWidth + drag : -pageWidth
-        default:
-            return CGFloat(relative) * pageWidth
+        return drag * 0.5
+    }
+
+    /// 海报页在自身坐标系内的可见横段：当前页与进场页
+    /// 按进场硬边互裁。左滑硬边在屏 x=页宽+dragOffset，
+    /// 当前页（offset=dragOffset/2）只露硬边左侧；进场页
+    /// 本体静止在落位坐标，只露硬边右侧那段（x=硬边、
+    /// 宽=已揭露量），揭露的是它最终位置的对应部分，
+    /// 不是整页移入时先露左缘。右滑镜像。羽化区因此只
+    /// 露单层融合底色，不靠每页取色背板遮旧页，也不在
+    /// caption 下方留下左右底色硬分界。非进场邻页宽 0。
+    static func pageVisibleRect(relative: Int,
+                                dragOffset: CGFloat,
+                                pageWidth: CGFloat)
+        -> (x: CGFloat, width: CGFloat) {
+        guard pageWidth > 0 else { return (0, 0) }
+        let drag = min(max(dragOffset, -pageWidth), pageWidth)
+        if drag < 0 {
+            switch relative {
+            case 0: return (-drag / 2, pageWidth + drag)
+            case 1: return (pageWidth + drag, -drag)
+            default: return (0, 0)
+            }
         }
+        if drag > 0 {
+            switch relative {
+            case 0: return (drag / 2, pageWidth - drag)
+            case -1: return (0, drag)
+            default: return (0, 0)
+            }
+        }
+        return relative == 0 ? (0, pageWidth) : (0, 0)
     }
 
     /// caption 独立层偏移：全速跟手连续横移条，当前
@@ -818,7 +908,7 @@ struct HeroCarouselView: View {
     /// 松手吸附：按位移/速度定切张或弹回，动画把
     /// dragOffset 推到目标（∓页宽/0），底色同长过渡到
     /// 目标色；落位后提交下标、偏移归零（进场页已整页
-    /// 覆盖、与新当前页同位，无跳变）。
+    /// 揭露、与新当前页同位，无跳变）。
     private func handleDragEnded(translationX: CGFloat,
                                  velocityX: CGFloat) {
         guard isDragging, videos.count > 1, pageWidth > 0 else {
@@ -903,7 +993,7 @@ struct HeroCarouselView: View {
         }
     }
 
-    /// 自动轮播：同手动层叠滑动（进场页覆盖、当前页
+    /// 自动轮播：同手动层叠滑动（进场页揭露覆盖、当前页
     /// 0.5 视差、底色同长过渡），不再整页推挤。
     private func slide(by step: Int, duration: Double) {
         guard videos.count > 1, pageWidth > 0, !isDragging else {
@@ -1327,22 +1417,6 @@ struct HeroCarouselView: View {
         return colorCache[colorKey(for: video, data: pageData(for: video))]
     }
 
-    /// 单页不透明取色背板（与回传整页底同口径提亮）：
-    /// 海报羽化底部 alpha 渐隐，背板垫底使滑动时进场页
-    /// 下半截不透旧页。本页取色未算好时不留透明洞——
-    /// 先借当前页取色、再借种子色垫底（邻页预计算 ±2
-    /// 常态已备好本页色），算好后 colorCache 更新换上。
-    private func pageTint(for video: Movie.Video) -> Color {
-        if let own = colorCache[colorKey(
-            for: video, data: pageData(for: video))] {
-            return reportedTint(own)
-        }
-        if let current = cachedColor(for: currentIndex) {
-            return reportedTint(current)
-        }
-        return reportedTint(Self.backdropTint(of: AppTheme.primary))
-    }
-
     /// 跟手底色：当前页与进场页取色按滑动进度
     /// |dragOffset|/页宽 线性插值逐帧回传（时长 0 不带动画），
     /// Rex 录屏实测背景随进度连续渐变。任一页取色未算好时
@@ -1355,8 +1429,8 @@ struct HeroCarouselView: View {
         let incoming = (currentIndex + (dragOffset < 0 ? 1 : -1)
                         + videos.count) % videos.count
         let rawProgress = Double(min(abs(dragOffset) / pageWidth, 1))
-        let progress = (rawProgress * 36).rounded() / 36
-        let stepKey = "\(incoming)|\(Int(progress * 36))"
+        let progress = (rawProgress * 18).rounded() / 18
+        let stepKey = "\(incoming)|\(Int(progress * 18))"
         if stepKey == lastBlendedColorStep { return }
         lastBlendedColorStep = stepKey
         let from = cachedColor(for: currentIndex)
@@ -1626,7 +1700,7 @@ private struct HeroCGImageBox: @unchecked Sendable {
 
 /// Hero 海报单页（整页 Equatable 隔离）：只有海报+羽化+
 /// 暗渐变，caption 已拆独立层全速跟手（见 body caption
-/// 层），取色背板在外层垫底。横滑跟手逐帧只有外层
+/// 层），外层按进场硬边互裁。横滑跟手逐帧只有外层
 /// offset 变，输入不变即整页跳过 body 重算与 diff，滑动
 /// 只剩图层平移合成；纵滚时 parallax/blur/alpha/pull
 /// 变化才重算（与旧实现同口径）。onTap 闭包与闸门不
@@ -1675,7 +1749,7 @@ private struct HeroPageView: View, Equatable {
             guard !dragGate.isDragging else { return }
             onTap(video)
         } label: {
-            // 只有海报层；取色背板在外层垫底、caption
+            // 只有海报层；外层按硬边互裁、caption
             // 独立层压在全部海报之上全速跟手。
             posterLayer
             .frame(width: width, height: height)
@@ -2017,6 +2091,208 @@ private struct HeroCaptionView: View, Equatable {
 
 
 #if os(iOS)
+/// Hero 图层平移容器：海报页/caption 托管在
+/// UIHostingController 里，内容输入（Equatable）不变时
+/// 不重设 rootView，跟手逐帧只改宿主 layer 的
+/// transform（当前页视差/caption 全速；进场页恒 0）
+/// 与 mask frame（硬边揭露/互裁），滑动全程是合成器
+/// 图层变换，不走 SwiftUI clip/offset diff、蒙版形状
+/// 重算与阴影/羽化重栅格（用户 2026-12-25：进场整页
+/// 移入且卡，改覆盖揭露+图层平移）。吸附动画经
+/// Animatable 插值逐帧回调 updateUIView 同口径。
+/// shouldRasterize 把整页（羽化蒙版/滤镜/Logo 阴影）
+/// 栅格一次缓存为纹理，平移/裁切只合成纹理。
+private struct HeroLayeredView<Content: View & Equatable>:
+    UIViewRepresentable, Animatable {
+    var content: Content
+    /// 宿主层总尺寸（含顶部扩展+羽化延展，栅格纹理
+    /// 覆盖全域不裁延展段）；内容本体高 contentHeight，
+    /// 在总域内下移 topInset 对齐 Hero 盒。
+    var size: CGSize
+    var contentHeight: CGFloat
+    var topInset: CGFloat
+    var translation: CGPoint
+    var clipRect: CGRect
+    var alpha: Double
+    var bottomAligned: Bool = false
+
+    var animatableData: AnimatablePair<
+        AnimatablePair<CGFloat, CGFloat>,
+        AnimatablePair<CGFloat, CGFloat>> {
+        get {
+            AnimatablePair(
+                AnimatablePair(translation.x, translation.y),
+                AnimatablePair(clipRect.minX, clipRect.width))
+        }
+        set {
+            translation = CGPoint(x: newValue.first.first,
+                                  y: newValue.first.second)
+            clipRect.origin.x = newValue.second.first
+            clipRect.size.width = newValue.second.second
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> LayerView {
+        let view = LayerView()
+        view.backgroundColor = .clear
+        view.clipsToBounds = false
+        context.coordinator.attach(
+            to: view, content: content, size: size,
+            contentHeight: contentHeight, topInset: topInset,
+            bottomAligned: bottomAligned)
+        apply(to: view, coordinator: context.coordinator)
+        return view
+    }
+
+    func updateUIView(_ uiView: LayerView, context: Context) {
+        context.coordinator.update(
+            content: content, size: size,
+            contentHeight: contentHeight, topInset: topInset,
+            bottomAligned: bottomAligned)
+        apply(to: uiView, coordinator: context.coordinator)
+    }
+
+    static func dismantleUIView(_ uiView: LayerView,
+                                coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    private func apply(to view: LayerView,
+                       coordinator: Coordinator) {
+        view.alpha = alpha
+        coordinator.apply(translation: translation,
+                          clipRect: clipRect, size: size,
+                          topInset: topInset)
+    }
+
+    final class LayerView: UIView {
+        var onLayout: (() -> Void)?
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            onLayout?()
+        }
+    }
+
+    final class Coordinator {
+        private var host: UIHostingController<AnyView>?
+        private var lastContent: Content?
+        private var lastSize: CGSize = .zero
+        private var lastContentHeight: CGFloat = 0
+        private var lastTopInset: CGFloat = 0
+        private var lastBottomAligned = false
+        private var topInset: CGFloat = 0
+        private var translation: CGPoint = .zero
+        private var clipRect: CGRect = .zero
+        private var size: CGSize = .zero
+        private let maskLayer = CALayer()
+
+        func attach(to view: LayerView, content: Content,
+                    size: CGSize, contentHeight: CGFloat,
+                    topInset: CGFloat, bottomAligned: Bool) {
+            self.topInset = topInset
+            let host = UIHostingController(
+                rootView: root(content, size: size,
+                               contentHeight: contentHeight,
+                               topInset: topInset,
+                               bottomAligned: bottomAligned))
+            host.view.backgroundColor = .clear
+            host.view.clipsToBounds = false
+            host.view.layer.shouldRasterize = true
+            host.view.layer.rasterizationScale =
+                UIScreen.main.scale
+            maskLayer.backgroundColor = UIColor.black.cgColor
+            host.view.layer.mask = maskLayer
+            view.addSubview(host.view)
+            self.host = host
+            lastContent = content
+            lastSize = size
+            lastContentHeight = contentHeight
+            lastTopInset = topInset
+            lastBottomAligned = bottomAligned
+            view.onLayout = { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.layout(in: view)
+            }
+            layout(in: view)
+        }
+
+        func update(content: Content, size: CGSize,
+                    bottomAligned: Bool) {
+            // 跟手逐帧 content 不变：不重设 rootView，
+            // SwiftUI 子树零 diff，只走 apply 图层变换。
+            guard lastContent != content || lastSize != size
+                    || lastBottomAligned != bottomAligned
+            else { return }
+            lastContent = content
+            lastSize = size
+            lastContentHeight = contentHeight
+            lastTopInset = topInset
+            lastBottomAligned = bottomAligned
+            host?.rootView = root(content, size: size,
+                                  bottomAligned: bottomAligned)
+        }
+
+        func apply(translation: CGPoint, clipRect: CGRect,
+                   size: CGSize, topInset: CGFloat) {
+            self.translation = translation
+            self.clipRect = clipRect
+            self.size = size
+            self.topInset = topInset
+            guard let hostView = host?.view else { return }
+            // 禁隐式动画：跟手帧 transform/mask 立即到位，
+            // 吸附插值由 SwiftUI Animatable 逐帧驱动，
+            // 不再叠一层 CA 动画拖尾。
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            hostView.transform = CGAffineTransform(
+                translationX: translation.x, y: translation.y)
+            maskLayer.frame = clipRect
+            CATransaction.commit()
+        }
+
+        func detach() {
+            host?.view.removeFromSuperview()
+            host = nil
+            lastContent = nil
+        }
+
+        private func root(_ content: Content, size: CGSize,
+                          contentHeight: CGFloat,
+                          topInset: CGFloat,
+                          bottomAligned: Bool) -> AnyView {
+            AnyView(content
+                .frame(width: size.width, height: contentHeight,
+                       alignment: bottomAligned ? .bottom : .top)
+                .frame(width: size.width, height: size.height,
+                       alignment: .top)
+                .offset(y: topInset))
+        }
+
+        private func layout(in view: LayerView) {
+            guard let hostView = host?.view else { return }
+            let bounds = view.bounds
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            hostView.transform = .identity
+            // 宿主域向上扩展 topInset、向下含羽化延展，
+            // 与 Hero 盒对齐后溢出部分照常绘制。
+            hostView.frame = CGRect(
+                x: 0, y: -topInset,
+                width: bounds.width,
+                height: max(size.height, bounds.height))
+            hostView.transform = CGAffineTransform(
+                translationX: translation.x, y: translation.y)
+            maskLayer.frame = clipRect
+            CATransaction.commit()
+        }
+    }
+}
+#endif
+
+#if os(iOS)
 /// Hero 自绘 pan 探针（对齐 Rex boardPan 形态）：透明层
 /// 覆盖 Hero 盒，pan 与外层纵滚并行识别，8pt/45° 方向锁
 /// （DirectionLockTuning 与详情横向行同口径）——锁横滑停
@@ -2229,6 +2505,26 @@ private struct HeroPanProbe: UIViewRepresentable {
     }
 }
 #endif
+
+/// 海报页可见横段裁剪（页自身坐标）：x/width 随
+/// dragOffset 动画插值，吸附途中硬边与海报 offset
+/// 同步移动；纵向含下拉顶部扩展与羽化底部延展，
+/// 不裁掉盖屏顶/延展到卡片区的部分。
+private struct HeroPageVisibleClip: Shape {
+    var x: CGFloat
+    var width: CGFloat
+    var topExtra: CGFloat
+    var bottomExtra: CGFloat
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(x, width) }
+        set { x = newValue.first; width = newValue.second }
+    }
+    func path(in rect: CGRect) -> Path {
+        Path(CGRect(x: rect.minX + x, y: rect.minY - topExtra,
+                    width: max(width, 0),
+                    height: rect.height + topExtra + bottomExtra))
+    }
+}
 
 /// 顶部扩展裁剪：下拉时海报上移盖屏顶，裁剪区向上扩展
 /// extra pt，避免海报被 Hero 盒顶切掉露出取色底；其余三边不变。

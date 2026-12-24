@@ -225,7 +225,10 @@ function quarkPlaybackHeaders(playbackURL, cookie, cfg = QUARK_CFG) {
   };
   const hostname = new URL(playbackURL).hostname.toLowerCase();
   if (hostname === cfg.cookieDomainSuffix || hostname.endsWith(`.${cfg.cookieDomainSuffix}`)) {
-    headers.cookie = cookie;
+    // Playback headers reach the player verbatim; a newline in
+    // the stored credential must not ride along there either.
+    const clean = normalizeCloudCookie(cookie);
+    if (clean) headers.cookie = clean;
   }
   return headers;
 }
@@ -242,6 +245,15 @@ export function normalizeCloudCookie(raw) {
   }
   const wrapped = cookie.match(/^[0-9a-f]{32}=((?:__pus|__puus|BDUSS)=[\s\S]+)$/i);
   if (wrapped) cookie = wrapped[1].trim();
+  if (cookie.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(cookie);
+      const pairs = Object.entries(parsed)
+        .filter(([, value]) => typeof value === "string" || typeof value === "number")
+        .map(([key, value]) => `${key}=${value}`);
+      if (pairs.length > 0) cookie = pairs.join("; ");
+    } catch { /* Fall through to pair splitting. */ }
+  }
   // Engine scan may hand back a URL-encoded cookie or duplicate
   // keys from merged stores; either shape is rejected as
   // logged-out (401/31004) despite a complete-looking length.
@@ -249,20 +261,38 @@ export function normalizeCloudCookie(raw) {
     try { cookie = decodeURIComponent(cookie); } catch { /* Keep raw. */ }
   }
   const seen = new Map();
-  for (const part of cookie.split(";")) {
-    const pair = part.trim();
+  // Stored credentials are not always ";"-joined: the config-centre
+  // scan can hand back one pair per line, and a value itself can
+  // carry embedded newlines (e.g. lastValid=<url>\n<url>...).
+  // Splitting only on ";" made the whole 9KB string one "pair"
+  // containing "\n"; it was dropped as a bad pair, no valid pair
+  // remained, and the raw dirty string was returned untouched, so
+  // fetch rejected the Cookie header (Headers.append TypeError)
+  // on the first authenticated call (file/sort) while anonymous
+  // share reads still listed episodes. Split on newlines too:
+  // the first line of a multi-line value survives, bare
+  // continuation lines (no key=) are dropped.
+  for (const part of cookie.split(/[;\r\n]+/)) {
+    let pair = part.trim().replace(/^[{,]\s*/, "").replace(/[,}]\s*$/, "");
+    // Flattened JSON object shape: "key":"value" / "key": "value".
+    const jsonPair = pair.match(/^"([!#$%&'*+\-.^_`|~0-9A-Za-z]+)"\s*:\s*"([^"]*)"$/);
+    if (jsonPair) pair = `${jsonPair[1]}=${jsonPair[2]}`;
     const eq = pair.indexOf("=");
     if (eq <= 0) continue;
     // A scanned credential can carry control/non-ASCII bytes
     // (flattened JSON, nickname fields); fetch rejects the whole
     // Cookie header with a bare TypeError. Drop only the bad pair.
     if (/[^\x20-\x7e]/.test(pair)) continue;
-    const key = pair.slice(0, eq).trim();
+    const key = pair.slice(0, eq).trim().replace(/^"|"$/g, "");
     if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(key)) continue;
-    seen.set(key, pair);
+    const value = pair.slice(eq + 1).trim().replace(/^"|"$/g, "");
+    seen.set(key, `${key}=${value}`);
   }
-  if (seen.size > 0) cookie = [...seen.values()].join("; ");
-  return cookie;
+  // Never hand back the raw string when nothing valid survived:
+  // a header-invalid credential must become "no credential"
+  // (clear login error / anonymous share read), not a TypeError
+  // deep inside file/sort.
+  return [...seen.values()].join("; ");
 }
 
 export function credentialDiagnostic(cookie) {
@@ -314,6 +344,12 @@ async function quarkJSON(pathValue, {
   const relativePath = parsedPath.pathname.replace(/^\/1\/clouddrive\//, "")
     + parsedPath.search;
   const originalDownload = parsedPath.pathname.endsWith("/file/download");
+  // Normalize at the single authenticated-call choke point, not
+  // only in detail/play entry points: every file/sort, save and
+  // play call passes here, including source-episode playback.
+  if (credentials?.[cfg.cookieKey]) {
+    credentials[cfg.cookieKey] = normalizeCloudCookie(credentials[cfg.cookieKey]);
+  }
   const cookie = credentials?.[cfg.cookieKey] || "";
   // Cat-source shape first, full cookie as stored. __puus is a
   // short-lived signature rotated via Set-Cookie and only kept
@@ -358,6 +394,9 @@ async function quarkJSON(pathValue, {
           break;
         }
         const cause = String(error?.cause?.message || error?.message || "")
+          // Headers.append errors quote the rejected header value
+          // (the cookie itself); never echo it into diagnostics.
+          .replace(/(Headers\.append:).*/s, "$1 ***")
           .replace(/[A-Za-z0-9_+/=-]{40,}/g, "***").slice(0, 120);
         throw new Error(`${cfg.label}${step}请求网络错误：${error?.name || "fetch"}${cause ? `（${cause}）` : ""}`);
       }
@@ -1118,6 +1157,7 @@ export async function handleCloudPanAction({
 export const cloudPanTestSupport = {
   decodePayload,
   encodePayload,
+  normalizeCloudCookie,
   normalizeShareURL,
   quarkCacheDirectoryName,
   quarkPlaybackHeaders,

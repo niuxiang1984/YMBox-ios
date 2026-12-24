@@ -755,6 +755,76 @@ test("Quark push detail retries share reads anonymously when cookie fetch throws
   assert.match(result.list[0].vod_play_url, /窗外\.flac\$/);
 });
 
+test("cookie normalization splits newline-joined pairs and never returns a header-invalid raw string", () => {
+  const normalize = cloudPanTestSupport.normalizeCloudCookie;
+  // Config-centre shape behind the 2026-12-25 push failure:
+  // pairs joined by newlines, one value carrying embedded
+  // newlines. The whole string used to survive untouched and
+  // fetch rejected it at file/sort (Headers.append TypeError)
+  // while anonymous share reads still listed episodes.
+  assert.equal(
+    normalize("__pus=abc\n__puus=def\nlastValid=https://pan.quark.cn\nhttps://pan.quark.cn\nhttps://pan.quark.cn"),
+    "__pus=abc; __puus=def; lastValid=https://pan.quark.cn"
+  );
+  assert.equal(normalize("__pus=abc; bad=中文\nvalue"), "__pus=abc");
+  assert.equal(normalize('{"__pus":"abc","__puus":"def"}'), "__pus=abc; __puus=def");
+  // Nothing valid: empty (clear login error), never the raw bytes.
+  assert.equal(normalize("中文\nhttps://pan.quark.cn"), "");
+  assert.equal(normalize(""), "");
+});
+
+test("Quark push play sends a newline-free cookie to file/sort", async () => {
+  const seenCookies = [];
+  const fetchValue = async (url, options) => {
+    const value = new URL(url);
+    seenCookies.push(options.headers.cookie || "");
+    // Real fetch rejects newline header values outright.
+    if (/[\r\n]/.test(options.headers.cookie || "")) {
+      throw new TypeError('Headers.append: "lastValid=https://pan.quark.cn\nhttps://pan.quark.cn"');
+    }
+    if (value.pathname.endsWith("/file/sort")) {
+      return jsonResponse({ code: 0, data: { list: [] } });
+    }
+    if (value.pathname.endsWith("/file")) {
+      return jsonResponse({ code: 0, data: { fid: "cache-directory" } });
+    }
+    if (value.pathname.endsWith("/share/sharepage/save")) {
+      return jsonResponse({ code: 0, data: { task_id: "save-task" } });
+    }
+    if (value.pathname.endsWith("/task")) {
+      return jsonResponse({ code: 0, data: { save_as: { save_as_top_fids: ["saved-file"] } } });
+    }
+    if (value.pathname.endsWith("/file/v2/play")) {
+      return jsonResponse({ code: 0, data: { video_list: [
+        { resolution: "high", video_info: { url: "https://video.quark.cn/high.mp4" } }
+      ] } });
+    }
+    throw new Error(`Unexpected Quark request: ${value}`);
+  };
+  const episodeID = cloudPanTestSupport.encodePayload({
+    provider: "quark",
+    shareId: "demo",
+    stoken: "share-token",
+    fileId: "shared-file",
+    fileToken: "shared-file-token"
+  });
+  const result = await handleCloudPanAction({
+    action: "player",
+    argumentsValue: { flag: "夸克网盘-普画", id: episodeID, vipFlags: [] },
+    cloud: {},
+    credentials: {
+      quarkCookie: "__pus=abc\n__puus=def\nlastValid=https://pan.quark.cn\nhttps://pan.quark.cn"
+    },
+    fetchValue
+  });
+  assert.equal(result.url, "https://video.quark.cn/high.mp4");
+  assert.ok(seenCookies.length > 0);
+  assert.ok(seenCookies.every((cookie) => !/[\r\n]/.test(cookie)));
+  assert.match(seenCookies[0], /__pus=abc/);
+  // Playback header for a Quark domain is newline-free too.
+  assert.ok(!/[\r\n]/.test(result.header.cookie || ""));
+});
+
 test("Quark detail replaces an expired indexed share with a working same-title share", async () => {
   const requests = [];
   const fetchValue = async (url, options) => {

@@ -1093,6 +1093,23 @@ class DetailViewModel: ObservableObject {
         let flag = selectedFlag
         let index = selectedEpisodeIndex
         let key = preparedKey(flag: flag, index: index, episodeID: episode.url)
+        // 极速详情预载连解析都停（2026-12-25 直交
+        // 仍败后查解析链多拉）：旧版详情预载先解析
+        // （蜘蛛 play 内转存/转码一轮）再跳过备机只
+        // 登记，登记又不可消费、点播必重解析，纯多
+        // 一轮解析可能轮换签名/cookie。实验期极速线
+        // 详情不预载，点播只解析一次直交。
+        if flag.contains("极速") {
+            guard detailPreloadArmedKey != key else { return }
+            if let oldKey = detailPreloadArmedKey {
+                prepareTasks[oldKey]?.cancel()
+            }
+            detailPreloadTask?.cancel()
+            detailPreloadArmedKey = key
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "详情预载跳过 第\(index + 1)集 极速实验不预解析 点播单解析直交")
+            return
+        }
         if let prepared = preparedPlaybacks[key] {
             // 续播点后到（详情先按片头预热、历史状态
             // 随后恢复续播）：备机起播点与续播点差
