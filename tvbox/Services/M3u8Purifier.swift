@@ -121,10 +121,40 @@ enum M3u8Purifier {
                 return (urlString, 0)
             }
             // 302 落点作相对分片基准（同代理层口径）。
-            return process(url: variantFinal,
-                           content: variantContent, fallback: urlString)
+            let result = process(url: variantFinal,
+                                 content: variantContent,
+                                 fallback: urlString)
+            if result.seedable {
+                // master 与变体分别种各自键：代理
+                // serve master 命中免二拉，引擎选
+                // 首变体时变体键也命中；不把 master
+                // 降成首变体表（码率选择权归引擎，
+                // 与净化前一致）。base 各为其 302 落点。
+                await PrebufferCacheService.shared
+                    .seedPlaylistCache(
+                        upstream: urlString, headers: headers,
+                        text: content, base: finalURL)
+                await PrebufferCacheService.shared
+                    .seedPlaylistCache(
+                        upstream: variant.absoluteString,
+                        headers: headers,
+                        text: variantContent, base: variantFinal)
+            }
+            return (result.url, result.removed)
         }
-        return process(url: finalURL, content: content, fallback: urlString)
+        let result = process(url: finalURL, content: content,
+                             fallback: urlString)
+        if result.seedable {
+            // 无广告原文种代理缓存：随后套代理 serve
+            // 直接命中，免代理二拉同一 playlist
+            // （base=净化拉取 302 落点，键=headers
+            // 指纹同代理会话口径）。
+            await PrebufferCacheService.shared
+                .seedPlaylistCache(
+                    upstream: urlString, headers: headers,
+                    text: content, base: finalURL)
+        }
+        return (result.url, result.removed)
     }
 
     private static func fetch(url: URL, headers: [String: String])
@@ -190,16 +220,20 @@ enum M3u8Purifier {
         return (purified, engine.removedCount)
     }
 
+    /// seedable=确无广告剔除（原文可种代理缓存）；
+    /// 有剔除但写文件失败回退原地址时 seedable
+    /// 为 false，不把含广告原文种进代理。
     private static func process(url: URL, content: String,
-                                fallback: String) -> (url: String, removed: Int) {
+                                fallback: String)
+        -> (url: String, removed: Int, seedable: Bool) {
         let (purified, removed) = purifiedContent(url: url, content: content)
         guard removed > 0 else {
-            return (fallback, 0)
+            return (fallback, 0, true)
         }
         // 写本地文件喂内核；分片/key 已是绝对地址。
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("M3u8Purify", isDirectory: true)
-        guard let dir else { return (fallback, 0) }
+        guard let dir else { return (fallback, 0, false) }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         // 文件名用地址 SHA256：hashValue 每进程随机且可撞，
         // 撞名会把别的集的净化 playlist 喂给本集。
@@ -209,9 +243,9 @@ enum M3u8Purifier {
         guard (try? purified.write(to: file, atomically: true, encoding: .utf8)) != nil,
               let written = try? String(contentsOf: file, encoding: .utf8),
               written.hasPrefix("#EXTM3U") else {
-            return (fallback, 0)
+            return (fallback, 0, false)
         }
-        return (file.absoluteString, removed)
+        return (file.absoluteString, removed, false)
     }
 }
 

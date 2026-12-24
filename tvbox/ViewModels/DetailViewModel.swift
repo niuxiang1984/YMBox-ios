@@ -195,6 +195,12 @@ class DetailViewModel: ObservableObject {
         var preparedAt = Date()
     }
     private var preparedPlaybacks: [String: PreparedPlayback] = [:]
+    /// 首段/续拉进度暂存（key 同 preparedKey）：登记
+    /// 被消费判定/过期等路径删掉时进度回写不丢，
+    /// 登记重建/可消费判定取 max(登记, 暂存)。
+    /// 旧版回写 guard 登记存在直接丢弃，轮询永不
+    /// 可消费必等满 8 秒（见 consume 0KB 分支）。
+    private var pendingPreparedFetchedBytes: [String: Int] = [:]
     private var detailPreloadTask: Task<Void, Never>?
     private var detailPreloadArmedKey: String?
     private var nextPreloadTask: Task<Void, Never>?
@@ -844,6 +850,28 @@ class DetailViewModel: ObservableObject {
         // 空转（诊断独家2 转一圈仍 Cannot Open），直接
         // 换线。猫源保留完整失败链。
         let collection = isCollectionSource
+        // 夸克极速签名分片被拒（seg400）时同址/绕代理/
+        // 重解析都是同一上游签名口径，真机 #01 三档
+        // 全 400、#02 同 cookie 同后缀出画（2026-12-24
+        // 16:23《心诉》），逐档空转约 50 秒才轮到换线。
+        // 有未试兄弟极速线时跳三档直切兄弟线；无兄弟
+        // 线保留完整失败链。
+        let quarkFastSibling = !collection
+            && (rawPlayURL.map {
+                PrebufferCacheService.isQuarkSignedHLS($0)
+            } ?? false)
+            && info.playFlags.contains {
+                $0 != selectedFlag
+                    && $0.contains("极速")
+                    && !autoSwitchTriedFlags.contains($0)
+            }
+        if quarkFastSibling {
+            cacheRetryTried = true
+            directRetryTried = true
+            rawRetryTried = true
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "极速分片被拒 跳同址/绕代理/重解析 直切兄弟极速线")
+        }
         if !collection, allowSameAddressRetry,
            retrySameAddressViaCache(
                progress: max(currentPlaybackSeconds(), 0)) {
@@ -1092,16 +1120,18 @@ class DetailViewModel: ObservableObject {
         detailPreloadTask?.cancel()
         detailPreloadArmedKey = key
         detailPreloadTask = Task { [weak self] in
-            // 防抖：详情上屏后线路/集/续播状态常在数百毫秒
-            // 内连变，等稳定后再触发，只预载将要点播的集。
-            try? await Task.sleep(nanoseconds: 700_000_000)
+            // 防抖 0.3 秒（原 0.7）：详情上屏后线路/集/
+            // 续播状态常在数百毫秒内连变，等稳定后再
+            // 触发，只预载将要点播的集；0.7 纯等无收益，
+            // 换目标有 armedKey 守卫+旧任务取消兜底。
+            try? await Task.sleep(nanoseconds: 300_000_000)
             guard let self, !Task.isCancelled,
                   self.detailPreloadArmedKey == key,
                   !self.isPlaying,
                   self.selectedFlag == flag,
                   self.selectedEpisodeIndex == index else { return }
             AppDiagnosticStore.shared.appendPreloadNote(
-                "详情预载触发 第\(index + 1)集 档位\(mode) 线路\(flag) 详情备机预热")
+                "详情预载触发 第\(index + 1)集 防抖0.3s 档位\(mode) 线路\(flag) 详情备机预热")
             self.startWatchPreloadReady(
                 key: key, index: index, source: "详情预载",
                 requirePlayingPrevious: false)
@@ -1554,6 +1584,8 @@ class DetailViewModel: ObservableObject {
         let startedAt = Date()
         let key = preparedKey(flag: flag, index: index, episodeID: episodeID)
         guard preparedPlaybacks[key] == nil else { return true }
+        // 新一轮预备清旧进度暂存，防旧字节冒充本轮。
+        pendingPreparedFetchedBytes.removeValue(forKey: key)
         // 百分比模型：详情备机完成置 100%；下一集
         // 限速预拉字节推进、拉满置 100% 变绿；
         // 解析失败/取消清除。
@@ -1572,6 +1604,7 @@ class DetailViewModel: ObservableObject {
                preparedPlaybacks[key]?.fetchedBytes == 0,
                preparedPlaybacks[key]?.prewarmed != true {
                 preparedPlaybacks.removeValue(forKey: key)
+                pendingPreparedFetchedBytes.removeValue(forKey: key)
             }
         }
         // 串行队列闸门：解析期间新一轮预缓存挂起
@@ -1653,18 +1686,6 @@ class DetailViewModel: ObservableObject {
                         cacheIdentity: preparedIdentity) {
             finalURL = proxied
         }
-        // 登记后立即暖 playlist（不拉分片）：地址
-        // 最新鲜时上游拉取入缓存，静默 5 秒后首段/
-        // 备机命中；旧版静默后首拉 getM3u8 签名已
-        // 老化恒回 HTML、预载 0KB（2026-12-24 热播）。
-        // 夸克极速不暖：多拉一次签名 playlist 可能
-        // 消费签名（1df 无暖能播，见 isQuarkSignedHLS）。
-        if PrebufferCacheService.isOwnProxyURL(finalURL),
-           PrebufferCacheService.isHLSContent(finalURL),
-           !PrebufferCacheService.isQuarkSignedHLS(resolvedURL) {
-            _ = await PrebufferCacheService.shared
-                .warmPlaylist(proxyURLString: finalURL)
-        }
         // 直链预载也走本机 direct 代理：片头/片尾缓存由
         // 代理喂引擎，load 不等网盘。代理起不来回退直连
         // （只备地址，诊断明说）。
@@ -1703,7 +1724,8 @@ class DetailViewModel: ObservableObject {
             playURL: finalURL, headers: headers, subtitles: subtitles,
             notice: notice, spiderQualityOptions: spiderQuality,
             qualityBaseURL: resolvedURL, diagnostic: diagnostic,
-            artworkURL: artworkURL, fetchedBytes: 0,
+            artworkURL: artworkURL,
+            fetchedBytes: pendingPreparedFetchedBytes[key] ?? 0,
             standbyStartPosition: standbyStart,
             localProxy: localProxy)
         if preparedPlaybacks.count > 4 {
@@ -1714,6 +1736,26 @@ class DetailViewModel: ObservableObject {
             AppDiagnosticStore.shared.appendPreloadNote(
                 "\(source)预热失败 第\(index + 1)集 地址无效")
             return false
+        }
+        // 登记后 warm 后台跑、不挡登记/串行链：地址
+        // 最新鲜时上游拉 playlist 入代理缓存（不拉
+        // 分片），静默 5 秒后首段/备机命中；旧版
+        // await 暖完才登记，慢上游最长挡 15 秒，
+        // 点播轮询连登记都看不见。后台暖与备机/
+        // 首段同拉 playlist 由代理单飞合并只拉
+        // 一次上游（见 respond playlistInFlight）。
+        // 夸克极速不暖：多拉一次签名 playlist 可能
+        // 消费签名（1df 无暖能播，见 isQuarkSignedHLS）。
+        if PrebufferCacheService.isOwnProxyURL(finalURL),
+           PrebufferCacheService.isHLSContent(finalURL),
+           !PrebufferCacheService.isQuarkSignedHLS(resolvedURL) {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "\(source)warm后台启动 第\(index + 1)集 已登记不挡串行链 超时5s")
+            let warmURL = finalURL
+            Task {
+                _ = await PrebufferCacheService.shared
+                    .warmPlaylist(proxyURLString: warmURL)
+            }
         }
         let kind = PrebufferCacheService.isHLSContent(resolvedURL)
             ? "HLS" : "直链"
@@ -1743,13 +1785,18 @@ class DetailViewModel: ObservableObject {
             let reportProgress: @Sendable (Int, Int64) -> Void = {
                 [weak self] bytes, total in
                 Task { @MainActor in
-                    guard let self,
-                          self.preparedPlaybacks[key] != nil
-                    else { return }
-                    if bytes > (self.preparedPlaybacks[key]?
-                        .fetchedBytes ?? 0) {
-                        self.preparedPlaybacks[key]?
-                            .fetchedBytes = bytes
+                    guard let self else { return }
+                    // 登记不在也暂存进度：旧版 guard 登记
+                    // 存在直接丢弃，登记被删后首段进度
+                    // 永不回写、轮询必等满 8 秒。
+                    if bytes > (self.pendingPreparedFetchedBytes[key]
+                        ?? 0) {
+                        self.pendingPreparedFetchedBytes[key] = bytes
+                    }
+                    if var prepared = self.preparedPlaybacks[key],
+                       bytes > prepared.fetchedBytes {
+                        prepared.fetchedBytes = bytes
+                        self.preparedPlaybacks[key] = prepared
                     }
                     PreloadProgressModel.shared.update(
                         key: key,
@@ -1768,11 +1815,13 @@ class DetailViewModel: ObservableObject {
             let reportContinuation: @Sendable (Int, Int64) -> Void = {
                 [weak self] bytes, total in
                 Task { @MainActor in
-                    guard let self,
-                          var prepared =
-                            self.preparedPlaybacks[key]
-                    else { return }
-                    if bytes > prepared.fetchedBytes {
+                    guard let self else { return }
+                    if bytes > (self.pendingPreparedFetchedBytes[key]
+                        ?? 0) {
+                        self.pendingPreparedFetchedBytes[key] = bytes
+                    }
+                    if var prepared = self.preparedPlaybacks[key],
+                       bytes > prepared.fetchedBytes {
                         prepared.fetchedBytes = bytes
                         self.preparedPlaybacks[key] = prepared
                     }
@@ -1869,6 +1918,8 @@ class DetailViewModel: ObservableObject {
             // Swift exclusivity 运行时 abort（swift_beginAccess，
             // 2026-12-22 15:00 诊断信号栈定性：首段完成
             // 延后窗内、挂备机前必崩，与并发无关）。
+            pendingPreparedFetchedBytes[key] = max(
+                pendingPreparedFetchedBytes[key] ?? 0, fetched)
             if var prepared = preparedPlaybacks[key] {
                 prepared.prewarmed = false
                 prepared.fetchedBytes =
@@ -1955,6 +2006,8 @@ class DetailViewModel: ObservableObject {
                 limit: continuationTarget,
                 report: reportContinuation)
             BackgroundKeepAlive.shared.end(.preload)
+            pendingPreparedFetchedBytes[key] = max(
+                pendingPreparedFetchedBytes[key] ?? 0, continued)
             if var prepared = preparedPlaybacks[key] {
                 prepared.fetchedBytes =
                     max(prepared.fetchedBytes, continued)
@@ -2113,6 +2166,7 @@ class DetailViewModel: ObservableObject {
         nextPreloadArmedKey = nil
         if clearPrepared {
             preparedPlaybacks = [:]
+            pendingPreparedFetchedBytes = [:]
             nextPreloadZeroKBKey = nil
             nextPreloadZeroKBReprepares = 0
             nextPreloadZeroKBGaveUpKey = nil
@@ -2215,7 +2269,11 @@ class DetailViewModel: ObservableObject {
                 }
                 guard let self, !Task.isCancelled,
                       self.playbackResolveToken == token else { return }
-                if self.consumePreparedIfFresh(key: key, reason: reason) {
+                // 轮询收尾强制删死登记：等满/在途结束仍
+                // 0KB 不再保留，否则残留登记挡后续重备。
+                if self.consumePreparedIfFresh(
+                    key: key, reason: reason,
+                    keepRegistrationIfInflight: false) {
                     return
                 }
                 _ = inflight
@@ -2271,15 +2329,18 @@ class DetailViewModel: ObservableObject {
             return true
         }
         return Self.preparedIsConsumable(
-            fetchedBytes: prepared.fetchedBytes,
+            fetchedBytes: max(
+                prepared.fetchedBytes,
+                pendingPreparedFetchedBytes[key] ?? 0),
             ageSeconds: Date().timeIntervalSince(
                 prepared.preparedAt))
     }
 
     /// 预载命中消费：地址已解析/净化/代理改写、片头已落盘，
     /// 直接起播不重复解析。过期（>30 分钟）不消费返回 false。
-    private func consumePreparedIfFresh(key: String,
-                                        reason: String) -> Bool {
+    private func consumePreparedIfFresh(
+        key: String, reason: String,
+        keepRegistrationIfInflight: Bool = true) -> Bool {
         if let prepared = preparedPlaybacks[key],
            Date().timeIntervalSince(prepared.preparedAt) >= 1800 {
             AppDiagnosticStore.shared.appendPreloadNote(
@@ -2287,7 +2348,12 @@ class DetailViewModel: ObservableObject {
             preparedPlaybacks.removeValue(forKey: key)
             return false
         }
-        guard let prepared = preparedPlaybacks[key] else { return false }
+        guard var prepared = preparedPlaybacks[key] else { return false }
+        // 有效已拉量取登记与进度暂存 max：登记曾被
+        // 删/进度回写迟到时不误判 0KB。
+        prepared.fetchedBytes = max(
+            prepared.fetchedBytes,
+            pendingPreparedFetchedBytes[key] ?? 0)
         // 备机已失败的预备地址不消费：一次性地址
         // 已被备机消费，正式同址 load 必 404，
         // 判未命中直接重新解析（重试点播才播的根）。
@@ -2310,9 +2376,21 @@ class DetailViewModel: ObservableObject {
                for: prepared.playURL),
            !AetherPlayerSessionController.standbyInFlight(
                for: prepared.playURL) {
+            // 在途预备不删登记：旧版此处删登记，随后
+            // 在途轮询查不到登记、首段进度回写被
+            // guard 丢弃，永不可消费必等满 8 秒再
+            // 正式解析。保留登记等首段落盘即消费；
+            // 无在途任务才是死预备，删登记重解析。
+            if keepRegistrationIfInflight,
+               prepareTasks[key] != nil {
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "预载0KB登记保留在途轮询 第\(selectedEpisodeIndex + 1)集 来源\(reason) 首段落盘即消费")
+                return false
+            }
             AppDiagnosticStore.shared.appendPreloadNote(
                 "预载未备成不消费 第\(selectedEpisodeIndex + 1)集 预拉0KB无备机 来源\(reason) 重新解析")
             preparedPlaybacks.removeValue(forKey: key)
+            pendingPreparedFetchedBytes.removeValue(forKey: key)
             return false
         }
         AppDiagnosticStore.shared.appendPreloadNote(
@@ -2323,6 +2401,7 @@ class DetailViewModel: ObservableObject {
         prepareTasks[key]?.cancel()
         prepareTasks.removeValue(forKey: key)
         preparedPlaybacks.removeValue(forKey: key)
+        pendingPreparedFetchedBytes.removeValue(forKey: key)
         PreloadProgressModel.shared.clear(key: key)
         lastConsumedPrepared = (key, prepared)
         lastPreloadHitKey = key

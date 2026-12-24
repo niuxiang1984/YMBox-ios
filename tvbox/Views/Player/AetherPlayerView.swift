@@ -416,6 +416,31 @@ final class AetherPlayerSessionController: ObservableObject {
     private var switchStartedAt: Date?
     private var switchPath = ""
     private var firstFrameWatchdogTask: Task<Void, Never>?
+    /// 首帧后迟到 error 宽限观察（首播闪黑屏攒修）：
+    /// 首帧已出且进度刚在推进时 error 迟到，先观察
+    /// 数秒不拆 surface/不上报宿主；时钟持续推进或
+    /// phase 回 playing 吞瞬时 error，进度冻结/phase
+    /// 持续 error/领先耗尽才进原失败链延迟重试。
+    /// 代次绑定防串集，重复 error 只计数不重起观察。
+    private var lateErrorGraceTask: Task<Void, Never>?
+    private var lateErrorGraceGeneration = -1
+    private var lateErrorGraceStartedAt: Date?
+    private var lateErrorGraceBaselinePosition: Double = 0
+    private var lateErrorGraceSuppressedCount = 0
+    /// 宽限吞后复查：时钟靠缓冲领先滑行数秒后冻结
+    /// 的真死亡，观察窗内看似持续推进会被吞，吞后
+    /// 8 秒复查一次，冻结且 phase 未回 playing 则
+    /// 带原 message 进失败链，不留卡死无重试。
+    private var lateErrorRecheckTask: Task<Void, Never>?
+    private var lateErrorRecheckGeneration = -1
+    private var lateErrorRecheckBaselinePosition: Double = 0
+    /// 进度推进戳：时钟每推进 0.25 媒体秒刷新时刻，
+    /// 宽限门认「最近 3 秒内真推进过」，不认 isPlaying
+    /// 标志（error sink 先清它）。seek/新代次重置，
+    /// 防旧集/跳跃位置冒充推进；首帧时刻种子一戳，
+    /// 只开观察门，吞不吞仍看观察期持续推进。
+    private var progressAdvanceBaselinePosition: Double?
+    private var lastProgressAdvanceAt: Date?
     /// 切集后自动播放看门狗：接管/正式 load 后 wantsPlay
     /// 为真却仍暂停时重申 play，防卡 00:00 等用户点。
     private var switchPlayWatchdogTask: Task<Void, Never>?
@@ -1286,6 +1311,9 @@ final class AetherPlayerSessionController: ObservableObject {
             applyPlaybackRate()
             return
         }
+        // 新 play（非同址复用）：旧集宽限观察作废，
+        // 防观察任务跨集吞/报新集失败。
+        cancelLateErrorGrace(reason: "新play")
         // 自动切集判定（领先门只拦自动）：ended 标记
         // 优先；片尾跳过走 PlayerView onPlaybackEnded
         // 不经 ended 标记，靠旧集剩余进片尾窗启发式
@@ -1528,6 +1556,9 @@ final class AetherPlayerSessionController: ObservableObject {
         didReportFailure = false
         didReportEnded = false
         lastEndedReportAt = .distantPast
+        cancelLateErrorGrace(reason: "备机接管新代次")
+        progressAdvanceBaselinePosition = nil
+        lastProgressAdvanceAt = nil
         playbackError = nil
         isPreparing = false
         bufferedSeconds = nil
@@ -1655,6 +1686,9 @@ final class AetherPlayerSessionController: ObservableObject {
         didReportFailure = false
         didReportEnded = false
         lastEndedReportAt = .distantPast
+        cancelLateErrorGrace(reason: "正式load新代次")
+        progressAdvanceBaselinePosition = nil
+        lastProgressAdvanceAt = nil
         playbackError = nil
         isPreparing = true
         isPlaying = false
@@ -1865,11 +1899,25 @@ final class AetherPlayerSessionController: ObservableObject {
             guard let self, !Task.isCancelled,
                   self.loadGeneration == generation, self.isOwner
             else { return }
+            // 认引擎首帧本身，不只认记录代次：sink 时序
+            // 吞掉首帧信号时记录代次未对齐，旧版把已出
+            // 画判起播超时走失败链拆 surface 闪黑。引擎
+            // 已出首帧则补记（不种子推进戳，推进与否
+            // 认时钟实测）并放行；真无进展起播仍有宿主
+            // 25 秒进度看门狗兜底。
+            let engineFirstFrame =
+                self.engine?.hasFirstFrameReadyForDisplay ?? false
+            let recordedFirstFrame =
+                self.firstFrameRecordedGeneration == generation
+            let shouldReport = self.wantsPlay && !self.currentIsLive
+                && !recordedFirstFrame && !engineFirstFrame
+                && !self.isPlaying
             CrashLogStore.breadcrumb(
-                "首帧看门狗判定 \(Self.breadcrumbEpisodeText) gen=\(generation) wantsPlay\(self.wantsPlay) 直播\(self.currentIsLive) 首帧已记\(self.firstFrameRecordedGeneration == generation) isPlaying\(self.isPlaying) 判定\(self.wantsPlay && !self.currentIsLive && self.firstFrameRecordedGeneration != generation && !self.isPlaying ? "报起播超时" : "放行")")
-            guard self.wantsPlay, !self.currentIsLive,
-                  self.firstFrameRecordedGeneration != generation,
-                  !self.isPlaying else { return }
+                "首帧看门狗判定 \(Self.breadcrumbEpisodeText) gen=\(generation) wantsPlay\(self.wantsPlay) 直播\(self.currentIsLive) 首帧已记\(recordedFirstFrame) 引擎首帧\(engineFirstFrame) isPlaying\(self.isPlaying) 判定\(shouldReport ? "报起播超时" : (engineFirstFrame && !recordedFirstFrame ? "放行补记首帧" : "放行"))")
+            if engineFirstFrame, !recordedFirstFrame {
+                self.recordFirstFrame(seedProgressAdvance: false)
+            }
+            guard shouldReport else { return }
             self.reportFailure(
                 message: "起播超时（\(watchdogSeconds) 秒无首帧），已自动重试")
         }
@@ -1992,6 +2040,7 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 正式 load 同机换源；迟到 ended 封死防重复切集。
     func pauseForEpisodeSwitch() {
         guard isOwner else { return }
+        cancelLateErrorGrace(reason: "切集保帧")
         switchPlayWatchdogTask?.cancel()
         switchPlayWatchdogTask = nil
         wantsPlay = false
@@ -2007,6 +2056,9 @@ final class AetherPlayerSessionController: ObservableObject {
             reason: "退出播放器", formalPlaybackEnded: true)
         continuousCacheURL = nil
         cachedFractions = []
+        cancelLateErrorGrace(reason: "退出播放器")
+        progressAdvanceBaselinePosition = nil
+        lastProgressAdvanceAt = nil
         loadTask?.cancel(); loadTask = nil
         firstFrameWatchdogTask?.cancel(); firstFrameWatchdogTask = nil
         switchPlayWatchdogTask?.cancel(); switchPlayWatchdogTask = nil
@@ -2391,6 +2443,9 @@ final class AetherPlayerSessionController: ObservableObject {
             // 缓冲/探活中 isPlaying 仍 false：按意图暂停，
             // 旧版再点只重复 play，暂停/播放都无用。
             wantsPlay = false
+            // 用户暂停：宽限观察作废，不在暂停态进失败
+            // 链重载；恢复播放后引擎再报 error 重新判定。
+            cancelLateErrorGrace(reason: "用户暂停")
             foregroundRecoveryTask?.cancel()
             foregroundRecoveryTask = nil
             foregroundRecoveryStartedAt = nil
@@ -2420,6 +2475,21 @@ final class AetherPlayerSessionController: ObservableObject {
         let target = durationSeconds > 0 ? min(max(seconds, 0), durationSeconds) : max(seconds, 0)
         currentTimeSeconds = target
         subtitleSourceTime = target
+        // seek 跳跃不算推进：推进戳重置，宽限观察中
+        // 则以落点重基线并重新计时，按落点后推进判定。
+        progressAdvanceBaselinePosition = target
+        lastProgressAdvanceAt = nil
+        if lateErrorGraceTask != nil,
+           lateErrorGraceGeneration == loadGeneration {
+            lateErrorGraceBaselinePosition = target
+            lateErrorGraceStartedAt = Date()
+            CrashLogStore.breadcrumb(
+                "迟到error宽限seek重基线 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration) 目标\(Self.safeSeconds(target))s")
+        }
+        if lateErrorRecheckTask != nil,
+           lateErrorRecheckGeneration == loadGeneration {
+            lateErrorRecheckBaselinePosition = target
+        }
         // seek 健康度清零：bufferedSeconds 还是旧位置，
         // 不清则上报缓冲领先 0、预缓存被误判让路降速，
         // 滑到新位置缓存很慢。清零后 ahead=未知不让路，
@@ -3319,6 +3389,21 @@ final class AetherPlayerSessionController: ObservableObject {
             .sink { [weak self] time in
                 guard let self, self.isOwner, time.isFinite, time >= 0
                 else { return }
+                // 进度推进戳（迟到 error 宽限门）：0.25
+                // 媒体秒步进刷新；回退（seek/换集）只重
+                // 基线不盖戳，暂停期时钟移动不盖戳。
+                if let baseline = self.progressAdvanceBaselinePosition {
+                    if time < baseline - 1 {
+                        self.progressAdvanceBaselinePosition = time
+                    } else if time >= baseline + 0.25 {
+                        self.progressAdvanceBaselinePosition = time
+                        if self.wantsPlay {
+                            self.lastProgressAdvanceAt = Date()
+                        }
+                    }
+                } else {
+                    self.progressAdvanceBaselinePosition = time
+                }
                 // 耗电: AE 时钟高频推送, @Published 逐 tick 驱动
                 // chrome 整页重渲染。进度发布 0.2s 步进、进度
                 // 回调 1s 节流(近尾/预载触发点不节流)。
@@ -3756,11 +3841,21 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 起播分段计时进诊断：解析/净化代理段由详情页写入
     /// startupTimingNote，探活耗时在解析诊断里，这里补
     /// load 调用→load 返回→首帧，真机可定位慢在哪一段。
-    private func recordFirstFrame() {
+    private func recordFirstFrame(
+        seedProgressAdvance: Bool = true
+    ) {
         guard let loadStartedAt,
               firstFrameRecordedGeneration != loadGeneration else { return }
         firstFrameRecordedGeneration = loadGeneration
         firstFrameURLString = currentURLString
+        // 首帧种子推进戳：首帧后 0.25 媒体秒内迟到
+        // error 也能进宽限观察（吞与否看观察期持续
+        // 推进，不凭种子放行）。看门狗迟到补记不种子，
+        // 防无进展起播被误认推进中。
+        if seedProgressAdvance, wantsPlay {
+            progressAdvanceBaselinePosition = currentTimeSeconds
+            lastProgressAdvanceAt = Date()
+        }
         let now = Date()
         CrashLogStore.breadcrumb(
             "首帧 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration) 路径\(switchPath) 播放点\(Self.safeSeconds(currentTimeSeconds))s 缓冲到\(engine.map { Self.safeSeconds($0.clock.bufferedPosition) } ?? 0)s load后\(Int(now.timeIntervalSince(loadStartedAt) * 1000))ms")
@@ -3796,7 +3891,243 @@ final class AetherPlayerSessionController: ObservableObject {
         }
     }
 
+    /// 失败入口：先记入口面包屑判层，再分流。首帧
+    /// 已出（记录代次或引擎首帧）且进度最近 3 秒内
+    /// 真推进过、用户意图播放、非直播的迟到 error
+    /// 进宽限观察，不立即上报宿主（宿主同址重试
+    /// stop+重建 surface 原进度续播即首播闪黑）；
+    /// 其余（首帧未到/进度早冻结/直播/暂停）原失败
+    /// 链不变。宽限中重复 error 只计数，不重起观察、
+    /// 不刷面包屑；已上报过的失败重复进入静默忽略。
     private func reportFailure(message: String) {
+        if lateErrorGraceTask != nil,
+           lateErrorGraceGeneration == loadGeneration {
+            lateErrorGraceSuppressedCount += 1
+            return
+        }
+        guard !didReportFailure else { return }
+        // 新失败集 supersede 吞后复查，判定以本次为准。
+        lateErrorRecheckTask?.cancel()
+        lateErrorRecheckTask = nil
+        lateErrorRecheckGeneration = -1
+        let generation = loadGeneration
+        let firstFrameRecorded =
+            firstFrameRecordedGeneration == generation
+        let engineFirstFrame =
+            engine?.hasFirstFrameReadyForDisplay ?? false
+        let advanceAge = lastProgressAdvanceAt.map {
+            Date().timeIntervalSince($0)
+        }
+        let graceEligible = !currentIsLive && wantsPlay
+            && (firstFrameRecorded || engineFirstFrame)
+            && (advanceAge.map { $0 <= 3 } ?? false)
+        let buffered = engine?.clock.bufferedPosition ?? 0
+        let lead = buffered.isFinite
+            ? buffered - currentTimeSeconds : 0
+        let kind = engine?.errorInfo.map { "\($0.kind)" } ?? "无"
+        CrashLogStore.breadcrumb(
+            "reportFailure入口 \(Self.breadcrumbEpisodeText) gen=\(generation) 首帧已记\(firstFrameRecorded) 引擎首帧\(engineFirstFrame) isPlaying\(isPlaying) wantsPlay\(wantsPlay) state=\(engine.map { "\($0.state)" } ?? "无") phase=\(engine.map { "\($0.playbackPhase)" } ?? "无") 进度\(Self.safeSeconds(currentTimeSeconds))s 缓冲到\(Self.safeSeconds(buffered))s 领先\(Int(min(max(lead, -86_400), 86_400)))s load后\(loadStartedAt.map { "\(Int(Date().timeIntervalSince($0) * 1000))ms" } ?? "未知") 路径\(switchPath) 最近推进\(advanceAge.map { "\(Int($0 * 1000))ms前" } ?? "无") kind=\(kind) 判定\(graceEligible ? "迟到error宽限观察" : "原失败链") message[\(String(message.prefix(120)))]")
+        if graceEligible {
+            beginLateErrorGrace(
+                message: message, generation: generation)
+            return
+        }
+        reportFailureNow(message: message)
+    }
+
+    /// 宽限观察：0.5 秒轮询至多 4 秒，期间不拆
+    /// surface、不写 playbackError、不上报宿主。
+    /// 吞判定：观察满 2 秒且（时钟持续推进≥1.5 媒体
+    /// 秒且最近推进新鲜，或 phase/state 回 playing
+    /// 且已推进≥0.5 秒）；到期 phase/state playing
+    /// 或持续推进同样吞。判死：满 2.5 秒进度基本没
+    /// 动（<0.25 秒）且领先耗尽或 phase 持续 error
+    /// 提前进失败链；到期未达吞判定进失败链。真中途
+    /// 死亡只是延迟至多 4 秒重试，不被无条件忽略。
+    private func beginLateErrorGrace(
+        message: String, generation: Int
+    ) {
+        lateErrorGraceGeneration = generation
+        lateErrorGraceStartedAt = Date()
+        let clock = engine?.clock.currentTime ?? currentTimeSeconds
+        lateErrorGraceBaselinePosition = clock.isFinite
+            ? clock : currentTimeSeconds
+        lateErrorGraceSuppressedCount = 0
+        lateErrorGraceTask?.cancel()
+        lateErrorGraceTask = Task { @MainActor [weak self] in
+            while true {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, !Task.isCancelled,
+                      self.loadGeneration == generation,
+                      self.lateErrorGraceGeneration == generation,
+                      self.isOwner else { return }
+                guard self.wantsPlay else {
+                    self.cancelLateErrorGrace(reason: "用户暂停")
+                    return
+                }
+                let startedAt = self.lateErrorGraceStartedAt ?? Date()
+                let elapsed = Date().timeIntervalSince(startedAt)
+                let clock = self.engine?.clock.currentTime
+                    ?? self.currentTimeSeconds
+                let advanced = clock.isFinite
+                    ? clock - self.lateErrorGraceBaselinePosition : 0
+                let phasePlaying = self.engine.map { engine in
+                    if case .playing = engine.playbackPhase {
+                        return true
+                    }
+                    return false
+                } ?? false
+                let statePlaying = self.engine.map { engine in
+                    if case .playing = engine.state { return true }
+                    return false
+                } ?? false
+                let phaseError = self.engine.map { engine in
+                    if case .error = engine.playbackPhase {
+                        return true
+                    }
+                    return false
+                } ?? false
+                let buffered = self.engine?.clock.bufferedPosition ?? 0
+                let lead = buffered.isFinite && clock.isFinite
+                    ? buffered - clock : 0
+                let lastAdvanceAge = self.lastProgressAdvanceAt.map {
+                    Date().timeIntervalSince($0)
+                } ?? .infinity
+                let sustainedAdvance = advanced >= 1.5
+                    && lastAdvanceAge <= 1.0
+                if elapsed >= 2,
+                   sustainedAdvance
+                    || ((phasePlaying || statePlaying)
+                        && advanced >= 0.5) {
+                    self.finishLateErrorGrace(
+                        swallowed: true, message: message,
+                        generation: generation, advanced: advanced)
+                    return
+                }
+                if elapsed >= 2.5, advanced < 0.25,
+                   lead <= 0.5 || phaseError {
+                    self.finishLateErrorGrace(
+                        swallowed: false, message: message,
+                        generation: generation, advanced: advanced)
+                    return
+                }
+                if elapsed >= 4 {
+                    self.finishLateErrorGrace(
+                        swallowed: phasePlaying || statePlaying
+                            || sustainedAdvance,
+                        message: message,
+                        generation: generation, advanced: advanced)
+                    return
+                }
+            }
+        }
+    }
+
+    /// 宽限收尾：吞则清 playbackError/恢复播放态，
+    /// surface 原样保留；判死则带观察证据进原失败链
+    /// （native/证书回退与宿主上报口径不变）。
+    private func finishLateErrorGrace(
+        swallowed: Bool, message: String,
+        generation: Int, advanced: Double
+    ) {
+        let suppressed = lateErrorGraceSuppressedCount
+        let buffered = engine?.clock.bufferedPosition ?? 0
+        let lead = buffered.isFinite
+            ? buffered - currentTimeSeconds : 0
+        let evidence = "gen=\(generation) 观察推进\(String(format: "%.1f", advanced))s 进度\(Self.safeSeconds(currentTimeSeconds))s 领先\(Int(min(max(lead, -86_400), 86_400)))s state=\(engine.map { "\($0.state)" } ?? "无") phase=\(engine.map { "\($0.playbackPhase)" } ?? "无") 最近推进\(lastProgressAdvanceAt.map { "\(Int(Date().timeIntervalSince($0) * 1000))ms前" } ?? "无") 抑制重复\(suppressed)"
+        clearLateErrorGraceState()
+        if swallowed {
+            playbackError = nil
+            isPreparing = false
+            isPlaying = true
+            cachePlaybackStruggling = false
+            reportCachePlaybackHealth()
+            CrashLogStore.breadcrumb(
+                "迟到error宽限吞掉 \(Self.breadcrumbEpisodeText) \(evidence) surface未拆")
+            scheduleLateErrorRecheck(
+                message: message, generation: generation)
+        } else {
+            CrashLogStore.breadcrumb(
+                "迟到error宽限到期进失败链 \(Self.breadcrumbEpisodeText) \(evidence)")
+            reportFailureNow(message: message)
+        }
+    }
+
+    /// 吞后 8 秒一次性复查（见字段注释）：仍推进或
+    /// phase/state playing 放行；冻结且未回 playing
+    /// 带原 message 进失败链延迟重试。暂停/切集/新
+    /// 代次由 cancelLateErrorGrace 一并取消，seek
+    /// 重基线，代次/owner/wantsPlay 守卫防串扰。
+    private func scheduleLateErrorRecheck(
+        message: String, generation: Int
+    ) {
+        lateErrorRecheckTask?.cancel()
+        lateErrorRecheckGeneration = generation
+        let clock = engine?.clock.currentTime ?? currentTimeSeconds
+        lateErrorRecheckBaselinePosition = clock.isFinite
+            ? clock : currentTimeSeconds
+        lateErrorRecheckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard let self, !Task.isCancelled,
+                  self.loadGeneration == generation,
+                  self.lateErrorRecheckGeneration == generation,
+                  self.isOwner, self.wantsPlay,
+                  !self.didReportFailure else { return }
+            self.lateErrorRecheckTask = nil
+            self.lateErrorRecheckGeneration = -1
+            let clock = self.engine?.clock.currentTime
+                ?? self.currentTimeSeconds
+            let advanced = clock.isFinite
+                ? clock - self.lateErrorRecheckBaselinePosition : 0
+            let phasePlaying = self.engine.map { engine in
+                if case .playing = engine.playbackPhase {
+                    return true
+                }
+                return false
+            } ?? false
+            let statePlaying = self.engine.map { engine in
+                if case .playing = engine.state { return true }
+                return false
+            } ?? false
+            let lastAdvanceAge = self.lastProgressAdvanceAt.map {
+                Date().timeIntervalSince($0)
+            } ?? .infinity
+            let alive = phasePlaying || statePlaying
+                || (advanced >= 1 && lastAdvanceAge <= 2.5)
+            let buffered = self.engine?.clock.bufferedPosition ?? 0
+            let lead = buffered.isFinite
+                ? buffered - self.currentTimeSeconds : 0
+            CrashLogStore.breadcrumb(
+                "迟到error宽限吞后复查 \(Self.breadcrumbEpisodeText) gen=\(generation) 复查推进\(String(format: "%.1f", advanced))s 进度\(Self.safeSeconds(self.currentTimeSeconds))s 领先\(Int(min(max(lead, -86_400), 86_400)))s state=\(self.engine.map { "\($0.state)" } ?? "无") phase=\(self.engine.map { "\($0.playbackPhase)" } ?? "无") 最近推进\(self.lastProgressAdvanceAt.map { "\(Int(Date().timeIntervalSince($0) * 1000))ms前" } ?? "无") 判定\(alive ? "放行" : "判死进失败链")")
+            if !alive {
+                self.reportFailureNow(message: message)
+            }
+        }
+    }
+
+    private func clearLateErrorGraceState() {
+        lateErrorGraceTask = nil
+        lateErrorGraceGeneration = -1
+        lateErrorGraceStartedAt = nil
+        lateErrorGraceSuppressedCount = 0
+    }
+
+    /// 取消宽限观察（新代次/切集/暂停/退出）：只在
+    /// 确有观察在途时记面包屑，防各切换点刷屏。
+    private func cancelLateErrorGrace(reason: String) {
+        // 吞后复查一并取消（静默，复查本身低量）；
+        // 面包屑只在确有宽限观察在途时记。
+        lateErrorRecheckTask?.cancel()
+        lateErrorRecheckTask = nil
+        lateErrorRecheckGeneration = -1
+        guard lateErrorGraceTask != nil else { return }
+        CrashLogStore.breadcrumb(
+            "迟到error宽限取消 \(Self.breadcrumbEpisodeText) gen=\(lateErrorGraceGeneration) 原因\(reason) 抑制重复\(lateErrorGraceSuppressedCount)")
+        lateErrorGraceTask?.cancel()
+        clearLateErrorGraceState()
+    }
+
+    private func reportFailureNow(message: String) {
         guard !didReportFailure else { return }
         // nativeRemoteHLS（remoteBypass）首帧前失败自动回退
         // 摄取/demux 重试一次：真机采集 m3u8 nativeItemFailed

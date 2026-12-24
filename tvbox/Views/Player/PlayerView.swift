@@ -285,12 +285,26 @@ struct PlayerView: View {
     /// 内核报告播放失败/起播超时：有回退链时逐个试；
     /// 现无第二内核，直接停在可见错误态，错误层可重试/换源。
     private func handleEngineFailure() {
+        // 判定面包屑（闪黑判读）：已起播走宿主换线/
+        // 同址重试链会 stop+重建 surface，未起播走
+        // 内核回退/换线；与 reportFailure入口/宽限
+        // 面包屑合看分真 reload 与重缓冲。
+        let position = lastKnownPosition.isFinite
+            ? Int(min(max(lastKnownPosition, 0), 86_400)) : 0
+        let evidence = "playbackStarted\(playbackStarted) lastKnownPosition\(position)s 位置属本址\(lastKnownURL == urlString) 内核\(selectedEngine.title)"
         // 播放中断报错（已起播）：直接请求宿主自动换线，
         // 同一地址只请求一次防循环；无可换线路显错误态。
         if playbackStarted {
-            guard autoLineRequestedURL != urlString else { return }
+            guard autoLineRequestedURL != urlString else {
+                CrashLogStore.breadcrumb(
+                    "handleEngineFailure判定 \(evidence) 决策忽略同址已请求换线")
+                return
+            }
             autoLineRequestedURL = urlString
-            if onAutoSwitchLine?() != true {
+            let switched = onAutoSwitchLine?() == true
+            CrashLogStore.breadcrumb(
+                "handleEngineFailure判定 \(evidence) 决策\(switched ? "请求宿主换线已受理" : "宿主无可换线路显错误态")")
+            if !switched {
                 allEnginesFailed = true
             }
             return
@@ -298,11 +312,16 @@ struct PlayerView: View {
         triedEngines.insert(selectedEngine)
         guard let next = nextUntriedEngine else {
             // 起播失败且无回退内核：先自动换线，换不了才错误态。
-            if onAutoSwitchLine?() != true {
+            let switched = onAutoSwitchLine?() == true
+            CrashLogStore.breadcrumb(
+                "handleEngineFailure判定 \(evidence) 决策\(switched ? "未起播无回退内核请求宿主换线已受理" : "未起播无回退内核无可换线路显错误态")")
+            if !switched {
                 allEnginesFailed = true
             }
             return
         }
+        CrashLogStore.breadcrumb(
+            "handleEngineFailure判定 \(evidence) 决策切回退内核\(next.title)")
         overrideEngine = next
     }
 
@@ -314,6 +333,11 @@ struct PlayerView: View {
     }
 
     private func retryCurrentEngine() {
+        // 真 reload 标记（闪黑判读）：宿主同址重试/手动
+        // 重试在此 stop+重建子视图，与重缓冲（无此行、
+        // 无新起播load）区分。
+        CrashLogStore.breadcrumb(
+            "宿主同址重试 stop重建surface reloadToken\(reloadToken + 1) playbackStarted\(playbackStarted) lastKnownPosition\(lastKnownPosition.isFinite ? Int(min(max(lastKnownPosition, 0), 86_400)) : 0)s")
         // 先停共享会话，避免复用已失败的 item/media，再重建子视图。
         systemController?.stop()
         aetherController?.stop()
