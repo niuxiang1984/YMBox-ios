@@ -52,6 +52,9 @@ struct HomeView: View {
         return false
     }
     @State private var pendingSettingsAfterSitePicker = false
+    /// 三点弹层里点网盘推送/本地视频：先关当前 sheet，
+    /// onDismiss 后再开目标 sheet（单锚点防吞呈现）。
+    @State private var pendingSheet: HomeSheet?
     /// 下拉刷新（Rex 时序，用户 2026-12-12 真机描述）：下拉只
     /// 放大海报盖屏顶、Logo 以下只下移；按住拉到阈值只轻震
     /// 一下提示，不刷新、不出指示器；松手才轻震两下、海报
@@ -236,7 +239,10 @@ struct HomeView: View {
         }
         .onChange(of: viewModel.categorySorts.map(\.id)) { _, _ in syncSelectionWithLayout() }
         .sheet(item: sheetBinding, onDismiss: {
-            if pendingSettingsAfterSitePicker {
+            if let pendingSheet {
+                self.pendingSheet = nil
+                activeSheet = pendingSheet
+            } else if pendingSettingsAfterSitePicker {
                 pendingSettingsAfterSitePicker = false
                 activeSheet = .settings
             }
@@ -263,7 +269,19 @@ struct HomeView: View {
                 // 猫源引擎自带 /website 站源配置页（WebView）。
                 ConfigCenterWebView()
             case .searchSettings:
-                HomeSearchSettingsSheet()
+                HomeSearchSettingsSheet(
+                    onCloudDrivePush: {
+                        pendingSheet = .cloudPush
+                        activeSheet = nil
+                    },
+                    onLocalVideo: {
+                        pendingSheet = .localVideo
+                        activeSheet = nil
+                    })
+            case .cloudPush:
+                CloudDrivePushView()
+            case .localVideo:
+                LocalVideoView()
             case .settings:
                 SettingsView()
                     .environmentObject(appState)
@@ -1097,6 +1115,8 @@ enum HomeSheet: Identifiable {
     case sitePicker
     case cloudDrive
     case searchSettings
+    case cloudPush
+    case localVideo
     case settings
     case filter
     case search(HomeSearchRequest)
@@ -1106,6 +1126,8 @@ enum HomeSheet: Identifiable {
         case .sitePicker: return "sitePicker"
         case .cloudDrive: return "cloudDrive"
         case .searchSettings: return "searchSettings"
+        case .cloudPush: return "cloudPush"
+        case .localVideo: return "localVideo"
         case .settings: return "settings"
         case .filter: return "filter"
         case .search(let request): return "search-\(request.id.uuidString)"

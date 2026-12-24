@@ -54,7 +54,9 @@ struct OfflineDownloadStore {
     }
 
     static func isLocalMediaName(_ name: String) -> Bool {
-        ["media.mp4", "media.mkv", "media.flv", "media.ts", "media.mov", "media.webm", "offline.m3u8"].contains(name)
+        ["media.mp4", "media.mkv", "media.flv", "media.ts", "media.mov", "media.webm",
+         "media.m4v", "media.avi", "media.wmv", "media.mpg", "media.mpeg",
+         "media.m2ts", "media.3gp", "media.rmvb", "offline.m3u8"].contains(name)
     }
 
     static func size(_ url: URL) -> Int64 {

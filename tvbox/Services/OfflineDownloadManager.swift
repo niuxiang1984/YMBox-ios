@@ -78,6 +78,10 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     func resume(_ id: UUID) throws {
+        if let item = downloads.first(where: { $0.id == id }), item.isLocalImport {
+            try update(id) { $0.status = .failed; $0.errorMessage = "本地文件已丢失，请重新导入" }
+            return
+        }
         guard let item = downloads.first(where: { $0.id == id }), !removing.contains(id),
               [.paused, .failed].contains(item.status) || (item.status == .completed && store.localURL(for: item) == nil) else { return }
         try update(id) { $0.status = .queued; $0.errorMessage = nil }
@@ -101,6 +105,43 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     func localURL(for item: OfflineDownload) -> URL? { store.localURL(for: item) }
+
+    /// 本地视频导入：拷贝进下载库登记为已完成。
+    /// 拷贝离开 MainActor，GB 文件不冻 UI。
+    func importLocalFiles(at urls: [URL]) async throws -> Int {
+        guard storageError == nil else { throw OfflineDownloadError.storage }
+        var imported = 0
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            let fileName = "media.\(ext)"
+            guard OfflineDownloadStore.isLocalMediaName(fileName) else { continue }
+            let title = url.deletingPathExtension().lastPathComponent
+            let item = OfflineDownload(localFileName: fileName, title: title, bytes: 0)
+            let directory = try store.directory(for: item.id)
+            let destination = directory.appendingPathComponent(fileName)
+            do {
+                let bytes = try await Task.detached(priority: .userInitiated) { () throws -> Int64 in
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    try FileManager.default.copyItem(at: url, to: destination)
+                    return OfflineDownloadStore.size(destination)
+                }.value
+                guard bytes > 0 else { throw OfflineDownloadError.incomplete }
+                var registered = item
+                registered.receivedBytes = bytes
+                registered.totalBytes = bytes
+                var next = downloads
+                next.insert(registered, at: 0)
+                try store.save(next)
+                downloads = next
+                imported += 1
+            } catch {
+                try? store.remove(item.id)
+                throw error
+            }
+        }
+        return imported
+    }
 
     private func update(_ id: UUID, _ change: (inout OfflineDownload) -> Void) throws {
         guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }

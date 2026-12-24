@@ -5,6 +5,8 @@ import SwiftUI
 /// search_selected_source_keys（逗号分隔 source key，空 = 全部）。
 /// 搜索页批次读取后两个键真正生效。
 struct HomeSearchSettingsSheet: View {
+    var onCloudDrivePush: () -> Void = {}
+    var onLocalVideo: () -> Void = {}
     @AppStorage("home_layout_mode") private var layoutMode = "immersive"
     @AppStorage("search_precise") private var preciseSearch = false
     @AppStorage("search_selected_source_keys") private var selectedKeysRaw = ""
@@ -40,6 +42,7 @@ struct HomeSearchSettingsSheet: View {
                 // VStack 全量重排卡帧；只排可见行，视觉不变。
                 LazyVStack(alignment: .leading, spacing: 22) {
                     layoutSection
+                    quickActionSection
                     preciseSection
                     sitesSection
                 }
@@ -79,6 +82,29 @@ struct HomeSearchSettingsSheet: View {
             .background(layoutMode == value ? AppTheme.primary : Color.primary.opacity(0.06),
                         in: Capsule())
             .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 精准搜索上一排双胶囊：网盘推送左、本地视频右，
+    /// 等宽并排、文字居中（用户 2026-12-24 定版）。
+    private var quickActionSection: some View {
+        HStack(spacing: 8) {
+            actionCapsule(title: "网盘推送", action: onCloudDrivePush)
+            actionCapsule(title: "本地视频", action: onLocalVideo)
+        }
+    }
+
+    private func actionCapsule(title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .frame(height: 42)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }

@@ -48,6 +48,25 @@ struct OfflineDownload: Codable, Identifiable {
         createdAt = Date()
     }
 
+    /// 本地导入视频：登记为已完成下载，复用下载库播放/删除。
+    init(localFileName: String, title: String, bytes: Int64) {
+        id = UUID()
+        sourceKey = "local"
+        sourceIdentity = "local-import"
+        videoID = id.uuidString
+        self.title = title
+        flag = "本地导入"
+        episodeName = title
+        episodeID = id.uuidString
+        createdAt = Date()
+        status = .completed
+        receivedBytes = bytes
+        totalBytes = bytes
+        self.localFileName = localFileName
+    }
+
+    var isLocalImport: Bool { sourceKey == "local" }
+
     var fractionCompleted: Double? {
         if status == .completed { return 1 }
         if totalSegments > 0 { return min(1, Double(completedSegments) / Double(totalSegments)) }

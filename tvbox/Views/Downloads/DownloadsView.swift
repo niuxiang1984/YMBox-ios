@@ -254,7 +254,7 @@ struct OfflinePlaybackQueue {
     }
 }
 
-private struct OfflinePlaybackView: View {
+struct OfflinePlaybackView: View {
     let queue: OfflinePlaybackQueue
     @State private var index: Int
 
