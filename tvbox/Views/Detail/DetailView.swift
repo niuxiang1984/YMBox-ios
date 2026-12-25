@@ -4054,6 +4054,18 @@ struct DetailView: View {
                             .episode
                            ?? viewModel.selectedEpisodeIndex + 1))
             },
+            // 身份自解析提示：详情未匹配时播放器内兜底
+            // 查 TMDB（详情身份优先，提示不覆盖）。
+            theOtherDBIdentityHint: TheOtherDBIdentityHint(
+                title: displayName,
+                year: displayYear,
+                altName: displayAltName,
+                episodeName: episodeName,
+                episodeIndex: viewModel.selectedEpisodeIndex,
+                episodeCount: viewModel.currentEpisodes.count,
+                seasonHint: Self.seasonHint(
+                    in: displayName + " " + noteText
+                        + " " + episodeName)),
             flagName: viewModel.selectedFlag,
             flags: viewModel.flags,
             episodes: viewModel.currentEpisodes,
@@ -4664,6 +4676,8 @@ struct FullScreenHostContext {
     /// TheOtherDB 身份（TMDB ID+类型+季集；无匹配 nil，
     /// 社区标记/雪碧图不查，手动标记与本地抽帧照常）。
     var theOtherDBIdentity: TheOtherDBIdentity? = nil
+    /// 身份自解析提示（身份缺失时播放器内兜底）。
+    var theOtherDBIdentityHint: TheOtherDBIdentityHint? = nil
     var flagName: String
     var flags: [String]
     var episodes: [VodInfo.Episode]
@@ -4848,6 +4862,8 @@ struct FullScreenPlayerView: View {
                 danmakuEpisodeNumber: hostContext?.danmakuEpisodeNumber ?? 0,
                 danmakuSiteEnabled: danmakuSiteEnabled,
                 theOtherDBIdentity: hostContext?.theOtherDBIdentity,
+                theOtherDBIdentityHint:
+                    hostContext?.theOtherDBIdentityHint,
                 audioMode: audioMode,
                 audioInfo: audioInfo,
                 onShowAudioMode: {

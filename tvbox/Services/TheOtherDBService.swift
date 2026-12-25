@@ -35,6 +35,20 @@ struct TheOtherDBIdentity: Equatable, Hashable {
     }
 }
 
+/// 播放器内身份自解析提示（详情未匹配/不经详情入口
+/// 时兜底，对齐 Android refreshTheOtherDBIdentity）：
+/// 片名+年份+英文名查 TMDB，季取季提示、集优先集名
+/// 解析。详情身份优先，提示只在身份缺失时用。
+struct TheOtherDBIdentityHint: Equatable {
+    var title: String
+    var year: String = ""
+    var altName: String = ""
+    var episodeName: String = ""
+    var episodeIndex: Int = 0
+    var episodeCount: Int = 0
+    var seasonHint: Int? = nil
+}
+
 struct TheOtherDBMarker: Equatable {
     var type: String
     var start: Double?

@@ -152,8 +152,10 @@ struct PlayerView: View {
     var danmakuEpisodeNumber: Int = 0
     /// 站点配置 danmaku=0 时关该站弹幕。
     var danmakuSiteEnabled: Bool = true
-    /// TheOtherDB 身份（TMDB+季集）；nil 不查社区数据。
+    /// TheOtherDB 身份（TMDB+季集，详情下传优先）；
+    /// nil 时用提示在播放器内自解析兜底。
     var theOtherDBIdentity: TheOtherDBIdentity? = nil
+    var theOtherDBIdentityHint: TheOtherDBIdentityHint? = nil
     /// 音频模式（唱片页）开关与宿主信息；nil 无音频入口（下载等）。
     var audioMode: Binding<Bool>? = nil
     var audioInfo: AudioModeInfo? = nil
@@ -196,6 +198,14 @@ struct PlayerView: View {
     /// 雪碧图，换集且无身份才清（2026-12-24 诊断
     /// 选版雪碧图有、拖动整段走本地）。
     @State private var theOtherDBIdentityURL: String?
+    /// 自解析去重键（不含线路/地址：同集换线不重查；
+    /// 切集集名/序位变才重查）。无匹配清键允许下次重试。
+    @State private var theOtherDBSelfKey: String?
+    @State private var theOtherDBSelfResolved:
+        (signature: String, identity: TheOtherDBIdentity)?
+    @State private var theOtherDBSelfTask: Task<Void, Never>?
+    /// 身份来源诊断去重（详情/自解析/无只记变化）。
+    @State private var theOtherDBLoggedKey: String?
 
     private var preferredEngine: PlayerEngine {
         let defaults = UserDefaults.standard
@@ -467,23 +477,14 @@ struct PlayerView: View {
             if lastKnownURL == nil {
                 lastKnownURL = urlString
             }
-            if theOtherDBIdentity != nil {
-                theOtherDBIdentityURL = urlString
-            }
-            theOtherDB.configure(identity: theOtherDBIdentity)
+            refreshTheOtherDBIdentity()
             stopOtherEngines()
         }
-        .onChange(of: theOtherDBIdentity) { _, identity in
-            if let identity {
-                theOtherDBIdentityURL = urlString
-                theOtherDB.configure(identity: identity)
-            } else if theOtherDBIdentityURL != urlString {
-                theOtherDB.configure(identity: nil)
-            } else {
-                AppDiagnosticStore.shared
-                    .appendSeekPreviewNote(
-                        "TheOtherDB身份瞬时为空 同址保留会话")
-            }
+        .onChange(of: theOtherDBIdentity) { _, _ in
+            refreshTheOtherDBIdentity()
+        }
+        .onChange(of: theOtherDBIdentityHint) { _, _ in
+            refreshTheOtherDBIdentity()
         }
         .onChange(of: selectedEngine) { _, _ in
             stopOtherEngines()
@@ -502,15 +503,9 @@ struct PlayerView: View {
             communityIntroSkippedURL = nil
             outroRetryAt = .distantPast
             autoLineRequestedURL = nil
-            // 换集/换线：身份仍在则会话随新址续用（同集
-            // 换线雪碧图不重查），无身份清旧集会话防
-            // 错位预览。
-            if theOtherDBIdentity != nil {
-                theOtherDBIdentityURL = urlString
-            } else {
-                theOtherDBIdentityURL = nil
-                theOtherDB.configure(identity: nil)
-            }
+            // 换集/换线刷新身份：详情身份续用、同集换线
+            // 自解析签名复用不重查，切集按新集重解析。
+            refreshTheOtherDBIdentity()
         }
         .onChange(of: hostReloadToken) { _, token in
             // 同地址经缓存重试：url 不变，强制重建引擎
@@ -527,6 +522,139 @@ struct PlayerView: View {
             guard !Task.isCancelled, !playbackStarted else { return }
             handleEngineFailure()
         }
+    }
+
+    /// TheOtherDB 身份刷新：详情身份优先；缺失时用
+    /// 提示自解析（片名+年份+英文名查 TMDB，季取
+    /// 季提示、集优先集名解析限 1..集数，先按提示
+    /// 身份查询、集元数据映射不同再修正重查）。同集
+    /// 换线签名复用不重查；无匹配清键允许下次重试，
+    /// 不阻塞播放（对齐 Android 同口径自写）。
+    private func refreshTheOtherDBIdentity() {
+        if let identity = theOtherDBIdentity {
+            theOtherDBSelfTask?.cancel()
+            theOtherDBIdentityURL = urlString
+            logTheOtherDBSource(
+                key: "detail|\(identity.cacheKey)",
+                note: "TheOtherDB身份来源 详情 "
+                    + "tmdb\(identity.tmdbId) "
+                    + "\(identity.mediaType) "
+                    + "S\(identity.season)E\(identity.episode)")
+            theOtherDB.configure(identity: identity)
+            return
+        }
+        guard let hint = theOtherDBIdentityHint,
+              !hint.title.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+        else {
+            // 无提示：同址身份瞬时变 nil 保留会话，
+            // 换集无身份清旧集防错位预览。
+            if theOtherDBIdentityURL != urlString {
+                theOtherDBIdentityURL = nil
+                logTheOtherDBSource(
+                    key: "none|\(urlString)",
+                    note: "TheOtherDB身份来源 无")
+                theOtherDB.configure(identity: nil)
+            }
+            return
+        }
+        let key = [hint.title, hint.year, hint.altName,
+                   String(hint.episodeIndex),
+                   String(hint.episodeCount),
+                   hint.episodeName].joined(separator: "|")
+        if key == theOtherDBSelfKey {
+            if let resolved = theOtherDBSelfResolved,
+               resolved.signature == key {
+                theOtherDBIdentityURL = urlString
+                theOtherDB.configure(
+                    identity: resolved.identity)
+            }
+            return
+        }
+        theOtherDBSelfKey = key
+        if let resolved = theOtherDBSelfResolved,
+           resolved.signature == key {
+            theOtherDBIdentityURL = urlString
+            theOtherDB.configure(identity: resolved.identity)
+            return
+        }
+        theOtherDB.configure(identity: nil)
+        theOtherDBSelfTask?.cancel()
+        theOtherDBSelfTask = Task { @MainActor in
+            let match = await TmdbService.shared.match(
+                name: hint.title, year: hint.year,
+                altName: hint.altName)
+            guard !Task.isCancelled,
+                  theOtherDBSelfKey == key,
+                  theOtherDBIdentity == nil else { return }
+            guard let match else {
+                // 无匹配清键：下次进入/换线可重试，
+                // 本集手动标记与本地抽帧照常。
+                theOtherDBSelfKey = nil
+                logTheOtherDBSource(
+                    key: "none|\(key)",
+                    note: "TheOtherDB身份来源 无"
+                        + "（自解析无匹配）")
+                return
+            }
+            var season = 0
+            var episode = 0
+            if match.mediaType == "tv" {
+                season = hint.seasonHint ?? 1
+                let named = DetailEpisodeSheet
+                    .extractEpisodeNumber(
+                        from: hint.episodeName)
+                if let named,
+                   (1...max(hint.episodeCount, 1))
+                    .contains(named) {
+                    episode = named
+                } else {
+                    episode = hint.episodeIndex + 1
+                }
+            }
+            func publish(_ season: Int, _ episode: Int) {
+                let identity = TheOtherDBIdentity(
+                    tmdbId: match.id,
+                    mediaType: match.mediaType,
+                    season: season, episode: episode)
+                theOtherDBSelfResolved = (key, identity)
+                theOtherDBIdentityURL = urlString
+                logTheOtherDBSource(
+                    key: "self|\(identity.cacheKey)",
+                    note: "TheOtherDB身份来源 自解析 "
+                        + "tmdb\(match.id) "
+                        + "\(match.mediaType) "
+                        + "S\(season)E\(episode)")
+                theOtherDB.configure(identity: identity)
+            }
+            publish(season, episode)
+            // 集元数据映射修正：序位映射与提示身份
+            // 不同再重查，相同 configure 无操作。
+            if match.mediaType == "tv",
+               hint.episodeCount > 1,
+               hint.episodeIndex < hint.episodeCount,
+               let refs = DetailView.mapEpisodes(
+                seasons: match.seasons ?? [],
+                episodeCount: hint.episodeCount,
+                seasonHint: hint.seasonHint),
+               refs.indices.contains(hint.episodeIndex) {
+                let ref = refs[hint.episodeIndex]
+                if ref.season > 0, ref.episode > 0,
+                   ref.season != season
+                    || ref.episode != episode {
+                    publish(ref.season, ref.episode)
+                }
+            }
+        }
+    }
+
+    private func logTheOtherDBSource(
+        key: String, note: String
+    ) {
+        guard theOtherDBLoggedKey != key else { return }
+        theOtherDBLoggedKey = key
+        AppDiagnosticStore.shared
+            .appendSeekPreviewNote(note)
     }
 
     private func stopOtherEngines() {
