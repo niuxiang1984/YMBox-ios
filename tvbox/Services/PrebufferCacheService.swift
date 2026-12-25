@@ -2204,11 +2204,12 @@ final class PrebufferProxyServer: @unchecked Sendable {
            route == "playlist" || route == "seg" {
             // 极速整链回退 1df 能播口径：原头单拉，
             // 不换 UA、不加 Accept/identity、不合并
-            // playlist Set-Cookie 上下文、不阶梯试错。
+            // playlist Set-Cookie 上下文、不阶梯试错、
+            // 重定向不剥 cookie（scrub 残留已撤）。
             if route == "playlist" {
                 Task { @MainActor in
                     AppDiagnosticStore.shared.appendCacheNote(
-                        "极速自家代理 原头单拉 无阶梯无暖拉")
+                        "极速自家代理 原头单拉 无阶梯无暖拉无scrub")
                 }
             }
             return await fetchOnce(
@@ -2356,9 +2357,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
         // 重新带上（URLSession 跨域重定向默认丢手工
         // Cookie/Referer，采集 CDN 落点无头即拒）。
         let delegate = ProxyFetchDelegate(
-            headers: PrebufferCacheService.collectionHeaders(headers),
-            scrubCrossHostCookie: PrebufferCacheService
-                .isQuarkHost(url.host))
+            headers: PrebufferCacheService.collectionHeaders(headers))
         let session = URLSession(configuration: config,
                                  delegate: delegate,
                                  delegateQueue: nil)
@@ -2864,15 +2863,8 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
 final class ProxyFetchDelegate: NSObject, URLSessionDataDelegate,
     @unchecked Sendable {
     private let headers: [String: String]
-    /// 夸克极速：credential 跨 host 重定向剥离
-    /// （UZN AE CredentialScope/RedirectScrubbing
-    /// 口径；旧版跨域重带手工 Cookie 并覆盖落点
-    /// 新 Cookie，严格节点 seg 400 候选）。
-    private let scrubCrossHostCookie: Bool
-    init(headers: [String: String],
-         scrubCrossHostCookie: Bool = false) {
+    init(headers: [String: String]) {
         self.headers = headers
-        self.scrubCrossHostCookie = scrubCrossHostCookie
     }
 
     func urlSession(_ session: URLSession,
@@ -2906,15 +2898,8 @@ final class ProxyFetchDelegate: NSObject, URLSessionDataDelegate,
             return
         }
         var redirected = request
-        let crossHost = request.url?.host?.lowercased()
-            != task.originalRequest?.url?.host?.lowercased()
         for (key, value) in PrebufferCacheService
             .effectiveHeaders(headers) {
-            if scrubCrossHostCookie, crossHost,
-               key.lowercased() == "cookie" {
-                redirected.setValue(nil, forHTTPHeaderField: key)
-                continue
-            }
             redirected.setValue(value, forHTTPHeaderField: key)
         }
         completionHandler(redirected)
