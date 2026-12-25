@@ -463,10 +463,12 @@ struct HeroCarouselView: View {
                         loadHD: true,
                         onTap: onTap
                     )
-                    let posterOpacity: Double =
+                    let isCurrentOrIdle: Bool =
                         page.relative == 0 || dragOffset == 0
-                        || (dragOffset < 0) == (page.relative > 0)
-                        ? 1 : 0
+                    let isEnteringSide: Bool =
+                        (dragOffset < 0) == (page.relative > 0)
+                    let posterOpacity: Double =
+                        (isCurrentOrIdle || isEnteringSide) ? 1 : 0
                     #if os(iOS)
                     // 图层平移下沉：页内容托管在 UIKit 层里，
                     // 跟手逐帧只改 layer transform + mask
@@ -2451,7 +2453,7 @@ private struct HeroNativePager: UIViewRepresentable {
         scrollView.isPagingEnabled = true
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
-        scrollView.directionalLockEnabled = true
+        scrollView.isDirectionalLockEnabled = true
         scrollView.delaysContentTouches = false
         scrollView.contentInsetAdjustmentBehavior = .never
         // 透明内容垫：撑出三页宽可滚域，本身不绘制。
