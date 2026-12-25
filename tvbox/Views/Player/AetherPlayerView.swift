@@ -1749,7 +1749,7 @@ final class AetherPlayerSessionController: ObservableObject {
             wanted: subtitleWanted,
             hasExternal: !currentSubtitles.isEmpty,
             isLive: currentIsLive)
-        // 极速 nativeRemoteHLS 直交实验
+        // 极速旧链恢复
         // （2026-12-26 00:15 诊断 6df912f）：网关
         // Node 拉分片上游仍 400，拉取执行者证伪。
         // 单变量只开 nativeRemoteHLS：原址+原头
@@ -1759,8 +1759,8 @@ final class AetherPlayerSessionController: ObservableObject {
         // 参数保持现行口径，不再整套对齐 UZN。
         // 出画 = native 为永久口径；仍 unavailable
         // = 解析链签名/AE 版本差异。
-        let quarkDirectHandoff = PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(url.absoluteString)
+        let quarkFast = PrebufferCacheService
+            .isQuarkFastURL(url.absoluteString)
         options.preferredSubtitleLanguages =
             subtitlePolicy.preferredLanguages
         options.prepareNativeSubtitles =
@@ -1828,8 +1828,12 @@ final class AetherPlayerSessionController: ObservableObject {
         // 直拉原址 playlist/分片，AE 只转交；
         // 失败不回退摄取同址（见 reportFailureNow
         // 极速门），直切下一线。
+        if quarkFast {
+            options.probesize = 2 * 1024 * 1024
+            options.maxAnalyzeDuration = 2_000_000
+        }
         options.nativeRemoteHLS =
-            (profile.nativeRemoteHLS || quarkDirectHandoff)
+            profile.nativeRemoteHLS && !quarkFast
             && !forceIngest
         currentNativeRemoteHLS = options.nativeRemoteHLS
         // 前向缓冲固定 6 段：连续性由自家稀疏缓存+连续
@@ -1847,15 +1851,15 @@ final class AetherPlayerSessionController: ObservableObject {
         // 路径；关时不生成、也不显预览小窗。
         options.generatesBackgroundScrubPreviews =
             AppSettings.seekPreviewThumbnail && !currentIsLive
-            && !quarkDirectHandoff
+            && !quarkFast
         // 开字幕/有外挂时不跳容器附件：ASS 字体在附件里，
         // 跳过可能连字幕轨一起不发布；未开保持跳过省首帧。
         options.skipsContainerAttachments =
             subtitlePolicy.skipsContainerAttachments
         if profile.audioOnly { options.audioOnly = true }
         startupProfileNote = profile.note
-            + (quarkDirectHandoff
-                ? " · 极速nativeRemoteHLS直交"
+            + (quarkFast
+                ? " · 极速旧链恢复 自家代理摄取native关 探针2MiB/2s"
                 : "")
             + (forceIngest ? " · 回退摄取nativeRemoteHLS=关" : "")
         loadStartedAt = Date()
@@ -2299,21 +2303,7 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     private func startCachePrefetch(forceRestart: Bool = false) {
-        // 极速直交实验单拉：宿主预缓存经代理拉
-        // 分片恒 seg400 且与 AE 直交抢上游，
-        // 实验期停拉（无缓存条，判读后定口径）。
-        if let currentURLString,
-           PrebufferCacheService
-               .shouldDirectHandoffQuarkHLS(currentURLString) {
-            if prefetchStartBreadcrumbGeneration
-                != loadGeneration {
-                prefetchStartBreadcrumbGeneration
-                    = loadGeneration
-                CrashLogStore.breadcrumb(
-                    "极速实验 正式预缓存停拉 gen=\(loadGeneration)")
-            }
-            return
-        }
+        // 极速旧链：正式预缓存/缓存条保留。
         guard !currentIsLive, durationSeconds > 0,
               firstFrameRecordedGeneration == loadGeneration
         else { return }
@@ -2348,14 +2338,7 @@ final class AetherPlayerSessionController: ObservableObject {
         // 泄漏恢复后自动重启。旧版只在地址变化时启动
         // 一次，被预载优先停掉后永不恢复、缓存条不动。
         reportCachePlaybackHealth()
-        // 极速直交实验：轮询自愈同样不重启宿主
-        // 预缓存（见 startCachePrefetch）。
-        let quarkDirectHandoff = currentURLString.map {
-            PrebufferCacheService
-                .shouldDirectHandoffQuarkHLS($0)
-        } ?? false
         if isOwner, !currentIsLive, durationSeconds > 0,
-           !quarkDirectHandoff,
            firstFrameRecordedGeneration == loadGeneration,
            currentURLString != nil, playbackError == nil {
             continuousCacheURL = currentURLString
@@ -4180,11 +4163,6 @@ final class AetherPlayerSessionController: ObservableObject {
         if currentNativeRemoteHLS, !didNativeFallback, !currentIsLive,
            firstFrameRecordedGeneration != loadGeneration,
            let urlString = currentURLString,
-           // 极速实验不回退摄取同址重拉：ingest 已
-           // 证伪，多拉一轮签名只拖延换线、混淆判读，
-           // native 败直接报宿主切下一线。
-           !PrebufferCacheService
-               .shouldDirectHandoffQuarkHLS(urlString),
            let url = URL(string: urlString) {
             didNativeFallback = true
             let kind = engine?.errorInfo.map { "\($0.kind)" } ?? "无"

@@ -525,13 +525,13 @@ extension PrebufferCacheTests {
         // 2026-12-26 nativeRemoteHLS 直交实验：
         // 夸克签名 HLS 直交，非 HLS/非夸克不直交。
         XCTAssertTrue(PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(
+            .isQuarkFastURL(
                 "https://v.example.quark.cn/a/media.m3u8?sign=1"))
         XCTAssertFalse(PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(
+            .isQuarkFastURL(
                 "https://v.example.quark.cn/a/movie.mp3?sign=1"))
         XCTAssertFalse(PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(
+            .isQuarkFastURL(
                 "https://cdn.example.com/a/media.m3u8"))
         // 2026-12-26 07:20 诊断：蜘蛛极速地址非
         // quark host .m3u8 形态，线路名判极速直交，
@@ -539,27 +539,27 @@ extension PrebufferCacheTests {
         let spiderProxy = "http://127.0.0.1:9988/spider"
             + "/wogg/3/proxy/quark/fixture-token"
         XCTAssertTrue(PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(
+            .isQuarkFastLine(
                 spiderProxy, flag: "夸克极速"))
         XCTAssertFalse(PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(
+            .isQuarkFastLine(
                 spiderProxy, flag: "夸克原画"))
         XCTAssertFalse(PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(
+            .isQuarkFastLine(
                 "https://v.example.quark.cn/a/movie.mp3",
                 flag: "夸克极速"))
         XCTAssertFalse(PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(spiderProxy))
+            .isQuarkFastURL(spiderProxy))
         PrebufferCacheService
-            .markDirectHandoffQuarkHLS(spiderProxy)
+            .markQuarkFastURL(spiderProxy)
         XCTAssertTrue(PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(spiderProxy))
+            .isQuarkFastURL(spiderProxy))
     }
 
     func testQuarkSegGatewayRouting() {
         // 实验单变量：只换极速分片拉取执行者，
         // playlist 仍宿主拉、非夸克分片不动。
-        XCTAssertTrue(PrebufferCacheService
+        XCTAssertFalse(PrebufferCacheService
             .shouldRouteQuarkSegViaGateway(
                 host: "v.example.quark.cn", route: "seg"))
         XCTAssertFalse(PrebufferCacheService

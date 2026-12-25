@@ -654,29 +654,32 @@ class DetailViewModel: ObservableObject {
         // 线路名判极速（地址形态不可靠，07:20 诊断
         // 门未触发）：判定后登记原址，播放器层按址
         // 查表开 nativeRemoteHLS/停预缓存。
-        let quarkDirectHandoff = PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(
+        let quarkFast = PrebufferCacheService
+            .isQuarkFastLine(
                 url, flag: selectedFlag)
-        if quarkDirectHandoff {
+        if quarkFast {
             PrebufferCacheService
-                .markDirectHandoffQuarkHLS(url)
+                .markQuarkFastURL(url)
         }
-        let bypassCacheProxy = bypassCacheProxy
-            || quarkDirectHandoff
-        let needsPurify = !bypassCacheProxy
+        // 极速旧链：强制自家 playlist 代理（不依赖
+        // 预缓冲开关/地址后缀），净化关；绕代理
+        // 直连档仍真绕（失败链中间档）。
+        let needsPurify = !bypassCacheProxy && !quarkFast
             && M3u8Purifier.shouldPurify(url, flag: selectedFlag)
         let needsProxy = !bypassCacheProxy
-            && (AppSettings.prebufferToFile
-                || PrebufferCacheService
-                    .isQuarkSignedHLS(url))
-            && PrebufferCacheService.isHLS(url)
+            && (quarkFast
+                || ((AppSettings.prebufferToFile
+                    || PrebufferCacheService
+                        .isQuarkSignedHLS(url))
+                    && PrebufferCacheService.isHLS(url)))
         // 百度探活全拒的本地直链代理不可跳过：直连已被
         // 探活+真机双证被拒，跳过等于必失败。
-        let needsDirectProxy = !bypassCacheProxy && localProxy
+        let needsDirectProxy = !bypassCacheProxy && !quarkFast
+            && localProxy
             && !PrebufferCacheService.isHLS(url)
         // 全资源落盘：预缓冲开时直链/网盘/远程直链统一走
         // 本机代理稀疏落盘缓存。
-        let needsDirectCache = !bypassCacheProxy
+        let needsDirectCache = !bypassCacheProxy && !quarkFast
             && AppSettings.prebufferToFile
             && !PrebufferCacheService.isHLS(url)
             && PrebufferCacheService.validatedHTTPURL(url) != nil
@@ -689,11 +692,10 @@ class DetailViewModel: ObservableObject {
             AppDiagnosticStore.shared.startupTimingNote =
                 "解析\(resolveElapsedMs.map { "\($0)ms" } ?? "—")"
                 + " · 净化/代理0ms（直连）"
-            if quarkDirectHandoff {
+            if quarkFast {
                 AppDiagnosticStore.shared.appendPreloadNote(
-                    "极速nativeRemoteHLS直交 原址原头 "
-                    + "不经自家代理 宿主预缓存停 "
-                    + "不挂备机")
+                    "极速旧链恢复 代理未套上回退原址 "
+                    + "AE摄取native关")
             }
             AppDiagnosticStore.shared.appendCacheNote(
                 "地址发布 直连"
@@ -729,11 +731,25 @@ class DetailViewModel: ObservableObject {
             //（旧版净化开/预缓冲关时也强行代理，开关形同虚设）。
             // 净化产物是本地 playlist 文件，同样改写分片进代理
             // 落盘，净化与预缓冲同时生效。代理起不来回退原地址。
-            if needsProxy, PrebufferCacheService.isHLS(finalURL),
+            if needsProxy,
+               PrebufferCacheService.isHLS(finalURL) || quarkFast,
                let proxied = await PrebufferCacheService.shared
                    .proxiedPlaylistURL(for: finalURL, headers: headers,
+                                       force: quarkFast,
+                                       forceHLS: quarkFast,
                                        cacheIdentity: cacheIdentity) {
                 finalURL = proxied
+                if quarkFast {
+                    PrebufferCacheService
+                        .markQuarkFastURL(finalURL)
+                    await MainActor.run {
+                        AppDiagnosticStore.shared
+                            .appendPreloadNote(
+                                "极速旧链恢复 自家代理原头单拉 "
+                                + "playlist只拉一次会话共享 "
+                                + "native关 探针2MiB/2s 缓存条保留")
+                    }
+                }
             } else if needsProxy, finalURL.hasPrefix("file://"),
                       let proxied = await PrebufferCacheService.shared
                           .proxiedLocalPlaylistURL(
@@ -1683,17 +1699,17 @@ class DetailViewModel: ObservableObject {
         resolvedURL = appliedPreload.url
         headers = appliedPreload.headers
         var finalURL = resolvedURL
-        // 极速 nativeRemoteHLS 直交实验：预备只备
+        // 极速旧链恢复：预备只备
         // 原址，不净化、不套缓存代理（正式发布层
         // 同口径 bypass），下面停拉门统一收口。
-        let quarkDirectHandoff = PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(
+        let quarkFast = PrebufferCacheService
+            .isQuarkFastLine(
                 resolvedURL, flag: flag)
-        if quarkDirectHandoff {
+        if quarkFast {
             PrebufferCacheService
-                .markDirectHandoffQuarkHLS(resolvedURL)
+                .markQuarkFastURL(resolvedURL)
         }
-        if !quarkDirectHandoff,
+        if !quarkFast,
            M3u8Purifier.shouldPurify(finalURL, flag: flag) {
             let result = await M3u8Purifier.purify(
                 urlString: finalURL, headers: headers)
@@ -1703,13 +1719,18 @@ class DetailViewModel: ObservableObject {
         let preparedIdentity = AppSettings.prebufferToFile
             ? cacheIdentity(flag: flag, index: index,
                             episodeID: episodeID) : nil
-        if !quarkDirectHandoff,
-           PrebufferCacheService.isHLS(finalURL),
+        if quarkFast
+            || PrebufferCacheService.isHLS(finalURL),
            let proxied = await PrebufferCacheService.shared
                .proxiedPlaylistURL(for: finalURL, headers: headers,
                                    force: true,
+                                   forceHLS: quarkFast,
                                    cacheIdentity: preparedIdentity) {
             finalURL = proxied
+            if quarkFast {
+                PrebufferCacheService
+                    .markQuarkFastURL(finalURL)
+            }
         } else if finalURL.hasPrefix("file://"),
                   let proxied = await PrebufferCacheService.shared
                       .proxiedLocalPlaylistURL(
@@ -1720,10 +1741,10 @@ class DetailViewModel: ObservableObject {
         // 直链预载也走本机 direct 代理：片头/片尾缓存由
         // 代理喂引擎，load 不等网盘。代理起不来回退直连
         // （只备地址，诊断明说）。
-        // 极速直交不套直链代理：旧门只挡 HLS 代理，
+        // 极速不套直链代理：旧门只挡 HLS 代理，
         // 非 HLS 形态极速仍被 direct 代理改写、备机
         // 照挂（07:20 诊断）。
-        if !quarkDirectHandoff,
+        if !quarkFast,
            !PrebufferCacheService.isHLS(finalURL),
            PrebufferCacheService.validatedHTTPURL(finalURL) != nil,
            !PrebufferCacheService.isOwnProxyURL(finalURL) {
@@ -1772,13 +1793,13 @@ class DetailViewModel: ObservableObject {
                 "\(source)预热失败 第\(index + 1)集 地址无效")
             return false
         }
-        // 极速 nativeRemoteHLS 直交实验：详情/下一集
+        // 极速旧链恢复：详情/下一集
         // 预备都只登记原址，不挂备机、不串行拉
         // 首段/200MB、不拉 playlist/分片，正式点播
         // 首拉判读干净；代价极速无秒切/缓存条。
-        if quarkDirectHandoff {
+        if quarkFast {
             AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)极速nativeRemoteHLS直交 只备地址不挂备机 第\(index + 1)集 正式点播首拉")
+                "\(source)极速旧链恢复 只备代理地址不挂备机不拉分片 第\(index + 1)集 正式点播首拉")
             PreloadProgressModel.shared.clear(key: key)
             preloadSucceeded = true
             return true
@@ -1794,6 +1815,7 @@ class DetailViewModel: ObservableObject {
         // 消费签名（1df 无暖能播，见 isQuarkSignedHLS）。
         if PrebufferCacheService.isOwnProxyURL(finalURL),
            PrebufferCacheService.isHLSContent(finalURL),
+           !quarkFast,
            !PrebufferCacheService.isQuarkSignedHLS(resolvedURL) {
             AppDiagnosticStore.shared.appendPreloadNote(
                 "\(source)warm后台启动 第\(index + 1)集 已登记不挡串行链 超时5s")

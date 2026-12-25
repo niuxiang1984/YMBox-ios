@@ -223,59 +223,49 @@ final class PrebufferCacheService {
     /// 签名在解析侧已被消费或 AE 版本差异，
     /// 再查解析链多拉。实验期极速无落盘预缓存/
     /// 缓存条/秒切，判读后再定永久口径。
-    // 直交登记表：2026-12-26 07:20 诊断（6c12b14）
-    // 极速门未触发——蜘蛛解析返回的极速地址不是
-    // quark host 的 .m3u8 形态（回环蜘蛛代理/
-    // 伪装后缀），isQuarkSignedHLS 判 false，地址
-    // 被当直链套自家缓存代理、详情备机照挂、正式
-    // load 形态自家缓存代理，面包屑不见。线路名
-    // 是唯一可靠判据（失败链早已按 selectedFlag
-    // 含「极速」判），但播放器层拿不到线路名：
-    // 详情层按线路名判定后把原址登记在此，播放器
-    // 层按址查表。登记只含地址字符串、限 32 条
-    // 滚动，不落盘。
-    private nonisolated static let directHandoffLock =
+    // 极速旧链恢复（2026-12-26 参考包结论）：
+    // 12-20 晚 1.0.0/AE7.82 极速无特判、自家
+    // 代理原头单拉、playlist 只拉一次会话共享、
+    // AE 摄取 nativeRemoteHLS=false、探针
+    // 2MiB/2s 能播。恢复该链：线路名判极速
+    // （地址形态不可靠，07:20 诊断门未触发），
+    // 登记原址+代理址供播放器/代理层查表
+    // （native 关、探针 2MiB/2s、playlist 无
+    // TTL 只拉一次、分片失败不失效旧表）。
+    // 净化/清晰度二拉/warm 对极速关；下一集
+    // 只备地址不拉分片、详情不挂备机；正式
+    // 预缓存/缓存条保留，边下边喂保留。
+    private nonisolated static let quarkFastLock =
         NSLock()
     private nonisolated(unsafe) static var
-        directHandoffURLs: [String] = []
+        quarkFastURLs: [String] = []
 
-    nonisolated static func markDirectHandoffQuarkHLS(
+    nonisolated static func markQuarkFastURL(
         _ urlString: String) {
-        directHandoffLock.lock()
-        defer { directHandoffLock.unlock() }
-        directHandoffURLs.removeAll { $0 == urlString }
-        directHandoffURLs.append(urlString)
-        if directHandoffURLs.count > 32 {
-            directHandoffURLs.removeFirst(
-                directHandoffURLs.count - 32)
+        quarkFastLock.lock()
+        defer { quarkFastLock.unlock() }
+        quarkFastURLs.removeAll { $0 == urlString }
+        quarkFastURLs.append(urlString)
+        if quarkFastURLs.count > 64 {
+            quarkFastURLs.removeFirst(
+                quarkFastURLs.count - 64)
         }
     }
 
-    nonisolated static func shouldDirectHandoffQuarkHLS(
+    nonisolated static func isQuarkFastURL(
         _ urlString: String) -> Bool {
-        // 2026-12-26 00:15 诊断（6df912f）：网关
-        // Node 拉分片上游仍 HTTP400，拉取执行者
-        // 证伪；头形态正常。单变量实验：极速
-        // nativeRemoteHLS 直交（ReelFlow 形态），
-        // 原址+原头交 AE/AVPlayer，不经自家代理、
-        // 不预缓存、不挂备机，其余参数口径不变。
-        // 出画 = native 为永久口径；仍 unavailable
-        // = 解析链签名/AE 版本差异。
         if isQuarkSignedHLS(urlString) { return true }
-        directHandoffLock.lock()
-        defer { directHandoffLock.unlock() }
-        return directHandoffURLs.contains(urlString)
+        quarkFastLock.lock()
+        defer { quarkFastLock.unlock() }
+        return quarkFastURLs.contains(urlString)
     }
 
-    /// 线路名判极速：地址形态不可靠（见登记表
-    /// 注释），flag 含「极速」即直交；.mp3 形态
-    /// 参考壳同败、保持直切下一线不直交。原画
-    /// 线路名不含极速，不受影响。
-    nonisolated static func shouldDirectHandoffQuarkHLS(
+    /// 线路名判极速：flag 含「极速」即旧链；
+    /// .mp3 形态参考壳同败、保持直切下一线。
+    /// 原画线路名不含极速，不受影响。
+    nonisolated static func isQuarkFastLine(
         _ urlString: String, flag: String) -> Bool {
-        if shouldDirectHandoffQuarkHLS(urlString) {
-            return true
-        }
+        if isQuarkFastURL(urlString) { return true }
         guard flag.contains("极速"),
               let url = validatedHTTPURL(urlString)
         else { return false }
@@ -297,7 +287,10 @@ final class PrebufferCacheService {
     /// 版本，下一步 nativeRemoteHLS 直交实验。
     nonisolated static func shouldRouteQuarkSegViaGateway(
         host: String?, route: String) -> Bool {
-        route == "seg" && isQuarkHost(host)
+        // 旧链恢复：分片宿主自家代理原头单拉，
+        // 网关 Node 拉分片实验已证伪（上游 400）。
+        _ = host; _ = route
+        return false
     }
 
     /// 是否应套自家 playlist 缓存代理：HLS 内容且不是自家
@@ -555,12 +548,15 @@ final class PrebufferCacheService {
     func proxiedPlaylistURL(for urlString: String,
                             headers: [String: String],
                             force: Bool = false,
+                            forceHLS: Bool = false,
                             cacheIdentity: String? = nil) async -> String? {
         // force：详情预载/预载下一集单独开启时也走缓存代理
         // 拉片头分片落盘，正式起播命中；不依赖预缓冲开关。
+        // forceHLS：极速线路名判定，地址伪装后缀也按
+        // playlist 套自家代理（旧链）。
         guard force || AppSettings.prebufferToFile,
               Self.validatedHTTPURL(urlString) != nil,
-              Self.isHLS(urlString) else {
+              forceHLS || Self.isHLS(urlString) else {
             return nil
         }
         let cacheKey = cacheIdentity.map {
@@ -1722,6 +1718,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
             // 正式重解析 time 参数变了才绕开缓存）。
             let quarkUpstream = PrebufferCacheService
                 .isQuarkHost(upstreamURL.host)
+                || PrebufferCacheService
+                    .isQuarkFastURL(upstream)
             // 单飞：warm 后台/备机/首段同拉同一
             // playlist 时首拉者 claim，后到者轮询等
             // 缓存落地（封顶 5 秒，等满兜底自拉），
@@ -2308,7 +2306,9 @@ final class PrebufferProxyServer: @unchecked Sendable {
         // 代理直连全 400，裸 okhttp+identity+上下文
         // 合并是未试组合。cookie/referer 原样保留
         // （摘头 playlist 412 已证伪）。
-        if PrebufferCacheService.isQuarkHost(host),
+        if (PrebufferCacheService.isQuarkHost(host)
+                || PrebufferCacheService
+                    .isQuarkFastURL(url.absoluteString)),
            route == "playlist" || route == "seg" {
             // 极速整链回退 1df 能播口径：原头单拉，
             // 不换 UA、不加 Accept/identity、不合并
@@ -2317,7 +2317,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
             if route == "playlist" {
                 Task { @MainActor in
                     AppDiagnosticStore.shared.appendCacheNote(
-                        "极速自家代理 原头单拉 无阶梯无暖拉无scrub")
+                        "极速旧链恢复 自家代理原头单拉 playlist只拉一次 native关 探针2MiB/2s")
                 }
             }
             if PrebufferCacheService
