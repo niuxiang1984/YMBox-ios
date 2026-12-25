@@ -439,17 +439,20 @@ struct HeroCarouselView: View {
                 // 连续融合（reportBlendedColor）。
                 ForEach(renderedPagesCache.isEmpty
                         ? makeRenderedPages() : renderedPagesCache) { page in
+                    let pageWidth: CGFloat = geometry.size.width
                     let visible = Self.pageVisibleRect(
                         relative: page.relative,
                         dragOffset: dragOffset,
-                        pageWidth: geometry.size.width)
+                        pageWidth: pageWidth)
+                    let posterBottomPadding: CGFloat =
+                        videos.count > 1
+                        ? layout.captionBottomPadding : 10
                     let poster = HeroPageView(
                         video: page.video,
                         data: pageData(for: page.video),
-                        width: geometry.size.width,
+                        width: pageWidth,
                         height: height,
-                        bottomPadding: videos.count > 1
-                            ? layout.captionBottomPadding : 10,
+                        bottomPadding: posterBottomPadding,
                         layout: layout,
                         decodePixelSize: decodePixelSize,
                         parallax: parallax,
@@ -469,6 +472,24 @@ struct HeroCarouselView: View {
                         (dragOffset < 0) == (page.relative > 0)
                     let posterOpacity: Double =
                         (isCurrentOrIdle || isEnteringSide) ? 1 : 0
+                    let layeredHeight: CGFloat =
+                        height + clipExtra + layout.featherExtension
+                    let layeredSize = CGSize(
+                        width: pageWidth, height: layeredHeight)
+                    let pageTranslation = CGPoint(
+                        x: Self.pageOffset(
+                            relative: page.relative,
+                            dragOffset: dragOffset,
+                            pageWidth: pageWidth),
+                        y: 0)
+                    let pageClipRect = CGRect(
+                        x: visible.x, y: 0,
+                        width: visible.width,
+                        height: layeredHeight)
+                    let pageZIndex: Double = Self.pageZIndex(
+                        relative: page.relative,
+                        dragOffset: dragOffset)
+                    let pageHitTesting: Bool = page.relative == 0
                     #if os(iOS)
                     // 图层平移下沉：页内容托管在 UIKit 层里，
                     // 跟手逐帧只改 layer transform + mask
@@ -477,25 +498,13 @@ struct HeroCarouselView: View {
                     // 蒙版重栅格；内容输入不变不重设 rootView。
                     HeroLayeredView(
                         content: poster,
-                        size: CGSize(
-                            width: geometry.size.width,
-                            height: height + clipExtra
-                                + layout.featherExtension),
+                        size: layeredSize,
                         contentHeight: height,
                         topInset: clipExtra,
-                        translation: CGPoint(
-                            x: Self.pageOffset(
-                                relative: page.relative,
-                                dragOffset: dragOffset,
-                                pageWidth: geometry.size.width),
-                            y: 0),
-                        clipRect: CGRect(
-                            x: visible.x, y: 0,
-                            width: visible.width,
-                            height: height + clipExtra
-                                + layout.featherExtension),
+                        translation: pageTranslation,
+                        clipRect: pageClipRect,
                         alpha: posterOpacity)
-                    .frame(width: geometry.size.width, height: height)
+                    .frame(width: pageWidth, height: height)
                     #else
                     poster
                     .equatable()
@@ -503,18 +512,13 @@ struct HeroCarouselView: View {
                         x: visible.x, width: visible.width,
                         topExtra: clipExtra,
                         bottomExtra: layout.featherExtension))
-                    .offset(x: Self.pageOffset(
-                        relative: page.relative,
-                        dragOffset: dragOffset,
-                        pageWidth: geometry.size.width))
+                    .offset(x: pageTranslation.x)
                     .opacity(posterOpacity)
                     #endif
-                    .zIndex(Self.pageZIndex(
-                        relative: page.relative,
-                        dragOffset: dragOffset))
+                    .zIndex(pageZIndex)
                     // 只有当前页可点（进场页覆盖途中点按由
                     // 分页器的 tap 转发当前片，见下）。
-                    .allowsHitTesting(page.relative == 0)
+                    .allowsHitTesting(pageHitTesting)
                 }
                 // caption 独立层（Logo/年份/评分）：压在海报
                 // 层之上，按 dragOffset 全速跟手横移（连续
