@@ -612,7 +612,9 @@ struct PlayerView: View {
                     episode = hint.episodeIndex + 1
                 }
             }
-            func publish(_ season: Int, _ episode: Int) {
+            @MainActor func publish(
+                _ season: Int, _ episode: Int
+            ) {
                 let identity = TheOtherDBIdentity(
                     tmdbId: match.id,
                     mediaType: match.mediaType,

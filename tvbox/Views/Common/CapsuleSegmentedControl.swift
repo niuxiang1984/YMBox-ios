@@ -326,7 +326,7 @@ private final class CapsuleSegmentedUIView: UIView,
     }
 
     // 方向锁：横向占优才接管，纵向 fail 给滚动。
-    func gestureRecognizerShouldBegin(
+    override func gestureRecognizerShouldBegin(
         _ gestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         guard let pan = gestureRecognizer
