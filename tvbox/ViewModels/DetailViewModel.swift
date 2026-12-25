@@ -658,7 +658,9 @@ class DetailViewModel: ObservableObject {
         let needsPurify = !bypassCacheProxy
             && M3u8Purifier.shouldPurify(url, flag: selectedFlag)
         let needsProxy = !bypassCacheProxy
-            && AppSettings.prebufferToFile
+            && (AppSettings.prebufferToFile
+                || PrebufferCacheService
+                    .isQuarkSignedHLS(url))
             && PrebufferCacheService.isHLS(url)
         // 百度探活全拒的本地直链代理不可跳过：直连已被
         // 探活+真机双证被拒，跳过等于必失败。
@@ -1093,23 +1095,6 @@ class DetailViewModel: ObservableObject {
         let flag = selectedFlag
         let index = selectedEpisodeIndex
         let key = preparedKey(flag: flag, index: index, episodeID: episode.url)
-        // 极速详情预载连解析都停（2026-12-25 直交
-        // 仍败后查解析链多拉）：旧版详情预载先解析
-        // （蜘蛛 play 内转存/转码一轮）再跳过备机只
-        // 登记，登记又不可消费、点播必重解析，纯多
-        // 一轮解析可能轮换签名/cookie。实验期极速线
-        // 详情不预载，点播只解析一次直交。
-        if flag.contains("极速") {
-            guard detailPreloadArmedKey != key else { return }
-            if let oldKey = detailPreloadArmedKey {
-                prepareTasks[oldKey]?.cancel()
-            }
-            detailPreloadTask?.cancel()
-            detailPreloadArmedKey = key
-            AppDiagnosticStore.shared.appendPreloadNote(
-                "详情预载跳过 第\(index + 1)集 极速实验不预解析 点播单解析直交")
-            return
-        }
         if let prepared = preparedPlaybacks[key] {
             // 续播点后到（详情先按片头预热、历史状态
             // 随后恢复续播）：备机起播点与续播点差
@@ -1271,20 +1256,6 @@ class DetailViewModel: ObservableObject {
               duration > 0, seconds > 0,
               queueReady,
               let info = vodInfo else { return }
-        // 极速实验单拉：下一集预载经代理首段拉
-        // 分片恒 seg400/0KB，还与正式直交抢上游
-        // 污染判别；实验期整线停预载，切集正式
-        // 解析直交。判读后若直交成立再设计备机
-        // 直交秒切。
-        if selectedFlag.contains("极速") {
-            let skipKey = "\(selectedFlag)|\(selectedEpisodeIndex)"
-            if quarkNextPreloadSkipLoggedKey != skipKey {
-                quarkNextPreloadSkipLoggedKey = skipKey
-                AppDiagnosticStore.shared.appendPreloadNote(
-                    "极速实验 下一集预载停拉 单拉判别")
-            }
-            return
-        }
         let episodes = info.playUrlMap[selectedFlag] ?? []
         let nextIndex = selectedEpisodeIndex + 1
         guard episodes.indices.contains(nextIndex) else { return }
@@ -2067,15 +2038,6 @@ class DetailViewModel: ObservableObject {
                 "预载下一集串行200MB\(Task.isCancelled ? "取消" : "结束") 第\(index + 1)集 已备\(continued / 1024)KB")
             SparseMediaCache.shared.endSerialPullStage(
                 .nextPrecache, key: serialKey)
-            return true
-        }
-        // 夸克极速详情不挂备机先拉：备机先拉分片
-        // 疑消费签名，正式同址再拉 seg400；只登记
-        // 预备地址，点播正式首拉（2026-12-24）。
-        if PrebufferCacheService.isQuarkSignedHLS(resolvedURL) {
-            AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)极速跳过备机先拉 第\(index + 1)集 只登记预备")
-            preloadSucceeded = true
             return true
         }
         SparseMediaCache.shared.beginSerialPullStage(

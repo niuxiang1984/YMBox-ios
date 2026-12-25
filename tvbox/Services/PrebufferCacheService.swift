@@ -225,7 +225,10 @@ final class PrebufferCacheService {
     /// 缓存条/秒切，判读后再定永久口径。
     nonisolated static func shouldDirectHandoffQuarkHLS(
         _ urlString: String) -> Bool {
-        isQuarkSignedHLS(urlString)
+        // 2026-12-25 用户定版：极速整链回上周能播版
+        // 自家代理口径（1df4a1f），直交/native 实验
+        // 全部撤下，不再绕代理。
+        false
     }
 
     /// 是否应套自家 playlist 缓存代理：HLS 内容且不是自家
@@ -347,18 +350,9 @@ final class PrebufferCacheService {
            !isSpiderLoopbackCencURL(parsed.url) {
             merged = collectionHeaders(merged)
         }
-        // 夸克极速不摘 cookie/referer（d7794d2 摘到
-        // 只剩 okhttp/3.15 后 playlist 全 412），但
-        // UA 对齐参考壳裸 okhttp（UZN 默认值；我们
-        // 保留蜘蛛浏览器 UA 是 seg400 差异候选，
-        // 2026-12-24）。代理 fetch 同口径，绕代理
-        // 直连 AE 也吃这套头。
-        if isQuarkSignedHLS(parsed.url) {
-            merged = merged.filter {
-                $0.key.lowercased() != "user-agent"
-            }
-            merged["User-Agent"] = "okhttp"
-        }
+        // 夸克极速原头 verbatim（1df 能播口径）：
+        // 蜘蛛给的 UA 不覆盖，无 UA 才由上方
+        // collectionHeaders 补 okhttp/3.15。
         return (parsed.url, merged)
     }
 
@@ -1631,12 +1625,13 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 let lookup = queue.sync {
                     () -> (hit: (text: String, base: URL)?,
                            wait: Bool, seeded: Bool) in
-                    // 夸克同 60s TTL：43b 豁免后同 URL
-                    // 重解析恒命中旧表，表内分片签名
-                    // 过期 seg 恒 400 且永不重拉
-                    // （2026-12-24 43b46c3）。
+                    // 夸克极速 playlist 无 TTL 共享
+                    // （1df 能播口径）：同会话只拉一次，
+                    // 不因 TTL 到期二拉消费签名；其余
+                    // HLS 60s TTL 不变。
                     if let entry = playlistCache[cacheID],
-                       Date().timeIntervalSince(
+                       quarkUpstream
+                        || Date().timeIntervalSince(
                            entry.fetchedAt) < 60 {
                         return ((entry.text, entry.base),
                                 false, entry.seeded)
@@ -1887,8 +1882,10 @@ final class PrebufferProxyServer: @unchecked Sendable {
             guard let data = fetchedData else {
                 // 分片上游拒绝多为签名过期：失效含该分片
                 // 的 playlist 缓存，下次拉表拿新鲜签名。
-                // 夸克同失效：43b 豁免使旧表恒 serve、
-                // seg 恒 400 无自愈（2026-12-24）。
+                // 夸克极速不失效（1df 能播口径）：旧表
+                // 保留共享，不二拉 playlist。
+                if !PrebufferCacheService.isQuarkHost(
+                    upstreamURL.host) {
                 queue.sync {
                     // 分片行常是相对 URI，原文不含绝对
                     // upstream，旧 contains 恒不命中、旧表
@@ -1902,6 +1899,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                                 base: entry.value.base)
                                 .upstreams.contains(upstream)
                     }
+                }
                 }
                 return response(status: 502, body: Data(),
                                          contentType: "text/plain")
@@ -2204,47 +2202,17 @@ final class PrebufferProxyServer: @unchecked Sendable {
         // （摘头 playlist 412 已证伪）。
         if PrebufferCacheService.isQuarkHost(host),
            route == "playlist" || route == "seg" {
-            var aligned = headers.filter {
-                !["user-agent", "accept", "accept-encoding"]
-                    .contains($0.key.lowercased())
-            }
-            aligned["User-Agent"] = "okhttp"
-            aligned["Accept"] = "*/*"
-            aligned["Accept-Encoding"] = "identity"
-            var ctxCookie = false
-            if route == "seg" {
-                fetchLogLock.lock()
-                let suffix = host.split(separator: ".")
-                    .suffix(2).joined(separator: ".")
-                let ctx = playlistContext[host]
-                    ?? playlistContext.first {
-                        $0.key.hasSuffix(suffix)
-                    }?.value
-                fetchLogLock.unlock()
-                if let cookie = ctx?.cookie, !cookie.isEmpty {
-                    ctxCookie = true
-                    let existing = aligned.first {
-                        $0.key.lowercased() == "cookie"
-                    }?.value
-                    aligned = aligned.filter {
-                        $0.key.lowercased() != "cookie"
-                    }
-                    aligned["Cookie"] = [existing, cookie]
-                        .compactMap { $0 }
-                        .filter { !$0.isEmpty }
-                        .joined(separator: "; ")
-                }
-            }
+            // 极速整链回退 1df 能播口径：原头单拉，
+            // 不换 UA、不加 Accept/identity、不合并
+            // playlist Set-Cookie 上下文、不阶梯试错。
             if route == "playlist" {
                 Task { @MainActor in
                     AppDiagnosticStore.shared.appendCacheNote(
-                        "极速对齐拉取 UA=okhttp identity "
-                        + "cookie/referer原样 单拉")
+                        "极速自家代理 原头单拉 无阶梯无暖拉")
                 }
             }
-            _ = ctxCookie
             return await fetchOnce(
-                url: url, headers: aligned, route: route,
+                url: url, headers: headers, route: route,
                 allowAnyStatus: allowAnyStatus)
         }
         var variants = PrebufferCacheService.headerVariants(headers)
