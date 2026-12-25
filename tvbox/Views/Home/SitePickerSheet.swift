@@ -83,7 +83,7 @@ struct SitePickerSheet: View {
             if settingsVM.isLoadingConfig {
                 YimiPetalLoadingView(size: 20)
             }
-            Button { dismiss() } label: { GlassToolbarText(title: "完成") }.buttonStyle(.plain)
+            Button { dismiss() } label: { Text("完成").font(.system(size: 15, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false).padding(.horizontal, 14).frame(height: 40).glassCapsule(interactive: true, clear: true, forceDark: false) }.buttonStyle(.plain)
                 .foregroundStyle(AppTheme.primary)
                 .buttonStyle(.plain)
         }
@@ -185,7 +185,7 @@ struct SitePickerSheet: View {
                 .buttonStyle(.plain)
                 .disabled(settingsVM.isLoadingConfig)
             }
-            Button { settingsVM.cancelPendingMultiRepoSelection() } label: { GlassToolbarText(title: "取消") }.buttonStyle(.plain)
+            Button { settingsVM.cancelPendingMultiRepoSelection() } label: { Text("取消").font(.system(size: 15, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false).padding(.horizontal, 14).frame(height: 40).glassCapsule(interactive: true, clear: true, forceDark: false) }.buttonStyle(.plain)
                 .font(.system(size: 13)).foregroundStyle(.secondary)
                 .buttonStyle(.plain)
         }

@@ -10,6 +10,7 @@ import { cloudPanSite, handleCloudPanAction, isCloudPanSite } from "./cloud-pan.
 import { handlePanSearchAction, isPanSearchSite } from "./pan-search.mjs";
 import { isCatVodCloudEpisode, resolveCatVodCloudPlayer } from "./catvod-cloud-player.mjs";
 import { requiresPlaybackConfirmation } from "./readonly-player.mjs";
+import { fetchQuarkSegment } from "./quark-seg-proxy.mjs";
 import { recordStage } from "./startup-stage.mjs";
 
 function sendJSON(response, status, value) {
@@ -109,7 +110,7 @@ export function createGateway(config, dependencies = {}) {
         });
         return;
       }
-      if (request.method !== "POST" || !["/v1/spider/invoke", "/v1/catvod/catalog", "/v1/catvod/config-center", "/v1/catvod/restart"].includes(url.pathname)) {
+      if (request.method !== "POST" || !["/v1/spider/invoke", "/v1/catvod/catalog", "/v1/catvod/config-center", "/v1/catvod/restart", "/v1/quark-seg/fetch"].includes(url.pathname)) {
         throw new GatewayError("NOT_FOUND", "Route not found", 404);
       }
       if (!tokenMatches(request.headers.authorization, config.token)) {
@@ -117,6 +118,21 @@ export function createGateway(config, dependencies = {}) {
       }
 
       const body = await readJSON(request, config.requestBodyMaxBytes);
+      if (url.pathname === "/v1/quark-seg/fetch") {
+        // 极速分片蜘蛛代理拉取实验：Node fetch 单拉
+        // 原头，上游状态经响应头回宿主判读，体原样。
+        const seg = await fetchQuarkSegment(body, trustedFetch);
+        if (!response.destroyed && !response.writableEnded) {
+          response.writeHead(200, {
+            "content-type": seg.contentType,
+            "content-length": seg.body.length,
+            "cache-control": "no-store",
+            "x-upstream-status": String(seg.status)
+          });
+          response.end(seg.body);
+        }
+        return;
+      }
       if (url.pathname === "/v1/catvod/config-center") {
         const catalog = validateCatalogRequest(body);
         const artifact = { ...await nodeBundleCache.resolve(catalog.bundle),

@@ -299,14 +299,12 @@ struct SettingsView: View {
                         ToolbarItem(placement: .confirmationAction) {
                             Button {
                                 AppDiagnosticStore.shared.copyToPasteboard()
-                            } label: { GlassToolbarText(title: "复制") }
-                            .buttonStyle(.plain)
+                            } label: { Text("复制") }
                         }
                         ToolbarItem(placement: .cancellationAction) {
                             ShareLink(item: AppDiagnosticStore.shared.report()) {
-                                GlassToolbarText(title: "分享")
+                                Text("分享")
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -383,23 +381,19 @@ struct SettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            // 单独玻璃按钮（用户 2026-12-25 全 App 无灰按钮）：
-            // 不用 ToolbarItemGroup 的系统共享灰底，逐个
-            // ToolbarItem + 自绘玻璃标签。
+            // 原生 ToolbarItem 纯文字/图标，玻璃底由系统
+            // 给（用户 2026-12-25：用系统那层玻璃）。
             if selectingConfigs {
                 ToolbarItem(placement: .primaryAction) {
-                    Button { beginEditingSelectedConfig() } label: { GlassToolbarText(title: "编辑") }
-                        .buttonStyle(.plain)
+                    Button { beginEditingSelectedConfig() } label: { Text("编辑") }
                         .disabled(selectedConfigCount != 1)
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button(role: .destructive) { deleteSelectedConfigs() } label: { GlassToolbarText(title: "删除") }
-                        .buttonStyle(.plain)
+                    Button(role: .destructive) { deleteSelectedConfigs() } label: { Text("删除") }
                         .disabled(selectedConfigCount == 0)
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button { exitConfigSelection() } label: { GlassToolbarText(title: "完成") }
-                        .buttonStyle(.plain)
+                    Button { exitConfigSelection() } label: { Text("完成") }
                 }
             } else if configTab != 1 {
                 if configTab == 0 {
@@ -407,10 +401,8 @@ struct SettingsView: View {
                         Button {
                             Task { await viewModel.requestWarehouseSelection() }
                         } label: {
-                            GlassToolbarIcon(
-                                systemName: "arrow.triangle.2.circlepath")
+                            Image(systemName: "arrow.triangle.2.circlepath")
                         }
-                        .buttonStyle(.plain)
                         .accessibilityLabel("换仓")
                     }
                 }
@@ -418,9 +410,8 @@ struct SettingsView: View {
                     Button {
                         beginEditingApi(configTab == 2 ? .live : .vod, host: .config)
                     } label: {
-                        GlassToolbarIcon(systemName: "plus")
+                        Image(systemName: "plus")
                     }
-                    .buttonStyle(.plain)
                     .accessibilityLabel(configTab == 2 ? "添加直播源" : "添加订阅")
                 }
             }
@@ -1399,7 +1390,7 @@ struct SettingsView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button { showAbout = false } label: { GlassToolbarText(title: "完成") }.buttonStyle(.plain)
+                    Button { showAbout = false } label: { Text("完成") }
                 }
             }
         }
@@ -1699,7 +1690,7 @@ struct SettingsView: View {
         #endif
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button { cancelApiEditing() } label: { GlassToolbarText(title: "取消") }.buttonStyle(.plain)
+                Button { cancelApiEditing() } label: { Text("取消") }
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button {

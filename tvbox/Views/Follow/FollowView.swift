@@ -132,11 +132,8 @@ struct FollowView: View {
                         // 管理钮无图标）；改竖排三点，与首页顶栏
                         // 搜索设置钮同形态。
                         Image(systemName: "ellipsis")
-                            .font(.system(size: 20, weight: .semibold))
                             .foregroundStyle(.primary)
                             .rotationEffect(.degrees(90))
-                            .frame(width: 40, height: 40)
-                            .glassCircle()
                     }
                     .accessibilityLabel("管理追剧")
                 }
@@ -467,7 +464,7 @@ struct FollowView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button { manageOpen = false } label: { GlassToolbarText(title: "完成") }.buttonStyle(.plain)
+                    Button { manageOpen = false } label: { Text("完成") }
                 }
             }
             .refreshable {

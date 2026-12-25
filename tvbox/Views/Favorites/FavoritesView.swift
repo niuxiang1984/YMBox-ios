@@ -130,44 +130,31 @@ struct FavoritesView: View {
         }
     }
 
-    // MARK: - 顶栏管理动作（Android ManageActionIcon：40 玻璃圆钮、图标 22）
+    // MARK: - 顶栏管理动作
 
-    /// 单独玻璃按钮（用户 2026-12-25：右上角灰色按钮改单独
-    /// 玻璃按钮）：不用 ToolbarItemGroup——系统给组加共享
-    /// 灰底；逐个 ToolbarItem 且 iOS 26 隐藏系统共享底，
-    /// 只留自绘玻璃圆钮。
+    /// 原生 ToolbarItem 纯图标，玻璃底由系统给（用户
+    /// 2026-12-25：直接用系统那层玻璃，不自绘、不隐藏
+    /// 系统共享底，避免双层灰胶囊）。
     @ToolbarContentBuilder
     private var manageToolbar: some ToolbarContent {
         if editMode {
-            glassToolbarItem {
+            ToolbarItem(placement: .automatic) {
                 manageButton(icon: "checkmark", label: "完成") { exitEdit() }
             }
-            glassToolbarItem {
+            ToolbarItem(placement: .automatic) {
                 manageButton(icon: "trash", label: "删除选中", enabled: !selectedKeys.isEmpty) {
                     pendingDialog = .deleteSelected
                 }
             }
         } else {
             if !favorites.isEmpty {
-                glassToolbarItem {
+                ToolbarItem(placement: .automatic) {
                     manageButton(icon: "pencil", label: "编辑") { editMode = true }
                 }
             }
-            glassToolbarItem {
+            ToolbarItem(placement: .automatic) {
                 manageButton(icon: "trash", label: "清空收藏") { pendingDialog = .clearAll }
             }
-        }
-    }
-
-    @ToolbarContentBuilder
-    private func glassToolbarItem<Content: View>(
-        @ViewBuilder content: () -> Content
-    ) -> some ToolbarContent {
-        if #available(iOS 26.0, macOS 26.0, *) {
-            ToolbarItem(placement: .automatic) { content() }
-                .sharedBackgroundVisibility(.hidden)
-        } else {
-            ToolbarItem(placement: .automatic) { content() }
         }
     }
 
@@ -179,13 +166,9 @@ struct FavoritesView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(.primary)
-                .frame(width: 40, height: 40)
-                .glassCircle()
                 .opacity(enabled ? 1 : 0.4)
         }
-        .buttonStyle(.plain)
         .disabled(!enabled)
         .accessibilityLabel(label)
     }

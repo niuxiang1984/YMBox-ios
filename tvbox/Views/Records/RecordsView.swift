@@ -53,17 +53,6 @@ struct RecordsView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // 每段页面左上角标题（用户 2026-12-25）：
-                // 单个 Text 随当前段切换，不四页叠加；与
-                // 首次配置顶栏大标题同族（24 bold）。
-                HStack {
-                    Text(segment.title)
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
                 capsuleSegment
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
@@ -84,6 +73,16 @@ struct RecordsView: View {
             .themedPageBackground(paused: true)
             .enableSwipeBack()
             .navigationTitle("")
+            // 每段标题与右侧选项按钮同一行（用户
+            // 2026-12-25 截图：标题在按钮下方一行不对）：
+            // 标题进导航栏左项，与各子页右上 toolbar
+            // 按钮同水平线；单个 Text 随当前段切换，
+            // 不四页叠加。标题不是按钮：iOS 26 单独隐藏
+            // 系统玻璃底，免标题被套胶囊；右侧按钮走
+            // 系统玻璃层（用户 2026-12-25）。
+            .toolbar {
+                recordsTitleItem
+            }
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             // 底栏悬浮胶囊占位，避免最后一行被遮挡。
@@ -92,6 +91,35 @@ struct RecordsView: View {
             }
             #endif
         }
+    }
+
+    @ToolbarContentBuilder
+    private var recordsTitleItem: some ToolbarContent {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            ToolbarItem(placement: titlePlacement) {
+                recordsTitleText
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: titlePlacement) {
+                recordsTitleText
+            }
+        }
+    }
+
+    private var recordsTitleText: some View {
+        Text(segment.title)
+            .font(.system(size: 24, weight: .bold))
+            .foregroundStyle(.primary)
+            .fixedSize()
+    }
+
+    private var titlePlacement: ToolbarItemPlacement {
+        #if os(iOS)
+        return .topBarLeading
+        #else
+        return .navigation
+        #endif
     }
 
     /// 四个独立胶囊（通用 UIKit 跟手组件：按住可拖、

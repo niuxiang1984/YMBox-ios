@@ -856,7 +856,7 @@ struct LiveView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button { showEpgSheet = false } label: { GlassToolbarText(title: "关闭") }.buttonStyle(.plain)
+                    Button { showEpgSheet = false } label: { Text("关闭") }
                 }
             }
         }
@@ -924,7 +924,7 @@ struct LiveView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button { showSettingsSheet = false } label: { GlassToolbarText(title: "关闭") }.buttonStyle(.plain)
+                    Button { showSettingsSheet = false } label: { Text("关闭") }
                 }
             }
         }

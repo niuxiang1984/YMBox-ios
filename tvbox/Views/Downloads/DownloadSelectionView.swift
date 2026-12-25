@@ -49,7 +49,7 @@ struct DownloadSelectionView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Color.primary)
                         .frame(width: 34, height: 34)
-                        .glassCircle()
+                        .glassCircle(clear: true, forceDark: false)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭")

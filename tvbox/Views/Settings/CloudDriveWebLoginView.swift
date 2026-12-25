@@ -205,7 +205,7 @@ struct CloudDriveWebLoginView: View {
                 } label: {
                     Label("重新载入", systemImage: "arrow.clockwise")
                 }
-                Button { dismiss() } label: { GlassToolbarText(title: "取消") }.buttonStyle(.plain)
+                Button { dismiss() } label: { Text("取消").font(.system(size: 15, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false).padding(.horizontal, 14).frame(height: 40).glassCapsule(interactive: true, clear: true, forceDark: false) }.buttonStyle(.plain)
             }
             .padding(16)
 

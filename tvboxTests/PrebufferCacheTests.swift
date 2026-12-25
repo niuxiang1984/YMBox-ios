@@ -534,4 +534,21 @@ extension PrebufferCacheTests {
             .shouldDirectHandoffQuarkHLS(
                 "https://cdn.example.com/a/media.m3u8"))
     }
+
+    func testQuarkSegGatewayRouting() {
+        // 实验单变量：只换极速分片拉取执行者，
+        // playlist 仍宿主拉、非夸克分片不动。
+        XCTAssertTrue(PrebufferCacheService
+            .shouldRouteQuarkSegViaGateway(
+                host: "v.example.quark.cn", route: "seg"))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldRouteQuarkSegViaGateway(
+                host: "v.example.quark.cn", route: "playlist"))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldRouteQuarkSegViaGateway(
+                host: "cdn.example.com", route: "seg"))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldRouteQuarkSegViaGateway(
+                host: nil, route: "seg"))
+    }
 }

@@ -52,10 +52,8 @@ struct DownloadsView: View {
                         selecting.toggle()
                         if !selecting { selection.removeAll() }
                     } label: {
-                        GlassToolbarText(
-                            title: selecting ? "取消" : "多选")
+                        Text(selecting ? "取消" : "多选")
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }

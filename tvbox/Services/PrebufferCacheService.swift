@@ -231,6 +231,21 @@ final class PrebufferCacheService {
         false
     }
 
+    /// 极速下一步单变量实验（2026-12-25 23:48
+    /// 诊断 a2e48cb）：停清晰度二拉后仍 seg400，
+    /// cookie 形态正常（长415 键
+    /// __pus/__uid/__puus），头/参数/TTL/后缀
+    /// 全部排除。只换分片拉取执行者：宿主
+    /// URLSession 不再直拉上游分片，改经蜘蛛
+    /// gateway（Node fetch 栈）单拉原头；playlist
+    /// 仍宿主拉，AE 参数/预载形态不变。出画 =
+    /// 拉取执行者是根；仍 400 = 解析链签名/AE
+    /// 版本，下一步 nativeRemoteHLS 直交实验。
+    nonisolated static func shouldRouteQuarkSegViaGateway(
+        host: String?, route: String) -> Bool {
+        route == "seg" && isQuarkHost(host)
+    }
+
     /// 是否应套自家 playlist 缓存代理：HLS 内容且不是自家
     /// 代理地址（防套自己成环）。spider 回环 HLS 要套：
     /// 分片经 /seg 落盘、预缓存按分片拉；净化层另有回环
@@ -2251,6 +2266,12 @@ final class PrebufferProxyServer: @unchecked Sendable {
                         "极速自家代理 原头单拉 无阶梯无暖拉无scrub")
                 }
             }
+            if PrebufferCacheService
+                .shouldRouteQuarkSegViaGateway(
+                    host: host, route: route) {
+                return await fetchQuarkSegViaGateway(
+                    url: url, headers: headers)
+            }
             return await fetchOnce(
                 url: url, headers: headers, route: route,
                 allowAnyStatus: allowAnyStatus)
@@ -2455,6 +2476,90 @@ final class PrebufferProxyServer: @unchecked Sendable {
             logFetchFailure(route: route, url: url,
                             detail: "错误码\((error as NSError).code)",
                             headers: headers)
+            return nil
+        }
+    }
+
+    /// 极速分片经蜘蛛 gateway 拉取（实验，见
+    /// shouldRouteQuarkSegViaGateway）：原头单拉，
+    /// gateway 白名单只放行夸克分片形态，上游状态
+    /// 经 x-upstream-status 回判读。gateway 未配置
+    /// 时回退宿主直拉并明记，不冒充实验结果。
+    private static func fetchQuarkSegViaGateway(
+        url: URL, headers: [String: String]
+    ) async -> (Data, HTTPURLResponse)? {
+        let connection = SpiderGatewaySettings.connection
+        guard !connection.baseURL.isEmpty,
+              let endpoint = URL(
+                string: connection.baseURL
+                    + "/v1/quark-seg/fetch")
+        else {
+            Task { @MainActor in
+                AppDiagnosticStore.shared.appendCacheNote(
+                    "极速蜘蛛代理拉分片 gateway未配置 回退宿主直拉")
+            }
+            return await fetchOnce(
+                url: url, headers: headers, route: "seg",
+                allowAnyStatus: true)
+        }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 35
+        request.setValue("application/json",
+                         forHTTPHeaderField: "Content-Type")
+        if !connection.token.isEmpty {
+            request.setValue("Bearer \(connection.token)",
+                             forHTTPHeaderField: "Authorization")
+        }
+        let payload: [String: Any] = [
+            "url": url.absoluteString,
+            "headers": PrebufferCacheService
+                .collectionHeaders(headers)
+        ]
+        request.httpBody = try? JSONSerialization
+            .data(withJSONObject: payload)
+        do {
+            let (data, response) = try await URLSession.shared
+                .data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  http.statusCode == 200,
+                  let upstream = http.value(
+                    forHTTPHeaderField: "x-upstream-status")
+                    .flatMap(Int.init)
+            else {
+                logFetchFailure(
+                    route: "seg", url: url,
+                    detail: "蜘蛛代理无上游状态",
+                    headers: headers)
+                return nil
+            }
+            Task { @MainActor in
+                AppDiagnosticStore.shared.appendCacheNote(
+                    "极速蜘蛛代理拉分片 上游HTTP\(upstream) 字节\(data.count)")
+            }
+            guard (200..<300).contains(upstream) else {
+                logFetchFailure(
+                    route: "seg", url: url,
+                    detail: "HTTP \(upstream) 蜘蛛代理",
+                    headers: headers)
+                return nil
+            }
+            SparseMediaCache.shared
+                .noteUpstreamReceived(bytes: Int64(data.count))
+            let synthetic = HTTPURLResponse(
+                url: url, statusCode: upstream,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": http.value(
+                        forHTTPHeaderField: "Content-Type")
+                        ?? "application/octet-stream"
+                ]) ?? http
+            return (data, synthetic)
+        } catch {
+            logFetchFailure(
+                route: "seg", url: url,
+                detail: "蜘蛛代理错误码\((error as NSError).code)",
+                headers: headers)
             return nil
         }
     }

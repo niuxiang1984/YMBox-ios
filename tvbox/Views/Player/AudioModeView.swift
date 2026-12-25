@@ -894,7 +894,7 @@ struct AudioModeView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button { showLyricSearch = false } label: { GlassToolbarText(title: "关闭") }.buttonStyle(.plain)
+                    Button { showLyricSearch = false } label: { Text("关闭") }
                 }
             }
         }

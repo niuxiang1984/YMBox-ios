@@ -91,15 +91,14 @@ struct ConfigCenterWebView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button { dismiss() } label: { GlassToolbarText(title: "完成") }.buttonStyle(.plain)
+                    Button { dismiss() } label: { Text("完成") }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         Task { await ensureListening() }
                     } label: {
-                        GlassToolbarIcon(systemName: "arrow.clockwise")
+                        Image(systemName: "arrow.clockwise")
                     }
-                    .buttonStyle(.plain)
                     .accessibilityLabel("刷新")
                 }
             }

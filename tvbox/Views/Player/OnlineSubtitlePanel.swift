@@ -65,7 +65,7 @@ struct OnlineSubtitlePanel: View {
             .navigationTitle("在线字幕")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button { dismiss() } label: { GlassToolbarText(title: "关闭") }.buttonStyle(.plain)
+                    Button { dismiss() } label: { Text("关闭") }
                 }
             }
             .onAppear {

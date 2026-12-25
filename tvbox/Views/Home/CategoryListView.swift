@@ -77,10 +77,7 @@ struct CategoryListView: View {
                               ? "line.3.horizontal.decrease.circle"
                               : "line.3.horizontal.decrease.circle.fill")
                             .foregroundStyle(AppTheme.primary)
-                            .frame(width: 40, height: 40)
-                            .glassCircle()
                     }
-                    .buttonStyle(.plain)
                     .accessibilityLabel("筛选")
                 }
             }

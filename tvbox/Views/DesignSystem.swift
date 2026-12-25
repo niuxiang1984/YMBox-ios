@@ -674,8 +674,8 @@ extension View {
 
 
     /// 真玻璃圆形按钮。`clear` 与 dock 同款透明玻璃。
-    func glassCircle(interactive: Bool = true, clear: Bool = false) -> some View {
-        trueGlass(in: Circle(), interactive: interactive, clear: clear)
+    func glassCircle(interactive: Bool = true, clear: Bool = false, forceDark: Bool = true) -> some View {
+        trueGlass(in: Circle(), interactive: interactive, clear: clear, forceDark: forceDark)
     }
 }
 
@@ -688,6 +688,11 @@ struct GlassCapsuleButtonStyle: ButtonStyle {
         configuration.label
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(.white)
+            // 文字钮永不竖排/截断（用户 2026-12-25
+            // 诊断导出「分享」被工具栏窄槽挤成竖排）：
+            // 单行 + 横向理想宽度，槽再窄也横排。
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
             .glassCapsule(interactive: true,
@@ -706,31 +711,11 @@ extension ButtonStyle where Self == GlassCapsuleButtonStyle {
     }
 }
 
-/// toolbar 文字钮玻璃标签：单独玻璃胶囊，不靠系统 toolbar
-/// 灰底/共享底（收藏页右上角灰按钮根因即组共享底）。
-struct GlassToolbarText: View {
-    let title: String
-    var body: some View {
-        Text(title)
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 14)
-            .frame(height: 40)
-            .glassCapsule(interactive: true)
-    }
-}
-
-/// toolbar 图标钮玻璃标签：单独玻璃圆钮 40。
-struct GlassToolbarIcon: View {
-    let systemName: String
-    var body: some View {
-        Image(systemName: systemName)
-            .font(.system(size: 16, weight: .medium))
-            .foregroundStyle(.primary)
-            .frame(width: 40, height: 40)
-            .glassCircle()
-    }
-}
+// 工具栏按钮不再自绘玻璃（用户 2026-12-25「直接改用
+// 系统那层玻璃」）：原生 ToolbarItem 纯文字/图标，
+// iOS 26 系统自动给玻璃底，旧系统原生形态；不隐藏
+// 系统共享底，避免自绘+系统双层灰胶囊。唯一例外
+// 记录页标题（非按钮）单独隐藏，见 RecordsView。
 
 /// dock 底部留白分档：iOS 26 原生 TabView 栏占系统安全区、
 /// 滚动内容自动避让，只留小间距；低版本悬浮自绘 dock 不占

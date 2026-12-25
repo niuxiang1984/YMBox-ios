@@ -2040,6 +2040,20 @@ class DetailViewModel: ObservableObject {
                 .nextPrecache, key: serialKey)
             return true
         }
+        // 极速实验口径（2026-12-25）：详情备机预载
+        // 在正式点播前已 seg400（23:48 诊断备机
+        // 15:47:14 先于正式 15:47:29），签名是否被
+        // 预载消耗未证，但参考壳 ReelFlow 解析在
+        // 点播时、无详情预拉。实验期详情预载极速只
+        // 登记地址不挂备机不拉 playlist/分片，正式
+        // 点播首拉判读干净；代价极速无详情秒切。
+        if PrebufferCacheService.isQuarkSignedHLS(resolvedURL) {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "\(source)极速停拉分片 只备地址不挂备机 第\(index + 1)集 正式点播首拉")
+            PreloadProgressModel.shared.clear(key: key)
+            preloadSucceeded = true
+            return true
+        }
         SparseMediaCache.shared.beginSerialPullStage(
             .detailStandby,
             key: preparedIdentity.map {

@@ -84,9 +84,8 @@ struct HistoryView: View {
                             CacheStore.shared.clearHistory(context: modelContext)
                         }
                     } label: {
-                        GlassToolbarText(title: "清空")
+                        Text("清空")
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
