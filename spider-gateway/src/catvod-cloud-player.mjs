@@ -532,16 +532,22 @@ export async function resolveCatVodCloudPlayer(argumentsValue, credentials, fetc
   // Prefer the source's requested mode. Original-file size restrictions may
   // use a transcode with a UI notice. Credentials stay in the trusted parent.
   try {
-    return await playQuarkSourceEpisode(episode.file, credentials, fetchValue, episode.mode === "original");
+    const result = await playQuarkSourceEpisode(episode.file, credentials, fetchValue, episode.mode === "original");
+    if (credentials.__cloudPanSteps?.length) {
+      result.diagnostic = `网盘推送步骤 ${credentials.__cloudPanSteps.join(" | ")}`;
+    }
+    return result;
   } catch (error) {
     const authentication = error?.code === "CLOUD_AUTH_REQUIRED";
-    const rawDetail = String(error?.message || "").slice(0, 160);
+    const rawDetail = String(error?.message || "").slice(0, 600);
     // 只透传步骤/HTTP/code 类诊断，防上游 message 夹带地址/凭据。
     const detail = /HTTP \d+|code \d+|网络错误|没有找到|播放缓存|原画地址无效|目录过多|超时|无法保存|没有返回可播放地址|缓存内容|暂时繁忙|限制该文件/
       .test(rawDetail) && !/https?:|cookie|token/i.test(rawDetail)
       ? rawDetail : "未知步骤失败";
+    const steps = credentials.__cloudPanSteps?.length
+      ? `，步骤 ${credentials.__cloudPanSteps.join(" | ")}` : "";
     const diag = `${detail.replace(/^夸克请求被拒（(.*)）$/, "$1")}`
-      + `，${credentialDiagnostic(credentials.quarkCookie)}`;
+      + `，${credentialDiagnostic(credentials.quarkCookie)}${steps}`;
     throw new GatewayError(authentication ? "CLOUD_AUTH_REQUIRED" : "CLOUD_PLAYBACK_FAILED",
       authentication
         ? `夸克请求被拒（${diag}）`

@@ -255,10 +255,19 @@ export function normalizeCloudCookie(raw) {
       const pairs = [];
       const walk = (node, depth) => {
         if (depth > 6 || node === null || typeof node !== "object") return;
-        if (Array.isArray(node)) { node.forEach(item => walk(item, depth + 1)); return; }
-        if (typeof node.name === "string" && typeof node.value === "string"
-            && node.name && node.value) {
-          pairs.push(`${node.name}=${node.value}`);
+        if (Array.isArray(node)) {
+          for (const item of node) {
+            // Array-of-strings jar: ["__pus=...", "__puus=..."].
+            if (typeof item === "string" && item.includes("=")) pairs.push(item);
+            else walk(item, depth + 1);
+          }
+          return;
+        }
+        const jarName = node.name ?? node.Name ?? node.key ?? node.Key;
+        const jarValue = node.value ?? node.Value ?? node.val ?? node.Val;
+        if (typeof jarName === "string" && typeof jarValue === "string"
+            && jarName && jarValue) {
+          pairs.push(`${jarName}=${jarValue}`);
           return;
         }
         for (const [key, value] of Object.entries(node)) {
@@ -317,12 +326,33 @@ export function normalizeCloudCookie(raw) {
   // Rescue the auth keys from shapes pair splitting cannot see
   // (escaped JSON, "key":"value" fragments inside a larger blob):
   // spiders regex __pus/__puus out of the whole stored string.
+  // Unescape layers first: the 9297-char config-centre shape
+  // (2026-12-25) normalized to lastValid only — auth keys sat
+  // behind escaped JSON / name-value separation / unicode
+  // escapes that pair splitting and the plain rescue both miss.
+  const unescaped = String(raw || "")
+    .replace(/\\u([0-9a-fA-F]{4})/g,
+      (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\"/g, '"').replace(/\\n/g, "\n")
+    .replace(/\\\//g, "/").replace(/\\\\/g, "\\");
   for (const key of ["__pus", "__puus", "BDUSS"]) {
     if (seen.has(key)) continue;
-    const matches = [...String(raw || "").matchAll(
-      new RegExp(`${key}[\\s"'\\\\]*[=:][\\s"'\\\\]*([A-Za-z0-9._\\-+/=%]{8,})`, "g"))]
-      .map(match => match[1]).sort((a, b) => b.length - a.length);
-    if (matches.length) seen.set(key, `${key}=${matches[0]}`);
+    const candidates = [];
+    const collect = (pattern) => {
+      for (const match of unescaped.matchAll(pattern)) {
+        if (match[1]) candidates.push(match[1]);
+      }
+    };
+    // "name":"__pus","value":"..." (either field order/case).
+    collect(new RegExp(
+      `"(?:name|key)"\\s*:\\s*"${key}"[^}]{0,200}?"(?:value|val)"\\s*:\\s*"([^"]{8,})"`, "gi"));
+    collect(new RegExp(
+      `"(?:value|val)"\\s*:\\s*"([^"]{8,})"[^}]{0,200}?"(?:name|key)"\\s*:\\s*"${key}"`, "gi"));
+    // "__pus":"..." / __pus=... / '__pus': '...'
+    collect(new RegExp(
+      `${key}["']?\\s*[=:]\\s*["']?([A-Za-z0-9._\\-+/=%|]{8,})`, "g"));
+    candidates.sort((a, b) => b.length - a.length);
+    if (candidates.length) seen.set(key, `${key}=${candidates[0]}`);
   }
   // Never hand back the raw string when nothing valid survived:
   // a header-invalid credential must become "no credential"
@@ -451,6 +481,17 @@ async function quarkJSON(pathValue, {
       value = await readBoundedJSON(response);
       failureCode = value?.code ?? value?.status;
     } catch { /* Non-JSON body: keep the HTTP status only. */ }
+    // Per-step breadcrumb for diagnostics (key names/lengths
+    // only, never values): directory/file-sort, save, task,
+    // file/v2/play each leave one line.
+    if (credentials && typeof credentials === "object") {
+      const steps = Array.isArray(credentials.__cloudPanSteps)
+        ? credentials.__cloudPanSteps : [];
+      steps.push(`${cfg.label}${step} HTTP ${response.status}`
+        + `${failureCode !== undefined ? ` code ${failureCode}` : ""}`
+        + ` ${form.label} ${credentialDiagnostic(form.cookie)}`);
+      credentials.__cloudPanSteps = steps.slice(-20);
+    }
     if (originalDownload && Number(failureCode) === 23018) {
       throw new GatewayError("CLOUD_ORIGINAL_SIZE_LIMIT", `${cfg.label}限制该文件的原画地址`, 422);
     }
@@ -1172,7 +1213,13 @@ export async function handleCloudPanAction({
     }
     case "player": {
       const payload = tryDecodePayload(argumentsValue.id);
-      if (payload?.provider === "quark") return playQuark(argumentsValue.id, credentials, fetchValue);
+      if (payload?.provider === "quark") {
+        const result = await playQuark(argumentsValue.id, credentials, fetchValue);
+        if (credentials.__cloudPanSteps?.length) {
+          result.diagnostic = `网盘推送步骤 ${credentials.__cloudPanSteps.join(" | ")}`;
+        }
+        return result;
+      }
       if (payload?.provider === "uc") return playQuark(argumentsValue.id, credentials, fetchValue, UC_CFG);
       if (payload?.provider === "baidu") {
         // Dynamic import: catvod-cloud-player imports this module.

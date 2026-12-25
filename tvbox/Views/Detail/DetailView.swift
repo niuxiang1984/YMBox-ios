@@ -1678,6 +1678,7 @@ struct DetailView: View {
                     ZStack {
                         Color.black.ignoresSafeArea()
                         PlaybackFailureView(
+                            detail: message,
                             onRetry: {
                                 viewModel.errorMessage = nil
                                 if viewModel.playCurrent() {
@@ -1709,6 +1710,7 @@ struct DetailView: View {
                     if let message = viewModel.errorMessage, !message.isEmpty,
                        !viewModel.isPlaying, !petalGate.errorLayerVisible {
                         PlaybackFailureView(
+                            detail: message,
                             onRetry: {
                                 viewModel.errorMessage = nil
                                 if viewModel.playCurrent() {

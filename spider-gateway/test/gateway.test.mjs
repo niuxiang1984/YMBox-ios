@@ -786,6 +786,27 @@ test("cookie normalization splits newline-joined pairs and never returns a heade
     normalize("__pus=pus-value-123456; __pus=; __puus=puus-value-123456; __puus=x"),
     "__pus=pus-value-123456; __puus=puus-value-123456"
   );
+  // 9297-char config-centre shape family (2026-12-25): auth
+  // keys behind capitalized jar fields, array-of-strings,
+  // escaped name/value separation and unicode escapes must
+  // all extract __pus/__puus (key names/lengths only here).
+  assert.match(normalize(JSON.stringify([
+    { Name: "__pus", Value: "pus-value-123456" },
+    { Key: "__puus", Val: "puus-value-123456" },
+    { Name: "lastValid", Value: "https://pan.quark.cn" }
+  ])), /__pus=pus-value-123456; __puus=puus-value-123456/);
+  assert.match(
+    normalize(JSON.stringify(["__pus=pus-value-123456", "__puus=puus-value-123456"])),
+    /__pus=pus-value-123456/);
+  assert.match(
+    normalize('lastValid=https://pan.quark.cn\\n{\\"name\\":\\"__pus\\",\\"value\\":\\"pus-value-123456\\"}'),
+    /__pus=pus-value-123456/);
+  assert.match(
+    normalize("lastValid=https://pan.quark.cn\n\\u005f\\u005fpus=pus-value-123456"),
+    /__pus=pus-value-123456/);
+  assert.match(
+    normalize('[{"name":"__pus","value":"pus-value-123456",}]'),
+    /__pus=pus-value-123456/);
   // Escaped-JSON blob: auth keys rescued by scan.
   assert.match(
     normalize('lastValid=https://pan.quark.cn\\n{\\"__pus\\":\\"pus-value-123456\\"}'),

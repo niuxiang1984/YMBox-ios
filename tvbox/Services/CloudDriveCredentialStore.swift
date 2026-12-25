@@ -149,6 +149,14 @@ enum CloudDriveCredentialStore {
         let keys = Set(cookieKeys(in: value))
         // 关键键任一存在即可（夸克 __pus/__puus 二选一）。
         if essential.contains(where: keys.contains) { return [] }
+        // 与 gateway 规范化同口径：JSON/转义形态里键名与值
+        // 分离时，原始串含键名即不报缺关键键，避免误报
+        // （9297 长形态键救援后口径一致）。
+        let unescaped = value
+            .replacingOccurrences(of: "\\"", with: "\"")
+        if essential.contains(where: { unescaped.contains($0) }) {
+            return []
+        }
         return essential
     }
 
@@ -1087,9 +1095,15 @@ enum CloudDriveCredentialStore {
         }
         if let array = raw as? [Any] {
             let pairs = array.compactMap { item -> String? in
-                guard let object = item as? [String: Any],
-                      let name = object["name"] as? String,
-                      let value = object["value"] as? String,
+                if let text = item as? String, text.contains("=") {
+                    return text
+                }
+                guard let object = item as? [String: Any] else { return nil }
+                let name = (object["name"] ?? object["Name"]
+                    ?? object["key"] ?? object["Key"]) as? String
+                let value = (object["value"] ?? object["Value"]
+                    ?? object["val"] ?? object["Val"]) as? String
+                guard let name, let value,
                       !name.isEmpty, !value.isEmpty else { return nil }
                 return "\(name)=\(value)"
             }

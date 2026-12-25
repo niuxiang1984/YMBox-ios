@@ -401,6 +401,9 @@ final class PlaybackPetalGate: ObservableObject {
 /// 第二次失败比第一次大/小一圈。只显三角叹号、
 /// 播放失败、重试、关闭。
 struct PlaybackFailureView: View {
+    /// 具体原因只供长按「播放失败」复制，不上屏（简洁口径
+    /// 不变，用户 2026-12-19 定版）。
+    var detail: String? = nil
     var onRetry: (() -> Void)?
     var onClose: (() -> Void)?
 
@@ -412,6 +415,12 @@ struct PlaybackFailureView: View {
             Text("播放失败")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)
+                .onLongPressGesture {
+                    guard let detail, !detail.isEmpty else { return }
+                    #if os(iOS)
+                    UIPasteboard.general.string = detail
+                    #endif
+                }
             HStack(spacing: 12) {
                 if let onRetry {
                     failureButton("重试", prominent: true, action: onRetry)
@@ -2386,6 +2395,7 @@ struct PlayerChromeOverlay<SubtitleMenuView: View>: View {
     /// 切换内核/复制分享诊断按钮一并去掉。
     private var errorLayer: some View {
         PlaybackFailureView(
+            detail: delayedErrorMessage,
             onRetry: actions.onRetry.map { retry in
                 { actions.onInteract(); retry() }
             },
