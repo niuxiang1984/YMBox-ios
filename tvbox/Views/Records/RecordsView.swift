@@ -4,7 +4,8 @@ import SwiftUI
 /// 三个子页均不自带 NavigationStack（只有 navigationTitle/toolbar），
 /// 由本页统一提供导航栈，避免嵌套；标题随分段显示子页自身标题。
 /// 分段控件对齐 Android CapsuleSegmentedButton（Track 形态）：
-/// 胶囊轨道 + 图标文字，选中项种子色胶囊滑动。
+/// 无外层轨道，四项各自独立胶囊（间距 4、等宽、高 40），
+/// 选中项种子色底白字，未选玻璃胶囊底。
 struct RecordsView: View {
     private enum Segment: Int, CaseIterable, Identifiable {
         case history
@@ -34,7 +35,6 @@ struct RecordsView: View {
     @State private var segment: Segment = .history
     /// 种子色键：选中胶囊随种子色即时重绘。
     @AppStorage(AppTheme.seedColorStorageKey) private var seedColorHex: String = AppTheme.defaultSeedColorHex
-    @Namespace private var segmentNamespace
 
     var body: some View {
         NavigationStack {
@@ -68,40 +68,55 @@ struct RecordsView: View {
         }
     }
 
-    /// 胶囊分段：轨道玻璃底（统一深色外观），选中项种子色胶囊 + 白字，未选白字。
+    /// 四个独立胶囊（同 Android Track：去掉外层轨道底，只保留独立选项）：
+    /// 间距 4、等宽、高 40；选中种子色底白字，未选玻璃胶囊底。
     private var capsuleSegment: some View {
         HStack(spacing: 4) {
             ForEach(Segment.allCases) { item in
-                let selected = segment == item
-                Button {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                        segment = item
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: item.icon)
-                            .font(.system(size: 14, weight: .medium))
-                        Text(item.title)
-                            .font(.system(size: 15, weight: selected ? .semibold : .regular))
-                    }
-                    .foregroundStyle(selected ? Color.white : Color.primary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 40)
-                    .background {
-                        if selected {
-                            Capsule()
-                                .fill(AppTheme.primary)
-                                .matchedGeometryEffect(id: "recordsSegment", in: segmentNamespace)
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(item.title)
-                .accessibilityAddTraits(selected ? .isSelected : [])
+                segmentButton(item)
             }
         }
-        .padding(4)
-        .glassCapsule()
+    }
+
+    private func segmentButton(_ item: Segment) -> some View {
+        let selected = segment == item
+        return Button {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                segment = item
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: item.icon)
+                    .font(.system(size: 14, weight: .medium))
+                Text(item.title)
+                    .font(.system(size: 15, weight: selected ? .semibold : .regular))
+            }
+            .foregroundStyle(selected ? Color.white : Color.primary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 40)
+            .background {
+                if selected {
+                    Capsule().fill(AppTheme.primary)
+                } else {
+                    Color.clear.glassCapsule()
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(RecordsSegmentButtonStyle())
+        .accessibilityLabel(item.title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// 按压缩放同 Android CapsuleToggleButton（0.94 + 弹簧回弹）。
+private struct RecordsSegmentButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .animation(
+                .spring(response: 0.3, dampingFraction: 0.55),
+                value: configuration.isPressed
+            )
     }
 }
