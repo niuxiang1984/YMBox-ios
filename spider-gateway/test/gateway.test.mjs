@@ -812,6 +812,26 @@ test("cookie normalization splits newline-joined pairs and never returns a heade
     normalize('lastValid=https://pan.quark.cn\\n{\\"__pus\\":\\"pus-value-123456\\"}'),
     /__pus=pus-value-123456/
   );
+  // 2026-12-26: 9297 shape has no literal __pus; peel
+  // percent-encoding, base64 and single-underscore keys.
+  assert.match(
+    normalize("lastValid=https://pan.quark.cn; "
+      + encodeURIComponent("__pus=pus-value-123456; __puus=puus-value-123456")),
+    /__pus=pus-value-123456/);
+  const b64 = Buffer.from(
+    "__pus=pus-value-123456; __puus=puus-value-123456; pad="
+    + "x".repeat(160)).toString("base64");
+  assert.match(
+    normalize(`lastValid=https://pan.quark.cn; blob=${b64}`),
+    /__pus=pus-value-123456/);
+  assert.match(
+    normalize("lastValid=https://pan.quark.cn; _pus=pus-value-123456"),
+    /__pus=pus-value-123456/);
+  // Shape fingerprint: structure/key names only, no values.
+  const fingerprint = cloudPanTestSupport.credentialShapeFingerprint(
+    JSON.stringify({ lastValid: "https://pan.quark.cn", blob: "secret-value" }));
+  assert.match(fingerprint, /json键\[lastValid,blob\]/);
+  assert.doesNotMatch(fingerprint, /secret-value/);
 });
 
 test("Quark push play sends a newline-free cookie to file/sort", async () => {

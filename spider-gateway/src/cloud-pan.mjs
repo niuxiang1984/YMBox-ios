@@ -330,11 +330,29 @@ export function normalizeCloudCookie(raw) {
   // (2026-12-25) normalized to lastValid only — auth keys sat
   // behind escaped JSON / name-value separation / unicode
   // escapes that pair splitting and the plain rescue both miss.
-  const unescaped = String(raw || "")
+  let unescaped = String(raw || "")
     .replace(/\\u([0-9a-fA-F]{4})/g,
       (_, hex) => String.fromCharCode(parseInt(hex, 16)))
     .replace(/\\"/g, '"').replace(/\\n/g, "\n")
     .replace(/\\\//g, "/").replace(/\\\\/g, "\\");
+  // 2026-12-26: the 9297-char stored shape still normalized to
+  // lastValid only and contains no literal/escaped __pus at
+  // all (host missing-key check agrees), so the auth keys sit
+  // behind another encoding layer. Peel percent-encoding and
+  // long base64 runs before the rescue scan; decoded text is
+  // only scanned for auth keys, never returned raw.
+  if (/%[0-9a-fA-F]{2}/.test(unescaped)) {
+    try { unescaped += "\n" + decodeURIComponent(unescaped); }
+    catch { /* Keep raw for the other layers. */ }
+  }
+  for (const match of unescaped.matchAll(
+    /(?:^|[^A-Za-z0-9+/_-])([A-Za-z0-9+/]{120,}={0,2})/g)) {
+    try {
+      const decoded = Buffer.from(match[1], "base64")
+        .toString("utf8");
+      if (/__pus|__puus|BDUSS/.test(decoded)) unescaped += "\n" + decoded;
+    } catch { /* Not base64. */ }
+  }
   for (const key of ["__pus", "__puus", "BDUSS"]) {
     if (seen.has(key)) continue;
     const candidates = [];
@@ -351,6 +369,12 @@ export function normalizeCloudCookie(raw) {
     // "__pus":"..." / __pus=... / '__pus': '...'
     collect(new RegExp(
       `${key}["']?\\s*[=:]\\s*["']?([A-Za-z0-9._\\-+/=%|]{8,})`, "g"));
+    // Single-underscore storage keys (_pus/_puus) seen in some
+    // config-centre shapes; normalize back to the real name.
+    if (key.startsWith("__")) {
+      collect(new RegExp(
+        `(?:^|[^_A-Za-z0-9])${key.slice(1)}["']?\\s*[=:]\\s*["']?([A-Za-z0-9._\\-+/=%|]{8,})`, "g"));
+    }
     candidates.sort((a, b) => b.length - a.length);
     if (candidates.length) seen.set(key, `${key}=${candidates[0]}`);
   }
@@ -359,6 +383,37 @@ export function normalizeCloudCookie(raw) {
   // (clear login error / anonymous share read), not a TypeError
   // deep inside file/sort.
   return [...seen.values()].join("; ");
+}
+
+// Structural fingerprint of a stored credential for diagnostics:
+// shape markers and JSON key names only, never values. The
+// 9297-char quark shape (2026-12-26) contains no literal __pus,
+// so the next failure must report what the blob actually is.
+export function credentialShapeFingerprint(raw) {
+  const value = String(raw || "");
+  const markers = ["__pus", "__puus", "BDUSS", "lastValid", "cookie",
+    "name", "value", "%5F", "%3D", "\\u00", "pan.quark"]
+    .filter(marker => value.includes(marker));
+  let jsonKeys = "";
+  const trimmed = value.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const keysOf = (node) => node && typeof node === "object"
+        && !Array.isArray(node)
+        ? Object.keys(node).slice(0, 12)
+          .map(key => /^[A-Za-z0-9_.\-]{1,32}$/.test(key) ? key : "?")
+        : [];
+      const top = Array.isArray(parsed)
+        ? keysOf(parsed[0]) : keysOf(parsed);
+      if (top.length) jsonKeys = ` json键[${top.join(",")}]`;
+    } catch { jsonKeys = " json解析失败"; }
+  }
+  const semicolons = (value.match(/;/g) || []).length;
+  const newlines = (value.match(/\n/g) || []).length;
+  const first = trimmed ? trimmed[0].replace(/[A-Za-z0-9]/, "字") : "空";
+  return `形态长${value.length} 首${first} 分号${semicolons} 换行${newlines}`
+    + ` 标记[${markers.join(",") || "无"}]${jsonKeys}`;
 }
 
 export function credentialDiagnostic(cookie) {
@@ -413,10 +468,14 @@ async function quarkJSON(pathValue, {
   // Normalize at the single authenticated-call choke point, not
   // only in detail/play entry points: every file/sort, save and
   // play call passes here, including source-episode playback.
+  const rawShape = credentials?.[cfg.cookieKey]
+    ? credentialShapeFingerprint(credentials[cfg.cookieKey]) : "";
   if (credentials?.[cfg.cookieKey]) {
     credentials[cfg.cookieKey] = normalizeCloudCookie(credentials[cfg.cookieKey]);
   }
   const cookie = credentials?.[cfg.cookieKey] || "";
+  const shapeNote = /(?:^|;\s*)__(?:pus|puus)=/.test(cookie)
+    ? "" : `，${rawShape}`;
   // Cat-source shape first, full cookie as stored. __puus is a
   // short-lived signature rotated via Set-Cookie and only kept
   // in-process (server.mjs override), so after an app restart the
@@ -507,7 +566,7 @@ async function quarkJSON(pathValue, {
     if (!response.ok) {
       if (authRejected) {
         throw new GatewayError("CLOUD_AUTH_REQUIRED",
-          `${cfg.label}请求被拒（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}，${credentialDiagnostic(cookie)}）`, 401);
+          `${cfg.label}请求被拒（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}，${credentialDiagnostic(cookie)}${shapeNote}）`, 401);
       }
       if ([429, 503].includes(response.status)) throw new GatewayError("CLOUD_BUSY", `${cfg.label}暂时繁忙（${step} HTTP ${response.status}）`, 503);
       throw new Error(`${cfg.label}${step}返回 HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}`);
@@ -515,7 +574,7 @@ async function quarkJSON(pathValue, {
     if (failureCode !== undefined && ![0, 200].includes(Number(failureCode))) {
       if (authRejected) {
         throw new GatewayError("CLOUD_AUTH_REQUIRED",
-          `${cfg.label}请求被拒（${step} HTTP ${response.status}，code ${failureCode}${triedNote}，${credentialDiagnostic(cookie)}）`, 401);
+          `${cfg.label}请求被拒（${step} HTTP ${response.status}，code ${failureCode}${triedNote}，${credentialDiagnostic(cookie)}${shapeNote}）`, 401);
       }
       throw new Error(`${cfg.label}${step}失败（code ${failureCode}）`);
     }
@@ -1241,6 +1300,7 @@ export const cloudPanTestSupport = {
   decodePayload,
   encodePayload,
   normalizeCloudCookie,
+  credentialShapeFingerprint,
   normalizeShareURL,
   quarkCacheDirectoryName,
   quarkPlaybackHeaders,

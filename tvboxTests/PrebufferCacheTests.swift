@@ -522,9 +522,9 @@ extension PrebufferCacheTests {
             "https://v.example.quark.cn/a/movie.mp4"))
         XCTAssertFalse(PrebufferCacheService.isQuarkSignedHLS(
             "https://cdn.example.com/a/media.m3u8"))
-        // 2026-12-25 定版整链回退自家代理：直交
-        // 实验撤下，夸克签名 HLS 也不再直交 AE。
-        XCTAssertFalse(PrebufferCacheService
+        // 2026-12-26 nativeRemoteHLS 直交实验：
+        // 夸克签名 HLS 直交，非 HLS/非夸克不直交。
+        XCTAssertTrue(PrebufferCacheService
             .shouldDirectHandoffQuarkHLS(
                 "https://v.example.quark.cn/a/media.m3u8?sign=1"))
         XCTAssertFalse(PrebufferCacheService

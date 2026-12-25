@@ -225,10 +225,15 @@ final class PrebufferCacheService {
     /// 缓存条/秒切，判读后再定永久口径。
     nonisolated static func shouldDirectHandoffQuarkHLS(
         _ urlString: String) -> Bool {
-        // 2026-12-25 用户定版：极速整链回上周能播版
-        // 自家代理口径（1df4a1f），直交/native 实验
-        // 全部撤下，不再绕代理。
-        false
+        // 2026-12-26 00:15 诊断（6df912f）：网关
+        // Node 拉分片上游仍 HTTP400，拉取执行者
+        // 证伪；头形态正常。单变量实验：极速
+        // nativeRemoteHLS 直交（ReelFlow 形态），
+        // 原址+原头交 AE/AVPlayer，不经自家代理、
+        // 不预缓存、不挂备机，其余参数口径不变。
+        // 出画 = native 为永久口径；仍 unavailable
+        // = 解析链签名/AE 版本差异。
+        isQuarkSignedHLS(urlString)
     }
 
     /// 极速下一步单变量实验（2026-12-25 23:48

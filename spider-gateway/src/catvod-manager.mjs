@@ -139,7 +139,7 @@ function credentialStringFrom(raw, canonical, depth = 0,
       ? joined : null;
   }
   if (!isPlainObject(raw)) return null;
-  for (const key of ["cookie", "token", "value", "refreshToken",
+  for (const key of ["cookie", "cookies", "token", "value", "refreshToken",
     "refresh_token", "authToken", "accessToken"]) {
     const value = credentialStringFrom(raw[key], canonical, depth + 1);
     if (value) return value;
@@ -188,8 +188,16 @@ function extractCredentialSubset(parsed) {
         .get(normalizedCredentialKey(key));
       if (canonical) {
         const value = credentialStringFrom(raw, canonical);
+        // Essential-key-bearing value beats a longer blob: the
+        // 9297-char quark shape (no literal __pus) must not
+        // outrank a shorter real cookie by length alone.
+        const essential = /__pus|__puus|BDUSS|COOKIE_LOGIN_USER/.test(value || "");
+        const existingEssential = /__pus|__puus|BDUSS|COOKIE_LOGIN_USER/
+          .test(subset[canonical] || "");
         if (value && (!subset[canonical]
-            || value.length > subset[canonical].length)) {
+            || (essential && !existingEssential)
+            || (essential === existingEssential
+              && value.length > subset[canonical].length))) {
           subset[canonical] = value;
         }
       }

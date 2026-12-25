@@ -1745,36 +1745,22 @@ final class AetherPlayerSessionController: ObservableObject {
         // 内联 overlay 不受影响）。
         // 提前量正式active15、inactive0真关第二reader；
         // 轨发现靠探针+偏好语言，真机盯轨数。
-        var subtitlePolicy = Self.subtitleLoadPolicy(
+        let subtitlePolicy = Self.subtitleLoadPolicy(
             wanted: subtitleWanted,
             hasExternal: !currentSubtitles.isEmpty,
             isLive: currentIsLive)
-        // 极速直交实验二轮（2026-12-25 06:44 诊断）：
-        // 原址直交 AE ingest 仍 resource unavailable
-        // （load 后约 2 秒 nativeItemFailed），自家代理
-        // 拉取口径排除。剩余差异是 AE 参数：UZN 一处
-        // LoadOptions 全默认（probesize/analyze/
-        // forwardBuffer 均 nil、prepare 开、advance
-        // 默认 60、无 sharesSourceBytes/尾预取/后台
-        // scrub 预生成），我们 HLS 档收紧探针 2MiB/2s、
-        // forwardBuffer 6/10、prepare 关、advance 15、
-        // shares 开、字幕开尾预取 512KiB、预览预生成
-        // 开——侧 reader（字幕/预览/尾读）都可能在
-        // 签名分片上多拉一轮。实验期极速整套对齐
-        // UZN 默认口径判别；prepare 回归是 prepare×
-        // 自家代理，直交无代理这一跳。判读：对齐后
-        // 出画 = 参数/侧 reader 问题，再逐项收回；
-        // 仍败 = 解析链（蜘蛛 play 内多拉/cookie 形态）
-        // 或 AE 版本差异，下一步 nativeRemoteHLS
-        // 直交（ReelFlow 形态）判别。
+        // 极速 nativeRemoteHLS 直交实验
+        // （2026-12-26 00:15 诊断 6df912f）：网关
+        // Node 拉分片上游仍 400，拉取执行者证伪。
+        // 单变量只开 nativeRemoteHLS：原址+原头
+        // 直交 AE/AVPlayer，不经自家代理（发布层
+        // bypass）、不预缓存、不挂备机；探针/
+        // forwardBuffer/prepare/shares/advance 等
+        // 参数保持现行口径，不再整套对齐 UZN。
+        // 出画 = native 为永久口径；仍 unavailable
+        // = 解析链签名/AE 版本差异。
         let quarkDirectHandoff = PrebufferCacheService
             .shouldDirectHandoffQuarkHLS(url.absoluteString)
-        if quarkDirectHandoff {
-            subtitlePolicy.prepareNativeSubtitles = true
-            subtitlePolicy.sharesSourceBytes = false
-            subtitlePolicy.sourceTailPrefetchBytes = nil
-            subtitlePolicy.advanceSeconds = 60
-        }
         options.preferredSubtitleLanguages =
             subtitlePolicy.preferredLanguages
         options.prepareNativeSubtitles =
@@ -1831,25 +1817,17 @@ final class AetherPlayerSessionController: ObservableObject {
             preloadHit: preloadHit,
             subtitlesWanted: subtitleWanted
                 || !currentSubtitles.isEmpty)
-        if !quarkDirectHandoff, let probesize = profile.probesize {
+        if let probesize = profile.probesize {
             options.probesize = probesize
         }
-        if !quarkDirectHandoff,
-           let maxAnalyze = profile.maxAnalyzeDurationMicroseconds {
+        if let maxAnalyze = profile.maxAnalyzeDurationMicroseconds {
             options.maxAnalyzeDuration = maxAnalyze
         }
         options.progressiveSegmentDelivery = true
-        // 极速实验三轮（2026-12-25 17:49 诊断）：
-        // UZN 参数整套对齐后 AE ingest 直交仍
-        // resource unavailable（gen5 prepare开
-        // advance60 shares关，1.6s 失败），参数/
-        // 侧 reader 排除。下一步 ReelFlow 形态
-        // nativeRemoteHLS=true：AVPlayer 直拉原址
-        // playlist/分片，AE 只转交。判读：出画 =
-        // AE ingest 拉取口径问题，极速固定走
-        // native；仍败 = 解析链签名/cookie 形态，
-        // 再查蜘蛛 play 内多拉。实验期无缓存条/
-        // 秒切不变，失败仍直切下一线。
+        // 极速 nativeRemoteHLS 直交：AVPlayer
+        // 直拉原址 playlist/分片，AE 只转交；
+        // 失败不回退摄取同址（见 reportFailureNow
+        // 极速门），直切下一线。
         options.nativeRemoteHLS =
             (profile.nativeRemoteHLS || quarkDirectHandoff)
             && !forceIngest
@@ -1862,8 +1840,8 @@ final class AetherPlayerSessionController: ObservableObject {
         // 生产者稍被预缓存突发拖慢视频段就断供、音频时钟
         // 继续走成音画不同步（2026-12-16 诊断）；10 段
         // 恢复约 20 墙钟秒余量，段落盘不常驻内存。
-        options.forwardBufferSegments = quarkDirectHandoff
-            ? nil : (playbackRate >= 1.5 ? 10 : 6)
+        options.forwardBufferSegments =
+            playbackRate >= 1.5 ? 10 : 6
         // 后台 scrub 预生成跟拖动预览开关（直播无预览）：
         // 开时恢复预生成，AE 缓存帧才是已缓存段出图主
         // 路径；关时不生成、也不显预览小窗。
@@ -1877,8 +1855,7 @@ final class AetherPlayerSessionController: ObservableObject {
         if profile.audioOnly { options.audioOnly = true }
         startupProfileNote = profile.note
             + (quarkDirectHandoff
-                ? " · 极速实验 nativeRemoteHLS直交 AVPlayer拉取"
-                    + " UZN默认参数 prepare开 shares关 advance60"
+                ? " · 极速nativeRemoteHLS直交"
                 : "")
             + (forceIngest ? " · 回退摄取nativeRemoteHLS=关" : "")
         loadStartedAt = Date()
