@@ -153,7 +153,7 @@ enum CloudDriveCredentialStore {
         // 分离时，原始串含键名即不报缺关键键，避免误报
         // （9297 长形态键救援后口径一致）。
         let unescaped = value
-            .replacingOccurrences(of: "\\"", with: "\"")
+            .replacingOccurrences(of: "\\\"", with: "\"")
         if essential.contains(where: { unescaped.contains($0) }) {
             return []
         }
