@@ -457,65 +457,7 @@ struct HeroCarouselView: View {
                 ForEach(renderedPagesCache.isEmpty
                         ? makeRenderedPages() : renderedPagesCache,
                         id: \.captionID) { page in
-                    let data = pageData(for: page.video)
-                    let caption = HeroCaptionView(
-                        video: page.video,
-                        logoURL: data.logoURL,
-                        yearText: data.yearText,
-                        tmdbRating: data.tmdbRating,
-                        captionColor: captionColor,
-                        layout: layout,
-                        isDark: colorScheme == .dark,
-                        bottomPadding: videos.count > 1
-                            ? layout.captionBottomPadding : 10
-                    )
-                    let captionOpacity: Double =
-                        page.relative == 0 || dragOffset == 0
-                        || (dragOffset < 0) == (page.relative > 0)
-                        ? 1 : 0
-                    #if os(iOS)
-                    // caption 同样下沉图层平移：全速跟手只改
-                    // layer transform，Logo 阴影/文字栅格一次
-                    // 后整层平移，不逐帧重排重栅格。
-                    HeroLayeredView(
-                        content: caption,
-                        size: CGSize(
-                            width: geometry.size.width,
-                            height: height + clipExtra
-                                + layout.featherExtension),
-                        contentHeight: height,
-                        topInset: clipExtra,
-                        translation: CGPoint(
-                            x: Self.captionOffset(
-                                relative: page.relative,
-                                dragOffset: dragOffset,
-                                pageWidth: geometry.size.width),
-                            y: contentHoldOffset),
-                        clipRect: CGRect(
-                            x: 0, y: 0,
-                            width: geometry.size.width,
-                            height: height + clipExtra
-                                + layout.featherExtension),
-                        alpha: captionOpacity,
-                        bottomAligned: true)
-                    .frame(width: geometry.size.width, height: height)
-                    #else
-                    caption
-                    .equatable()
-                    .compositingGroup()
-                    .frame(width: geometry.size.width,
-                           height: height, alignment: .bottom)
-                    .offset(x: Self.captionOffset(
-                        relative: page.relative,
-                        dragOffset: dragOffset,
-                        pageWidth: geometry.size.width),
-                        y: contentHoldOffset)
-                    .opacity(captionOpacity)
-                    #endif
-                    .zIndex(10 + Self.pageZIndex(
-                        relative: page.relative,
-                        dragOffset: dragOffset))
-                    .allowsHitTesting(false)
+                    heroCaptionPage(page, pageWidth: geometry.size.width)
                 }
             }
             .frame(width: geometry.size.width, height: height)
@@ -778,6 +720,7 @@ struct HeroCarouselView: View {
             relative: page.relative,
             dragOffset: dragOffset)
         let pageHitTesting: Bool = page.relative == 0
+        Group {
         #if os(iOS)
         // 图层平移下沉：页内容托管在 UIKit 层里，
         // 跟手逐帧只改 layer transform + mask
@@ -803,10 +746,79 @@ struct HeroCarouselView: View {
         .offset(x: pageTranslation.x)
         .opacity(posterOpacity)
         #endif
+        }
         .zIndex(pageZIndex)
         // 只有当前页可点（进场页覆盖途中点按由
         // 分页器的 tap 转发当前片，见下）。
         .allowsHitTesting(pageHitTesting)
+    }
+
+    @ViewBuilder
+    private func heroCaptionPage(_ page: RenderedPage,
+                                 pageWidth: CGFloat) -> some View {
+        let data = pageData(for: page.video)
+        let caption = HeroCaptionView(
+            video: page.video,
+            logoURL: data.logoURL,
+            yearText: data.yearText,
+            tmdbRating: data.tmdbRating,
+            captionColor: captionColor,
+            layout: layout,
+            isDark: colorScheme == .dark,
+            bottomPadding: videos.count > 1
+                ? layout.captionBottomPadding : 10
+        )
+        let isCurrentOrIdle: Bool =
+            page.relative == 0 || dragOffset == 0
+        let isEnteringSide: Bool =
+            (dragOffset < 0) == (page.relative > 0)
+        let captionOpacity: Double =
+            (isCurrentOrIdle || isEnteringSide) ? 1 : 0
+        let layeredHeight: CGFloat =
+            height + clipExtra + layout.featherExtension
+        let layeredSize = CGSize(
+            width: pageWidth, height: layeredHeight)
+        let captionTranslation = CGPoint(
+            x: Self.captionOffset(
+                relative: page.relative,
+                dragOffset: dragOffset,
+                pageWidth: pageWidth),
+            y: contentHoldOffset)
+        let captionClipRect = CGRect(
+            x: 0, y: 0,
+            width: pageWidth,
+            height: layeredHeight)
+        let captionZIndex: Double = 10 + Self.pageZIndex(
+            relative: page.relative,
+            dragOffset: dragOffset)
+        Group {
+        #if os(iOS)
+        // caption 同样下沉图层平移：全速跟手只改
+        // layer transform，Logo 阴影/文字栅格一次
+        // 后整层平移，不逐帧重排重栅格。
+        HeroLayeredView(
+            content: caption,
+            size: layeredSize,
+            contentHeight: height,
+            topInset: clipExtra,
+            translation: captionTranslation,
+            clipRect: captionClipRect,
+            alpha: captionOpacity,
+            bottomAligned: true)
+        .frame(width: pageWidth, height: height)
+        #else
+        caption
+        .equatable()
+        .compositingGroup()
+        .frame(width: pageWidth,
+               height: height, alignment: .bottom)
+        .offset(x: captionTranslation.x,
+                y: captionTranslation.y)
+        .opacity(captionOpacity)
+        #endif
+        }
+        .zIndex(captionZIndex)
+        .allowsHitTesting(false)
     }
 
     private func refreshRenderedPages() {
