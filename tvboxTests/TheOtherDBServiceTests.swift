@@ -71,6 +71,33 @@ final class TheOtherDBServiceTests: XCTestCase {
         XCTAssertEqual(cues[1].crop.origin.x, 400)
     }
 
+    func testResolveCropTransposesVerticalStripSheet() {
+        // 回归（2026-12-25 云初令 S1E2）：整图竖条
+        // 400×6750，VTT 按横条声明 xywh。旧交集钳制
+        // 只有 x=0 首帧裁得出（180s 分片边界命中），
+        // 其余桶回 nil 全走本地抽帧。
+        let first = TheOtherDBService.resolveCrop(
+            CGRect(x: 0, y: 0, width: 400, height: 225),
+            sheetWidth: 400, sheetHeight: 6750)
+        XCTAssertEqual(first, CGRect(
+            x: 0, y: 0, width: 400, height: 225))
+        let frame24 = TheOtherDBService.resolveCrop(
+            CGRect(x: 9600, y: 0, width: 400, height: 225),
+            sheetWidth: 400, sheetHeight: 6750)
+        XCTAssertEqual(frame24, CGRect(
+            x: 0, y: 5400, width: 400, height: 225))
+        // 声明竖条、整图横条镜像转置。
+        let mirrored = TheOtherDBService.resolveCrop(
+            CGRect(x: 0, y: 450, width: 400, height: 225),
+            sheetWidth: 12000, sheetHeight: 225)
+        XCTAssertEqual(mirrored, CGRect(
+            x: 800, y: 0, width: 400, height: 225))
+        // 越界不足过半交集回 nil，不拿边缘一列当图。
+        XCTAssertNil(TheOtherDBService.resolveCrop(
+            CGRect(x: 390, y: 0, width: 400, height: 225),
+            sheetWidth: 400, sheetHeight: 6750))
+    }
+
     func testVersionMarkersPickIntroEndAndCreditsStart() {
         let version = TheOtherDBVersion(
             runtime: 2700,

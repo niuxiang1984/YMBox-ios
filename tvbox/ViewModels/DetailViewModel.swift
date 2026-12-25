@@ -2559,7 +2559,17 @@ class DetailViewModel: ObservableObject {
         }
         
         qualityOptions = [autoOption]
-        
+
+        // 夸克极速签名 playlist 不做清晰度二拉：
+        // media.m3u8 是单码率清单，起播 3 秒后裸拉
+        // 一遍（无头）只可能消费/轮换签名、与分片
+        // 拉取竞态，对清晰度菜单无收益（2026-12-25
+        // 整链回退后仍 seg400，解析链多拉排查项）。
+        if PrebufferCacheService.isQuarkSignedHLS(
+            trimmedEpisodeURL) {
+            return
+        }
+
         if let cached = qualityOptionCache[trimmedEpisodeURL] {
             // 缓存命中时直接复用，避免重复网络解析。
             qualityOptions = cached

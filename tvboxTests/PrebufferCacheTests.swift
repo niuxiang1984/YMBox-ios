@@ -354,6 +354,21 @@ final class PrebufferCacheTests: XCTestCase {
             "cookie,referer,user-agent UA类=浏览器")
     }
 
+    func testHeaderShapeNoteLengthsAndCookieKeysOnly() {
+        // 只记长度与 cookie 键名，值不得进诊断。
+        let note = PrebufferCacheService.headerShapeNote(
+            ["Cookie": "__pus=secretvalue; __puus=anothersecret",
+             "Referer": "https://pan.quark.cn/"])
+        XCTAssertTrue(note.contains("cookie长"))
+        XCTAssertTrue(note.contains("cookie键[__pus,__puus]"))
+        XCTAssertFalse(note.contains("secretvalue"))
+        XCTAssertFalse(note.contains("anothersecret"))
+        // jar 形态（JSON）无可辨键，明说不冒充键值串。
+        let jar = PrebufferCacheService.headerShapeNote(
+            ["Cookie": "[{\"name\":\"__pus\"}]"])
+        XCTAssertTrue(jar.contains("cookie键[无可辨键]"))
+    }
+
     func testEffectiveHeadersAddsBrowserUAOnlyWhenMissing() {
         let filled = PrebufferCacheService.effectiveHeaders([:])
         XCTAssertEqual(filled["User-Agent"],
@@ -507,9 +522,9 @@ extension PrebufferCacheTests {
             "https://v.example.quark.cn/a/movie.mp4"))
         XCTAssertFalse(PrebufferCacheService.isQuarkSignedHLS(
             "https://cdn.example.com/a/media.m3u8"))
-        // 直交实验只认夸克签名 HLS：mp3 形态
-        // 极速与原画直链不进实验口径。
-        XCTAssertTrue(PrebufferCacheService
+        // 2026-12-25 定版整链回退自家代理：直交
+        // 实验撤下，夸克签名 HLS 也不再直交 AE。
+        XCTAssertFalse(PrebufferCacheService
             .shouldDirectHandoffQuarkHLS(
                 "https://v.example.quark.cn/a/media.m3u8?sign=1"))
         XCTAssertFalse(PrebufferCacheService

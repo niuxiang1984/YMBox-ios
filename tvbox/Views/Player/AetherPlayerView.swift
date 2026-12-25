@@ -4573,6 +4573,10 @@ struct AetherPlayerContentView: View {
     @State private var playAspectRatioRaw = 0
     @State private var scrubPreviewSeconds: Double?
     @State private var scrubSessionBuckets: Set<Int> = []
+    /// 本次拖动每桶来源计数（诊断汇总判读独占是否
+    /// 真生效：服务器桶/本地桶）。
+    @State private var scrubServerBuckets: Set<Int> = []
+    @State private var scrubLocalBuckets: Set<Int> = []
     @State private var scrubPreviewImage: PlatformImage?
     /// 服务器图已上屏的 5 秒桶：本地抽帧不覆盖同桶服务器图。
     @State private var serverPreviewBucket: Int?
@@ -5155,9 +5159,13 @@ struct AetherPlayerContentView: View {
                 serverPreviewTaskBucket = nil
                 if scrubSessionBuckets.count > 1 {
                     AppDiagnosticStore.shared.appendSeekPreviewNote(
-                        "拖动预览汇总 本次拖动\(scrubSessionBuckets.count)桶")
+                        "拖动预览汇总 本次拖动\(scrubSessionBuckets.count)桶"
+                        + " 服务器\(scrubServerBuckets.count)桶"
+                        + " 本地\(scrubLocalBuckets.count)桶")
                 }
                 scrubSessionBuckets = []
+                scrubServerBuckets = []
+                scrubLocalBuckets = []
                 seekPreviewFallback.endScrubbing()
             } else {
                 // 开关关/无时长：真取消，不留后台抽帧。
@@ -5190,13 +5198,27 @@ struct AetherPlayerContentView: View {
             if scrubSessionBuckets.isEmpty {
                 AppDiagnosticStore.shared.appendSeekPreviewNote(
                     "拖动预览请求 \(Int(seconds))s 服务器雪碧图独占")
+                // 独占真停本地：此前兜底在途抽帧/AVAsset
+                // 兜底一并取消，不再与服务器图竞速覆盖
+                // （2026-12-25 诊断本地全程在跑）。
+                scrubTask?.cancel()
+                scrubTask = nil
+                scrubTaskBucket = nil
+                seekPreviewFallback.cancel()
             }
             scrubSessionBuckets.insert(bucket)
-            // 分片已预拉：帧内同步上屏跟手。
+            // 分片数据已预拉：帧内同步解码裁切上屏跟手。
             if let image = theOtherDB.cachedPreviewImage(
                 seconds: seconds) {
                 scrubPreviewImage = image
                 serverPreviewBucket = bucket
+                scrubServerBuckets.insert(bucket)
+                // 服务器已上屏，兜底在途本地抽帧停跑。
+                if scrubTask != nil {
+                    scrubTask?.cancel()
+                    scrubTask = nil
+                    scrubTaskBucket = nil
+                }
                 return
             }
             guard serverPreviewTaskBucket != bucket else {
@@ -5220,10 +5242,13 @@ struct AetherPlayerContentView: View {
                     seconds: current) {
                     scrubPreviewImage = latest
                     serverPreviewBucket = Int(current / 5)
+                    scrubServerBuckets.insert(
+                        Int(current / 5))
                 } else if let image,
                           Int(current / 5) == bucket {
                     scrubPreviewImage = image
                     serverPreviewBucket = bucket
+                    scrubServerBuckets.insert(bucket)
                 } else if image == nil {
                     // 服务器真失败才本地兜底一次。
                     requestLocalScrubPreview(
@@ -5248,6 +5273,7 @@ struct AetherPlayerContentView: View {
     ) {
         let bucket = Int(seconds / 5)
         scrubSessionBuckets.insert(bucket)
+        scrubLocalBuckets.insert(bucket)
         seekPreviewFallback.request(
             seconds: seconds, enabled: fallbackOK)
         // 同桶抽帧已在途（松手后未跑完又拖回同位置）：

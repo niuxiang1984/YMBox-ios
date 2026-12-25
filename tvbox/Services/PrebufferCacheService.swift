@@ -265,6 +265,45 @@ final class PrebufferCacheService {
         return joined + " UA类=" + userAgentKindNote(headers)
     }
 
+    /// 诊断用请求头形态（只记长度与 cookie 键名，
+    /// 不记任何值）：夸克极速 seg400/原画无首帧时
+    /// 分辨 cookie 是正常键值串、超长 jar 形态还是
+    /// 缺关键键——只看头名分不出来（2026-12-25
+    /// b0e3633 诊断盲区）。
+    nonisolated static func headerShapeNote(
+        _ headers: [String: String]
+    ) -> String {
+        let effective = effectiveHeaders(headers)
+        let lengths = effective
+            .map { "\($0.key.lowercased())长\($0.value.count)" }
+            .sorted().joined(separator: ",")
+        var note = headerNamesNote(headers) + " " + lengths
+        if let cookie = effective.first(where: {
+            $0.key.lowercased() == "cookie"
+        })?.value {
+            let keys = cookie.split(separator: ";")
+                .compactMap { pair -> String? in
+                    let name = pair.split(separator: "=",
+                                          maxSplits: 1).first?
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    guard let name, !name.isEmpty,
+                          name.count <= 32,
+                          name.allSatisfy({
+                              $0.isLetter || $0.isNumber
+                                  || $0 == "_" || $0 == "-"
+                                  || $0 == "."
+                          }) else { return nil }
+                    return name
+                }
+            note += " cookie键["
+                + (keys.isEmpty ? "无可辨键"
+                   : keys.prefix(16).joined(separator: ","))
+                + "]"
+        }
+        return note
+    }
+
     /// UA 值类别（只报类别不报值）：诊断头名只有
     /// user-agent 分不清 okhttp/浏览器/蜘蛛自带，
     /// 采集 403/404 定性必须看类别。
@@ -2438,7 +2477,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
         }.joined(separator: ".")
         Task { @MainActor in
             AppDiagnosticStore.shared.appendCacheNote(
-                "采集代理上游失败 \(route) \(detail) host=\(masked) 头名=\(PrebufferCacheService.headerNamesNote(headers))")
+                "采集代理上游失败 \(route) \(detail) host=\(masked) 头形态=\(PrebufferCacheService.headerShapeNote(headers))")
         }
     }
 
@@ -2549,6 +2588,33 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
     /// 字节：完整喂完才可保活复用，防截断串帧。
     private var expectedBodyBytes: Int64?
     private var sentBodyBytes: Int64 = 0
+    private var upstreamStartedAt = Date()
+    /// 直链转发上游失败日志节流（10 秒一条）：
+    /// 旧版非 2xx/无响应头/断流全静默，原画无
+    /// 首帧时诊断无上游记录（2026-12-25）。
+    private static let failureLogLock = NSLock()
+    private static var lastFailureLog = Date.distantPast
+
+    private func logUpstreamFailure(_ detail: String) {
+        Self.failureLogLock.lock()
+        let shouldLog = Date()
+            .timeIntervalSince(Self.lastFailureLog) >= 10
+        if shouldLog { Self.lastFailureLog = Date() }
+        Self.failureLogLock.unlock()
+        guard shouldLog else { return }
+        let elapsedMs = Int(
+            Date().timeIntervalSince(upstreamStartedAt) * 1000)
+        let host = upstream.host ?? "?"
+        let masked = host.split(separator: ".").map {
+            String($0.prefix(1)) + "***"
+        }.joined(separator: ".")
+        let note = "直链代理上游失败 \(detail) host=\(masked) "
+            + "耗时\(elapsedMs)ms 已喂\(sentBodyBytes)字节 "
+            + "头形态=\(PrebufferCacheService.headerShapeNote(headers))"
+        Task { @MainActor in
+            AppDiagnosticStore.shared.appendCacheNote(note)
+        }
+    }
 
     init(connection: NWConnection, upstream: URL,
          headers: [String: String], range: String?,
@@ -2577,6 +2643,7 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
     }
 
     private func startUpstream() {
+        upstreamStartedAt = Date()
         var request = URLRequest(url: upstream)
         request.httpMethod = headOnly ? "HEAD" : "GET"
         request.timeoutInterval = 30
@@ -2747,8 +2814,12 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let http = response as? HTTPURLResponse else {
+            logUpstreamFailure("非HTTP响应")
             completionHandler(.cancel)
             return
+        }
+        if !(200..<300).contains(http.statusCode) {
+            logUpstreamFailure("HTTP \(http.statusCode)")
         }
         if !sentHead {
             sentHead = true
@@ -2798,6 +2869,13 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
         lock.unlock()
         guard !already else { return }
         session.finishTasksAndInvalidate()
+        if let error {
+            logUpstreamFailure(
+                "错误码\((error as NSError).code)"
+                + (sentHead ? " 已发头" : " 无响应头"))
+        } else if !sentHead {
+            logUpstreamFailure("无响应头无错误")
+        }
         if !sentHead {
             // 上游连响应头都没给（证书/连接/重定向环）：502
             // 明示代理已转发但上游拒，与直连 sourceRefused 区分。

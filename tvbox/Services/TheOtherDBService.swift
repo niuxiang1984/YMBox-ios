@@ -195,6 +195,62 @@ enum TheOtherDBService {
         guard values.count == parts.count else { return nil }
         return values.reduce(0) { $0 * 60 + $1 }
     }
+
+    /// 裁剪矩形落到整图坐标。爱奇艺雪碧图实测为竖条
+    /// （400×6750，30 帧上下排），VTT 却按横条声明
+    /// xywh=9600,0,400,225：旧版交集钳制与整图无交集
+    /// 回 nil，只有每片首帧（x=0）裁得出，909 cue
+    /// 里仅分片边界秒数（0/90/180…）服务器命中，其余
+    /// 桶全回 nil 触发本地抽帧——独占形同虚设
+    /// （2026-12-25 诊断：分片 31/31 就绪，151–210s
+    /// 只命中 180s 一桶）。横/竖条互换时按帧序号转置
+    /// 映射（与 Android 同口径自写）；其余越界只接受
+    /// 过半交集，否则回 nil 走本地，绝不把边缘一列
+    /// 像素拉满气泡。
+    static func resolveCrop(
+        _ crop: CGRect, sheetWidth: Int, sheetHeight: Int
+    ) -> CGRect? {
+        let x = crop.origin.x
+        let y = crop.origin.y
+        let w = crop.width
+        let h = crop.height
+        guard w > 0, h > 0, sheetWidth > 0, sheetHeight > 0
+        else { return nil }
+        let sheetW = Double(sheetWidth)
+        let sheetH = Double(sheetHeight)
+        if x >= 0, y >= 0, x + w <= sheetW, y + h <= sheetH {
+            return crop
+        }
+        // 声明横条、整图竖条：帧序号 = x/w，竖向偏移
+        // = 序号*h。
+        if y == 0, x >= 0, x.truncatingRemainder(
+            dividingBy: w) == 0,
+           sheetW == w,
+           sheetH.truncatingRemainder(dividingBy: h) == 0 {
+            let transposedY = (x / w) * h
+            if transposedY + h <= sheetH {
+                return CGRect(x: 0, y: transposedY,
+                              width: w, height: h)
+            }
+        }
+        // 声明竖条、整图横条：镜像映射。
+        if x == 0, y >= 0, y.truncatingRemainder(
+            dividingBy: h) == 0,
+           sheetH == h,
+           sheetW.truncatingRemainder(dividingBy: w) == 0 {
+            let transposedX = (y / h) * w
+            if transposedX + w <= sheetW {
+                return CGRect(x: transposedX, y: 0,
+                              width: w, height: h)
+            }
+        }
+        let bounds = CGRect(x: 0, y: 0, width: sheetW,
+                            height: sheetH)
+        let rect = crop.intersection(bounds)
+        guard rect.width >= w / 2, rect.height >= h / 2
+        else { return nil }
+        return rect
+    }
 }
 
 /// 单集会话：身份查询与起播并行，真实时长到齐后选版；
@@ -210,14 +266,23 @@ final class TheOtherDBSession: ObservableObject {
     private var versions: [TheOtherDBVersion] = []
     private var selected: TheOtherDBVersion?
     private var cues: [TheOtherDBSpriteCue] = []
+    /// 解码整图 LRU：竖条整图 400×6750 解码约 11MB，
+    /// 只常驻最近几片；全集常驻压缩数据（每片数百
+    /// KB），拖到未解码片同步解码裁切上屏。旧版解码
+    /// 缓存上限 16 片而一集 31 片，预拉 31/31 互相
+    /// 淘汰只剩最后 16 片，同步查缓存大半落空
+    /// （2026-12-25 诊断）。
     private var sheetCache: [URL: CGImage] = [:]
     private var sheetOrder: [URL] = []
+    private var sheetDataCache: [URL: Data] = [:]
+    private var sheetDataOrder: [URL] = []
+    private var sheetDataBytes = 0
     /// 分片在途合并：拖动每帧都请求同一分片时只拉
     /// 一次（旧版无合并，几十个并发重复下载同一
     /// 分片，图回来拖动桶已变被守卫丢弃，服务器图
     /// 恒不上屏、只见本地抽帧，2026-12-25 诊断
     /// cue909 就绪仍全程本地）。
-    private var sheetTasks: [URL: Task<CGImage?, Never>] = [:]
+    private var sheetTasks: [URL: Task<Data?, Never>] = [:]
     private var sheetPrefetchTask: Task<Void, Never>?
     private var loggedServerHit = false
     private var fetchTask: Task<Void, Never>?
@@ -256,6 +321,9 @@ final class TheOtherDBSession: ObservableObject {
         cues = []
         sheetCache.removeAll()
         sheetOrder.removeAll()
+        sheetDataCache.removeAll()
+        sheetDataOrder.removeAll()
+        sheetDataBytes = 0
         introEnd = nil
         creditsStart = nil
         hasSprite = false
@@ -368,6 +436,9 @@ final class TheOtherDBSession: ObservableObject {
                         .appendSeekPreviewNote(
                             "TheOtherDB雪碧图就绪 "
                             + "cue\(parsed.count) 预拉完成")
+                    // 此路发布旧版漏调分片预拉，拖动时
+                    // 同步缓存恒空、每桶现拉。
+                    self.prefetchSheets()
                 }
             }
         }
@@ -446,9 +517,11 @@ final class TheOtherDBSession: ObservableObject {
     }
 
     /// 分片预拉：cue 就绪后按序后台拉全部雪碧图
-    /// 分片进缓存（Rex 形态：拖动时同步查缓存上屏，
-    /// 不在拖动中现拉图）。串行拉不与起播抢带宽，
-    /// 分片总数有限（909 cue 约个位数分片）。
+    /// 分片压缩数据进缓存（Rex 形态：拖动时同步解码
+    /// 裁切上屏，不在拖动中现拉图）。串行拉不与起播
+    /// 抢带宽。一集可达 31 片（909 cue、3 秒一帧、
+    /// 30 帧一片），解码整图全集常驻约 330MB 不可
+    /// 行，故预拉只存压缩数据，解码走小 LRU。
     private func prefetchSheets() {
         sheetPrefetchTask?.cancel()
         var seen = Set<URL>()
@@ -463,7 +536,7 @@ final class TheOtherDBSession: ObservableObject {
                 if Task.isCancelled { return }
                 guard let self, self.identity == identity
                 else { return }
-                if await self.sheetImage(url) != nil {
+                if await self.sheetData(url) != nil {
                     ready += 1
                 }
             }
@@ -472,14 +545,63 @@ final class TheOtherDBSession: ObservableObject {
         }
     }
 
-    /// 同步缓存图：分片已预拉时拖动帧内直接上屏，
-    /// 不等异步任务（拖动跟手的关键）。
+    /// 同步缓存图：分片数据已预拉时拖动帧内解码裁切
+    /// 直接上屏，不等异步任务（拖动跟手的关键）。
+    /// 解码整图进小 LRU，同片内后续桶只裁切。
     func cachedPreviewImage(seconds: Double) -> PlatformImage? {
         guard hasSprite, seconds.isFinite, seconds >= 0,
-              let cue = cue(at: seconds),
-              let sheet = sheetCache[cue.imageURL]
+              let cue = cue(at: seconds)
         else { return nil }
+        if let sheet = sheetCache[cue.imageURL] {
+            touchSheet(cue.imageURL)
+            return croppedImage(cue: cue, sheet: sheet)
+        }
+        guard let data = sheetDataCache[cue.imageURL],
+              let sheet = Self.decodeSheet(data)
+        else { return nil }
+        storeSheet(sheet, url: cue.imageURL)
         return croppedImage(cue: cue, sheet: sheet)
+    }
+
+    private static func decodeSheet(_ data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(
+            data as CFData, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    private func touchSheet(_ url: URL) {
+        sheetOrder.removeAll { $0 == url }
+        sheetOrder.append(url)
+    }
+
+    private func storeSheet(_ image: CGImage, url: URL) {
+        sheetCache[url] = image
+        touchSheet(url)
+        // 解码 LRU 上限 6 片（竖条约 11MB/片，约
+        // 66MB 封顶）；压缩数据全集常驻另算。
+        while sheetOrder.count > 6 {
+            sheetCache.removeValue(
+                forKey: sheetOrder.removeFirst())
+        }
+    }
+
+    private func storeSheetData(_ data: Data, url: URL) {
+        if let old = sheetDataCache[url] {
+            sheetDataBytes -= old.count
+            sheetDataOrder.removeAll { $0 == url }
+        }
+        sheetDataCache[url] = data
+        sheetDataOrder.append(url)
+        sheetDataBytes += data.count
+        // 压缩数据上限 64 片/48MB，先到为准淘汰最旧。
+        while sheetDataOrder.count > 64
+            || sheetDataBytes > 48 * 1024 * 1024 {
+            let evicted = sheetDataOrder.removeFirst()
+            if let old = sheetDataCache.removeValue(
+                forKey: evicted) {
+                sheetDataBytes -= old.count
+            }
+        }
     }
 
     /// 服务器预览图（优先于本地抽帧）；无 cue/拉图失败
@@ -511,14 +633,13 @@ final class TheOtherDBSession: ObservableObject {
     ) -> PlatformImage? {
         let cropped: CGImage?
         if cue.crop.width > 0, cue.crop.height > 0 {
-            // 末张雪碧图可能窄于 xywh 声明，交集裁剪
-            // 防 cropping 越界回 nil 整图丢弃。
-            let bounds = CGRect(
-                x: 0, y: 0, width: sheet.width,
-                height: sheet.height)
-            let rect = cue.crop.intersection(bounds)
-            cropped = rect.width > 0 && rect.height > 0
-                ? sheet.cropping(to: rect) : nil
+            // 横/竖条转置 + 过半交集（resolveCrop）：
+            // 竖条整图配横条 xywh 时旧交集钳制恒 nil，
+            // 只剩每片首帧能裁（2026-12-25 诊断）。
+            cropped = TheOtherDBService.resolveCrop(
+                cue.crop, sheetWidth: sheet.width,
+                sheetHeight: sheet.height)
+                .flatMap { sheet.cropping(to: $0) }
         } else {
             cropped = sheet
         }
@@ -550,13 +671,15 @@ final class TheOtherDBSession: ObservableObject {
         return candidate ?? cues.first
     }
 
-    private func sheetImage(_ url: URL) async -> CGImage? {
-        if let cached = sheetCache[url] { return cached }
+    /// 分片压缩数据：在途合并只拉一次，拉到存数据
+    /// 缓存（全集常驻）；失败记一次诊断。
+    private func sheetData(_ url: URL) async -> Data? {
+        if let cached = sheetDataCache[url] { return cached }
         if let inFlight = sheetTasks[url] {
             return await inFlight.value
         }
         let identity = self.identity
-        let task = Task<CGImage?, Never> { @MainActor [weak self] in
+        let task = Task<Data?, Never> { @MainActor [weak self] in
             var request = URLRequest(url: url)
             request.timeoutInterval = 10
             let fetched = try? await URLSession.shared
@@ -566,10 +689,7 @@ final class TheOtherDBSession: ObservableObject {
             self.sheetTasks.removeValue(forKey: url)
             guard let (data, response) = fetched,
                 (response as? HTTPURLResponse)?.statusCode == 200,
-                let source = CGImageSourceCreateWithData(
-                    data as CFData, nil),
-                let image = CGImageSourceCreateImageAtIndex(
-                    source, 0, nil)
+                Self.decodeSheet(data) != nil
             else {
                 if self.loggedSheetFailures.insert(url).inserted {
                     let status = (fetched?.1 as? HTTPURLResponse)?
@@ -581,17 +701,22 @@ final class TheOtherDBSession: ObservableObject {
                 }
                 return nil
             }
-            self.sheetCache[url] = image
-            self.sheetOrder.append(url)
-            // 全集分片常驻（一集个位数），上限 16 防
-            // 异常多分片吃内存；预拉后拖动全程命中。
-            while self.sheetOrder.count > 16 {
-                self.sheetCache.removeValue(
-                    forKey: self.sheetOrder.removeFirst())
-            }
-            return image
+            self.storeSheetData(data, url: url)
+            return data
         }
         sheetTasks[url] = task
         return await task.value
+    }
+
+    private func sheetImage(_ url: URL) async -> CGImage? {
+        if let cached = sheetCache[url] {
+            touchSheet(url)
+            return cached
+        }
+        guard let data = await sheetData(url),
+              let image = Self.decodeSheet(data)
+        else { return nil }
+        storeSheet(image, url: url)
+        return image
     }
 }

@@ -703,6 +703,13 @@ struct AVPlayerContentView: View {
             } else if let image,
                       Int(current / 5) == bucket {
                 serverPreviewImage = image
+            } else if image == nil {
+                // 服务器真失败才本地兜底一次（有雪碧图
+                // 时本地请求已被独占关掉）。
+                seekPreview.request(
+                    seconds: current,
+                    enabled: seekPreviewThumbnail
+                        && duration > 0)
             }
         }
     }
@@ -772,7 +779,7 @@ struct AVPlayerContentView: View {
                     scrubPreviewSeconds = seconds
                     seekPreview.request(
                         seconds: seconds,
-                        enabled: seekPreviewThumbnail && duration > 0)
+                        enabled: seekPreviewThumbnail && duration > 0 && !(theOtherDB?.hasSprite ?? false))
                     requestServerPreview(seconds: seconds)
                 },
                 onSeekCommit: { seek(to: $0) },
@@ -1034,7 +1041,7 @@ struct AVPlayerContentView: View {
             scrubPreviewSeconds = seconds
             seekPreview.request(
                 seconds: seconds,
-                enabled: seekPreviewThumbnail && duration > 0)
+                enabled: seekPreviewThumbnail && duration > 0 && !(theOtherDB?.hasSprite ?? false))
             // 服务器雪碧图优先，本地抽帧兜底（同手势面）。
             requestServerPreview(seconds: seconds)
         }

@@ -1002,6 +1002,11 @@ final class SparseMediaCache: @unchecked Sendable {
         until: Date, consecutive: Int, errorCode: Int?)] = [:]
     private var blockFailureLogAt = Date.distantPast
     private var blockFailureSuppressed = 0
+    /// 直链块尝试日志节流（与块失败汇总分开）：
+    /// 上游挂起时尝试 30 秒超时×2、引擎断开取消
+    /// 后旧版静默，诊断只有未命中块、无上游记录
+    /// （2026-12-25 夸克原画无首帧盲区）。
+    private var blockAttemptLogAt = Date.distantPast
     /// 删除前快照：诊断常在退出删除后导出，实扫0/
     /// 登记集0是删后口径，与会话累计命中/拉取对不上
     /// 易误判没缓存。删前留实扫/登记集/前沿供对账。
@@ -3048,12 +3053,15 @@ final class SparseMediaCache: @unchecked Sendable {
 
                         flightKey: "\(key)|\(index)")
                 } : nil
+            let attemptStartedAt = Date()
             let result = await RangeBlockFetcher.fetchDetailed(
                 request: request,
                 cap: Int(expected - resumeOffset),
                 require206: true,
                 expectedRangeStart: blockStart + resumeOffset,
                 onChunk: chunkCallback, paceRate: paceRate)
+            let attemptElapsedMs = Int(
+                Date().timeIntervalSince(attemptStartedAt) * 1000)
             // 续拉起点校验：上游 206 但 Content-Range
             // 起点不是请求偏移（忽略续拉偏移从块头
             // 给），拼前缀必错位。丢弃前缀整块重拉；
@@ -3084,6 +3092,29 @@ final class SparseMediaCache: @unchecked Sendable {
                 http: result.http, data: merged,
                 errorCode: result.errorCode,
                 cancelled: result.errorCode == NSURLErrorCancelled)
+            // 尝试级定性（10 秒节流，只记状态/错误码/
+            // 耗时/字节/头形态，不记地址参数与 cookie
+            // 值）：挂起被引擎断开取消也记，区分上游
+            // 拒绝、挂起无响应与慢速涓流。
+            if last.cancelled
+                || !(last.http?.statusCode == 206
+                     && Int64(last.data.count) == expected) {
+                lock.lock()
+                let shouldLogAttempt = Date()
+                    .timeIntervalSince(blockAttemptLogAt) >= 10
+                if shouldLogAttempt {
+                    blockAttemptLogAt = Date()
+                }
+                lock.unlock()
+                if shouldLogAttempt {
+                    log("直链块尝试未成 块\(index) 第\(attempt + 1)试 "
+                        + "status=\(last.http?.statusCode ?? 0) "
+                        + "error=\(last.errorCode.map(String.init) ?? "无") "
+                        + "耗时\(attemptElapsedMs)ms "
+                        + "已收\(last.data.count)/\(expected)字节 "
+                        + "头形态=\(PrebufferCacheService.headerShapeNote(headers))")
+                }
+            }
             if last.cancelled {
                 // 让路真停/切集取消：已收前缀存盘，
                 // 恢复后从断点续拉不整块重来。
