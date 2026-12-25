@@ -1839,7 +1839,20 @@ final class AetherPlayerSessionController: ObservableObject {
             options.maxAnalyzeDuration = maxAnalyze
         }
         options.progressiveSegmentDelivery = true
-        options.nativeRemoteHLS = profile.nativeRemoteHLS && !forceIngest
+        // 极速实验三轮（2026-12-25 17:49 诊断）：
+        // UZN 参数整套对齐后 AE ingest 直交仍
+        // resource unavailable（gen5 prepare开
+        // advance60 shares关，1.6s 失败），参数/
+        // 侧 reader 排除。下一步 ReelFlow 形态
+        // nativeRemoteHLS=true：AVPlayer 直拉原址
+        // playlist/分片，AE 只转交。判读：出画 =
+        // AE ingest 拉取口径问题，极速固定走
+        // native；仍败 = 解析链签名/cookie 形态，
+        // 再查蜘蛛 play 内多拉。实验期无缓存条/
+        // 秒切不变，失败仍直切下一线。
+        options.nativeRemoteHLS =
+            (profile.nativeRemoteHLS || quarkDirectHandoff)
+            && !forceIngest
         currentNativeRemoteHLS = options.nativeRemoteHLS
         // 前向缓冲固定 6 段：连续性由自家稀疏缓存+连续
         // 预缓存保证，AE 生产者不再按 2G 上限跑到 12-16 段
@@ -1864,8 +1877,8 @@ final class AetherPlayerSessionController: ObservableObject {
         if profile.audioOnly { options.audioOnly = true }
         startupProfileNote = profile.note
             + (quarkDirectHandoff
-                ? " · 极速实验 AE参数对齐UZN 默认探针/缓冲"
-                    + " prepare开 shares关 advance60 预览预生成关"
+                ? " · 极速实验 nativeRemoteHLS直交 AVPlayer拉取"
+                    + " UZN默认参数 prepare开 shares关 advance60"
                 : "")
             + (forceIngest ? " · 回退摄取nativeRemoteHLS=关" : "")
         loadStartedAt = Date()
@@ -4190,6 +4203,11 @@ final class AetherPlayerSessionController: ObservableObject {
         if currentNativeRemoteHLS, !didNativeFallback, !currentIsLive,
            firstFrameRecordedGeneration != loadGeneration,
            let urlString = currentURLString,
+           // 极速实验不回退摄取同址重拉：ingest 已
+           // 证伪，多拉一轮签名只拖延换线、混淆判读，
+           // native 败直接报宿主切下一线。
+           !PrebufferCacheService
+               .shouldDirectHandoffQuarkHLS(urlString),
            let url = URL(string: urlString) {
             didNativeFallback = true
             let kind = engine?.errorInfo.map { "\($0.kind)" } ?? "无"
@@ -4558,6 +4576,8 @@ struct AetherPlayerContentView: View {
     @State private var scrubPreviewImage: PlatformImage?
     /// 服务器图已上屏的 5 秒桶：本地抽帧不覆盖同桶服务器图。
     @State private var serverPreviewBucket: Int?
+    @State private var serverPreviewTask: Task<Void, Never>?
+    @State private var serverPreviewTaskBucket: Int?
     @State private var scrubTask: Task<Void, Never>?
     /// 在途抽帧的 5 秒桶：松手不取消、跑完进桶，
     /// 同桶再拖复用在途任务不重启抽帧。
@@ -5130,6 +5150,9 @@ struct AetherPlayerContentView: View {
                 // （controller 内落 scrubPreviewCache），
                 // 完成时已不在拖动、只进桶不显示。
                 scrubPreviewImage = nil
+                serverPreviewTask?.cancel()
+                serverPreviewTask = nil
+                serverPreviewTaskBucket = nil
                 if scrubSessionBuckets.count > 1 {
                     AppDiagnosticStore.shared.appendSeekPreviewNote(
                         "拖动预览汇总 本次拖动\(scrubSessionBuckets.count)桶")
@@ -5157,30 +5180,73 @@ struct AetherPlayerContentView: View {
         let fallbackOK = SeekPreviewThumbnailProvider
             .fallbackEligible(urlString: urlString)
             && !PrebufferCacheService.isHLSContent(urlString)
-        // 服务器雪碧图优先：命中直接上屏，本地抽帧
-        // 照常并行作兜底（服务器图在手不被本地覆盖，
-        // 见下方上屏守卫）。
+        let bucket = Int(seconds / 5)
+        // 服务器雪碧图独占（Rex 形态）：有服务器图
+        // 就不跑本地抽帧并行抢带宽/CPU，本地只在
+        // 服务器回 nil 时兜底。旧版每帧新建任务现
+        // 拉分片且本地并行，图回来桶已变被丢弃，
+        // cue909 就绪仍全程本地（2026-12-25 诊断）。
         if let theOtherDB, theOtherDB.hasSprite {
-            Task { @MainActor in
-                // 桶相等即可上屏：旧版要求拖动秒数精确
-                // 相等，持续拖动时服务器图回来秒数已变、
-                // 恒被丢弃，本地抽帧反而先上屏。
-                if let image = await theOtherDB.previewImage(
-                    seconds: seconds),
-                   let current = scrubPreviewSeconds,
-                   Int(current / 5) == Int(seconds / 5) {
+            if scrubSessionBuckets.isEmpty {
+                AppDiagnosticStore.shared.appendSeekPreviewNote(
+                    "拖动预览请求 \(Int(seconds))s 服务器雪碧图独占")
+            }
+            scrubSessionBuckets.insert(bucket)
+            // 分片已预拉：帧内同步上屏跟手。
+            if let image = theOtherDB.cachedPreviewImage(
+                seconds: seconds) {
+                scrubPreviewImage = image
+                serverPreviewBucket = bucket
+                return
+            }
+            guard serverPreviewTaskBucket != bucket else {
+                return
+            }
+            serverPreviewTask?.cancel()
+            serverPreviewTaskBucket = bucket
+            serverPreviewTask = Task { @MainActor in
+                let image = await theOtherDB.previewImage(
+                    seconds: seconds)
+                if serverPreviewTaskBucket == bucket {
+                    serverPreviewTaskBucket = nil
+                    serverPreviewTask = nil
+                }
+                guard !Task.isCancelled,
+                      let current = scrubPreviewSeconds
+                else { return }
+                // 图回来按最新拖动位置取图，不因桶变化
+                // 丢弃（分片已进缓存，最新位置多半命中）。
+                if let latest = theOtherDB.cachedPreviewImage(
+                    seconds: current) {
+                    scrubPreviewImage = latest
+                    serverPreviewBucket = Int(current / 5)
+                } else if let image,
+                          Int(current / 5) == bucket {
                     scrubPreviewImage = image
-                    serverPreviewBucket = Int(seconds / 5)
+                    serverPreviewBucket = bucket
+                } else if image == nil {
+                    // 服务器真失败才本地兜底一次。
+                    requestLocalScrubPreview(
+                        seconds: current, fallbackOK: fallbackOK)
                 }
             }
+            return
         }
-        let bucket = Int(seconds / 5)
         // 诊断去重汇总：一次拖动只记首请求，结束记桶数，
         // 逐桶请求不再刷屏。
         if scrubSessionBuckets.isEmpty {
             AppDiagnosticStore.shared.appendSeekPreviewNote(
                 "拖动预览请求 \(Int(seconds))s 开关开 AVAsset兜底\(fallbackOK ? "可" : "不可(远程直链/MKV)") 地址\(AppDiagnosticStore.maskedURL(urlString))")
         }
+        requestLocalScrubPreview(
+            seconds: seconds, fallbackOK: fallbackOK)
+    }
+
+    /// 本地抽帧兜底（无服务器雪碧图/服务器失败时）。
+    private func requestLocalScrubPreview(
+        seconds: Double, fallbackOK: Bool
+    ) {
+        let bucket = Int(seconds / 5)
         scrubSessionBuckets.insert(bucket)
         seekPreviewFallback.request(
             seconds: seconds, enabled: fallbackOK)

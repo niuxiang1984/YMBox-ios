@@ -15,6 +15,7 @@ struct HistoryView: View {
     }
     /// SwiftData 上下文，用于删除单条记录或清空历史。
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.recordsSegmentActive) private var segmentActive
     
     #if os(iOS)
     /// iOS 网格配置。
@@ -68,12 +69,12 @@ struct HistoryView: View {
             }
         }
         .themedPageBackground()
-        .navigationTitle("历史记录")
+        .navigationTitle(segmentActive ? "历史记录" : "")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            if !records.isEmpty {
+            if segmentActive && !records.isEmpty {
                 ToolbarItem(placement: .automatic) {
                     // 清空历史使用统一缓存服务，确保行为与其他入口一致。
                     Button {

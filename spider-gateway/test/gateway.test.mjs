@@ -771,6 +771,26 @@ test("cookie normalization splits newline-joined pairs and never returns a heade
   // Nothing valid: empty (clear login error), never the raw bytes.
   assert.equal(normalize("中文\nhttps://pan.quark.cn"), "");
   assert.equal(normalize(""), "");
+  // Cookie-jar JSON export: name/value on separate lines, plain
+  // splitting kept only lastValid and file/sort 401/31001.
+  assert.equal(
+    normalize(JSON.stringify([
+      { name: "__pus", value: "pus-value-123456", domain: ".quark.cn" },
+      { name: "__puus", value: "puus-value-123456", domain: ".quark.cn" },
+      { name: "lastValid", value: "https://pan.quark.cn" }
+    ])),
+    "__pus=pus-value-123456; __puus=puus-value-123456; lastValid=https://pan.quark.cn"
+  );
+  // Stale short duplicate must not overwrite the real value.
+  assert.equal(
+    normalize("__pus=pus-value-123456; __pus=; __puus=puus-value-123456; __puus=x"),
+    "__pus=pus-value-123456; __puus=puus-value-123456"
+  );
+  // Escaped-JSON blob: auth keys rescued by scan.
+  assert.match(
+    normalize('lastValid=https://pan.quark.cn\\n{\\"__pus\\":\\"pus-value-123456\\"}'),
+    /__pus=pus-value-123456/
+  );
 });
 
 test("Quark push play sends a newline-free cookie to file/sort", async () => {

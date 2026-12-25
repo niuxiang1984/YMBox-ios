@@ -9,6 +9,7 @@ import SwiftData
 struct FollowView: View {
     var isActive: Bool = true
     var embeddedInRecords: Bool = false
+    @Environment(\.recordsSegmentActive) private var segmentActive
 
     @StateObject private var store = FollowStore.shared
     @Query(sort: \VodCollect.updateTime, order: .reverse)
@@ -113,11 +114,12 @@ struct FollowView: View {
         }
         .themedPageBackground(paused: manageOpen || selectedItem != nil)
         .enableSwipeBack()
-        .navigationTitle(embeddedInRecords ? "记录" : "追剧日历")
+        .navigationTitle(segmentActive ? (embeddedInRecords ? "记录" : "追剧日历") : "")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
+            if segmentActive {
             ToolbarItem(placement: .automatic) {
                 if isChecking {
                     YimiPetalLoadingView(size: 20)
@@ -136,6 +138,7 @@ struct FollowView: View {
                     }
                     .accessibilityLabel("管理追剧")
                 }
+            }
             }
         }
         .navigationDestination(item: $selectedItem) { item in

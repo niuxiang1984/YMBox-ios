@@ -2235,7 +2235,7 @@ private struct HeroCaptionView: View, Equatable {
 /// Animatable 插值逐帧回调 updateUIView 同口径。
 /// shouldRasterize 把整页（羽化蒙版/滤镜/Logo 阴影）
 /// 栅格一次缓存为纹理，平移/裁切只合成纹理。
-private struct HeroLayeredView<Content: View & Equatable>:
+struct HeroLayeredView<Content: View & Equatable>:
     UIViewRepresentable, Animatable {
     var content: Content
     /// 宿主层总尺寸（含顶部扩展+羽化延展，栅格纹理
@@ -2455,7 +2455,7 @@ private struct HeroLayeredView<Content: View & Equatable>:
 /// 嵌套滚动仲裁让给外层纵滚（directionalLock 锁横轴）；
 /// tap 转发当前片（覆盖层挡住页内 Button），拖动后
 /// tap 自行失效不误触。
-private struct HeroNativePager: UIViewRepresentable {
+struct HeroNativePager: UIViewRepresentable {
     /// 程序化滑动指令：代次变化时执行，步向 ±1 动画滑到
     /// 相邻页（自动轮播），0 无动画回中页（片单变化）。
     var commandGeneration: Int
@@ -2684,7 +2684,7 @@ private struct HeroNativePager: UIViewRepresentable {
 /// dragOffset 动画插值，吸附途中硬边与海报 offset
 /// 同步移动；纵向含下拉顶部扩展与羽化底部延展，
 /// 不裁掉盖屏顶/延展到卡片区的部分。
-private struct HeroPageVisibleClip: Shape {
+struct HeroPageVisibleClip: Shape {
     var x: CGFloat
     var width: CGFloat
     var topExtra: CGFloat

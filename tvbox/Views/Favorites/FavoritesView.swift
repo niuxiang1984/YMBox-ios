@@ -18,6 +18,7 @@ struct FavoritesView: View {
     /// 嵌入记录页分段时标题由记录页统一显示「记录」；
     /// 独立入口（个人中心/macOS）显示「收藏」。
     var embeddedInRecords = false
+    @Environment(\.recordsSegmentActive) private var segmentActive
 
     /// 按更新时间倒序展示收藏，最近收藏/更新的内容靠前。
     @Query(sort: \VodCollect.updateTime, order: .reverse)
@@ -103,11 +104,11 @@ struct FavoritesView: View {
             }
         }
         .themedPageBackground()
-        .navigationTitle(embeddedInRecords ? "记录" : "收藏")
+        .navigationTitle(segmentActive ? (embeddedInRecords ? "记录" : "收藏") : "")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .toolbar { manageToolbar }
+        .toolbar { if segmentActive { manageToolbar } }
         .alert(
             pendingDialog?.title ?? "",
             isPresented: Binding(

@@ -212,6 +212,14 @@ final class TheOtherDBSession: ObservableObject {
     private var cues: [TheOtherDBSpriteCue] = []
     private var sheetCache: [URL: CGImage] = [:]
     private var sheetOrder: [URL] = []
+    /// 分片在途合并：拖动每帧都请求同一分片时只拉
+    /// 一次（旧版无合并，几十个并发重复下载同一
+    /// 分片，图回来拖动桶已变被守卫丢弃，服务器图
+    /// 恒不上屏、只见本地抽帧，2026-12-25 诊断
+    /// cue909 就绪仍全程本地）。
+    private var sheetTasks: [URL: Task<CGImage?, Never>] = [:]
+    private var sheetPrefetchTask: Task<Void, Never>?
+    private var loggedServerHit = false
     private var fetchTask: Task<Void, Never>?
     private var spriteTask: Task<Void, Never>?
     private var loggedSelection = false
@@ -234,6 +242,11 @@ final class TheOtherDBSession: ObservableObject {
         fetchTask?.cancel()
         spriteTask?.cancel()
         spriteTask = nil
+        sheetPrefetchTask?.cancel()
+        sheetPrefetchTask = nil
+        for task in sheetTasks.values { task.cancel() }
+        sheetTasks.removeAll()
+        loggedServerHit = false
         lastDuration = 0
         prefetchedCues.removeAll()
         loggedSheetFailures.removeAll()
@@ -317,6 +330,7 @@ final class TheOtherDBSession: ObservableObject {
             hasSprite = true
             AppDiagnosticStore.shared.appendSeekPreviewNote(
                 "TheOtherDB雪碧图就绪 cue\(cached.count) 预拉命中")
+            prefetchSheets()
             return
         }
         loadSprite(vttURL: vttURL, identity: identity)
@@ -389,6 +403,7 @@ final class TheOtherDBSession: ObservableObject {
             self.hasSprite = true
             AppDiagnosticStore.shared.appendSeekPreviewNote(
                 "TheOtherDB雪碧图就绪 cue\(parsed.count)")
+            self.prefetchSheets()
         }
     }
 
@@ -430,14 +445,70 @@ final class TheOtherDBSession: ObservableObject {
         return ([], failure)
     }
 
+    /// 分片预拉：cue 就绪后按序后台拉全部雪碧图
+    /// 分片进缓存（Rex 形态：拖动时同步查缓存上屏，
+    /// 不在拖动中现拉图）。串行拉不与起播抢带宽，
+    /// 分片总数有限（909 cue 约个位数分片）。
+    private func prefetchSheets() {
+        sheetPrefetchTask?.cancel()
+        var seen = Set<URL>()
+        let urls = cues.map(\.imageURL).filter {
+            seen.insert($0).inserted
+        }
+        guard !urls.isEmpty else { return }
+        let identity = self.identity
+        sheetPrefetchTask = Task { @MainActor [weak self] in
+            var ready = 0
+            for url in urls {
+                if Task.isCancelled { return }
+                guard let self, self.identity == identity
+                else { return }
+                if await self.sheetImage(url) != nil {
+                    ready += 1
+                }
+            }
+            AppDiagnosticStore.shared.appendSeekPreviewNote(
+                "TheOtherDB雪碧图分片就绪 \(ready)/\(urls.count)")
+        }
+    }
+
+    /// 同步缓存图：分片已预拉时拖动帧内直接上屏，
+    /// 不等异步任务（拖动跟手的关键）。
+    func cachedPreviewImage(seconds: Double) -> PlatformImage? {
+        guard hasSprite, seconds.isFinite, seconds >= 0,
+              let cue = cue(at: seconds),
+              let sheet = sheetCache[cue.imageURL]
+        else { return nil }
+        return croppedImage(cue: cue, sheet: sheet)
+    }
+
     /// 服务器预览图（优先于本地抽帧）；无 cue/拉图失败
     /// 回 nil，调用方走本地兜底。
     func previewImage(seconds: Double) async -> PlatformImage? {
+        if let cached = cachedPreviewImage(seconds: seconds) {
+            logServerHit(seconds: seconds)
+            return cached
+        }
         guard hasSprite, seconds.isFinite, seconds >= 0,
               let cue = cue(at: seconds) else { return nil }
         guard let sheet = await sheetImage(cue.imageURL) else {
             return nil
         }
+        let image = croppedImage(cue: cue, sheet: sheet)
+        if image != nil { logServerHit(seconds: seconds) }
+        return image
+    }
+
+    private func logServerHit(seconds: Double) {
+        guard !loggedServerHit else { return }
+        loggedServerHit = true
+        AppDiagnosticStore.shared.appendSeekPreviewNote(
+            "TheOtherDB服务器预览命中 \(Int(seconds))s")
+    }
+
+    private func croppedImage(
+        cue: TheOtherDBSpriteCue, sheet: CGImage
+    ) -> PlatformImage? {
         let cropped: CGImage?
         if cue.crop.width > 0, cue.crop.height > 0 {
             // 末张雪碧图可能窄于 xywh 声明，交集裁剪
@@ -481,32 +552,46 @@ final class TheOtherDBSession: ObservableObject {
 
     private func sheetImage(_ url: URL) async -> CGImage? {
         if let cached = sheetCache[url] { return cached }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 10
-        let fetched = try? await URLSession.shared
-            .data(for: request)
-        guard let (data, response) = fetched,
-            (response as? HTTPURLResponse)?.statusCode == 200,
-            let source = CGImageSourceCreateWithData(
-                data as CFData, nil),
-            let image = CGImageSourceCreateImageAtIndex(
-                source, 0, nil)
-        else {
-            if loggedSheetFailures.insert(url).inserted {
-                let status = (fetched?.1 as? HTTPURLResponse)?
-                    .statusCode
-                AppDiagnosticStore.shared.appendSeekPreviewNote(
-                    "TheOtherDB雪碧图分片失败 "
-                    + "\(status.map { "HTTP\($0)" } ?? "网络/解码")"
-                    + " 本地抽帧兜底")
+        if let inFlight = sheetTasks[url] {
+            return await inFlight.value
+        }
+        let identity = self.identity
+        let task = Task<CGImage?, Never> { @MainActor [weak self] in
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            let fetched = try? await URLSession.shared
+                .data(for: request)
+            guard let self, self.identity == identity
+            else { return nil }
+            self.sheetTasks.removeValue(forKey: url)
+            guard let (data, response) = fetched,
+                (response as? HTTPURLResponse)?.statusCode == 200,
+                let source = CGImageSourceCreateWithData(
+                    data as CFData, nil),
+                let image = CGImageSourceCreateImageAtIndex(
+                    source, 0, nil)
+            else {
+                if self.loggedSheetFailures.insert(url).inserted {
+                    let status = (fetched?.1 as? HTTPURLResponse)?
+                        .statusCode
+                    AppDiagnosticStore.shared.appendSeekPreviewNote(
+                        "TheOtherDB雪碧图分片失败 "
+                        + "\(status.map { "HTTP\($0)" } ?? "网络/解码")"
+                        + " 本地抽帧兜底")
+                }
+                return nil
             }
-            return nil
+            self.sheetCache[url] = image
+            self.sheetOrder.append(url)
+            // 全集分片常驻（一集个位数），上限 16 防
+            // 异常多分片吃内存；预拉后拖动全程命中。
+            while self.sheetOrder.count > 16 {
+                self.sheetCache.removeValue(
+                    forKey: self.sheetOrder.removeFirst())
+            }
+            return image
         }
-        sheetCache[url] = image
-        sheetOrder.append(url)
-        while sheetOrder.count > 4 {
-            sheetCache.removeValue(forKey: sheetOrder.removeFirst())
-        }
-        return image
+        sheetTasks[url] = task
+        return await task.value
     }
 }

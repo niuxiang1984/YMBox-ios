@@ -2,6 +2,7 @@ import SwiftUI
 
 struct DownloadsView: View {
     @ObservedObject var manager: OfflineDownloadManager
+    @Environment(\.recordsSegmentActive) private var segmentActive
     @State private var pendingRemoval: OfflineDownload?
     @State private var errorMessage: String?
     /// 批量删除多选态。
@@ -26,7 +27,7 @@ struct DownloadsView: View {
                             .listRowBackground(Color.clear)
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                if selecting {
+                                if segmentActive && selecting {
                                     if selection.contains(item.id) { selection.remove(item.id) }
                                     else { selection.insert(item.id) }
                                 } else if item.status == .completed,
@@ -41,9 +42,9 @@ struct DownloadsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .navigationTitle(selecting ? "已选 \(selection.count) 项" : "下载管理")
+        .navigationTitle(segmentActive ? (selecting ? "已选 \(selection.count) 项" : "下载管理") : "")
         .toolbar {
-            if !manager.downloads.isEmpty {
+            if segmentActive && !manager.downloads.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
                     Button(selecting ? "取消" : "多选") {
                         selecting.toggle()

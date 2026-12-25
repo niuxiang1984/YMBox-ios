@@ -245,12 +245,31 @@ export function normalizeCloudCookie(raw) {
   }
   const wrapped = cookie.match(/^[0-9a-f]{32}=((?:__pus|__puus|BDUSS)=[\s\S]+)$/i);
   if (wrapped) cookie = wrapped[1].trim();
-  if (cookie.startsWith("{")) {
+  if (cookie.startsWith("{") || cookie.startsWith("[")) {
     try {
-      const parsed = JSON.parse(cookie);
-      const pairs = Object.entries(parsed)
-        .filter(([, value]) => typeof value === "string" || typeof value === "number")
-        .map(([key, value]) => `${key}=${value}`);
+      // Cookie-jar exports ([{name,value,domain,...}]) and nested
+      // config objects lose __pus/__puus under plain pair splitting
+      // (name/value sit on separate lines, no "="), leaving only
+      // stray pairs like lastValid=... and a 401/31001 at file/sort
+      // despite a 9KB stored credential. Walk the JSON instead.
+      const pairs = [];
+      const walk = (node, depth) => {
+        if (depth > 6 || node === null || typeof node !== "object") return;
+        if (Array.isArray(node)) { node.forEach(item => walk(item, depth + 1)); return; }
+        if (typeof node.name === "string" && typeof node.value === "string"
+            && node.name && node.value) {
+          pairs.push(`${node.name}=${node.value}`);
+          return;
+        }
+        for (const [key, value] of Object.entries(node)) {
+          if (typeof value === "string" || typeof value === "number") {
+            if (String(value).includes("=") && String(value).includes(";")) {
+              pairs.push(String(value));
+            } else pairs.push(`${key}=${value}`);
+          } else walk(value, depth + 1);
+        }
+      };
+      walk(JSON.parse(cookie), 0);
       if (pairs.length > 0) cookie = pairs.join("; ");
     } catch { /* Fall through to pair splitting. */ }
   }
@@ -286,7 +305,24 @@ export function normalizeCloudCookie(raw) {
     const key = pair.slice(0, eq).trim().replace(/^"|"$/g, "");
     if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(key)) continue;
     const value = pair.slice(eq + 1).trim().replace(/^"|"$/g, "");
-    seen.set(key, `${key}=${value}`);
+    if (!value) continue;
+    // Merged stores can repeat a key (stale + fresh); the longest
+    // value wins, an empty/short later duplicate must not
+    // overwrite the real __pus/__puus.
+    const existing = seen.get(key);
+    if (!existing || value.length > existing.length - key.length - 1) {
+      seen.set(key, `${key}=${value}`);
+    }
+  }
+  // Rescue the auth keys from shapes pair splitting cannot see
+  // (escaped JSON, "key":"value" fragments inside a larger blob):
+  // spiders regex __pus/__puus out of the whole stored string.
+  for (const key of ["__pus", "__puus", "BDUSS"]) {
+    if (seen.has(key)) continue;
+    const matches = [...String(raw || "").matchAll(
+      new RegExp(`${key}[\\s"'\\\\]*[=:][\\s"'\\\\]*([A-Za-z0-9._\\-+/=%]{8,})`, "g"))]
+      .map(match => match[1]).sort((a, b) => b.length - a.length);
+    if (matches.length) seen.set(key, `${key}=${matches[0]}`);
   }
   // Never hand back the raw string when nothing valid survived:
   // a header-invalid credential must become "no credential"
@@ -430,7 +466,7 @@ async function quarkJSON(pathValue, {
     if (!response.ok) {
       if (authRejected) {
         throw new GatewayError("CLOUD_AUTH_REQUIRED",
-          `${cfg.label}请求被拒（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}）`, 401);
+          `${cfg.label}请求被拒（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}，${credentialDiagnostic(cookie)}）`, 401);
       }
       if ([429, 503].includes(response.status)) throw new GatewayError("CLOUD_BUSY", `${cfg.label}暂时繁忙（${step} HTTP ${response.status}）`, 503);
       throw new Error(`${cfg.label}${step}返回 HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}`);
@@ -438,7 +474,7 @@ async function quarkJSON(pathValue, {
     if (failureCode !== undefined && ![0, 200].includes(Number(failureCode))) {
       if (authRejected) {
         throw new GatewayError("CLOUD_AUTH_REQUIRED",
-          `${cfg.label}请求被拒（${step} HTTP ${response.status}，code ${failureCode}${triedNote}）`, 401);
+          `${cfg.label}请求被拒（${step} HTTP ${response.status}，code ${failureCode}${triedNote}，${credentialDiagnostic(cookie)}）`, 401);
       }
       throw new Error(`${cfg.label}${step}失败（code ${failureCode}）`);
     }

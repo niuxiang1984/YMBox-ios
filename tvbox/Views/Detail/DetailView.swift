@@ -383,9 +383,16 @@ struct DetailView: View {
     }
     /// TMDB 匹配（背景/Logo/评分/演职员头像增强，失败回退站点数据）。
     @State private var tmdbMatch: TmdbMatch?
-    /// 详情头图轮播下标（海报样式=轮播时 4 秒轮换 TMDB 海报组，
+    /// 详情头图轮播下标（海报样式=轮播时 10 秒滑动轮换 TMDB 海报组，
     /// 仅详情页生效；小卡片固定单张、首页 Hero 推荐轮播不受影响）。
     @State private var detailPosterRollIndex = 0
+    /// 轮播自动滑动指令代次：10 秒任务递增，头图轮播
+    /// 容器据此指令原生分页器滑到下一张（同首页滑动，
+    /// 不再交叉淡入，用户 2026-12-25）。
+    @State private var detailPosterAutoGeneration = 0
+    /// 轮播落位计数：手动/自动落位都递增，重启 10 秒
+    /// 自动轮播计时（手动滑完不紧接着又自动切）。
+    @State private var detailPosterDragEndCount = 0
     /// dock 隐藏登记 token（preference 穿不过 NavigationStack，走共享状态）。
     @State private var dockToken = UUID()
     /// 站点集索引 → TMDB 单集（剧照卡/日历映射，映射失败为空回退集名卡）。
@@ -525,7 +532,7 @@ struct DetailView: View {
     }
 
     /// 头图当前海报 URL：按海报展示样式取 TMDB 海报组——固定取首张、
-    /// 随机按片名稳定取一张、轮播按 4 秒轮换下标取（仅详情页）；
+    /// 随机按片名稳定取一张、轮播按滑动下标取（仅详情页）；
     /// 无 TMDB 海报组回退背景图/站点海报。
     private func detailHeroPosterURL(size: CGSize) -> URL? {
         guard let match = tmdbMatch, !match.posterPaths.isEmpty else {
@@ -538,29 +545,84 @@ struct DetailView: View {
                 ?? match.selectedPosterURL(name: displayName, size: "w1280")
                 ?? URL.posterURL(from: displayPic)
         }
-        if TmdbSettings.posterStyle == 2 {
-            // 轮播只在选图池内转：有无字海报时池=无字组（对齐安卓
-            // 详情轮播只用无字海报），不会轮到带字海报。
-            let pool = match.preferredPosterPaths
-            let base = pool.firstIndex(
-                of: match.selectedPosterPath(name: displayName) ?? "") ?? 0
-            let index = (base + detailPosterRollIndex) % max(pool.count, 1)
-            return TmdbSettings.imageURL(path: pool[index], size: "w1280")
-                ?? match.backdropURL ?? URL.posterURL(from: displayPic)
+        let rollURLs = detailPosterRollURLs(size: size)
+        if !rollURLs.isEmpty {
+            let index = detailPosterRollIndex % rollURLs.count
+            return rollURLs[index]
         }
         return match.selectedPosterURL(name: displayName, size: "w1280")
             ?? match.backdropURL ?? URL.posterURL(from: displayPic)
     }
 
+    /// 轮播池 URL（已按选中图旋转，rollIndex 直接索引）：
+    /// 仅海报样式=轮播且头图显示竖海报、池内多于一张时
+    /// 非空；轮播只在选图池内转（有无字海报时池=无字组，
+    /// 对齐安卓详情轮播只用无字海报），不会轮到带字海报。
+    private func detailPosterRollURLs(size: CGSize) -> [URL] {
+        guard TmdbSettings.posterStyle == 2,
+              detailHeroUsesVerticalPoster(size: size),
+              let match = tmdbMatch else { return [] }
+        let pool = match.preferredPosterPaths
+        guard pool.count > 1 else { return [] }
+        let base = pool.firstIndex(
+            of: match.selectedPosterPath(name: displayName) ?? "") ?? 0
+        let rotated = Array(pool[base...]) + Array(pool[..<base])
+        let urls = rotated.compactMap {
+            TmdbSettings.imageURL(path: $0, size: "w1280")
+        }
+        return urls.count == pool.count ? urls : []
+    }
+
     /// 头图海报：TMDB 竖版原图优先，无则背景图/站点海报；
-    /// 底部长羽化渐隐融入整页取色底。轮播档切图交叉淡入淡出。
+    /// 底部长羽化渐隐融入整页取色底。轮播档同首页滑动
+    /// （原生分页物理+进场静止裁切揭露+旧页 0.5 视差，
+    /// 用户 2026-12-25），手动可滑、自动同路滑动。
     /// 旧版 72%→100% 单段线性羽化：起点斜率从 0 突变到线性，
     /// 亮海报上就是一条横直线（真机 2026-12-12 截图红框）。
     /// 改与首页同口径共用长羽化曲线：羽化带拉长到约 300
     /// （原约 150），24 段采样缓动、起止斜率归零消拐点。
+    @ViewBuilder
     private func heroPoster(width: CGFloat, height: CGFloat,
                             containerSize: CGSize,
                             featherExtension: CGFloat = 0) -> some View {
+        let rollURLs = detailPosterRollURLs(size: containerSize)
+        Group {
+            if rollURLs.isEmpty {
+                heroPosterPage(
+                    posterURL: detailHeroPosterURL(size: containerSize),
+                    width: width, height: height,
+                    featherExtension: featherExtension)
+            } else {
+                DetailPosterCarousel(
+                    urls: rollURLs,
+                    index: $detailPosterRollIndex,
+                    width: width, height: height,
+                    featherExtension: featherExtension,
+                    autoGeneration: detailPosterAutoGeneration,
+                    onSettled: { detailPosterDragEndCount += 1 }
+                ) { url in
+                    heroPosterPage(
+                        posterURL: url, width: width, height: height,
+                        featherExtension: featherExtension)
+                }
+            }
+        }
+        // Rex 下拉（同首页，用户 2026-12-12）：只放大海报并
+        // 上移抵消下拉位移盖住屏幕顶，不露取色底；Logo/信息/
+        // 按钮/以下内容不放大只随滚动下移，松手随回弹还原。
+        // 详情无刷新机制，不加震动触发。延展条同变换跟随。
+        .scaleEffect(reduceMotion ? 1 : 1 + min(detailPullDistance, 160) / 640,
+                     anchor: .top)
+        .offset(y: -detailPullDistance)
+        .clipShape(TopExtendedClip(extra: detailPullDistance + 2,
+                                   bottomExtra: featherExtension))
+    }
+
+    /// 头图单页（轮播三页共用同一铺法/羽化，滑动只改
+    /// 图层 transform/mask，页内容不重设）。
+    private func heroPosterPage(posterURL: URL?,
+                                width: CGFloat, height: CGFloat,
+                                featherExtension: CGFloat) -> some View {
         // iPad 竖屏（featherExtension>0，用户 2026-12-17 更正为
         // 竖屏）：羽化拉大并从 Logo 上沿开始。Logo 上沿约在
         // 海报底上方 144（Logo110+间距10+元信息约16+底距8），
@@ -572,9 +634,6 @@ struct DetailView: View {
         let logoTopY = height - 144
         let bandLength = 144 + featherExtension
         let featherStart = min(max(1 - 210 / max(height, 1), 0.42), 0.66)
-        // 按容器横竖屏选图（iPad 竖屏竖海报/横屏 backdrop）；
-        // height 是海报头高（钳 700），不能拿它判方向。
-        let posterURL = detailHeroPosterURL(size: containerSize)
         // 内层蒙版与外层羽化同起点：旧 0.55 起点在 iPad 竖屏
         // Logo 上方约 170 就开始淡图，Logo 区海报已淡大半。
         let innerMask: LinearGradient = featherExtension > 0
@@ -590,13 +649,7 @@ struct DetailView: View {
                 startY: logoTopY, bandLength: bandLength,
                 frameHeight: height)
             : HeroCarouselView.longFeatherMask(start: featherStart)
-        return ZStack {
-            heroPosterContent(posterURL: posterURL, innerMask: innerMask)
-            .id(posterURL?.absoluteString ?? "")
-            .transition(.opacity)
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.8),
-                   value: posterURL?.absoluteString ?? "")
+        return heroPosterContent(posterURL: posterURL, innerMask: innerMask)
         .brightness(0.03)
         .saturation(1.08)
         .frame(width: width, height: height)
@@ -632,15 +685,6 @@ struct DetailView: View {
                 .allowsHitTesting(false)
             }
         }
-        // Rex 下拉（同首页，用户 2026-12-12）：只放大海报并
-        // 上移抵消下拉位移盖住屏幕顶，不露取色底；Logo/信息/
-        // 按钮/以下内容不放大只随滚动下移，松手随回弹还原。
-        // 详情无刷新机制，不加震动触发。延展条同变换跟随。
-        .scaleEffect(reduceMotion ? 1 : 1 + min(detailPullDistance, 160) / 640,
-                     anchor: .top)
-        .offset(y: -detailPullDistance)
-        .clipShape(TopExtendedClip(extra: detailPullDistance + 2,
-                                   bottomExtra: featherExtension))
     }
 
     /// 头图内容（主框与羽化延展条共用同一张图/占位，内层
@@ -730,10 +774,49 @@ struct DetailView: View {
     /// 不变（无字优先/尺寸档/轮播照旧），种子占位图
     /// 同定框同裁剪锚点。仅 iPad 分支调用，手机走
     /// phoneHero/heroPoster 原路径零变化。
+    @ViewBuilder
     private func padHeroPoster(width: CGFloat, height: CGFloat,
                                containerSize: CGSize,
                                layout: DetailHeroLayout) -> some View {
-        let posterURL = detailHeroPosterURL(size: containerSize)
+        let rollURLs = detailPosterRollURLs(size: containerSize)
+        Group {
+            if rollURLs.isEmpty {
+                padHeroPosterPage(
+                    posterURL: detailHeroPosterURL(size: containerSize),
+                    width: width, height: height, layout: layout)
+                .allowsHitTesting(false)
+            } else {
+                // iPad 竖屏轮播同首页滑动（横屏 backdrop
+                // 不轮播、rollURLs 为空走单页原路径）。
+                DetailPosterCarousel(
+                    urls: rollURLs,
+                    index: $detailPosterRollIndex,
+                    width: width, height: height,
+                    featherExtension: layout.featherExtension,
+                    autoGeneration: detailPosterAutoGeneration,
+                    onSettled: { detailPosterDragEndCount += 1 }
+                ) { url in
+                    padHeroPosterPage(
+                        posterURL: url, width: width,
+                        height: height, layout: layout)
+                }
+            }
+        }
+        .scaleEffect(reduceMotion ? 1 : 1 + min(detailPullDistance, 160) / 640,
+                     anchor: .top)
+        .offset(y: -detailPullDistance)
+        // 布局高收回海报框高，延展段溢出到下方内容
+        // 背后；裁剪只放开顶部下拉量与底部延展量。
+        .frame(width: width, height: height, alignment: .top)
+        .clipShape(TopExtendedClip(
+            extra: detailPullDistance + 2,
+            bottomExtra: layout.featherExtension))
+    }
+
+    /// iPad 头图单页（轮播三页共用）。
+    private func padHeroPosterPage(posterURL: URL?,
+                                   width: CGFloat, height: CGFloat,
+                                   layout: DetailHeroLayout) -> some View {
         let extendedHeight = height + layout.featherExtension
         // 无 TMDB 大海报回退卡片封面：竖屏方形/横图封面
         // fill 后框下无溢出像素（见
@@ -746,8 +829,7 @@ struct DetailView: View {
                 hasVerticalPoster: tmdbMatch.map {
                     !$0.posterPaths.isEmpty
                 } ?? false)
-        return ZStack {
-            heroPosterContent(
+        return heroPosterContent(
                 posterURL: posterURL,
                 innerMask: LinearGradient(
                     colors: [.white, .white],
@@ -765,11 +847,6 @@ struct DetailView: View {
                 // 竖屏镜像时裁回框内，其余放开框底让同图
                 // 溢出连续露出（原口径不变）。
                 clipToFrame: mirroredExtension || layout.isWide)
-            .id(posterURL?.absoluteString ?? "")
-            .transition(.opacity)
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.8),
-                   value: posterURL?.absoluteString ?? "")
         .brightness(0.03)
         .saturation(1.08)
         // 定框含延展段再挂整带蒙版：起点/带长按布局
@@ -813,16 +890,6 @@ struct DetailView: View {
                 .allowsHitTesting(false)
             }
         }
-        .scaleEffect(reduceMotion ? 1 : 1 + min(detailPullDistance, 160) / 640,
-                     anchor: .top)
-        .offset(y: -detailPullDistance)
-        // 布局高收回海报框高，延展段溢出到下方内容
-        // 背后；裁剪只放开顶部下拉量与底部延展量。
-        .frame(width: width, height: height, alignment: .top)
-        .clipShape(TopExtendedClip(
-            extra: detailPullDistance + 2,
-            bottomExtra: layout.featherExtension))
-        .allowsHitTesting(false)
     }
 
     private var displayYear: String {
@@ -1205,9 +1272,11 @@ struct DetailView: View {
                 tmdbMatch = updated
             }
         }
-        // 海报样式=轮播：仅详情头图 10 秒交叉淡入轮换 TMDB 海报组（交叉淡入淡出）；
+        // 海报样式=轮播：仅详情头图 10 秒滑动轮换 TMDB 海报组
+        // （同首页原生分页揭露滑动，用户 2026-12-25）；
         // 固定/随机档不启动。Reduce Motion 不自动轮换。
-        .task(id: "posterRoll|\(tmdbMatch?.id ?? 0)|\(TmdbSettings.posterStyle)|\(detailHeroUsesVerticalPoster(size: detailContainerSize))|\(detailAnimationsActive)") {
+        // 落位计数进 id：手动/自动落位后重启 10 秒计时。
+        .task(id: "posterRoll|\(tmdbMatch?.id ?? 0)|\(TmdbSettings.posterStyle)|\(detailHeroUsesVerticalPoster(size: detailContainerSize))|\(detailAnimationsActive)|\(detailPosterDragEndCount)") {
             // 门控开关重启任务不重置下标：回详情保留当前张。
             // 只在头图实际显示竖海报时轮播（iPad 横屏 backdrop
             // 不轮、旋转切回竖屏时 task 重启从首张起）。
@@ -1216,7 +1285,6 @@ struct DetailView: View {
                   detailHeroUsesVerticalPoster(size: detailContainerSize),
                   let match = tmdbMatch,
                   match.preferredPosterPaths.count > 1 else { return }
-            let count = match.preferredPosterPaths.count
             // 预取整个轮播池（w1280/1920 档同头图口径），切图
             // 淡入首帧命中缓存，不闪站点图占位。
             ImageLoader.shared.prefetch(
@@ -1227,13 +1295,13 @@ struct DetailView: View {
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
                 guard !Task.isCancelled else { return }
                 // 播放/光碟进出场期不轮播：详情在播放层下
-                // 每 10 秒改状态重绘整页+海报交叉淡入，
+                // 每 10 秒指令滑动重绘头图，
                 // 与播放解码/转场抢主线程与合成器
                 // （审计 2026-12-20）。
                 guard detailAnimationsActive else { continue }
-                withAnimation(.easeInOut(duration: 0.8)) {
-                    detailPosterRollIndex = (detailPosterRollIndex + 1) % count
-                }
+                // 指令轮播容器原生分页滑到下一张，落位
+                // 回调提交下标并重启本计时。
+                detailPosterAutoGeneration += 1
             }
         }
         .task(id: "\(tmdbMatch?.id ?? 0)|\(viewModel.currentEpisodes.count)") {
@@ -1963,6 +2031,8 @@ struct DetailView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
+                // Logo/元信息无按钮，不拦截头图轮播横滑。
+                .allowsHitTesting(false)
             }
             .frame(height: posterHeight)
 
@@ -2017,6 +2087,7 @@ struct DetailView: View {
 
                 VStack(alignment: .leading, spacing: 10) {
                     padLogo(size: size)
+                        .allowsHitTesting(false)
                     HStack(alignment: .center, spacing: 16) {
                         VStack(alignment: .leading, spacing: 12) {
                             if !metaParts.isEmpty {
@@ -2024,6 +2095,7 @@ struct DetailView: View {
                             }
                             dualRatingRow(alignment: .leading)
                         }
+                        .allowsHitTesting(false)
                         Spacer(minLength: 0)
                         padPlayCapsule(layout: layout)
                     }
@@ -5399,6 +5471,246 @@ extension TrailerWebView: NSViewRepresentable {
     func updateNSView(_ nsView: WKWebView, context: Context) {}
 }
 #endif
+
+// MARK: - 详情头图轮播（同首页滑动）
+
+/// 轮播单页图层内容：等值只看键（图 URL+几何），跟手
+/// 逐帧内容不变、HeroLayeredView 不重设 rootView，只改
+/// layer transform/mask（同首页图层平移口径）。
+private struct DetailPosterLayeredPage: View, Equatable {
+    let key: String
+    let content: AnyView
+    static func == (lhs: DetailPosterLayeredPage,
+                    rhs: DetailPosterLayeredPage) -> Bool {
+        lhs.key == rhs.key
+    }
+    var body: some View { content }
+}
+
+/// 详情头图轮播容器：与首页大海报同一套滑动（用户
+/// 2026-12-25）——原生 UIScrollView 分页物理驱动，
+/// 进场海报静止落位、裁切随硬边扩张揭露覆盖，旧页
+/// 0.5 视差慢退；手动横滑与 10 秒自动轮播同路，
+/// Logo/元信息固定不动（详情信息层不随海报换张）。
+/// 只渲染当前±1 三页，落位提交下标后分页器回中页。
+/// 拖动态只在本容器内，逐帧不重算详情整页。
+private struct DetailPosterCarousel<Page: View>: View {
+    let urls: [URL]
+    @Binding var index: Int
+    let width: CGFloat
+    let height: CGFloat
+    let featherExtension: CGFloat
+    /// 自动轮播指令代次（详情 10 秒任务递增）。
+    let autoGeneration: Int
+    /// 落位回调（手动/自动）：详情据此重启自动计时。
+    let onSettled: () -> Void
+    let page: (URL) -> Page
+
+    init(urls: [URL], index: Binding<Int>,
+         width: CGFloat, height: CGFloat,
+         featherExtension: CGFloat, autoGeneration: Int,
+         onSettled: @escaping () -> Void,
+         @ViewBuilder page: @escaping (URL) -> Page) {
+        self.urls = urls
+        self._index = index
+        self.width = width
+        self.height = height
+        self.featherExtension = featherExtension
+        self.autoGeneration = autoGeneration
+        self.onSettled = onSettled
+        self.page = page
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dragOffset: CGFloat = 0
+    @State private var commandGeneration = 0
+    @State private var commandStep = 0
+    @State private var sliding = false
+    @State private var settling = false
+
+    private struct PageItem: Identifiable {
+        let relative: Int
+        let url: URL
+        var id: String { url.absoluteString }
+    }
+
+    private var items: [PageItem] {
+        guard urls.count > 1 else {
+            return urls.map { PageItem(relative: 0, url: $0) }
+        }
+        // 两张时前后同图：只渲染当前+进场侧，身份按
+        // URL 不重复；三张以上三页身份恒为各自 URL，
+        // 落位轮换不重建图层。
+        let relatives = urls.count == 2
+            ? [0, dragOffset < 0 ? 1 : -1] : [-1, 0, 1]
+        return relatives.map { relative in
+            let i = (index + relative) % urls.count
+            return PageItem(
+                relative: relative,
+                url: urls[(i + urls.count) % urls.count])
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            ForEach(items) { item in
+                pageView(item)
+            }
+        }
+        .frame(width: width, height: height)
+        #if os(iOS)
+        .overlay {
+            if urls.count > 1 {
+                HeroNativePager(
+                    commandGeneration: commandGeneration,
+                    commandStep: commandStep,
+                    onDragBegan: { sliding = true },
+                    onOffsetChanged: { handleOffset($0) },
+                    onDragEnded: { if $0 { settling = true } },
+                    onSettled: { handleSettled(step: $0) },
+                    onTap: {})
+            }
+        }
+        #else
+        .gesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { value in
+                    sliding = true
+                    dragOffset = min(max(value.translation.width,
+                                         -width), width)
+                }
+                .onEnded { value in
+                    handleMacDragEnded(value)
+                })
+        #endif
+        .onChange(of: autoGeneration) { _, _ in autoSlide() }
+        .onChange(of: urls) { _, _ in resetSlide() }
+        .onChange(of: width) { _, _ in resetSlide() }
+    }
+
+    @ViewBuilder
+    private func pageView(_ item: PageItem) -> some View {
+        let visible = HeroCarouselView.pageVisibleRect(
+            relative: item.relative,
+            dragOffset: dragOffset, pageWidth: width)
+        let translationX: CGFloat = HeroCarouselView.pageOffset(
+            relative: item.relative,
+            dragOffset: dragOffset, pageWidth: width)
+        let isCurrentOrIdle: Bool =
+            item.relative == 0 || dragOffset == 0
+        let isEnteringSide: Bool =
+            (dragOffset < 0) == (item.relative > 0)
+        let opacity: Double =
+            (isCurrentOrIdle || isEnteringSide) ? 1 : 0
+        let z: Double = HeroCarouselView.pageZIndex(
+            relative: item.relative, dragOffset: dragOffset)
+        Group {
+            #if os(iOS)
+            let layeredHeight: CGFloat = height + 2 + featherExtension
+            HeroLayeredView(
+                content: DetailPosterLayeredPage(
+                    key: "\(item.url.absoluteString)|\(width)|\(height)|\(featherExtension)",
+                    content: AnyView(
+                        page(item.url).allowsHitTesting(false))),
+                size: CGSize(width: width, height: layeredHeight),
+                contentHeight: height,
+                topInset: 2,
+                translation: CGPoint(x: translationX, y: 0),
+                clipRect: CGRect(x: visible.x, y: 0,
+                                 width: visible.width,
+                                 height: layeredHeight),
+                alpha: opacity)
+            .frame(width: width, height: height)
+            #else
+            page(item.url)
+                .clipShape(HeroPageVisibleClip(
+                    x: visible.x, width: visible.width,
+                    topExtra: 2, bottomExtra: featherExtension))
+                .offset(x: translationX)
+                .opacity(opacity)
+                .allowsHitTesting(false)
+            #endif
+        }
+        .zIndex(z)
+    }
+
+    private func handleOffset(_ offset: CGFloat) {
+        guard sliding || settling, width > 0 else { return }
+        dragOffset = min(max(offset, -width), width)
+    }
+
+    private func handleSettled(step: Int) {
+        settling = false
+        sliding = false
+        if step != 0, urls.count > 1 {
+            index = (index + step) % urls.count
+            if index < 0 { index += urls.count }
+        }
+        dragOffset = 0
+        onSettled()
+    }
+
+    private func resetSlide() {
+        dragOffset = 0
+        sliding = false
+        settling = false
+        commandStep = 0
+        commandGeneration += 1
+    }
+
+    /// 自动轮播：指令原生分页器滑到下一张（途中手动
+    /// 抓回由分页器 willBeginDragging 接管）；滑动中
+    /// 不叠加指令。Reduce Motion 直接切张（自动任务
+    /// 本已门控，此为兜底）。
+    private func autoSlide() {
+        guard urls.count > 1, width > 0,
+              !sliding, !settling else { return }
+        if reduceMotion {
+            handleSettled(step: 1)
+            return
+        }
+        #if os(iOS)
+        settling = true
+        commandStep = 1
+        commandGeneration += 1
+        #else
+        settling = true
+        withAnimation(.easeInOut(duration: 0.65)) {
+            dragOffset = -width
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            guard settling else { return }
+            handleSettled(step: 1)
+        }
+        #endif
+    }
+
+    #if os(macOS)
+    private func handleMacDragEnded(
+        _ value: DragGesture.Value) {
+        let velocity = value.predictedEndTranslation.width
+            - value.translation.width
+        let step = HeroCarouselView.settleStep(
+            dragOffset: dragOffset, velocityX: velocity,
+            pageWidth: width)
+        let target: CGFloat = step == 0 ? 0
+            : (step > 0 ? -width : width)
+        let duration = min(
+            max(Double(abs(target - dragOffset)) / 1400, 0.18), 0.45)
+        settling = true
+        withAnimation(.easeOut(duration: duration)) {
+            dragOffset = target
+        }
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: UInt64(duration * 1_000_000_000))
+            guard settling else { return }
+            handleSettled(step: step)
+        }
+    }
+    #endif
+}
 
 // MARK: - 剧照查看器
 

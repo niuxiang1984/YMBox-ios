@@ -565,6 +565,19 @@ extension View {
 }
 
 
+/// 按需强制深色环境（玻璃固定深色口径）；关时跟随真实主题。
+struct ForceDarkIfModifier: ViewModifier {
+    let enabled: Bool
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.environment(\.colorScheme, .dark)
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - True Glass（真玻璃，参考 Rex / iOS 26 Liquid Glass）
 
 extension View {
@@ -583,17 +596,17 @@ extension View {
     /// `clear`（用户 2026-12-12 透明度提高）：iOS 26 用 Glass.clear
     /// （折射为主、面色更透），低版本回退把面色/渐变/tint alpha
     /// 约减半；深色固定环境不变，玻璃仍是深色样子、只是更透。
-    func trueGlass<S: InsettableShape>(in shape: S, interactive: Bool = false, tint: Color? = nil, clear: Bool = false) -> some View {
+    func trueGlass<S: InsettableShape>(in shape: S, interactive: Bool = false, tint: Color? = nil, clear: Bool = false, forceDark: Bool = true) -> some View {
         if #available(iOS 26.0, macOS 26.0, *) {
             // Rex 同款：系统 Liquid Glass + tint 着色（其二进制含
             // GlassEffectContainer / Glass.tint / UIGlassContainerEffect）。
             let glass = (clear ? Glass.clear : Glass.regular).tint(tint)
             if interactive {
                 glassEffect(glass.interactive(), in: shape)
-                    .environment(\.colorScheme, .dark)
+                    .modifier(ForceDarkIfModifier(enabled: forceDark))
             } else {
                 glassEffect(glass, in: shape)
-                    .environment(\.colorScheme, .dark)
+                    .modifier(ForceDarkIfModifier(enabled: forceDark))
             }
         } else {
             background {
@@ -634,13 +647,13 @@ extension View {
                     .shadow(color: .black.opacity(clear ? 0.12 : 0.16), radius: 14, y: 5)
                     .allowsHitTesting(false)
             }
-            .environment(\.colorScheme, .dark)
+            .modifier(ForceDarkIfModifier(enabled: forceDark))
         }
     }
 
     /// 真玻璃胶囊：站点胶囊、右上角按钮组、dock 底栏共用。
-    func glassCapsule(interactive: Bool = false, tint: Color? = nil, clear: Bool = false) -> some View {
-        trueGlass(in: Capsule(), interactive: interactive, tint: tint, clear: clear)
+    func glassCapsule(interactive: Bool = false, tint: Color? = nil, clear: Bool = false, forceDark: Bool = true) -> some View {
+        trueGlass(in: Capsule(), interactive: interactive, tint: tint, clear: clear, forceDark: forceDark)
     }
 
     /// 玻璃容器（Rex 同款 GlassEffectContainer）：容器内多块玻璃

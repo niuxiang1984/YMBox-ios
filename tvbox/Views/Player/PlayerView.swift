@@ -665,29 +665,43 @@ struct AVPlayerContentView: View {
         AppSettings.setPlayAspect(shows: aspectShowNames,
                                   scale: playScaleRaw, ratio: playAspectRatioRaw)
     }
-    /// 服务器雪碧图预览：命中优先显示，未命中保持本地图。
+    /// 服务器雪碧图预览：分片预拉后同步查缓存上屏；
+    /// 同桶不重启任务，图回来按最新位置取图不丢弃
+    /// （旧版每帧 cancel+现拉，恒被桶守卫丢弃）。
     private func requestServerPreview(seconds: Double?) {
-        serverPreviewTask?.cancel()
         guard seekPreviewThumbnail, let seconds,
               let theOtherDB, theOtherDB.hasSprite else {
             if seconds == nil {
+                serverPreviewTask?.cancel()
+                serverPreviewTask = nil
                 serverPreviewImage = nil
                 serverPreviewBucket = nil
             }
             return
         }
         let bucket = Int(seconds / 5)
-        if serverPreviewBucket != bucket {
-            serverPreviewImage = nil
+        if let image = theOtherDB.cachedPreviewImage(
+            seconds: seconds) {
+            serverPreviewImage = image
             serverPreviewBucket = bucket
+            return
         }
+        guard serverPreviewBucket != bucket
+                || serverPreviewTask == nil else { return }
+        serverPreviewBucket = bucket
+        serverPreviewTask?.cancel()
         serverPreviewTask = Task { @MainActor in
-            // 桶相等即可上屏：旧版要求拖动秒数精确相等，
-            // 持续拖动时图回来秒数已变、恒被丢弃。
-            if let image = await theOtherDB.previewImage(
-                seconds: seconds),
-               let current = scrubPreviewSeconds,
-               Int(current / 5) == bucket {
+            let image = await theOtherDB.previewImage(
+                seconds: seconds)
+            guard !Task.isCancelled,
+                  let current = scrubPreviewSeconds
+            else { return }
+            if let latest = theOtherDB.cachedPreviewImage(
+                seconds: current) {
+                serverPreviewImage = latest
+                serverPreviewBucket = Int(current / 5)
+            } else if let image,
+                      Int(current / 5) == bucket {
                 serverPreviewImage = image
             }
         }

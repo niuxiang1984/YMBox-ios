@@ -686,8 +686,6 @@ struct ContentView: View {
             setupSegment(target: .vod, title: "点播", icon: "play.circle")
             setupSegment(target: .live, title: "直播", icon: "tv")
         }
-        .padding(4)
-        .glassCapsule()
     }
 
     private func setupSegment(target: ApiInputTarget, title: String, icon: String) -> some View {
@@ -701,12 +699,14 @@ struct ContentView: View {
                 Text(title)
                     .font(.system(size: 14, weight: .semibold))
             }
-            .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.55))
+            .foregroundStyle(isSelected ? Color.white : Color.black)
             .frame(maxWidth: .infinity)
             .frame(height: 40)
             .background {
                 if isSelected {
                     Capsule().fill(AppTheme.primary)
+                } else {
+                    Capsule().fill(Color.white)
                 }
             }
             .contentShape(Capsule())
