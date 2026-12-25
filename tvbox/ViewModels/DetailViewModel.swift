@@ -651,8 +651,16 @@ class DetailViewModel: ObservableObject {
         // 绕代理直连档必须真绕：旧版 bypass 只挡直链代理，
         // HLS 仍净化+套缓存代理，采集线代理层失败时
         // 直连档与上一档同路必再失败。
+        // 线路名判极速（地址形态不可靠，07:20 诊断
+        // 门未触发）：判定后登记原址，播放器层按址
+        // 查表开 nativeRemoteHLS/停预缓存。
         let quarkDirectHandoff = PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(url)
+            .shouldDirectHandoffQuarkHLS(
+                url, flag: selectedFlag)
+        if quarkDirectHandoff {
+            PrebufferCacheService
+                .markDirectHandoffQuarkHLS(url)
+        }
         let bypassCacheProxy = bypassCacheProxy
             || quarkDirectHandoff
         let needsPurify = !bypassCacheProxy
@@ -1679,7 +1687,12 @@ class DetailViewModel: ObservableObject {
         // 原址，不净化、不套缓存代理（正式发布层
         // 同口径 bypass），下面停拉门统一收口。
         let quarkDirectHandoff = PrebufferCacheService
-            .shouldDirectHandoffQuarkHLS(resolvedURL)
+            .shouldDirectHandoffQuarkHLS(
+                resolvedURL, flag: flag)
+        if quarkDirectHandoff {
+            PrebufferCacheService
+                .markDirectHandoffQuarkHLS(resolvedURL)
+        }
         if !quarkDirectHandoff,
            M3u8Purifier.shouldPurify(finalURL, flag: flag) {
             let result = await M3u8Purifier.purify(
@@ -1707,7 +1720,11 @@ class DetailViewModel: ObservableObject {
         // 直链预载也走本机 direct 代理：片头/片尾缓存由
         // 代理喂引擎，load 不等网盘。代理起不来回退直连
         // （只备地址，诊断明说）。
-        if !PrebufferCacheService.isHLS(finalURL),
+        // 极速直交不套直链代理：旧门只挡 HLS 代理，
+        // 非 HLS 形态极速仍被 direct 代理改写、备机
+        // 照挂（07:20 诊断）。
+        if !quarkDirectHandoff,
+           !PrebufferCacheService.isHLS(finalURL),
            PrebufferCacheService.validatedHTTPURL(finalURL) != nil,
            !PrebufferCacheService.isOwnProxyURL(finalURL) {
             if let proxied = await PrebufferCacheService.shared
@@ -2580,8 +2597,9 @@ class DetailViewModel: ObservableObject {
         // 一遍（无头）只可能消费/轮换签名、与分片
         // 拉取竞态，对清晰度菜单无收益（2026-12-25
         // 整链回退后仍 seg400，解析链多拉排查项）。
-        if PrebufferCacheService.isQuarkSignedHLS(
-            trimmedEpisodeURL) {
+        if selectedFlag.contains("极速")
+            || PrebufferCacheService.isQuarkSignedHLS(
+                trimmedEpisodeURL) {
             return
         }
 

@@ -218,6 +218,29 @@ function stripQuarkPuus(cookie) {
     .join("; ");
 }
 
+// Cat-source spiders send only __pus/__puus (the pair users copy
+// into the config centre). Our credential now extracts the full
+// web cookie (2026-12-26: 13-14 keys incl. _UP_* analytics and
+// ctoken) and file/sort rejects that full shape with 401/31004
+// in both full and stripped-__puus forms, while the same cookie
+// plays via the source spider. Minimal auth pair first, full
+// cookie only as fallback.
+function minimalQuarkCookie(cookie) {
+  const pairs = new Map();
+  for (const part of String(cookie || "").split(";")) {
+    const pair = part.trim();
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    const key = pair.slice(0, eq).trim();
+    if (key === "__pus" || key === "__puus") {
+      pairs.set(key, pair);
+    }
+  }
+  return ["__pus", "__puus"]
+    .filter(key => pairs.has(key))
+    .map(key => pairs.get(key)).join("; ");
+}
+
 function quarkPlaybackHeaders(playbackURL, cookie, cfg = QUARK_CFG) {
   const headers = {
     referer: cfg.referer,
@@ -476,19 +499,31 @@ async function quarkJSON(pathValue, {
   const cookie = credentials?.[cfg.cookieKey] || "";
   const shapeNote = /(?:^|;\s*)__(?:pus|puus)=/.test(cookie)
     ? "" : `，${rawShape}`;
-  // Cat-source shape first, full cookie as stored. __puus is a
-  // short-lived signature rotated via Set-Cookie and only kept
-  // in-process (server.mjs override), so after an app restart the
-  // stored __puus may be stale while __pus is still good; one
+  // Cat-source shape first (minimal __pus/__puus pair, see
+  // minimalQuarkCookie). __puus is a short-lived signature
+  // rotated via Set-Cookie and only kept in-process
+  // (server.mjs override), so after an app restart the stored
+  // __puus may be stale while __pus is still good; one
   // stripped-__puus retry lets the server issue a fresh one.
-  // No further shape rotation: repeated variants only churn
-  // __puus. Both forms rejected = request rejected, reported
-  // with diagnostics, not as login expiry.
+  // All forms rejected = request rejected, reported with
+  // diagnostics, not as login expiry.
   const stripped = stripQuarkPuus(cookie);
-  const forms = [{ cookie, label: "猫源形态" }];
-  if (stripped !== cookie) {
-    forms.push({ cookie: stripped, label: "去__puus" });
-  }
+  const minimal = minimalQuarkCookie(cookie);
+  const forms = [];
+  const addForm = (formCookie, label) => {
+    if (formCookie
+        && !forms.some(form => form.cookie === formCookie)) {
+      forms.push({ cookie: formCookie, label });
+    }
+  };
+  // Minimal __pus/__puus pair first (cat-source shape); the
+  // full web cookie is the shape file/sort just rejected
+  // 401/31004, kept only as a last fallback.
+  addForm(minimal, "猫源形态");
+  addForm(stripQuarkPuus(minimal), "去__puus");
+  addForm(cookie, "全量cookie");
+  addForm(stripped, "全量去__puus");
+  if (forms.length === 0) forms.push({ cookie, label: "猫源形态" });
   // Share token/detail are public reads (verified anonymous);
   // a stored cookie fetch rejects outright (bare TypeError,
   // e.g. oversized/invalid header in NodeMobile) must not block
@@ -580,13 +615,18 @@ async function quarkJSON(pathValue, {
     }
     // Stripped-__puus form succeeded: if the server issued no fresh
     // __puus, drop the stale one from the stored credential so later
-    // calls do not repeat the doomed first form.
-    if (form.cookie !== cookie && credentials?.[cfg.cookieKey]
-        && stripQuarkPuus(credentials[cfg.cookieKey]) === stripped
-        && /(?:^|;\s*)__puus=/.test(credentials[cfg.cookieKey])
+    // calls do not repeat the doomed first form. Keep the rest of
+    // the stored cookie untouched.
+    const originalPuus = cookie
+      .match(/(?:^|;\s*)__puus=([^;]*)/)?.[1];
+    if (!/(?:^|;\s*)__puus=/.test(form.cookie)
+        && originalPuus && credentials?.[cfg.cookieKey]
         && credentials[cfg.cookieKey].includes(
-          cookie.match(/(?:^|;\s*)__puus=([^;]*)/)?.[1] || "\0")) {
-      try { credentials[cfg.cookieKey] = stripped; } catch { /* Best effort. */ }
+          `__puus=${originalPuus}`)) {
+      try {
+        credentials[cfg.cookieKey] =
+          stripQuarkPuus(credentials[cfg.cookieKey]);
+      } catch { /* Best effort. */ }
     }
     return value;
   }

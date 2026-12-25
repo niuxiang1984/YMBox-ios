@@ -533,6 +533,27 @@ extension PrebufferCacheTests {
         XCTAssertFalse(PrebufferCacheService
             .shouldDirectHandoffQuarkHLS(
                 "https://cdn.example.com/a/media.m3u8"))
+        // 2026-12-26 07:20 诊断：蜘蛛极速地址非
+        // quark host .m3u8 形态，线路名判极速直交，
+        // 登记后播放器层按址查表；原画/mp3 不直交。
+        let spiderProxy = "http://127.0.0.1:9988/spider"
+            + "/wogg/3/proxy/quark/fixture-token"
+        XCTAssertTrue(PrebufferCacheService
+            .shouldDirectHandoffQuarkHLS(
+                spiderProxy, flag: "夸克极速"))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldDirectHandoffQuarkHLS(
+                spiderProxy, flag: "夸克原画"))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldDirectHandoffQuarkHLS(
+                "https://v.example.quark.cn/a/movie.mp3",
+                flag: "夸克极速"))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldDirectHandoffQuarkHLS(spiderProxy))
+        PrebufferCacheService
+            .markDirectHandoffQuarkHLS(spiderProxy)
+        XCTAssertTrue(PrebufferCacheService
+            .shouldDirectHandoffQuarkHLS(spiderProxy))
     }
 
     func testQuarkSegGatewayRouting() {

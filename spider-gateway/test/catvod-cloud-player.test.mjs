@@ -325,6 +325,51 @@ test("Quark stale __puus recovers via stripped-cookie retry and drops it", async
   assert.equal(credentials.quarkCookie, "__pus=fixture-cookie-value");
 });
 
+test("Quark full web cookie is reduced to the __pus/__puus pair first", async () => {
+  // 2026-12-26: extracted credential carried 13-14 web keys
+  // (_UP_* analytics, ctoken, __kp...) and file/sort rejected
+  // the full shape 401/31004; cat-source spiders send only the
+  // auth pair. Every authenticated call must lead with it.
+  const full = "_UP_FIXTURE_=1; ctoken=fixture-ctoken; "
+    + "__pus=fixture-cookie-value; __kp=fixture-kp; "
+    + "__uid=fixture-uid; __puus=fixture-puus-value";
+  const sortCookies = [];
+  const result = await resolveCatVodCloudPlayer({ id: encode(descriptor()) },
+    { quarkCookie: full }, async (url, options) => {
+      const text = String(url);
+      if (text.includes("/share/sharepage/detail")) {
+        return Response.json({ data: { list: [{ fid: "fixture-file",
+          share_fid_token: "fixture-file-token", file_name: "movie.mp4",
+          size: 10 * 1024 * 1024 }] } });
+      }
+      if (text.includes("/file/sort")) {
+        sortCookies.push(options.headers.cookie);
+        if (options.headers.cookie.includes("_UP_")) {
+          return Response.json({ code: 31004 }, { status: 401 });
+        }
+        return Response.json({ data: { list: [] } });
+      }
+      if (new URL(text).pathname.endsWith("/file")) {
+        return Response.json({ data: { fid: "fixture-dir" } });
+      }
+      if (text.includes("/share/sharepage/save")) {
+        return Response.json({ data: { task_id: "fixture-task" } });
+      }
+      if (text.includes("/task")) {
+        return Response.json({ data: { save_as: { save_as_top_fids: ["saved-file"] } } });
+      }
+      if (text.includes("/file/download")) {
+        return Response.json({ data: [{ fid: "saved-file",
+          download_url: "https://dl.quark.cn/movie.mp4" }] });
+      }
+      throw new Error(`unexpected ${text}`);
+    });
+  assert.equal(result.url, "https://dl.quark.cn/movie.mp4");
+  assert.ok(sortCookies.length > 0);
+  assert.equal(sortCookies[0],
+    "__pus=fixture-cookie-value; __puus=fixture-puus-value");
+});
+
 test("Baidu tplconfig errno 2 retries without BDUSS session, not auth failure", async () => {
   const id = encode({ providerId: "baidu", shareId: "123456789", fileId: "42",
     playToken: JSON.stringify({ fsId: "42", surl: "abcXYZ", uk: "7", pwd: "wxyz" }) });

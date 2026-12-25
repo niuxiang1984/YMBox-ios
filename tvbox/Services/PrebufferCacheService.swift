@@ -223,6 +223,34 @@ final class PrebufferCacheService {
     /// 签名在解析侧已被消费或 AE 版本差异，
     /// 再查解析链多拉。实验期极速无落盘预缓存/
     /// 缓存条/秒切，判读后再定永久口径。
+    // 直交登记表：2026-12-26 07:20 诊断（6c12b14）
+    // 极速门未触发——蜘蛛解析返回的极速地址不是
+    // quark host 的 .m3u8 形态（回环蜘蛛代理/
+    // 伪装后缀），isQuarkSignedHLS 判 false，地址
+    // 被当直链套自家缓存代理、详情备机照挂、正式
+    // load 形态自家缓存代理，面包屑不见。线路名
+    // 是唯一可靠判据（失败链早已按 selectedFlag
+    // 含「极速」判），但播放器层拿不到线路名：
+    // 详情层按线路名判定后把原址登记在此，播放器
+    // 层按址查表。登记只含地址字符串、限 32 条
+    // 滚动，不落盘。
+    private nonisolated static let directHandoffLock =
+        NSLock()
+    private nonisolated(unsafe) static var
+        directHandoffURLs: [String] = []
+
+    nonisolated static func markDirectHandoffQuarkHLS(
+        _ urlString: String) {
+        directHandoffLock.lock()
+        defer { directHandoffLock.unlock() }
+        directHandoffURLs.removeAll { $0 == urlString }
+        directHandoffURLs.append(urlString)
+        if directHandoffURLs.count > 32 {
+            directHandoffURLs.removeFirst(
+                directHandoffURLs.count - 32)
+        }
+    }
+
     nonisolated static func shouldDirectHandoffQuarkHLS(
         _ urlString: String) -> Bool {
         // 2026-12-26 00:15 诊断（6df912f）：网关
@@ -233,7 +261,28 @@ final class PrebufferCacheService {
         // 不预缓存、不挂备机，其余参数口径不变。
         // 出画 = native 为永久口径；仍 unavailable
         // = 解析链签名/AE 版本差异。
-        isQuarkSignedHLS(urlString)
+        if isQuarkSignedHLS(urlString) { return true }
+        directHandoffLock.lock()
+        defer { directHandoffLock.unlock() }
+        return directHandoffURLs.contains(urlString)
+    }
+
+    /// 线路名判极速：地址形态不可靠（见登记表
+    /// 注释），flag 含「极速」即直交；.mp3 形态
+    /// 参考壳同败、保持直切下一线不直交。原画
+    /// 线路名不含极速，不受影响。
+    nonisolated static func shouldDirectHandoffQuarkHLS(
+        _ urlString: String, flag: String) -> Bool {
+        if shouldDirectHandoffQuarkHLS(urlString) {
+            return true
+        }
+        guard flag.contains("极速"),
+              let url = validatedHTTPURL(urlString)
+        else { return false }
+        let path = url.path.lowercased()
+        let query = (url.query ?? "").lowercased()
+        return !path.hasSuffix(".mp3")
+            && !query.contains(".mp3")
     }
 
     /// 极速下一步单变量实验（2026-12-25 23:48
