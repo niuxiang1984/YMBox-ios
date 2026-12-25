@@ -48,9 +48,6 @@ struct SettingsView: View {
     @State private var configSwitchMessage: String?
     /// 配置管理页签：0 点播 / 1 TMDB / 2 直播（对齐 YMBox）。
     @State private var configTab = 0
-    /// 分段拖动中主题胶囊的左缘 x（跟手）；nil 为吸附在选中段。
-    /// GestureState：手势被纵滚抢走取消时自动复位，不留错位胶囊。
-    @GestureState private var configTabDragX: CGFloat? = nil
     /// 订阅长按多选模式与选中集（点播/直播各一份）。
     @State private var selectingConfigs = false
     @State private var selectedVodConfigIDs: Set<UUID> = []
@@ -494,82 +491,23 @@ struct SettingsView: View {
         configSwitchMessage = skipped > 0 ? "正在使用的源不能删除" : nil
     }
 
-    /// 胶囊分段页签：点播 / TMDB / 直播（切换退出多选）。
-    /// 无外层轨道，三项各自独立白胶囊黑字；主题色胶囊压在
-    /// 其上作选中态，拖动时跟手连续滑动、跨段即切页，
-    /// 松手弹簧吸附回选中段（原生分段跟手形态，用户
-    /// 2026-12-25：记录页有滑动、配置页没有）。
-    /// 切页本身不带动画事务，避免整页表单替换被一并动画
-    /// 造成拖影卡顿；动画只作用于胶囊 offset/mask。
+    /// 胶囊分段页签：点播 / TMDB / 直播（通用 UIKit
+    /// 跟手组件：拖动只移胶囊图层零整页重算，松手
+    /// 才切页并退出多选；旧自绘 DragGesture 每帧整页
+    /// body 重算+跨段销毁重建是卡顿主因）。
     private var configTabBar: some View {
-        GeometryReader { geo in
-            configTabBarContent(width: geo.size.width)
-        }
-        .frame(height: 40)
-    }
-
-    private func configTabBarContent(width: CGFloat) -> some View {
-        let spacing: CGFloat = 4
-        let segmentWidth: CGFloat = max(0, (width - spacing * 2) / 3)
-        let pillX: CGFloat = configTabPillX(width: width, segmentWidth: segmentWidth, spacing: spacing)
-        return ZStack(alignment: .leading) {
-            HStack(spacing: spacing) {
-                ForEach(0..<3, id: \.self) { _ in
-                    Capsule()
-                        .fill(Color.white)
-                        .frame(width: segmentWidth, height: 40)
-                }
-            }
-            Capsule()
-                .fill(AppTheme.primary)
-                .frame(width: segmentWidth, height: 40)
-                .offset(x: pillX)
-            configTabLabels(segmentWidth: segmentWidth, spacing: spacing, color: .black)
-            configTabLabels(segmentWidth: segmentWidth, spacing: spacing, color: .white)
-                .mask(alignment: .leading) {
-                    Capsule()
-                        .frame(width: segmentWidth, height: 40)
-                        .offset(x: pillX)
-                }
-        }
-        .frame(width: width, height: 40, alignment: .leading)
-        .contentShape(Rectangle())
-        .animation(
-            .spring(response: 0.3, dampingFraction: 0.85),
-            value: configTabDragX == nil
-        )
-        .animation(
-            .spring(response: 0.3, dampingFraction: 0.85),
-            value: configTab
-        )
-        .gesture(configTabDragGesture(width: width, segmentWidth: segmentWidth))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("配置页签")
-        .accessibilityValue(configTabTitle(configTab))
-        .accessibilityAdjustableAction { direction in
-            let next: Int
-            switch direction {
-            case .increment: next = min(2, configTab + 1)
-            case .decrement: next = max(0, configTab - 1)
-            @unknown default: next = configTab
-            }
-            selectConfigTab(next)
-        }
-    }
-
-    private func configTabLabels(segmentWidth: CGFloat, spacing: CGFloat, color: Color) -> some View {
-        HStack(spacing: spacing) {
-            ForEach(0..<3, id: \.self) { index in
-                HStack(spacing: 6) {
-                    Image(systemName: configTabIcon(index))
-                        .font(.system(size: 15, weight: .semibold))
-                    Text(configTabTitle(index))
-                        .font(.system(size: 14, weight: .semibold))
-                }
-                .foregroundStyle(color)
-                .frame(width: segmentWidth, height: 40)
-            }
-        }
+        CapsuleSegmentedControl(
+            items: (0..<3).map { index in
+                CapsuleSegmentedItem(
+                    title: configTabTitle(index),
+                    icon: configTabIcon(index),
+                    iconSize: 15, fontSize: 14)
+            },
+            selection: Binding(
+                get: { configTab },
+                set: { selectConfigTab($0) }),
+            primary: AppTheme.primary,
+            accessibilityName: "配置页签")
     }
 
     private func configTabTitle(_ index: Int) -> String {
@@ -586,35 +524,6 @@ struct SettingsView: View {
         case 2: return "tv"
         default: return "play.circle"
         }
-    }
-
-    /// 胶囊左缘：拖动中跟手（钳在条内），松手后吸附选中段。
-    private func configTabPillX(width: CGFloat, segmentWidth: CGFloat, spacing: CGFloat) -> CGFloat {
-        let resting: CGFloat = CGFloat(configTab) * (segmentWidth + spacing)
-        let raw: CGFloat = configTabDragX ?? resting
-        return min(max(raw, 0), max(0, width - segmentWidth))
-    }
-
-    private func configTabDragGesture(width: CGFloat, segmentWidth: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 0)
-            .updating($configTabDragX) { value, state, _ in
-                state = value.location.x - segmentWidth / 2
-            }
-            .onChanged { value in
-                let index: Int = configTabIndex(x: value.location.x, width: width)
-                if index != configTab {
-                    selectConfigTab(index)
-                }
-            }
-        // 松手/取消 GestureState 自动回 nil，触发上方 spring
-        // 吸附动画（value 由 false 变 true）；拖动中该 value
-        // 不变，胶囊逐帧跟手不被动画拖尾。
-    }
-
-    private func configTabIndex(x: CGFloat, width: CGFloat) -> Int {
-        guard width > 0 else { return configTab }
-        let raw: Int = Int(x / (width / 3))
-        return min(2, max(0, raw))
     }
 
     private func selectConfigTab(_ index: Int) {

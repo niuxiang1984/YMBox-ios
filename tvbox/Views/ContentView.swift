@@ -678,42 +678,26 @@ struct ContentView: View {
         .frame(minHeight: 40)
     }
 
-    /// 胶囊分段：点播 / 直播（Android 配置管理页 CapsuleSegmentedButton，
-    /// 此处不含 TMDB 段——首次配置只收点播与直播接口）。切换即切换输入目标，
-    /// 历史记录回填也随之指向当前段。
+    /// 胶囊分段：点播 / 直播（通用 UIKit 跟手组件，
+    /// 此处不含 TMDB 段——首次配置只收点播与直播接口）。
+    /// 松手切段即切换输入目标，历史回填随之指向当前段。
     private var setupSegmentedControl: some View {
-        HStack(spacing: 4) {
-            setupSegment(target: .vod, title: "点播", icon: "play.circle")
-            setupSegment(target: .live, title: "直播", icon: "tv")
-        }
-    }
-
-    private func setupSegment(target: ApiInputTarget, title: String, icon: String) -> some View {
-        let isSelected = setupInputTarget == target
-        return Button {
-            setupInputTarget = target
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-            }
-            .foregroundStyle(isSelected ? Color.white : Color.black)
-            .frame(maxWidth: .infinity)
-            .frame(height: 40)
-            .background {
-                if isSelected {
-                    Capsule().fill(AppTheme.primary)
-                } else {
-                    Capsule().fill(Color.white)
-                }
-            }
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        CapsuleSegmentedControl(
+            items: [
+                CapsuleSegmentedItem(
+                    title: "点播", icon: "play.circle",
+                    iconSize: 15, fontSize: 14),
+                CapsuleSegmentedItem(
+                    title: "直播", icon: "tv",
+                    iconSize: 15, fontSize: 14),
+            ],
+            selection: Binding(
+                get: { setupInputTarget == .live ? 1 : 0 },
+                set: {
+                    setupInputTarget = $0 == 1 ? .live : .vod
+                }),
+            primary: AppTheme.primary,
+            accessibilityName: "配置分段")
     }
 
     /// 首次进入的空态：64 图标 +「尚未配置订阅接口」14 次级色，间距 12

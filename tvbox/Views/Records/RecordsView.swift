@@ -83,14 +83,25 @@ struct RecordsView: View {
         }
     }
 
-    /// 四个独立胶囊（同 Android Track：去掉外层轨道底，只保留独立选项）：
-    /// 间距 4、等宽、高 40；选中主题色底白字，未选白胶囊黑字。
+    /// 四个独立胶囊（通用 UIKit 跟手组件：按住可拖、
+    /// 松手吸附切页；页面保活与标题门控不变）。
     private var capsuleSegment: some View {
-        HStack(spacing: 4) {
-            ForEach(Segment.allCases) { item in
-                segmentButton(item)
-            }
-        }
+        CapsuleSegmentedControl(
+            items: Segment.allCases.map {
+                CapsuleSegmentedItem(
+                    title: $0.title, icon: $0.icon,
+                    iconSize: 14, fontSize: 15)
+            },
+            selection: Binding(
+                get: { segment.rawValue },
+                set: { index in
+                    guard let item = Segment(
+                        rawValue: index) else { return }
+                    visited.insert(item)
+                    segment = item
+                }),
+            primary: AppTheme.primary,
+            accessibilityName: "记录分段")
     }
 
     @ViewBuilder
@@ -107,47 +118,4 @@ struct RecordsView: View {
         }
     }
 
-    private func segmentButton(_ item: Segment) -> some View {
-        let selected = segment == item
-        return Button {
-            // 不带动画事务切换：withAnimation 会把整页子视图替换
-            // 一并动画（网格交叉淡入/重排），即视频里的卡顿拖影。
-            // 选中态瞬时切换，只保留按压缩放弹簧。
-            visited.insert(item)
-            segment = item
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: item.icon)
-                    .font(.system(size: 14, weight: .medium))
-                Text(item.title)
-                    .font(.system(size: 15, weight: selected ? .semibold : .regular))
-            }
-            .foregroundStyle(selected ? Color.white : Color.black)
-            .frame(maxWidth: .infinity)
-            .frame(height: 40)
-            .background {
-                if selected {
-                    Capsule().fill(AppTheme.primary)
-                } else {
-                    Capsule().fill(Color.white)
-                }
-            }
-            .contentShape(Capsule())
-        }
-        .buttonStyle(RecordsSegmentButtonStyle())
-        .accessibilityLabel(item.title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-}
-
-/// 按压缩放同 Android CapsuleToggleButton（0.94 + 弹簧回弹）。
-private struct RecordsSegmentButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.94 : 1)
-            .animation(
-                .spring(response: 0.3, dampingFraction: 0.55),
-                value: configuration.isPressed
-            )
-    }
 }
