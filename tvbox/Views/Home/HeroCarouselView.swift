@@ -12,7 +12,7 @@ import UIKit
 /// 2026-12-18 看包后定），羽化延展到继续观看卡片区；
 /// 横屏信息块左对齐、竖屏居中。手机沿用原高公式。16s 自动无限循环；
 /// 切换为层叠滑入——当前页垫底以一半速率视差慢退、进场页压上层跟手滑入覆盖、
-/// 松手按位移/速度吸附切张，自动轮播同样滑动过渡（原交叉淡入
+/// 松手原生分页物理吸附切张（Noctra 形态，2026-12-25），自动轮播同样滑动过渡（原交叉淡入
 /// 太不明显，用户要求改 Rex 同款）；Logo/年份/评分是独立
 /// caption 层、压在海报层之上按 dragOffset 全速跟手（连续
 /// 横移条），不随海报 0.5 视差被慢慢覆盖（用户 2026-12-24
@@ -74,6 +74,10 @@ struct HeroCarouselView: View {
     @State private var pageWidth: CGFloat = 0
     /// 吸附代次：快速连滑/中途抓回时作废上一轮的落位结算。
     @State private var settleGeneration: Int = 0
+    /// 原生分页器程序化滑动指令（自动轮播）：代次递增触发
+    /// HeroNativePager setContentOffset(animated)，步向 ±1。
+    @State private var pagerCommandGeneration: Int = 0
+    @State private var pagerCommandStep: Int = 0
     /// 横滑进行中：抑制点击进搜索，并让自动轮播计时在松手后重启。
     @State private var isDragging = false
     @State private var dragEndCount: Int = 0
@@ -413,11 +417,12 @@ struct HeroCarouselView: View {
             // 0.8px）；caption 独立层全速跟手（见下），
             // 圆点/下方内容不动，整页底色随滑动进度在两页取色
             // 间连续插值。
-            // 自绘 pan + 三页层叠（用户 2026-12-24 拍板对齐
-            // Rex，推翻 TabView .page 整页推挤）：只渲染当前
+            // 原生分页器 + 三页层叠（用户 2026-12-24 拍板
+            // 对齐 Rex、2026-12-25 换 Noctra 原生分页物理，
+            // 推翻 TabView .page 整页推挤）：只渲染当前
             // ±1 三页，当前页垫底 dragOffset×0.5 视差慢退，
             // 进场页静止落位、裁切随硬边扩张揭露覆盖，另一邻页
-            // 停屏外；松手按位移/速度吸附，底色跟手插值
+            // 停屏外；松手系统分页吸附，底色跟手插值
             // （reportBlendedColor）。页身份按片 id，落位轮换
             // 不重建图层（见 RenderedPage）。
             ZStack {
@@ -506,7 +511,7 @@ struct HeroCarouselView: View {
                         relative: page.relative,
                         dragOffset: dragOffset))
                     // 只有当前页可点（进场页覆盖途中点按由
-                    // pan 探针的 tap 转发当前片，见下）。
+                    // 分页器的 tap 转发当前片，见下）。
                     .allowsHitTesting(page.relative == 0)
                 }
                 // caption 独立层（Logo/年份/评分）：压在海报
@@ -588,18 +593,27 @@ struct HeroCarouselView: View {
             }
             .frame(width: geometry.size.width, height: height)
             #if os(iOS)
-            // UIKit pan 探针覆盖 Hero 盒：与外层纵滚并行识别，
-            // 8pt/45° 方向锁（DirectionLockTuning 同口径）定
-            // 横滑后停纵滚、纵滑停自己让纵滚走；tap 转发
-            // 当前片进搜索。SwiftUI DragGesture 在纵滚内会被
-            // 取消（真机两次滑不动），故不用。
+            // 原生分页器覆盖 Hero 盒（Noctra 形态自写等效，
+            // 2026-12-25 拆包实证其 HeroNativePager 为
+            // UIScrollView pagingEnabled + delegate 逐帧改
+            // 图层）：透明三页宽 paging scroll view 只作
+            // 手势/物理层——跟手、惯性、吸附全是系统分页
+            // 物理，不再自研 pan + 吸附动画；contentOffset
+            // 映射 dragOffset 驱动既有揭露几何（海报静止
+            // 裁切揭露、旧页 0.5 视差、caption 全速、底色
+            // 融合），落位提交下标后无动画回中页。纵滑由
+            // 正交嵌套滚动仲裁让给外层纵滚；tap 转发当前
+            // 片进搜索（覆盖层挡住页内 Button）。
             .overlay {
                 if videos.count > 1 {
-                    HeroPanProbe(
-                        onDragChanged: { handleDragChanged($0) },
-                        onDragEnded: { handleDragEnded(
-                            translationX: $0, velocityX: $1) },
-                        onDragCancelled: { handleDragCancelled() },
+                    HeroNativePager(
+                        commandGeneration: pagerCommandGeneration,
+                        commandStep: pagerCommandStep,
+                        onDragBegan: { handlePagerBegan() },
+                        onOffsetChanged: { handlePagerOffset($0) },
+                        onDragEnded: { handlePagerEnded(
+                            willDecelerate: $0) },
+                        onSettled: { handlePagerSettled(step: $0) },
                         onTap: {
                             guard !dragGate.isDragging,
                                   let video = currentVideo else { return }
@@ -670,6 +684,9 @@ struct HeroCarouselView: View {
             currentIndex = 0
             dragOffset = 0
             dragBaseOffset = 0
+            // 分页器无动画回中页，与 dragOffset 归零同帧。
+            pagerCommandStep = 0
+            pagerCommandGeneration += 1
             setDragging(false)
             isSettling = false
             pendingTmdbCache = [:]
@@ -871,9 +888,10 @@ struct HeroCarouselView: View {
         return relative == incoming ? 1 : -1
     }
 
-    /// 松手吸附判定：位移过半切张；未过半但甩动速度够快
-    /// 且已拖出一段也切张（Rex 跟手吸附手感）；其余弹回。
-    /// 返回 +1 下一张 / -1 上一张 / 0 弹回。
+    /// 松手吸附判定（macOS DragGesture 路径）：位移过半
+    /// 切张；未过半但甩动速度够快且已拖出一段也切张；
+    /// 其余弹回。返回 +1 下一张 / -1 上一张 / 0 弹回。
+    /// iOS 走原生分页物理，不用此判定。
     static func settleStep(dragOffset: CGFloat, velocityX: CGFloat,
                            pageWidth: CGFloat) -> Int {
         guard pageWidth > 0 else { return 0 }
@@ -884,7 +902,90 @@ struct HeroCarouselView: View {
         return 0
     }
 
-    /// 跟手横滑（pan 方向锁判定横滑后逐帧回调，translation
+    /// 原生分页器 offset → dragOffset 映射：分页器三页宽、
+    /// 静止在中页（offset=页宽），左滑到右页（offset=2页宽）
+    /// 为下一张 dragOffset=-页宽，右滑到左页为上一张
+    /// +页宽；边缘回弹超出部分钳一页宽，几何不越界。
+    static func pagerDragOffset(contentOffsetX: CGFloat,
+                                pageWidth: CGFloat) -> CGFloat {
+        guard pageWidth > 0 else { return 0 }
+        return min(max(pageWidth - contentOffsetX, -pageWidth),
+                   pageWidth)
+    }
+
+    /// 原生分页落位步向：offset 四舍五入到最近页相对中页
+    /// 的步数，钳 ±1（分页物理保证只落相邻页或弹回中页）。
+    static func pagerSettleStep(contentOffsetX: CGFloat,
+                                pageWidth: CGFloat) -> Int {
+        guard pageWidth > 0 else { return 0 }
+        let step = ((contentOffsetX - pageWidth) / pageWidth)
+            .rounded()
+        return min(max(Int(step), -1), 1)
+    }
+
+    /// 原生分页起滑（手动拖动或抓回自动轮播途中）：
+    /// 作废上一轮落位/延后任务，标记滑动中停雾气漂移，
+    /// TMDB/预取/取色排期延后不抢帧（同旧 pan 起滑口径）。
+    private func handlePagerBegan() {
+        guard videos.count > 1 else { return }
+        settleGeneration += 1
+        deferredLoadGeneration += 1
+        colorPrecomputeGeneration += 1
+        isSettling = false
+        if !isDragging {
+            setDragging(true)
+            onSlideStateChange(true)
+        }
+    }
+
+    /// 原生分页逐帧 offset（跟手/减速/自动轮播动画同路）：
+    /// 只写 dragOffset 驱动图层揭露几何 + 底色跟手插值，
+    /// 页内容 Equatable 不重设、图层只改 transform/mask。
+    private func handlePagerOffset(_ offset: CGFloat) {
+        guard videos.count > 1, pageWidth > 0,
+              isDragging || isSettling else { return }
+        let clamped = min(max(offset, -pageWidth), pageWidth)
+        guard clamped != dragOffset else { return }
+        dragOffset = clamped
+        reportBlendedColor()
+    }
+
+    /// 松手：还会减速吸附则标记 settling 等落位回调；
+    /// 不减速（已停在页边界）分页器直接回调落位。
+    private func handlePagerEnded(willDecelerate: Bool) {
+        if willDecelerate { isSettling = true }
+    }
+
+    /// 原生分页落位（减速结束/松手即停/自动轮播动画结束）：
+    /// 提交下标、偏移归零（进场页已整页揭露、与新当前页
+    /// 同位无跳变），分页器随后无动画回中页；弹回则收尾
+    /// 延后任务并重启轮播计时（同旧 settle 落位口径）。
+    private func handlePagerSettled(step: Int) {
+        guard videos.count > 1 else { return }
+        isSettling = false
+        setDragging(false)
+        onSlideStateChange(false)
+        lastBlendedColorStep = ""
+        if step != 0 {
+            currentIndex = (currentIndex + step + videos.count)
+                % videos.count
+            refreshRenderedPages()
+            dragOffset = 0
+            dragBaseOffset = 0
+            // onChange currentIndex 收尾：loadTmdb 延后、
+            // 挂起应用、取色排期、dragEndCount 重启计时。
+        } else {
+            dragOffset = 0
+            dragBaseOffset = 0
+            reportColor()
+            dragEndCount += 1
+            applyPendingTmdb()
+            loadTmdb(deferred: true)
+            scheduleNeighborColorPrecompute(delay: 0.7)
+        }
+    }
+
+    /// 跟手横滑（macOS DragGesture 逐帧回调，translation
     /// 已扣判定前位移）：偏移钳一页宽，底色跟手插值，
     /// TMDB/预取/取色排期全部延后不抢帧。
     private func handleDragChanged(_ translationX: CGFloat) {
@@ -1008,10 +1109,19 @@ struct HeroCarouselView: View {
         }
         setDragging(true)
         onSlideStateChange(true)
+        #if os(iOS)
+        // 自动轮播同走原生分页物理：指令分页器动画滑到
+        // 相邻页，offset 逐帧驱动揭露几何，动画结束回调
+        // 落位提交（途中抓回由 willBeginDragging 接管）。
+        isSettling = true
+        pagerCommandStep = step
+        pagerCommandGeneration += 1
+        #else
         settle(step: step,
                target: step > 0 ? -pageWidth : pageWidth,
                duration: duration,
                curve: .easeInOut(duration: duration))
+        #endif
     }
 
     /// Hero 图源（Rex 取图口径，2026-12-18 截图实证）：
@@ -2183,6 +2293,7 @@ private struct HeroLayeredView<Content: View & Equatable>:
         private var lastTopInset: CGFloat = 0
         private var lastBottomAligned = false
         private var topInset: CGFloat = 0
+        private weak var container: LayerView?
         private var translation: CGPoint = .zero
         private var clipRect: CGRect = .zero
         private var size: CGSize = .zero
@@ -2191,17 +2302,19 @@ private struct HeroLayeredView<Content: View & Equatable>:
         func attach(to view: LayerView, content: Content,
                     size: CGSize, contentHeight: CGFloat,
                     topInset: CGFloat, bottomAligned: Bool) {
+            container = view
             self.topInset = topInset
             let host = UIHostingController(
                 rootView: root(content, size: size,
                                contentHeight: contentHeight,
                                topInset: topInset,
                                bottomAligned: bottomAligned))
+            host.safeAreaRegions = []
             host.view.backgroundColor = .clear
             host.view.clipsToBounds = false
             host.view.layer.shouldRasterize = true
             host.view.layer.rasterizationScale =
-                UIScreen.main.scale
+                view.traitCollection.displayScale
             maskLayer.backgroundColor = UIColor.black.cgColor
             host.view.layer.mask = maskLayer
             view.addSubview(host.view)
@@ -2219,10 +2332,13 @@ private struct HeroLayeredView<Content: View & Equatable>:
         }
 
         func update(content: Content, size: CGSize,
+                    contentHeight: CGFloat, topInset: CGFloat,
                     bottomAligned: Bool) {
             // 跟手逐帧 content 不变：不重设 rootView，
             // SwiftUI 子树零 diff，只走 apply 图层变换。
             guard lastContent != content || lastSize != size
+                    || lastContentHeight != contentHeight
+                    || lastTopInset != topInset
                     || lastBottomAligned != bottomAligned
             else { return }
             lastContent = content
@@ -2231,15 +2347,24 @@ private struct HeroLayeredView<Content: View & Equatable>:
             lastTopInset = topInset
             lastBottomAligned = bottomAligned
             host?.rootView = root(content, size: size,
+                                  contentHeight: contentHeight,
+                                  topInset: topInset,
                                   bottomAligned: bottomAligned)
         }
 
         func apply(translation: CGPoint, clipRect: CGRect,
                    size: CGSize, topInset: CGFloat) {
+            let domainChanged = self.size != size
+                || self.topInset != topInset
             self.translation = translation
             self.clipRect = clipRect
             self.size = size
             self.topInset = topInset
+            if domainChanged, let container,
+               container.bounds.width > 0 {
+                layout(in: container)
+                return
+            }
             guard let hostView = host?.view else { return }
             // 禁隐式动画：跟手帧 transform/mask 立即到位，
             // 吸附插值由 SwiftUI Animatable 逐帧驱动，
@@ -2293,209 +2418,235 @@ private struct HeroLayeredView<Content: View & Equatable>:
 #endif
 
 #if os(iOS)
-/// Hero 自绘 pan 探针（对齐 Rex boardPan 形态）：透明层
-/// 覆盖 Hero 盒，pan 与外层纵滚并行识别，8pt/45° 方向锁
-/// （DirectionLockTuning 与详情横向行同口径）——锁横滑停
-/// 纵滚 pan 并还原判定前漂移、逐帧回调跟手位移（扣判定
-/// 前位移，起滑不跳）；锁纵滑停自己让纵滚走；左缘右滑
-/// 让系统返回。tap 转发当前片（覆盖层挡住页内 Button）。
-/// 结束/取消/拆除每条路径恢复纵滚 pan，不留死状态。
-private struct HeroPanProbe: UIViewRepresentable {
-    var onDragChanged: (CGFloat) -> Void
-    var onDragEnded: (CGFloat, CGFloat) -> Void
-    var onDragCancelled: () -> Void
+/// Hero 原生分页器（Noctra HeroNativePager 形态自写等效，
+/// 2026-12-25 拆包实证：UIScrollView pagingEnabled +
+/// UIScrollViewDelegate 逐帧改图层，顺滑来自系统分页
+/// 物理而非自研手势）：透明三页宽 paging scroll view
+/// 覆盖 Hero 盒，只作手势/物理层，不承载任何可见内容；
+/// 静止在中页，contentOffset 映射 dragOffset 驱动既有
+/// 揭露几何（进场海报静止裁切揭露、旧页 0.5 视差、
+/// caption 独立层全速、底色单层融合），跟手/惯性/吸附
+/// 全是系统物理。落位（减速结束/松手即停/程序动画结束）
+/// 回调步向提交下标，随后无动画回中页待下一次滑动，
+/// 无限循环回绕靠下标取模、分页器恒三页。纵滑靠正交
+/// 嵌套滚动仲裁让给外层纵滚（directionalLock 锁横轴）；
+/// tap 转发当前片（覆盖层挡住页内 Button），拖动后
+/// tap 自行失效不误触。
+private struct HeroNativePager: UIViewRepresentable {
+    /// 程序化滑动指令：代次变化时执行，步向 ±1 动画滑到
+    /// 相邻页（自动轮播），0 无动画回中页（片单变化）。
+    var commandGeneration: Int
+    var commandStep: Int
+    var onDragBegan: () -> Void
+    var onOffsetChanged: (CGFloat) -> Void
+    var onDragEnded: (Bool) -> Void
+    var onSettled: (Int) -> Void
     var onTap: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> ProbeView {
-        let view = ProbeView()
-        view.backgroundColor = .clear
-        view.coordinator = context.coordinator
-        context.coordinator.attach(to: view)
-        return view
+    func makeUIView(context: Context) -> PagerScrollView {
+        let scrollView = PagerScrollView()
+        scrollView.backgroundColor = .clear
+        scrollView.isPagingEnabled = true
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.directionalLockEnabled = true
+        scrollView.delaysContentTouches = false
+        scrollView.contentInsetAdjustmentBehavior = .never
+        // 透明内容垫：撑出三页宽可滚域，本身不绘制。
+        let pad = UIView()
+        pad.backgroundColor = .clear
+        pad.isUserInteractionEnabled = false
+        scrollView.addSubview(pad)
+        context.coordinator.attach(to: scrollView, pad: pad)
+        context.coordinator.updateCallbacks(from: self)
+        // 同步当前指令代次不执行：切 Tab/重进首页重挂载时
+        // 不重演上一次自动轮播指令。
+        context.coordinator.syncCommandGeneration(commandGeneration)
+        let tap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTap))
+        tap.cancelsTouchesInView = false
+        tap.delegate = context.coordinator
+        scrollView.addGestureRecognizer(tap)
+        return scrollView
     }
 
-    func updateUIView(_ uiView: ProbeView, context: Context) {
-        context.coordinator.onDragChanged = onDragChanged
-        context.coordinator.onDragEnded = onDragEnded
-        context.coordinator.onDragCancelled = onDragCancelled
-        context.coordinator.onTap = onTap
+    func updateUIView(_ uiView: PagerScrollView,
+                      context: Context) {
+        context.coordinator.updateCallbacks(from: self)
+        context.coordinator.applyCommand(
+            generation: commandGeneration, step: commandStep,
+            in: uiView)
     }
 
-    static func dismantleUIView(_ uiView: ProbeView,
+    static func dismantleUIView(_ uiView: PagerScrollView,
                                 coordinator: Coordinator) {
-        coordinator.detach()
+        coordinator.detach(from: uiView)
     }
 
-    final class ProbeView: UIView {
-        weak var coordinator: Coordinator?
+    final class PagerScrollView: UIScrollView {
+        var onLayout: (() -> Void)?
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            onLayout?()
+        }
     }
 
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var onDragChanged: (CGFloat) -> Void = { _ in }
-        var onDragEnded: (CGFloat, CGFloat) -> Void = { _, _ in }
-        var onDragCancelled: () -> Void = {}
-        var onTap: () -> Void = {}
+    final class Coordinator: NSObject, UIScrollViewDelegate,
+        UIGestureRecognizerDelegate {
+        private var onDragBegan: () -> Void = {}
+        private var onOffsetChanged: (CGFloat) -> Void = { _ in }
+        private var onDragEnded: (Bool) -> Void = { _ in }
+        private var onSettled: (Int) -> Void = { _ in }
+        private var onTap: () -> Void = {}
 
-        private weak var hostView: UIView?
-        private weak var verticalScrollView: UIScrollView?
-        private var pan: UIPanGestureRecognizer?
-        private var tap: UITapGestureRecognizer?
-        private enum DirectionLock { case undecided, horizontal, vertical }
-        private var directionLock: DirectionLock = .undecided
-        /// 锁横滑时 pan 已走的位移，跟手回调扣除它起滑不跳。
-        private var lockTranslationX: CGFloat = 0
-        private var startVerticalOffset: CGPoint = .zero
-        private var startAtLeftEdge = false
-        private static let leftEdgeWidth: CGFloat = 24
-        private var disabledVerticalPan = false
-        /// 跟手回调按显示刷新合并：pan 事件与 vsync 不同步，
-        /// 逐事件写 SwiftUI 状态会在一帧内多次失效/或错过
-        /// 帧界造成抖动；只保留最新位移，displayLink 到帧
-        /// 才回调（原生分页的滚动偏移亦按帧交付）。
-        private var displayLink: CADisplayLink?
-        private var pendingTranslationX: CGFloat?
-        private func queueDragChanged(_ x: CGFloat) {
-            pendingTranslationX = x
-            guard displayLink == nil else { return }
-            let link = CADisplayLink(target: self,
-                                     selector: #selector(flushDragChanged))
-            link.add(to: .main, forMode: .common)
-            displayLink = link
-        }
-        @objc private func flushDragChanged() {
-            guard let x = pendingTranslationX else { return }
-            pendingTranslationX = nil
-            onDragChanged(x)
-        }
-        private func stopDisplayLink(flush: Bool) {
-            displayLink?.invalidate()
-            displayLink = nil
-            if flush { flushDragChanged() } else { pendingTranslationX = nil }
+        private weak var pad: UIView?
+        /// 回中页/布局重置时抑制 didScroll 回调，防 dragOffset
+        /// 被重置动作反写成滑动。
+        private var suppressOffsetCallback = false
+        private var lastWidth: CGFloat = 0
+        private var lastCommandGeneration = 0
+        /// 手动拖动或程序动画进行中：落位回调只认这两条路，
+        /// 布局重置触发的 didEndScrollingAnimation 不误报。
+        private var isActive = false
+
+        func updateCallbacks(from pager: HeroNativePager) {
+            onDragBegan = pager.onDragBegan
+            onOffsetChanged = pager.onOffsetChanged
+            onDragEnded = pager.onDragEnded
+            onSettled = pager.onSettled
+            onTap = pager.onTap
         }
 
-        func attach(to view: UIView) {
-            hostView = view
-            let pan = UIPanGestureRecognizer(
-                target: self, action: #selector(handlePan(_:)))
-            pan.delegate = self
-            pan.cancelsTouchesInView = false
-            pan.delaysTouchesBegan = false
-            pan.delaysTouchesEnded = false
-            view.addGestureRecognizer(pan)
-            self.pan = pan
-            let tap = UITapGestureRecognizer(
-                target: self, action: #selector(handleTap))
-            tap.delegate = self
-            tap.cancelsTouchesInView = false
-            view.addGestureRecognizer(tap)
-            self.tap = tap
-        }
-
-        func detach() {
-            stopDisplayLink(flush: false)
-            restoreVerticalPan()
-            if let pan { hostView?.removeGestureRecognizer(pan) }
-            if let tap { hostView?.removeGestureRecognizer(tap) }
-            pan = nil
-            tap = nil
-        }
-
-        private func restoreVerticalPan() {
-            if disabledVerticalPan {
-                verticalScrollView?.panGestureRecognizer.isEnabled = true
-                disabledVerticalPan = false
+        func attach(to scrollView: PagerScrollView, pad: UIView) {
+            self.pad = pad
+            scrollView.delegate = self
+            scrollView.onLayout = { [weak self, weak scrollView] in
+                guard let self, let scrollView else { return }
+                self.layout(scrollView)
             }
         }
 
-        private func findVerticalScrollView() -> UIScrollView? {
-            var node = hostView?.superview
-            while let current = node {
-                if let scroll = current as? UIScrollView {
-                    return scroll
+        func detach(from scrollView: PagerScrollView) {
+            scrollView.onLayout = nil
+            scrollView.delegate = nil
+        }
+
+        /// 页宽定版/变化（首帧、旋转、分屏）：内容域三页宽，
+        /// 无动画回中页；滑动途中宽度变化同样回中页收尾，
+        /// 不留半截 offset 与 dragOffset 脱节。
+        private func layout(_ scrollView: PagerScrollView) {
+            let width = scrollView.bounds.width
+            let height = scrollView.bounds.height
+            guard width > 0, height > 0 else { return }
+            pad?.frame = CGRect(x: 0, y: 0,
+                                width: width * 3, height: height)
+            scrollView.contentSize = CGSize(width: width * 3,
+                                            height: height)
+            guard width != lastWidth else { return }
+            let wasActive = isActive
+            lastWidth = width
+            resetToMiddle(scrollView)
+            if wasActive {
+                isActive = false
+                DispatchQueue.main.async { [weak self] in
+                    self?.onSettled(0)
                 }
-                node = current.superview
             }
-            return nil
         }
 
-        @objc private func handleTap() {
-            guard directionLock != .horizontal else { return }
+        private func resetToMiddle(_ scrollView: UIScrollView) {
+            suppressOffsetCallback = true
+            scrollView.setContentOffset(
+                CGPoint(x: scrollView.bounds.width, y: 0),
+                animated: false)
+            suppressOffsetCallback = false
+        }
+
+        func syncCommandGeneration(_ generation: Int) {
+            lastCommandGeneration = generation
+        }
+
+        /// 程序化指令（自动轮播/片单变化回中）：代次去重，
+        /// updateUIView 跟手逐帧调用不重复执行；页宽未定版
+        /// 不消费代次，等布局后下一次 update 再执行。
+        func applyCommand(generation: Int, step: Int,
+                          in scrollView: PagerScrollView) {
+            guard generation != lastCommandGeneration else { return }
+            let width = scrollView.bounds.width
+            guard width > 0 else { return }
+            lastCommandGeneration = generation
+            if step == 0 {
+                isActive = false
+                resetToMiddle(scrollView)
+                return
+            }
+            isActive = true
+            scrollView.setContentOffset(
+                CGPoint(x: width * CGFloat(1 + step), y: 0),
+                animated: true)
+        }
+
+        @objc func handleTap() {
+            guard !isActive else { return }
             onTap()
         }
 
-        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
-            guard let hostView else { return }
-            let translation = recognizer.translation(in: hostView)
-            switch recognizer.state {
-            case .began:
-                directionLock = .undecided
-                lockTranslationX = 0
-                verticalScrollView = findVerticalScrollView()
-                startVerticalOffset =
-                    verticalScrollView?.contentOffset ?? .zero
-                startAtLeftEdge =
-                    recognizer.location(in: nil).x <= Self.leftEdgeWidth
-            case .changed:
-                switch directionLock {
-                case .undecided:
-                    // Hero 定向阈值 4pt（详情行 8pt）：大海报
-                    // 起滑死区减半，少一点黏滞感；45° 口径不变。
-                    guard hypot(translation.x, translation.y) >= 4 else {
-                        return
-                    }
-                    if startAtLeftEdge && translation.x > 0 {
-                        // 左缘右滑让系统返回：停自己，不碰纵滚。
-                        directionLock = .vertical
-                        recognizer.isEnabled = false
-                        recognizer.isEnabled = true
-                        onDragCancelled()
-                    } else if DirectionLockTuning.isHorizontal(
-                        dx: translation.x, dy: translation.y) {
-                        directionLock = .horizontal
-                        lockTranslationX = translation.x
-                        if let verticalScrollView {
-                            verticalScrollView.panGestureRecognizer
-                                .isEnabled = false
-                            disabledVerticalPan = true
-                            verticalScrollView.setContentOffset(
-                                startVerticalOffset, animated: false)
-                        }
-                        onDragChanged(0)
-                    } else {
-                        // 纵滑：停自己（重置手势），纵滚照常。
-                        directionLock = .vertical
-                        recognizer.isEnabled = false
-                        recognizer.isEnabled = true
-                        onDragCancelled()
-                    }
-                case .horizontal:
-                    queueDragChanged(translation.x - lockTranslationX)
-                case .vertical:
-                    break
-                }
-            case .ended:
-                stopDisplayLink(flush: true)
-                let wasHorizontal = directionLock == .horizontal
-                restoreVerticalPan()
-                directionLock = .undecided
-                if wasHorizontal {
-                    onDragEnded(
-                        translation.x - lockTranslationX,
-                        recognizer.velocity(in: hostView).x)
-                }
-            case .cancelled, .failed:
-                stopDisplayLink(flush: false)
-                let wasHorizontal = directionLock == .horizontal
-                restoreVerticalPan()
-                directionLock = .undecided
-                if wasHorizontal { onDragCancelled() }
-            default:
-                break
-            }
+        // MARK: UIScrollViewDelegate
+
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            isActive = true
+            onDragBegan()
         }
 
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard !suppressOffsetCallback else { return }
+            onOffsetChanged(HeroCarouselView.pagerDragOffset(
+                contentOffsetX: scrollView.contentOffset.x,
+                pageWidth: scrollView.bounds.width))
+        }
+
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView,
+                                      willDecelerate decelerate: Bool) {
+            onDragEnded(decelerate)
+            if !decelerate { finish(scrollView) }
+        }
+
+        func scrollViewDidEndDecelerating(
+            _ scrollView: UIScrollView) {
+            finish(scrollView)
+        }
+
+        func scrollViewDidEndScrollingAnimation(
+            _ scrollView: UIScrollView) {
+            finish(scrollView)
+        }
+
+        /// 落位：步向回调提交下标后无动画回中页，两动作同
+        /// 一 runloop 内完成，渲染帧只见新当前页+中页 offset。
+        private func finish(_ scrollView: UIScrollView) {
+            // 程序动画被抓回打断时 didEndScrollingAnimation
+            // 若仍回调，手指还在拖动中不落位，等松手路径。
+            guard !scrollView.isDragging else { return }
+            let wasActive = isActive
+            isActive = false
+            if wasActive {
+                let step = HeroCarouselView.pagerSettleStep(
+                    contentOffsetX: scrollView.contentOffset.x,
+                    pageWidth: scrollView.bounds.width)
+                onSettled(step)
+            }
+            // 无论是否回调落位都回中页：宽度变化等异常路径
+            // 后 offset 不停侧页，下一次滑动映射不脱节。
+            resetToMiddle(scrollView)
+        }
+
+        // MARK: UIGestureRecognizerDelegate
+
+        /// tap 与分页 pan 并行识别：点按转发进搜索，拖动
+        /// 位移超 tap 容差后 tap 自行失效，不误触。
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer

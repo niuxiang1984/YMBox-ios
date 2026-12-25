@@ -362,6 +362,44 @@ final class HeroLayoutTests: XCTestCase {
         XCTAssertEqual(rect.width, 0)
     }
 
+    // 原生分页器映射（2026-12-25 Noctra 形态）：三页宽
+    // 静止中页 offset=页宽，左滑到右页 offset=2页宽为
+    // 下一张 dragOffset=-页宽，右滑到左页为上一张 +页宽；
+    // 边缘回弹超界钳一页宽；落位步向按最近页钳 ±1。
+    func testNativePagerOffsetMapping() {
+        let width: CGFloat = 400
+        XCTAssertEqual(HeroCarouselView.pagerDragOffset(
+            contentOffsetX: 400, pageWidth: width), 0)
+        XCTAssertEqual(HeroCarouselView.pagerDragOffset(
+            contentOffsetX: 500, pageWidth: width), -100)
+        XCTAssertEqual(HeroCarouselView.pagerDragOffset(
+            contentOffsetX: 800, pageWidth: width), -400)
+        XCTAssertEqual(HeroCarouselView.pagerDragOffset(
+            contentOffsetX: 300, pageWidth: width), 100)
+        XCTAssertEqual(HeroCarouselView.pagerDragOffset(
+            contentOffsetX: 0, pageWidth: width), 400)
+        // 回弹超界钳位、页宽未定版归零。
+        XCTAssertEqual(HeroCarouselView.pagerDragOffset(
+            contentOffsetX: 860, pageWidth: width), -400)
+        XCTAssertEqual(HeroCarouselView.pagerDragOffset(
+            contentOffsetX: -60, pageWidth: width), 400)
+        XCTAssertEqual(HeroCarouselView.pagerDragOffset(
+            contentOffsetX: 500, pageWidth: 0), 0)
+
+        XCTAssertEqual(HeroCarouselView.pagerSettleStep(
+            contentOffsetX: 800, pageWidth: width), 1)
+        XCTAssertEqual(HeroCarouselView.pagerSettleStep(
+            contentOffsetX: 0, pageWidth: width), -1)
+        XCTAssertEqual(HeroCarouselView.pagerSettleStep(
+            contentOffsetX: 400, pageWidth: width), 0)
+        XCTAssertEqual(HeroCarouselView.pagerSettleStep(
+            contentOffsetX: 860, pageWidth: width), 1)
+        XCTAssertEqual(HeroCarouselView.pagerSettleStep(
+            contentOffsetX: -60, pageWidth: width), -1)
+        XCTAssertEqual(HeroCarouselView.pagerSettleStep(
+            contentOffsetX: 800, pageWidth: 0), 0)
+    }
+
     func testSettleStepDecision() {
         let width: CGFloat = 400
         XCTAssertEqual(HeroCarouselView.settleStep(
