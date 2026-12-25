@@ -43,7 +43,7 @@ struct CloudDrivePushView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button { dismiss() } label: { GlassToolbarText(title: "关闭") }.buttonStyle(.plain)
                 }
             }
             .navigationDestination(isPresented: Binding(
@@ -406,14 +406,14 @@ struct LocalVideoView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button { dismiss() } label: { GlassToolbarText(title: "关闭") }.buttonStyle(.plain)
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         showingPicker = true
                     } label: {
                         if isImporting { ProgressView() }
-                        else { Label("导入", systemImage: "plus") }
+                        else { GlassToolbarText(title: "导入") }
                     }
                     .disabled(isImporting)
                 }

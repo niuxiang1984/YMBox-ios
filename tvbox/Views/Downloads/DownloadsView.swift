@@ -2,6 +2,8 @@ import SwiftUI
 
 struct DownloadsView: View {
     @ObservedObject var manager: OfflineDownloadManager
+    /// 记录页内嵌时标题由记录页左上角大标题承担（多选计数除外）。
+    var embeddedInRecords = false
     @Environment(\.recordsSegmentActive) private var segmentActive
     @State private var pendingRemoval: OfflineDownload?
     @State private var errorMessage: String?
@@ -42,14 +44,18 @@ struct DownloadsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .navigationTitle(segmentActive ? (selecting ? "已选 \(selection.count) 项" : "下载管理") : "")
+        .navigationTitle(segmentActive ? (selecting ? "已选 \(selection.count) 项" : (embeddedInRecords ? "" : "下载管理")) : "")
         .toolbar {
             if segmentActive && !manager.downloads.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
-                    Button(selecting ? "取消" : "多选") {
+                    Button {
                         selecting.toggle()
                         if !selecting { selection.removeAll() }
+                    } label: {
+                        GlassToolbarText(
+                            title: selecting ? "取消" : "多选")
                     }
+                    .buttonStyle(.plain)
                 }
             }
         }

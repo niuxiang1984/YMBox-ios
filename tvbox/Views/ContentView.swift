@@ -997,8 +997,8 @@ struct ConfigRestoreView: View {
                 Text(error).font(.callout).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center).textSelection(.enabled)
                 HStack(spacing: 16) {
-                    Button("重试", action: retry).buttonStyle(.borderedProminent).tint(seedColor)
-                    Button("修改接口", action: edit).buttonStyle(.bordered)
+                    Button("重试", action: retry).buttonStyle(.glassCapsuleProminent)
+                    Button("修改接口", action: edit).buttonStyle(.glassCapsule)
                 }
             } else {
                 YimiPetalLoadingView(size: 40, label: "正在加载首页…")

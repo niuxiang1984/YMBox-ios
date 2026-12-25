@@ -3,6 +3,8 @@ import SwiftData
 
 /// 历史记录页 - 对应 Android 版 HistoryActivity
 struct HistoryView: View {
+    /// 记录页内嵌时标题由记录页左上角大标题承担，导航标题留空防重复。
+    var embeddedInRecords = false
     /// 按最近播放时间倒序展示历史记录。
     @Query(sort: \VodRecord.updateTime, order: .reverse)
     private var allRecords: [VodRecord]
@@ -69,7 +71,7 @@ struct HistoryView: View {
             }
         }
         .themedPageBackground()
-        .navigationTitle(segmentActive ? "历史记录" : "")
+        .navigationTitle(segmentActive && !embeddedInRecords ? "历史记录" : "")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -82,9 +84,9 @@ struct HistoryView: View {
                             CacheStore.shared.clearHistory(context: modelContext)
                         }
                     } label: {
-                        Text("清空")
-                            .foregroundColor(AppTheme.primary)
+                        GlassToolbarText(title: "清空")
                     }
+                    .buttonStyle(.plain)
                 }
             }
         }

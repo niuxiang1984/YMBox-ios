@@ -25,7 +25,7 @@ struct FolderListView: View {
                         .font(.system(size: 14)).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                     Button("重试") { Task { await load() } }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.glassCapsuleProminent)
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

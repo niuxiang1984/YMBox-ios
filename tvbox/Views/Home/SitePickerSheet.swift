@@ -83,7 +83,7 @@ struct SitePickerSheet: View {
             if settingsVM.isLoadingConfig {
                 YimiPetalLoadingView(size: 20)
             }
-            Button("完成") { dismiss() }
+            Button { dismiss() } label: { GlassToolbarText(title: "完成") }.buttonStyle(.plain)
                 .foregroundStyle(AppTheme.primary)
                 .buttonStyle(.plain)
         }
@@ -185,7 +185,7 @@ struct SitePickerSheet: View {
                 .buttonStyle(.plain)
                 .disabled(settingsVM.isLoadingConfig)
             }
-            Button("取消") { settingsVM.cancelPendingMultiRepoSelection() }
+            Button { settingsVM.cancelPendingMultiRepoSelection() } label: { GlassToolbarText(title: "取消") }.buttonStyle(.plain)
                 .font(.system(size: 13)).foregroundStyle(.secondary)
                 .buttonStyle(.plain)
         }

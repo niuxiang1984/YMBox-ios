@@ -138,10 +138,10 @@ struct BadgeImportSheet: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button { dismiss() } label: { GlassToolbarText(title: "取消") }.buttonStyle(.plain)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") { save() }
+                    Button { save() } label: { GlassToolbarText(title: "保存") }.buttonStyle(.plain)
                         .disabled(badges.isEmpty || json.isEmpty || loading)
                 }
             }

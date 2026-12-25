@@ -604,7 +604,7 @@ struct SearchView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("取消") { viewModel.cancelSearch(userInitiated: true) }
+                    Button { viewModel.cancelSearch(userInitiated: true) } label: { GlassToolbarText(title: "取消") }.buttonStyle(.plain)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(AppTheme.primary)
                 }

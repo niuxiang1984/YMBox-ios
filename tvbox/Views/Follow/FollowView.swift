@@ -114,7 +114,7 @@ struct FollowView: View {
         }
         .themedPageBackground(paused: manageOpen || selectedItem != nil)
         .enableSwipeBack()
-        .navigationTitle(segmentActive ? (embeddedInRecords ? "记录" : "追剧日历") : "")
+        .navigationTitle(segmentActive && !embeddedInRecords ? "追剧日历" : "")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -135,6 +135,8 @@ struct FollowView: View {
                             .font(.system(size: 20, weight: .semibold))
                             .foregroundStyle(.primary)
                             .rotationEffect(.degrees(90))
+                            .frame(width: 40, height: 40)
+                            .glassCircle()
                     }
                     .accessibilityLabel("管理追剧")
                 }
@@ -465,7 +467,7 @@ struct FollowView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("完成") { manageOpen = false }
+                    Button { manageOpen = false } label: { GlassToolbarText(title: "完成") }.buttonStyle(.plain)
                 }
             }
             .refreshable {

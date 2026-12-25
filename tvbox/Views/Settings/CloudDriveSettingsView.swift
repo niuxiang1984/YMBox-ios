@@ -76,8 +76,7 @@ struct CloudDriveSettingsView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(AppTheme.primary)
+                .buttonStyle(.glassCapsuleProminent)
             }
             .padding(16)
         }

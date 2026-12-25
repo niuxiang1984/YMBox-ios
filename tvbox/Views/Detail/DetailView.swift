@@ -5442,7 +5442,7 @@ private struct DetailTrailerSheet: View {
                 #endif
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { dismiss() }
+                        Button { dismiss() } label: { GlassToolbarText(title: "关闭") }.buttonStyle(.plain)
                     }
                 }
         }

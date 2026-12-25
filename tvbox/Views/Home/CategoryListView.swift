@@ -77,7 +77,10 @@ struct CategoryListView: View {
                               ? "line.3.horizontal.decrease.circle"
                               : "line.3.horizontal.decrease.circle.fill")
                             .foregroundStyle(AppTheme.primary)
+                            .frame(width: 40, height: 40)
+                            .glassCircle()
                     }
+                    .buttonStyle(.plain)
                     .accessibilityLabel("筛选")
                 }
             }
@@ -117,8 +120,7 @@ struct CategoryListView: View {
                     .font(.system(size: 14)).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                 Button("重试") { Task { await viewModel.refresh() } }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppTheme.primary)
+                    .buttonStyle(.glassCapsuleProminent)
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 32)

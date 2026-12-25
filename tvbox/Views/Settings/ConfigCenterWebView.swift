@@ -80,8 +80,7 @@ struct ConfigCenterWebView: View {
                         Button("重试") {
                             Task { await ensureListening() }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(AppTheme.primary)
+                        .buttonStyle(.glassCapsuleProminent)
                     }
                     .padding(24)
                 }
@@ -92,14 +91,15 @@ struct ConfigCenterWebView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("完成") { dismiss() }
+                    Button { dismiss() } label: { GlassToolbarText(title: "完成") }.buttonStyle(.plain)
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         Task { await ensureListening() }
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        GlassToolbarIcon(systemName: "arrow.clockwise")
                     }
+                    .buttonStyle(.plain)
                     .accessibilityLabel("刷新")
                 }
             }

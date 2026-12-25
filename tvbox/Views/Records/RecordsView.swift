@@ -53,6 +53,17 @@ struct RecordsView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                // 每段页面左上角标题（用户 2026-12-25）：
+                // 单个 Text 随当前段切换，不四页叠加；与
+                // 首次配置顶栏大标题同族（24 bold）。
+                HStack {
+                    Text(segment.title)
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
                 capsuleSegment
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
@@ -72,7 +83,7 @@ struct RecordsView: View {
             }
             .themedPageBackground(paused: true)
             .enableSwipeBack()
-            .navigationTitle(segment == .downloads ? "下载管理" : "记录")
+            .navigationTitle("")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             // 底栏悬浮胶囊占位，避免最后一行被遮挡。
@@ -108,13 +119,13 @@ struct RecordsView: View {
     private func segmentPage(_ item: Segment) -> some View {
         switch item {
         case .history:
-            HistoryView()
+            HistoryView(embeddedInRecords: true)
         case .favorites:
             FavoritesView(embeddedInRecords: true)
         case .follow:
             FollowView(isActive: segment == .follow, embeddedInRecords: true)
         case .downloads:
-            DownloadsView(manager: .shared)
+            DownloadsView(manager: .shared, embeddedInRecords: true)
         }
     }
 

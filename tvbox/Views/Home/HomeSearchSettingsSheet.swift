@@ -30,7 +30,7 @@ struct HomeSearchSettingsSheet: View {
             HStack {
                 Text("搜索设置").font(.system(size: 17, weight: .semibold))
                 Spacer()
-                Button("完成") { dismiss() }
+                Button { dismiss() } label: { GlassToolbarText(title: "完成") }.buttonStyle(.plain)
                     .foregroundStyle(AppTheme.primary)
                     .buttonStyle(.plain)
             }

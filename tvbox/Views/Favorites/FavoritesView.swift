@@ -104,7 +104,7 @@ struct FavoritesView: View {
             }
         }
         .themedPageBackground()
-        .navigationTitle(segmentActive ? (embeddedInRecords ? "记录" : "收藏") : "")
+        .navigationTitle(segmentActive && !embeddedInRecords ? "收藏" : "")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -132,20 +132,42 @@ struct FavoritesView: View {
 
     // MARK: - 顶栏管理动作（Android ManageActionIcon：40 玻璃圆钮、图标 22）
 
+    /// 单独玻璃按钮（用户 2026-12-25：右上角灰色按钮改单独
+    /// 玻璃按钮）：不用 ToolbarItemGroup——系统给组加共享
+    /// 灰底；逐个 ToolbarItem 且 iOS 26 隐藏系统共享底，
+    /// 只留自绘玻璃圆钮。
     @ToolbarContentBuilder
     private var manageToolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .automatic) {
-            if editMode {
+        if editMode {
+            glassToolbarItem {
                 manageButton(icon: "checkmark", label: "完成") { exitEdit() }
+            }
+            glassToolbarItem {
                 manageButton(icon: "trash", label: "删除选中", enabled: !selectedKeys.isEmpty) {
                     pendingDialog = .deleteSelected
                 }
-            } else {
-                if !favorites.isEmpty {
+            }
+        } else {
+            if !favorites.isEmpty {
+                glassToolbarItem {
                     manageButton(icon: "pencil", label: "编辑") { editMode = true }
                 }
+            }
+            glassToolbarItem {
                 manageButton(icon: "trash", label: "清空收藏") { pendingDialog = .clearAll }
             }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func glassToolbarItem<Content: View>(
+        @ViewBuilder content: () -> Content
+    ) -> some ToolbarContent {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            ToolbarItem(placement: .automatic) { content() }
+                .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .automatic) { content() }
         }
     }
 

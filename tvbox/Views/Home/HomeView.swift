@@ -975,10 +975,9 @@ struct HomeView: View {
             }
             HStack(spacing: 12) {
                 Button("重试") { Task { await viewModel.refresh() } }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppTheme.primary)
+                    .buttonStyle(.glassCapsuleProminent)
                 Button("切换站点") { activeSheet = .sitePicker }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.glassCapsule)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: fill ? .infinity : nil)
@@ -991,7 +990,7 @@ struct HomeView: View {
                 .font(.largeTitle).foregroundStyle(.secondary)
             Text(text).font(.system(size: 14)).foregroundStyle(.secondary)
             Button("重新加载") { Task { await viewModel.refresh() } }
-                .buttonStyle(.bordered)
+                .buttonStyle(.glassCapsule)
         }
         .frame(maxWidth: .infinity)
     }
@@ -1098,7 +1097,7 @@ private struct HomeBelowHeroView: View, Equatable {
                     Text("暂无首页内容")
                         .font(.system(size: 14)).foregroundStyle(.secondary)
                     Button("重新加载", action: onReload)
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.glassCapsule)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.top, 160)
