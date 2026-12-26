@@ -212,6 +212,98 @@ function extractCredentialSubset(parsed) {
   return subset;
 }
 
+// 网盘推送直读当前接口仓（用户 2026-12-26 方向）：推送凭据
+// 直接读 runtime/<digest>/<configId>/db.json 里的原始
+// quarkCookie（及各盘对应键）原样使用，绕过认领副本、Swift
+// 扫描评分与多层归一——那些层按长度/键数选候选、去重拼接，
+// 送出的形态与蜘蛛读到的不一致（file/sort 401/31004）。
+// 只做蜘蛛同款最小提取：按 canonical 键名（及别名）找值，
+// 字符串原样；{cookie|token|value} 取字段；pan.<provider>.
+// config 的 JSON 字符串取其 cookie/token 字段；[{name,value}]
+// 拼回。候选选择按深度+键名精确度，不按长度（最长胜出正是
+// 选错份的来源）。找不到/读不了返回 null，调用方回退主机
+// 主机凭据，不拖垮推送。
+function rawCredentialString(raw, depth = 0) {
+  if (depth > 3) return null;
+  if (typeof raw === "string") {
+    const text = raw.trim();
+    return text && text.length <= 32 * 1024 ? text : null;
+  }
+  if (Array.isArray(raw)) {
+    const pairs = raw.flatMap(item => {
+      if (!isPlainObject(item)) return [];
+      const { name, value } = item;
+      return typeof name === "string" && typeof value === "string"
+        && name && value ? [`${name}=${value}`] : [];
+    });
+    return pairs.length ? pairs.join("; ") : null;
+  }
+  if (!isPlainObject(raw)) return null;
+  for (const key of ["cookie", "token", "value", "refreshToken"]) {
+    const value = rawCredentialString(raw[key], depth + 1);
+    if (value) return value;
+  }
+  if (typeof raw.config === "string") {
+    const text = raw.config.trim();
+    if (text.startsWith("{")) {
+      try {
+        return rawCredentialString(JSON.parse(text), depth + 1);
+      } catch { /* 非 JSON，按 cookie 串判 */ }
+    }
+    if (text.includes("=")) return text;
+  }
+  return null;
+}
+
+export async function readRawWarehouseCredentials(
+  runtimeRoot, digest, configId) {
+  if (!runtimeRoot
+      || !/^[a-f0-9]{8,128}$/.test(digest || "")
+      || !/^[a-f0-9]{8,64}$/.test(configId || "")) return null;
+  const file = path.join(runtimeRoot, digest, configId, "db.json");
+  let parsed;
+  try {
+    const info = await stat(file);
+    if (!info.isFile() || info.size > CONFIG_DB_MAX_BYTES) return null;
+    parsed = JSON.parse(await readFile(file, "utf8"));
+  } catch { return null; }
+  if (!parsed || typeof parsed !== "object") return null;
+  const best = new Map();
+  const walk = (node, depth) => {
+    if (depth > 6 || node === null || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    for (const [key, raw] of Object.entries(node)) {
+      const canonical = NORMALIZED_CREDENTIAL_ALIASES
+        .get(normalizedCredentialKey(key));
+      if (canonical) {
+        const value = rawCredentialString(raw);
+        if (value && isPlausibleCredentialValue(value, canonical)) {
+          // Exact canonical key beats alias; shallower beats
+          // deeper; first wins ties. Never longest-wins.
+          const rank = (key === canonical ? 0 : 1) * 100 + depth;
+          const existing = best.get(canonical);
+          if (!existing || rank < existing.rank) {
+            best.set(canonical, { value, rank, key });
+          }
+        }
+      }
+      if (raw && typeof raw === "object") walk(raw, depth + 1);
+    }
+  };
+  walk(parsed, 0);
+  if (best.size === 0) return null;
+  const values = {};
+  const sources = {};
+  for (const [canonical, entry] of best) {
+    values[canonical] = entry.value;
+    sources[canonical] = entry.key;
+  }
+  return { values, sources };
+}
+
 // 诊断判层只报键名：顶层键名（限量、限长、字符白名单）
 // 与抽到的凭据 canonical 键名，绝不报值。
 function topKeyNames(parsed) {

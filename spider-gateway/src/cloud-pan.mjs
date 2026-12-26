@@ -8,13 +8,24 @@ const VIDEO_EXTENSIONS = new Set(["mp4", "mkv", "mov", "m4v", "avi", "ts", "m2ts
 const AUDIO_EXTENSIONS = new Set(["mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "ape", "wma"]);
 const PAN123_DOMAINS = new Set(["123pan.com", "www.123pan.com", "123684.com", "www.123684.com", "123865.com", "www.123865.com"]);
 const QUARK_DOMAINS = new Set(["pan.quark.cn"]);
-// Cat-source shape (catvodopen quark.js, the spider Arcane/ReelFlow
-// let parse as-is): drive.quark.cn host, pr=ucpro&fr=pc only (no
-// uc_param_str), PC Electron UA, Referer without trailing slash.
-// Our earlier drive-pc + uc_param_str shape was rejected on
-// file/sort with HTTP 401 code 31004 despite a complete, freshly
-// updated cookie — a request-shape rejection, not login expiry.
-const QUARK_API_BASE = "https://drive.quark.cn/1/clouddrive/";
+// Spider shape (CatVod QuarkApi.getHeaders/api, verified against
+// the AndroidCatVodSpider source 2026-12-26): drive-pc.quark.cn
+// host, pr=ucpro&fr=pc only (no uc_param_str on file/sort),
+// PC Electron UA, Referer https://pan.quark.cn/ (trailing
+// slash), Content-Type application/json even on GET, no Accept
+// header (OkHttp default), cookie sent verbatim as stored
+// (duplicates/order preserved), __puus spliced from Set-Cookie
+// and non-200 retried with the rotated cookie. Our drive host +
+// no-slash referer + body-only content-type + normalized/
+// minimal-pair cookie shape was rejected on file/sort with
+// HTTP 401 code 31004 in every cookie form while the same
+// config-centre cookie plays via the source spider, so the
+// spider shape leads and the drive host stays as an
+// auth-rejection fallback rung (earlier drive-pc failure was
+// with uc_param_str and a pre-extraction credential, not this
+// exact shape).
+const QUARK_API_BASE = "https://drive-pc.quark.cn/1/clouddrive/";
+const QUARK_ALT_API_BASE = "https://drive.quark.cn/1/clouddrive/";
 const QUARK_QUERY = "pr=ucpro&fr=pc";
 const QUARK_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
 // UC 网盘 runs the same clouddrive backend as Quark. Request shape
@@ -27,8 +38,10 @@ const UC_DOMAINS = new Set(["drive.uc.cn", "fast.uc.cn", "drive.ucweb.com"]);
 
 const QUARK_CFG = Object.freeze({
   provider: "quark", label: "夸克", domains: QUARK_DOMAINS,
-  apiBase: QUARK_API_BASE, query: QUARK_QUERY, userAgent: QUARK_USER_AGENT,
-  referer: "https://pan.quark.cn", cookieKey: "quarkCookie",
+  apiBase: QUARK_API_BASE, apiBases: [QUARK_API_BASE, QUARK_ALT_API_BASE],
+  spiderShape: true, query: QUARK_QUERY, userAgent: QUARK_USER_AGENT,
+  referer: "https://pan.quark.cn", apiReferer: "https://pan.quark.cn/",
+  cookieKey: "quarkCookie",
   cookieDomainSuffix: "quark.cn", playFrom: "夸克网盘-普画"
 });
 const UC_CFG = Object.freeze({
@@ -198,9 +211,18 @@ function parseQuarkShare(payload, cfg = QUARK_CFG) {
 }
 
 function quarkHeaders(cookie = "", hasBody = false, cfg = QUARK_CFG) {
-  // Axios (cat source) sends content-type only with a JSON body;
-  // a bodyless GET carrying application/json is a shape the cat
-  // source never produces.
+  if (cfg.spiderShape) {
+    // QuarkApi.getHeaders verbatim: UA + Referer (trailing
+    // slash) + Content-Type on every call incl. GET + Cookie.
+    // OkHttp adds no Accept header of its own.
+    const headers = {
+      referer: cfg.apiReferer || cfg.referer,
+      "content-type": "application/json",
+      "user-agent": cfg.userAgent
+    };
+    if (cookie) headers.cookie = cookie;
+    return headers;
+  }
   const headers = {
     accept: "application/json, text/plain, */*",
     referer: cfg.referer,
@@ -218,13 +240,15 @@ function stripQuarkPuus(cookie) {
     .join("; ");
 }
 
-// Cat-source spiders send only __pus/__puus (the pair users copy
-// into the config centre). Our credential now extracts the full
-// web cookie (2026-12-26: 13-14 keys incl. _UP_* analytics and
-// ctoken) and file/sort rejects that full shape with 401/31004
-// in both full and stripped-__puus forms, while the same cookie
-// plays via the source spider. Minimal auth pair first, full
-// cookie only as fallback.
+// The spider sends the stored cookie verbatim; the pair users
+// copy into the config centre is usually just __pus/__puus, but
+// the extracted credential is the full web cookie (2026-12-26:
+// 1114 chars, 14 keys incl. ctoken/__kp). Full verbatim leads
+// (spider shape), the minimal pair is the next rung. Web
+// cookies can carry duplicated key sets (two __kp/__kps/__ktd/
+// __puus groups); first occurrence wins for the minimal pair —
+// last/longest-wins spliced a __pus from one set with a __puus
+// from another, a pair the server never issued together.
 function minimalQuarkCookie(cookie) {
   const pairs = new Map();
   for (const part of String(cookie || "").split(";")) {
@@ -232,7 +256,7 @@ function minimalQuarkCookie(cookie) {
     const eq = pair.indexOf("=");
     if (eq <= 0) continue;
     const key = pair.slice(0, eq).trim();
-    if (key === "__pus" || key === "__puus") {
+    if ((key === "__pus" || key === "__puus") && !pairs.has(key)) {
       pairs.set(key, pair);
     }
   }
@@ -268,6 +292,28 @@ export function normalizeCloudCookie(raw) {
   }
   const wrapped = cookie.match(/^[0-9a-f]{32}=((?:__pus|__puus|BDUSS)=[\s\S]+)$/i);
   if (wrapped) cookie = wrapped[1].trim();
+  // Already a clean cookie string carrying an auth key: return
+  // it verbatim (duplicates, order and values untouched), the
+  // way the spider sends the stored cookie. Pair-splitting
+  // dedupe (longest-wins per key) spliced __pus/__puus across
+  // duplicated web-cookie key sets and reordered the rest —
+  // a sent form that differs from the spider's despite the
+  // same stored credential (file/sort 401/31004, 2026-12-26).
+  // Anything dirty (newlines, JSON, empty values, non-ASCII,
+  // missing auth key) still goes through repair/rescue below.
+  if (cookie && !/[\r\n]/.test(cookie)
+      && /(?:^|;\s*)(?:__pus|__puus|BDUSS)=[^;\s]{8,}/.test(cookie)
+      && cookie.split(";").every(part => {
+        const pair = part.trim();
+        if (!pair) return false;
+        const eq = pair.indexOf("=");
+        return eq > 0
+          && /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(pair.slice(0, eq).trim())
+          && !/[^\x20-\x7e]/.test(pair)
+          && pair.slice(eq + 1).trim().length > 0;
+      })) {
+    return cookie;
+  }
   if (cookie.startsWith("{") || cookie.startsWith("[")) {
     try {
       // Cookie-jar exports ([{name,value,domain,...}]) and nested
@@ -390,13 +436,16 @@ export function normalizeCloudCookie(raw) {
     collect(new RegExp(
       `"(?:value|val)"\\s*:\\s*"([^"]{8,})"[^}]{0,200}?"(?:name|key)"\\s*:\\s*"${key}"`, "gi"));
     // "__pus":"..." / __pus=... / '__pus': '...'
+    // Value charset is "anything but a delimiter": the old
+    // allowlist truncated values containing e.g. ':'/'~'/'!'
+    // into a plausible-length but wrong credential.
     collect(new RegExp(
-      `${key}["']?\\s*[=:]\\s*["']?([A-Za-z0-9._\\-+/=%|]{8,})`, "g"));
+      `${key}["']?\\s*[=:]\\s*["']?([^\\s;"',}\\]]{8,})`, "g"));
     // Single-underscore storage keys (_pus/_puus) seen in some
     // config-centre shapes; normalize back to the real name.
     if (key.startsWith("__")) {
       collect(new RegExp(
-        `(?:^|[^_A-Za-z0-9])${key.slice(1)}["']?\\s*[=:]\\s*["']?([A-Za-z0-9._\\-+/=%|]{8,})`, "g"));
+        `(?:^|[^_A-Za-z0-9])${key.slice(1)}["']?\\s*[=:]\\s*["']?([^\\s;"',}\\]]{8,})`, "g"));
     }
     candidates.sort((a, b) => b.length - a.length);
     if (candidates.length) seen.set(key, `${key}=${candidates[0]}`);
@@ -441,19 +490,39 @@ export function credentialShapeFingerprint(raw) {
 
 export function credentialDiagnostic(cookie) {
   const value = String(cookie || "");
-  const keys = value.split(";")
-    .map(part => part.split("=")[0].trim()).filter(Boolean);
+  const pairs = value.split(";").map(part => part.trim()).filter(Boolean)
+    .map(part => {
+      const eq = part.indexOf("=");
+      return eq > 0
+        ? [part.slice(0, eq).trim(), part.slice(eq + 1)] : [part, ""];
+    });
+  const keys = pairs.map(([key]) => key).filter(Boolean);
+  // Auth-key value lengths + duplicate keys (never values):
+  // truncation/splicing across duplicated key sets is only
+  // visible this way when file/sort still rejects every form.
+  const authLengths = ["__pus", "__puus", "BDUSS"]
+    .map(key => {
+      const found = pairs.filter(([name]) => name === key);
+      return found.length
+        ? `${key}长${found.map(([, v]) => v.length).join("/")}` : "";
+    }).filter(Boolean).join(" ");
+  const duplicates = [...new Set(keys.filter(
+    (key, index) => keys.indexOf(key) !== index))];
   return `凭据长 ${value.length}，键 ${keys.length}`
-    + (keys.length ? `（${keys.join(",")}）` : "");
+    + (keys.length ? `（${keys.join(",")}）` : "")
+    + (authLengths ? ` ${authLengths}` : "")
+    + (duplicates.length ? ` 重复键[${duplicates.join(",")}]` : "");
 }
 
 function updateQuarkCookie(credentials, response, cfg = QUARK_CFG) {
-  if (!credentials?.[cfg.cookieKey]) return;
   const setCookie = typeof response.headers.getSetCookie === "function"
     ? response.headers.getSetCookie().join(";")
     : response.headers.get("set-cookie") || "";
-  const refreshed = setCookie.match(/(?:^|[;,]\s*)__puus=([^;,\s]+)/)?.[1];
-  if (!refreshed) return;
+  // [^;\s] not [^;,\s]: a comma inside the value must not
+  // truncate the rotated __puus.
+  const refreshed = setCookie.match(/(?:^|[;,]\s*)__puus=([^;\s]+)/)?.[1];
+  if (!refreshed) return "";
+  if (!credentials?.[cfg.cookieKey]) return refreshed;
   // Rotation is best-effort: never let a credential-store write fail an
   // otherwise successful API call.
   try {
@@ -466,6 +535,15 @@ function updateQuarkCookie(credentials, response, cfg = QUARK_CFG) {
       credentials[cfg.cookieKey] = `${credentials[cfg.cookieKey]}; __puus=${refreshed}`;
     }
   } catch { /* Keep the pre-rotation cookie for this request. */ }
+  return refreshed;
+}
+
+function withRefreshedPuus(cookie, refreshed) {
+  if (/(?:^|;\s*)__puus=[^;]*/.test(cookie)) {
+    return cookie.replace(/(?:^|;\s*)__puus=[^;]*/,
+      (value) => `${value.startsWith(";") ? "; " : ""}__puus=${refreshed}`);
+  }
+  return cookie ? `${cookie}; __puus=${refreshed}` : `__puus=${refreshed}`;
 }
 
 function quarkStepName(pathValue, cfg = QUARK_CFG) {
@@ -497,50 +575,67 @@ async function quarkJSON(pathValue, {
     credentials[cfg.cookieKey] = normalizeCloudCookie(credentials[cfg.cookieKey]);
   }
   const cookie = credentials?.[cfg.cookieKey] || "";
-  const shapeNote = /(?:^|;\s*)__(?:pus|puus)=/.test(cookie)
-    ? "" : `，${rawShape}`;
-  // Cat-source shape first (minimal __pus/__puus pair, see
-  // minimalQuarkCookie). __puus is a short-lived signature
-  // rotated via Set-Cookie and only kept in-process
-  // (server.mjs override), so after an app restart the stored
-  // __puus may be stale while __pus is still good; one
-  // stripped-__puus retry lets the server issue a fresh one.
-  // All forms rejected = request rejected, reported with
-  // diagnostics, not as login expiry.
+  const sourceNote = credentials?.__credentialSource
+    ? `，${credentials.__credentialSource}` : "";
+  const shapeNote = sourceNote
+    + (/(?:^|;\s*)__(?:pus|puus)=/.test(cookie)
+      ? "" : `，${rawShape}`);
+  // Ladder, auth-rejection only: spider shape first (drive-pc
+  // host + full cookie verbatim, exactly what QuarkApi sends),
+  // then minimal pair, then stripped __puus (__puus is a
+  // short-lived signature rotated via Set-Cookie and only kept
+  // in-process, so after an app restart the stored one may be
+  // stale while __pus is still good; stripped lets the server
+  // issue a fresh one), then the same cookie forms on the
+  // drive host. A Set-Cookie __puus issued by a rejected
+  // response is retried immediately in the same form (spider
+  // retries non-200 with the rotated cookie; our precomputed
+  // forms used to keep sending the stale one). All rungs
+  // rejected = request rejected, reported with diagnostics,
+  // not as login expiry.
   const stripped = stripQuarkPuus(cookie);
   const minimal = minimalQuarkCookie(cookie);
+  const cookieForms = [
+    [cookie, "全量"],
+    [minimal, "最小对"],
+    [stripQuarkPuus(minimal), "去__puus"],
+    [stripped, "全量去__puus"]
+  ];
   const forms = [];
-  const addForm = (formCookie, label) => {
+  const addForm = (formCookie, label, apiBase) => {
     if (formCookie
-        && !forms.some(form => form.cookie === formCookie)) {
-      forms.push({ cookie: formCookie, label });
+        && !forms.some(form => form.cookie === formCookie
+          && form.apiBase === apiBase)) {
+      forms.push({ cookie: formCookie, label, apiBase });
     }
   };
-  // Minimal __pus/__puus pair first (cat-source shape); the
-  // full web cookie is the shape file/sort just rejected
-  // 401/31004, kept only as a last fallback.
-  addForm(minimal, "猫源形态");
-  addForm(stripQuarkPuus(minimal), "去__puus");
-  addForm(cookie, "全量cookie");
-  addForm(stripped, "全量去__puus");
-  if (forms.length === 0) forms.push({ cookie, label: "猫源形态" });
+  for (const apiBase of cfg.apiBases || [cfg.apiBase]) {
+    const host = new URL(apiBase).hostname.replace(/\.quark\.cn$/, "");
+    for (const [formCookie, label] of cookieForms) {
+      addForm(formCookie, `${host}·${label}`, apiBase);
+    }
+  }
+  if (forms.length === 0) {
+    forms.push({ cookie, label: "无凭据", apiBase: cfg.apiBase });
+  }
   // Share token/detail are public reads (verified anonymous);
   // a stored cookie fetch rejects outright (bare TypeError,
   // e.g. oversized/invalid header in NodeMobile) must not block
   // listing a public share. Anonymous is only reached on that
   // TypeError, never as an auth fallback for save/play.
   const shareRead = ["share/sharepage/token", "share/sharepage/detail"].includes(step);
-  if (shareRead && cookie) forms.push({ cookie: "", label: "匿名分享读取", anonymousRetry: true });
+  if (shareRead && cookie) forms.push({ cookie: "", label: "匿名分享读取", apiBase: cfg.apiBase, anonymousRetry: true });
   const tried = [];
   for (let formIndex = 0; formIndex < forms.length; formIndex += 1) {
     const form = forms[formIndex];
     let response;
+    let refreshedPuus = "";
     let anonymousRetry = false;
     // The reference spider retries HTTP 429 (Quark rate-limits bursts
     // such as detail→save→task→play) instead of failing outright.
     for (let attempt = 0; ; attempt += 1) {
       try {
-        response = await fetchValue(new URL(relativePath, cfg.apiBase), {
+        response = await fetchValue(new URL(relativePath, form.apiBase || cfg.apiBase), {
           method,
           redirect: "error",
           signal: AbortSignal.timeout(15_000),
@@ -560,7 +655,7 @@ async function quarkJSON(pathValue, {
           .replace(/[A-Za-z0-9_+/=-]{40,}/g, "***").slice(0, 120);
         throw new Error(`${cfg.label}${step}请求网络错误：${error?.name || "fetch"}${cause ? `（${cause}）` : ""}`);
       }
-      updateQuarkCookie(credentials, response, cfg);
+      refreshedPuus = updateQuarkCookie(credentials, response, cfg) || refreshedPuus;
       if (response.status !== 429 || attempt >= 2) break;
       await response.body?.cancel().catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -581,6 +676,10 @@ async function quarkJSON(pathValue, {
     if (credentials && typeof credentials === "object") {
       const steps = Array.isArray(credentials.__cloudPanSteps)
         ? credentials.__cloudPanSteps : [];
+      if (credentials.__credentialSource
+          && !steps.some(step => step.startsWith("凭据来源"))) {
+        steps.push(`凭据来源 ${credentials.__credentialSource}`);
+      }
       steps.push(`${cfg.label}${step} HTTP ${response.status}`
         + `${failureCode !== undefined ? ` code ${failureCode}` : ""}`
         + ` ${form.label} ${credentialDiagnostic(form.cookie)}`);
@@ -591,11 +690,26 @@ async function quarkJSON(pathValue, {
     }
     const authRejected = [401, 403].includes(response.status)
       || QUARK_AUTH_CODES.includes(Number(failureCode));
-    if (authRejected && formIndex + 1 < forms.length
-        && !forms[formIndex + 1].anonymousRetry) {
-      tried.push(`${form.label} HTTP ${response.status}`
-        + `${failureCode !== undefined ? ` code ${failureCode}` : ""}`);
-      continue;
+    if (authRejected) {
+      // Server issued a fresh __puus on the rejected response:
+      // retry this exact form with it before the next rung.
+      if (refreshedPuus && !form.refreshedRetry
+          && !form.cookie.includes(`__puus=${refreshedPuus}`)) {
+        const retryCookie = withRefreshedPuus(form.cookie, refreshedPuus);
+        if (!forms.some(candidate => candidate.cookie === retryCookie
+            && candidate.apiBase === form.apiBase)) {
+          forms.splice(formIndex + 1, 0, {
+            cookie: retryCookie, label: `${form.label}+新__puus`,
+            apiBase: form.apiBase, refreshedRetry: true
+          });
+        }
+      }
+      if (formIndex + 1 < forms.length
+          && !forms[formIndex + 1].anonymousRetry) {
+        tried.push(`${form.label} HTTP ${response.status}`
+          + `${failureCode !== undefined ? ` code ${failureCode}` : ""}`);
+        continue;
+      }
     }
     const triedNote = tried.length ? `，已试${tried.join("/")}` : "";
     if (!response.ok) {

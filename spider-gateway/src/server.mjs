@@ -2,7 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import { asGatewayError, GatewayError } from "./errors.mjs";
 import { JarCache } from "./jar-cache.mjs";
-import { CatVodManager } from "./catvod-manager.mjs";
+import { CatVodManager, readRawWarehouseCredentials } from "./catvod-manager.mjs";
 import { NodeBundleCache } from "./node-bundle-cache.mjs";
 import { validateCatalogRequest, validateInvokeRequest } from "./request.mjs";
 import { WorkerManager } from "./worker-manager.mjs";
@@ -178,9 +178,41 @@ export function createGateway(config, dependencies = {}) {
 
       const invoke = validateInvokeRequest(body);
       // 接口隔离：cloudConfig 随请求刷新为当前接口凭据，
-      // 换接口后内置网盘不再吃上一接口的 cookie。
+      // 换接口后内置网盘不再吃上一接口的 cookie。invoke
+      // 未带 cloudConfig 时回退 bridge 刷新的 config 值。
+      const hostCloudConfig = invoke.cloudConfig ?? config.cloudConfig ?? {};
+      // 网盘推送直读当前接口仓（用户 2026-12-26）：凭据直接
+      // 读 runtime/<digest>/<configId>/db.json 原始值原样用，
+      // 绕过认领副本/Swift 扫描评分/多层归一。直读不到才
+      // 用主机 cloudConfig。对照只报长度/键名，绝不报值。
+      let rawWarehouse = null;
+      if (invoke.configId && invoke.site.jar
+          && ["player", "detail"].includes(invoke.action)) {
+        try {
+          const { digest } = await nodeBundleCache.resolve(invoke.site.jar);
+          rawWarehouse = await readRawWarehouseCredentials(
+            config.nodeBundleRuntimeDir, digest, invoke.configId);
+        } catch { /* 直读失败回退主机凭据 */ }
+      }
       const requestCredentials = credentialsSnapshot(
-        invoke.configId, invoke.cloudConfig);
+        invoke.configId,
+        rawWarehouse ? { ...hostCloudConfig, ...rawWarehouse.values }
+          : hostCloudConfig);
+      if (rawWarehouse) {
+        const shape = (value) => {
+          const text = String(value || "");
+          const keys = text.split(";")
+            .map(part => part.split("=")[0].trim()).filter(Boolean);
+          return `长${text.length}键${keys.length}`
+            + (keys.length ? `[${keys.join(",")}]` : "");
+        };
+        requestCredentials.__credentialSource = "直读仓db.json "
+          + Object.entries(rawWarehouse.values).map(([key, value]) =>
+            `${key}(${rawWarehouse.sources[key]})原始${shape(value)}`
+            + ` 主机${shape(hostCloudConfig[key])}`
+            + (value === hostCloudConfig[key] ? " 同值" : " 异值")
+          ).join("；");
+      }
       if (invoke.action === "player" && invoke.arguments.verifyResource === true
         && requiresPlaybackConfirmation(invoke.site, invoke.arguments)) {
         sendJSON(response, 200, { verification: "needs-playback", parse: 1, url: "" });

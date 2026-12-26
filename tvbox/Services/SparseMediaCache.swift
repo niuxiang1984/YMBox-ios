@@ -4661,6 +4661,37 @@ final class SparseMediaCache: @unchecked Sendable {
         // 按需拉取 fetchBlock 不受此限。
         let fraction = Self.clampedPrefetchFraction(
             rawFraction, range: range)
+        // 极速真单拉：正式预缓存不再做第二拉取者
+        // （旧版首帧后 4 路并发拉分片+失败重试+
+        // 补洞轮，与引擎生产者并发抢同一签名上游；
+        // 同片单飞只合并在途，失败后引擎/预缓存
+        // 轮流重拉）。只登记锚点/范围供缓存条按
+        // 引擎已落盘分片画条，不启拉取任务；下一集
+        // 预载走片尾窗兜底，地址更新鲜。引擎经
+        // 代理拉的分片照常落盘复用。
+        if ctx.isHLS,
+           PrebufferCacheService.isQuarkFastURL(ctx.upstream)
+            || (proxyURL.map {
+                PrebufferCacheService.isQuarkFastURL($0)
+            } ?? false) {
+            lock.lock()
+            continuousAnchor[key] = fraction
+            prefetchRanges[key] = range
+            lastReportedFraction[key] = rawFraction
+            lastPrefetchRequest = (proxyURL, fraction,
+                                   playing, range)
+            let state = "极速真单拉 正式预缓存停拉 引擎单拉落盘"
+            let changed = prefetchState != state
+            prefetchState = state
+            let runningSameKey = prefetchKey == key
+                && prefetchTask != nil
+            lock.unlock()
+            if runningSameKey {
+                cancelPrefetch(reason: "极速真单拉")
+            }
+            if changed { log(state) }
+            return
+        }
         lock.lock()
         if durationSeconds > 0 {
             prefetchDurationSeconds = durationSeconds

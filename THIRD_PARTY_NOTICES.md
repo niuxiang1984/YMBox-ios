@@ -2,10 +2,10 @@
 
 TVBox-Swift uses third-party components that keep their own licenses:
 
-- **AetherEngine / FFmpeg** — AetherEngine 7.82.0 (LGPL-3.0 with an
+- **AetherEngine / FFmpeg** — AetherEngine 7.86.0 (LGPL-3.0 with an
   App Store exception) is the playback kernel on this branch, replacing
   KSPlayer 2.3.4. FFmpeg is embedded as a dynamic framework. Source and
-  license: <https://github.com/superuser404notfound/AetherEngine/tree/7.82.0>.
+  license: <https://github.com/superuser404notfound/AetherEngine/tree/7.86.0>.
   Distributors of an App/IPA are responsible for meeting the LGPL
   requirements.
 - **Node.js** — the macOS packaging step embeds an official Node.js runtime.

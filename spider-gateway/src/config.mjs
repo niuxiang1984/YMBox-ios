@@ -91,7 +91,9 @@ export function loadConfig(overrides = {}) {
     nodeBundleAllowPrivateNetwork: boolean("CATVOD_BUNDLE_ALLOW_PRIVATE_NETWORK", false),
     nodeBundleMaxBytes: integer("CATVOD_BUNDLE_MAX_BYTES", 16 * 1024 * 1024),
     nodeBundleDownloadTimeoutMs: integer("CATVOD_BUNDLE_DOWNLOAD_TIMEOUT_MS", 30_000),
-    nodeBundleRuntimeDir: path.resolve(process.env.CATVOD_RUNTIME_DIR || "spider-gateway/data/runtime"),
+    nodeBundleRuntimeDir: overrides.nodeBundleRuntimeDir
+      ? path.resolve(overrides.nodeBundleRuntimeDir)
+      : path.resolve(process.env.CATVOD_RUNTIME_DIR || "spider-gateway/data/runtime"),
     localBundleDir: process.env.CATVOD_LOCAL_BUNDLE_DIR
       ? path.resolve(process.env.CATVOD_LOCAL_BUNDLE_DIR)
       : undefined,

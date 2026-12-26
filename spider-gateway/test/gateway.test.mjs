@@ -827,6 +827,16 @@ test("cookie normalization splits newline-joined pairs and never returns a heade
   assert.match(
     normalize("lastValid=https://pan.quark.cn; _pus=pus-value-123456"),
     /__pus=pus-value-123456/);
+  // Clean cookie verbatim: duplicated key sets/order/values
+  // untouched (spider sends stored cookie as-is).
+  const duplicated = "__kp=a; __puus=puus-first-value; "
+    + "__pus=pus-value-123456; __kp=b-longer; __puus=puus-second-longer";
+  assert.equal(normalize(duplicated), duplicated);
+  // Rescue value charset: ':'/'~' inside a value must not
+  // truncate it into a plausible-length wrong credential.
+  assert.match(
+    normalize('lastValid=https://pan.quark.cn\\n{\\"__pus\\":\\"pus:value~123456\\"}'),
+    /__pus=pus:value~123456/);
   // Shape fingerprint: structure/key names only, no values.
   const fingerprint = cloudPanTestSupport.credentialShapeFingerprint(
     JSON.stringify({ lastValid: "https://pan.quark.cn", blob: "secret-value" }));

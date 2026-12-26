@@ -53,11 +53,12 @@ test("Missing Quark Cookie produces an actionable authentication error without e
 test("Expired Quark Cookie is distinguished from missing credentials", async () => {
   await assert.rejects(resolveCatVodCloudPlayer({ id: encode(descriptor()) },
     { quarkCookie: "__pus=fixture-expired-value" }, async (url, options) => {
-      assert.equal(new URL(url).hostname, "drive.quark.cn");
+      assert.ok(["drive-pc.quark.cn", "drive.quark.cn"]
+        .includes(new URL(url).hostname));
       assert.equal(options.headers.cookie, "__pus=fixture-expired-value");
       return Response.json({ code: 31004 }, { status: 401 });
     }), { code: "CLOUD_AUTH_REQUIRED",
-      message: /夸克请求被拒（share\/sharepage\/detail HTTP 401，code 31004，凭据长/ });
+      message: /夸克请求被拒（share\/sharepage\/detail HTTP 401，code 31004，已试drive-pc·全量 HTTP 401 code 31004，凭据长/ });
 });
 
 test("Quark playback failures do not return upstream private diagnostics", async () => {
@@ -241,7 +242,7 @@ test("Quark cookie wrapped by engine scan (<md5>=__pus=...) is unwrapped before 
       ].includes(options.headers.cookie));
       return new Response(null, { status: 401 });
     }), { code: "CLOUD_AUTH_REQUIRED",
-      message: /share\/sharepage\/detail HTTP 401，已试猫源形态 HTTP 401，凭据长 \d+，键 2（__pus,__puus）/ });
+      message: /share\/sharepage\/detail HTTP 401，已试drive-pc·全量 HTTP 401\/drive-pc·去__puus HTTP 401\/drive·全量 HTTP 401，凭据长 \d+，键 2（__pus,__puus） __pus长\d+ __puus长\d+/ });
 });
 
 test("Baidu verify runs despite stale BDCLND, errno 112 refetches sign, dlink uses client UA", async () => {
@@ -286,13 +287,14 @@ test("Quark stale __puus recovers via stripped-cookie retry and drops it", async
     credentials, async (url, options) => {
       const text = String(url);
       assert.match(options.headers["user-agent"], /quark-cloud-drive\/2\.5\.20/);
-      // Cat-source shape: drive host, pr/fr only, referer without
-      // trailing slash, content-type only on requests with a body.
-      assert.equal(new URL(text).hostname, "drive.quark.cn");
+      // Spider shape (QuarkApi.getHeaders): drive-pc host,
+      // pr/fr only, referer with trailing slash, content-type
+      // on every call incl. GET, no Accept header.
+      assert.equal(new URL(text).hostname, "drive-pc.quark.cn");
       assert.doesNotMatch(text, /uc_param_str=/);
-      assert.equal(options.headers.referer, "https://pan.quark.cn");
-      assert.equal(options.headers["content-type"],
-        options.body === undefined ? undefined : "application/json");
+      assert.equal(options.headers.referer, "https://pan.quark.cn/");
+      assert.equal(options.headers["content-type"], "application/json");
+      assert.equal(options.headers.accept, undefined);
       if (text.includes("/share/sharepage/detail")) {
         return Response.json({ data: { list: [{ fid: "fixture-file",
           share_fid_token: "fixture-fresh-token", file_name: "movie.mp4",
@@ -325,11 +327,12 @@ test("Quark stale __puus recovers via stripped-cookie retry and drops it", async
   assert.equal(credentials.quarkCookie, "__pus=fixture-cookie-value");
 });
 
-test("Quark full web cookie is reduced to the __pus/__puus pair first", async () => {
-  // 2026-12-26: extracted credential carried 13-14 web keys
-  // (_UP_* analytics, ctoken, __kp...) and file/sort rejected
-  // the full shape 401/31004; cat-source spiders send only the
-  // auth pair. Every authenticated call must lead with it.
+test("Quark full web cookie goes verbatim first, minimal pair is next rung", async () => {
+  // 2026-12-26: extracted credential carried 14 web keys and
+  // file/sort rejected every form on the drive host while the
+  // spider (drive-pc, cookie verbatim) plays. Spider shape
+  // leads: full cookie as stored; minimal pair only after an
+  // auth rejection.
   const full = "_UP_FIXTURE_=1; ctoken=fixture-ctoken; "
     + "__pus=fixture-cookie-value; __kp=fixture-kp; "
     + "__uid=fixture-uid; __puus=fixture-puus-value";
@@ -365,8 +368,9 @@ test("Quark full web cookie is reduced to the __pus/__puus pair first", async ()
       throw new Error(`unexpected ${text}`);
     });
   assert.equal(result.url, "https://dl.quark.cn/movie.mp4");
-  assert.ok(sortCookies.length > 0);
-  assert.equal(sortCookies[0],
+  assert.ok(sortCookies.length > 1);
+  assert.equal(sortCookies[0], full);
+  assert.equal(sortCookies[1],
     "__pus=fixture-cookie-value; __puus=fixture-puus-value");
 });
 
@@ -401,4 +405,97 @@ test("Baidu tplconfig errno 2 on every shape is playback failure, not login expi
     async () => Response.json({ errno: 2, data: {} })),
     { code: "CLOUD_PLAYBACK_FAILED",
       message: /tplconfig HTTP 200，errno 2，verify|已试surl HTTP 200 errno 2\/去BDUSS HTTP 200 errno 2\/shareid\+uk HTTP 200 errno 2\/surl异形 HTTP 200 errno 2/ });
+});
+
+test("Quark duplicated web-cookie key sets stay verbatim, minimal pair takes first set", async () => {
+  // Web cookie shape: two __kp/__kps/__ktd/__puus groups.
+  // Longest/last-wins dedupe spliced pairs across groups;
+  // verbatim full first, minimal pair from the first group.
+  const full = "__kp=kp-one; __kps=kps-one; __ktd=ktd-one; "
+    + "__pus=pus-first-value; __puus=puus-first-value; "
+    + "__kp=kp-two-longer; __kps=kps-two; __ktd=ktd-two; "
+    + "__puus=puus-second-value-longer; ctoken=fixture-ctoken";
+  const sortCookies = [];
+  const result = await resolveCatVodCloudPlayer({ id: encode(descriptor()) },
+    { quarkCookie: full }, async (url, options) => {
+      const text = String(url);
+      if (text.includes("/share/sharepage/detail")) {
+        return Response.json({ data: { list: [{ fid: "fixture-file",
+          share_fid_token: "fixture-file-token", file_name: "movie.mp4",
+          size: 10 * 1024 * 1024 }] } });
+      }
+      if (text.includes("/file/sort")) {
+        sortCookies.push(options.headers.cookie);
+        if (options.headers.cookie.includes("ctoken")) {
+          return Response.json({ code: 31004 }, { status: 401 });
+        }
+        return Response.json({ data: { list: [] } });
+      }
+      if (new URL(text).pathname.endsWith("/file")) {
+        return Response.json({ data: { fid: "fixture-dir" } });
+      }
+      if (text.includes("/share/sharepage/save")) {
+        return Response.json({ data: { task_id: "fixture-task" } });
+      }
+      if (text.includes("/task")) {
+        return Response.json({ data: { save_as: { save_as_top_fids: ["saved-file"] } } });
+      }
+      if (text.includes("/file/download")) {
+        return Response.json({ data: [{ fid: "saved-file",
+          download_url: "https://dl.quark.cn/movie.mp4" }] });
+      }
+      throw new Error(`unexpected ${text}`);
+    });
+  assert.equal(result.url, "https://dl.quark.cn/movie.mp4");
+  assert.equal(sortCookies[0], full);
+  assert.equal(sortCookies[1],
+    "__pus=pus-first-value; __puus=puus-first-value");
+});
+
+test("Quark auth rejection retries same form with Set-Cookie fresh __puus, then drive host", async () => {
+  const attempts = [];
+  const result = await resolveCatVodCloudPlayer({ id: encode(descriptor()) },
+    { quarkCookie: "__pus=fixture-cookie-value; __puus=stale-puus" },
+    async (url, options) => {
+      const text = String(url);
+      const host = new URL(text).hostname;
+      if (text.includes("/share/sharepage/detail")) {
+        return Response.json({ data: { list: [{ fid: "fixture-file",
+          share_fid_token: "fixture-file-token", file_name: "movie.mp4",
+          size: 10 * 1024 * 1024 }] } });
+      }
+      if (text.includes("/file/sort")) {
+        attempts.push(`${host} ${options.headers.cookie}`);
+        if (host === "drive-pc.quark.cn"
+            && options.headers.cookie.includes("__puus=stale-puus")) {
+          return new Response(JSON.stringify({ code: 31004 }), {
+            status: 401,
+            headers: { "content-type": "application/json",
+              "set-cookie": "__puus=fresh-puus-value; Path=/; HttpOnly" } });
+        }
+        if (host === "drive-pc.quark.cn") {
+          return Response.json({ code: 31004 }, { status: 401 });
+        }
+        return Response.json({ data: { list: [] } });
+      }
+      if (new URL(text).pathname.endsWith("/file")) {
+        return Response.json({ data: { fid: "fixture-dir" } });
+      }
+      if (text.includes("/share/sharepage/save")) {
+        return Response.json({ data: { task_id: "fixture-task" } });
+      }
+      if (text.includes("/task")) {
+        return Response.json({ data: { save_as: { save_as_top_fids: ["saved-file"] } } });
+      }
+      if (text.includes("/file/download")) {
+        return Response.json({ data: [{ fid: "saved-file",
+          download_url: "https://dl.quark.cn/movie.mp4" }] });
+      }
+      throw new Error(`unexpected ${text}`);
+    });
+  assert.equal(result.url, "https://dl.quark.cn/movie.mp4");
+  // Fresh __puus retried immediately on drive-pc before the
+  // stripped/drive rungs; drive host eventually succeeds.
+  assert.match(attempts[1], /drive-pc\.quark\.cn .*__puus=fresh-puus-value/);
+  assert.ok(attempts.some(attempt => attempt.startsWith("drive.quark.cn ")));
 });

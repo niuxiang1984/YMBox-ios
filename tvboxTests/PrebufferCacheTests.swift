@@ -556,6 +556,53 @@ extension PrebufferCacheTests {
             .isQuarkFastURL(spiderProxy))
     }
 
+    func testQuarkPlaylistSingleFlightNeverSelfPulls() {
+        typealias Action =
+            PrebufferCacheService.PlaylistSingleFlightAction
+        func action(quark: Bool, waited: Double,
+                    inFlight: Bool,
+                    failed: Bool = false) -> Action {
+            PrebufferCacheService
+                .playlistSingleFlightAction(
+                    quarkFast: quark,
+                    waitedSeconds: waited,
+                    inFlight: inFlight, hasCache: false,
+                    previouslyFailed: failed)
+        }
+        // 首拉者 claim；后到者等满旧 5 秒仍等，
+        // 不兜底自拉第二遍上游。
+        XCTAssertEqual(action(quark: true, waited: 0,
+                              inFlight: false),
+                       .claimFetch)
+        XCTAssertEqual(action(quark: true, waited: 5,
+                              inFlight: true),
+                       .wait)
+        XCTAssertEqual(action(quark: true, waited: 19,
+                              inFlight: true),
+                       .wait)
+        // 首拉结束无缓存/已登记失败：共享失败。
+        XCTAssertEqual(action(quark: true, waited: 6,
+                              inFlight: false),
+                       .sharedFailure)
+        XCTAssertEqual(action(quark: true, waited: 0,
+                              inFlight: false,
+                              failed: true),
+                       .sharedFailure)
+        XCTAssertEqual(action(quark: true, waited: 21,
+                              inFlight: true),
+                       .sharedFailure)
+        // 非极速保持旧口径：等满 5 秒兜底自拉。
+        XCTAssertEqual(action(quark: false, waited: 4,
+                              inFlight: true),
+                       .wait)
+        XCTAssertEqual(action(quark: false, waited: 5,
+                              inFlight: true),
+                       .fallbackFetch)
+        XCTAssertEqual(action(quark: false, waited: 6,
+                              inFlight: false),
+                       .claimFetch)
+    }
+
     func testQuarkSegGatewayRouting() {
         // 实验单变量：只换极速分片拉取执行者，
         // playlist 仍宿主拉、非夸克分片不动。

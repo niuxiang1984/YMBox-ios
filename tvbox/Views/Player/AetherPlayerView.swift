@@ -15,12 +15,22 @@ import AppKit
 
 // MARK: - AetherEngine 内核（ae-trial 分支，替换 KSPlayer 2.3.4）
 //
-// AetherEngine 7.85.0：全 app 单例引擎（官方口径 one engine per
+// AetherEngine 7.86.0：全 app 单例引擎（官方口径 one engine per
 // app），内联/全屏/直播/下载共用同一引擎，控制器以 ownership
 // 区分当前会话。失败口径：单发直连，不照搬 KS 三级重试梯队/
 // 8 秒看门狗（重复消费一次性地址）；失败明确报错 + 诊断
 // （state/errorInfo.kind/videoRoute），自动换线回调保留。
 // 倍速上限 2x（AE 视频 maxSupportedRate，长按倍速同钳）。
+// 7.86 适配（2026-12-26 查 changelog+两 tag 公开 API diff）：
+// 公开面只增不删（PictureInPictureSession/prewarm
+// startPosition/upscalerHoldsSoftwarePath 等新增），我们用
+// 的 LoadOptions 字段（prepare/shares/nativeRemoteHLS/
+// sessionCache/forwardBufferSegments）与 prewarm/isPrewarmed
+// 签名未变，无代码适配。PiP 新语义：自有控制器宿主 load
+// 不再清 pictureInPictureActive、留到 stop()，关窗宿主须
+// 自清——我们 didStop/failed/teardown 均清、激活期不重建
+// 控制器，相容且切集保窗受益；PictureInPictureSession
+// 暂不接（现链真机已验，换窗管理另行拍板）。
 
 #if canImport(AetherEngine)
 
@@ -1777,11 +1787,15 @@ final class AetherPlayerSessionController: ObservableObject {
         // 推断类型同备机口径。
         options.sharesSourceBytes =
             subtitlePolicy.sharesSourceBytes
+        // 极速真单拉：字幕侧 reader 不开第二读
+        // （提前量 0 真关、尾预取关；偏好语言仍
+        // 下发保轨列表，sharesSourceBytes 保留）。
         options.sourceTailPrefetchBytes =
-            subtitlePolicy.sourceTailPrefetchBytes == nil
+            quarkFast
+            || subtitlePolicy.sourceTailPrefetchBytes == nil
             ? nil : 512 * 1024
         engine.maximumSubtitleOffsetSeconds =
-            subtitlePolicy.advanceSeconds
+            quarkFast ? 0 : subtitlePolicy.advanceSeconds
         subtitleAutoNote = subtitleWanted
             ? "自动选轨 已触发(按剧记忆开,下发偏好语言)"
             : "自动选轨 未开(偏好已下发只为出轨列表,自动选上即拦截)"
@@ -2303,7 +2317,8 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     private func startCachePrefetch(forceRestart: Bool = false) {
-        // 极速旧链：正式预缓存/缓存条保留。
+        // 极速真单拉：startPrefetch 内停拉只登记
+        // 锚点，缓存条按引擎落盘分片画。
         guard !currentIsLive, durationSeconds > 0,
               firstFrameRecordedGeneration == loadGeneration
         else { return }
@@ -2749,9 +2764,15 @@ final class AetherPlayerSessionController: ObservableObject {
                 PrebufferCacheService.isHLSContent($0)
             } ?? false
             if cgImage == nil, isHLS {
+                // 极速真单拉：预览只读已落盘分片，
+                // 未落盘不现拉一片做第二拉取者。
+                let quarkFastPreview = proxyURL.map {
+                    PrebufferCacheService.isQuarkFastURL($0)
+                } ?? false
                 if let plan = SparseMediaCache.shared
                     .hlsSegmentPreviewPlan(
-                        proxyURL: proxyURL, fraction: fraction) {
+                        proxyURL: proxyURL, fraction: fraction),
+                   !quarkFastPreview || plan.landed {
                     let content = SparseMediaCache
                         .singleSegmentPreviewPlaylist(
                             upstream: plan.upstream,
@@ -2761,7 +2782,8 @@ final class AetherPlayerSessionController: ObservableObject {
                     if let previewURL = await PrebufferCacheService
                         .shared.previewPlaylistURL(
                             content: content,
-                            headers: plan.headers),
+                            headers: plan.headers,
+                            quarkFast: quarkFastPreview),
                        let url = URL(string: previewURL) {
                         let result = await Self
                             .singleSegmentPlayerThumbnail(
@@ -2957,8 +2979,13 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 需求窗；失败静默，下次拖到再现抽。
     private func prewarmCollectionPreviewNeighbors(
         around seconds: Double) async {
+        // 极速真单拉：邻桶预热会现拉未落盘分片，
+        // 整段跳过（拖到已落盘段仍可取帧）。
         guard !collectionPreviewPrewarmInFlight,
-              durationSeconds > 0 else { return }
+              durationSeconds > 0,
+              !(currentURLString.map {
+                  PrebufferCacheService.isQuarkFastURL($0)
+              } ?? false) else { return }
         collectionPreviewPrewarmInFlight = true
         defer { collectionPreviewPrewarmInFlight = false }
         for delta in [10.0, -10.0, 20.0, -20.0] {
@@ -3123,9 +3150,13 @@ final class AetherPlayerSessionController: ObservableObject {
         // 一般可复用，失败只回 nil 不影响正式播放；此前
         // 只认回环，这类线远段预览恒无图。远程直链仍不
         // 开（一次性 token 风险）。
-        let eligible = url.isFileURL
+        // 极速真单拉：抽帧器二 demuxer 不开
+        // playlist/分片二连接。
+        let eligible = !PrebufferCacheService
+                .isQuarkFastURL(urlString)
+            && (url.isFileURL
             || PrebufferCacheService.isLoopbackHost(url.host)
-            || PrebufferCacheService.isHLSContent(urlString)
+            || PrebufferCacheService.isHLSContent(urlString))
         guard eligible else { return nil }
         if frameExtractorURLString == urlString,
            let frameExtractor {
@@ -3898,7 +3929,7 @@ final class AetherPlayerSessionController: ObservableObject {
         地址 \(AppDiagnosticStore.maskedURL(urlString))
         起播 \(startupProfileNote) · progressiveSegmentDelivery=开 · forwardBufferSegments=6
         分段 \(AppDiagnosticStore.shared.startupTimingNote.isEmpty ? "解析段未记录（直连/下载/直播）" : AppDiagnosticStore.shared.startupTimingNote) · load调用→load返回 \(loadMs.map { "\($0)ms" } ?? "首帧先于load返回") · load返回→首帧 \(afterLoadMs.map { "\($0)ms" } ?? "—") · load→首帧 \(elapsedMs)ms
-        AetherEngine 7.85.0 · videoRoute=\(engine.map { "\($0.videoRoute.rawValue)" } ?? "无") · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无") · 尺寸 \(Int(videoSize.width))x\(Int(videoSize.height))
+        AetherEngine \(AetherEngine.version) · videoRoute=\(engine.map { "\($0.videoRoute.rawValue)" } ?? "无") · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无") · 尺寸 \(Int(videoSize.width))x\(Int(videoSize.height))
         \(nativeFallbackNote.isEmpty ? "原生HLS回退 未触发" : nativeFallbackNote + " · 回退后首帧成功")
         """
         // 首帧已出，补算被起播期推迟的徽章运行时事实。
@@ -4246,7 +4277,7 @@ final class AetherPlayerSessionController: ObservableObject {
         AppDiagnosticStore.shared.playbackSection = """
         地址 \(AppDiagnosticStore.maskedURL(urlString))
         阶段 \(stage) · 头 \(headerNote) · 键 \(currentHeaders.keys.sorted().joined(separator: ","))
-        AetherEngine 7.85.0 · state=\(engine.map { "\($0.state)" } ?? "无") · errorInfo.kind=\(kind) · videoRoute=\(route) · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无")
+        AetherEngine \(AetherEngine.version) · state=\(engine.map { "\($0.state)" } ?? "无") · errorInfo.kind=\(kind) · videoRoute=\(route) · videoFormat=\(engine.map { "\($0.videoFormat)" } ?? "无")
         尺寸 \(Int(videoSize.width))x\(Int(videoSize.height)) · 音轨 \(audioTracks.count) · 字幕轨 \(subtitleTracks.count) · 倍速 \(playbackRate)x · prebuffer=\(AppSettings.prebufferToFile)
         起播 \(startupProfileNote) · progressiveSegmentDelivery=开 · forwardBufferSegments=\(AppSettings.prebufferToFile ? "预缓冲" : "6") · 首帧未到（load 后 \(loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1)ms 失败）
         分段 \(AppDiagnosticStore.shared.startupTimingNote.isEmpty ? "解析段未记录（直连/下载/直播）" : AppDiagnosticStore.shared.startupTimingNote) · load返回 \(loadReturnedAt == nil ? "未返回" : "已返回")

@@ -234,7 +234,8 @@ final class PrebufferCacheService {
     // TTL 只拉一次、分片失败不失效旧表）。
     // 净化/清晰度二拉/warm 对极速关；下一集
     // 只备地址不拉分片、详情不挂备机；正式
-    // 预缓存/缓存条保留，边下边喂保留。
+    // 真单拉：正式预缓存停拉（引擎单拉落盘
+    // 画缓存条），边下边喂保留。
     private nonisolated static let quarkFastLock =
         NSLock()
     private nonisolated(unsafe) static var
@@ -291,6 +292,41 @@ final class PrebufferCacheService {
         // 网关 Node 拉分片实验已证伪（上游 400）。
         _ = host; _ = route
         return false
+    }
+
+    /// playlist 单飞后到者动作（纯函数供单测）：
+    /// 极速真单拉——等首拉落地共享成功/失败，
+    /// 绝不等满 5 秒兜底自拉第二遍上游（2026-12-26
+    /// 诊断两次「单飞等满5s兜底自拉」后 seg400：
+    /// 首拉慢时第二拉与首拉并发，签名/分片表被
+    /// 第二拉轮换，首表分片全拒）。等待上限取
+    /// playlist 拉取超时 15s+余量，超限仍不自拉，
+    /// 共享失败回 502 走换线。非极速保持旧口径。
+    enum PlaylistSingleFlightAction: Equatable {
+        case wait, claimFetch, fallbackFetch, sharedFailure
+    }
+
+    nonisolated static func playlistSingleFlightAction(
+        quarkFast: Bool, waitedSeconds: Double,
+        inFlight: Bool, hasCache: Bool,
+        previouslyFailed: Bool
+    ) -> PlaylistSingleFlightAction {
+        if hasCache { return .wait }
+        if quarkFast, previouslyFailed {
+            return .sharedFailure
+        }
+        if !inFlight {
+            // 极速等过首拉且首拉已结束无缓存 =
+            // 首拉失败，共享失败不自拉；从未等过
+            // （首拉者本人）才 claim。
+            return quarkFast && waitedSeconds > 0
+                ? .sharedFailure : .claimFetch
+        }
+        if quarkFast {
+            return waitedSeconds < 20
+                ? .wait : .sharedFailure
+        }
+        return waitedSeconds < 5 ? .wait : .fallbackFetch
     }
 
     /// 是否应套自家 playlist 缓存代理：HLS 内容且不是自家
@@ -614,9 +650,11 @@ final class PrebufferCacheService {
     /// 清单登记覆盖整集分片表，预缓存/缓存条全乱；
     /// 会话头照带，/seg 拉上游防盗链口径不变。
     func previewPlaylistURL(content: String,
-                            headers: [String: String]) async -> String? {
+                            headers: [String: String],
+                            quarkFast: Bool = false) async -> String? {
         guard let proxied = await proxy.localPlaylistURL(
-            content: content, headers: headers, cacheKey: nil),
+            content: content, headers: headers, cacheKey: nil,
+            quarkFast: quarkFast),
               Self.isValidProxyURL(proxied) else { return nil }
         return proxied
     }
@@ -1194,11 +1232,26 @@ final class PrebufferProxyServer: @unchecked Sendable {
     /// /seg 在途单飞：备机先行与并行分片预取同片只拉
     /// 一次上游，后到者等同一结果（防双路抢采集源）。
     private var segInFlight: [String: Task<Data?, Never>] = [:]
+    /// 极速会话 token 集：playlist 改写出的变体/
+    /// 分片/key 地址 host 常非夸克域、也不在已登记
+    /// 原址表里，旧判定靠 host/原址猜，分片可能掉进
+    /// 头档阶梯逐档多拉。会话在注册时按原址定性，
+    /// 改写全程带同一 token，极速身份随会话走。
+    private var quarkFastSessions: Set<String> = []
+    /// 极速 playlist 首拉失败 cacheID 集：同地址
+    /// 再请求共享失败回 502，不二拉上游；新解析
+    /// 新地址 cacheID 不同，不受影响。
+    private var quarkPlaylistFailed: [String] = []
+    /// 极速分片首拉失败 upstream 集：同片再请求
+    /// 直接 502 不重拉（探针/生产者/预缓存重试
+    /// 都不再消费同一签名片）。
+    private var quarkSegFailed: [String] = []
 
     private func registerSession(headers: [String: String],
                                  localContent: String? = nil,
                                  cacheKey: String? = nil,
-                                 hls: Bool = false) -> String {
+                                 hls: Bool = false,
+                                 quarkFast: Bool = false) -> String {
         let token = UUID().uuidString
         queue.sync {
             // HLS 会话无 UA 补 okhttp：旧版注册即补
@@ -1209,6 +1262,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 ? PrebufferCacheService.collectionHeaders(headers)
                 : PrebufferCacheService.effectiveHeaders(headers)
             if let cacheKey { sessionCacheKeys[token] = cacheKey }
+            if quarkFast { quarkFastSessions.insert(token) }
             sessionOrder.append(token)
             if let localContent {
                 localPlaylists[token] = localContent
@@ -1224,6 +1278,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 sessions.removeValue(forKey: old)
                 localPlaylists.removeValue(forKey: old)
                 sessionCacheKeys.removeValue(forKey: old)
+                quarkFastSessions.remove(old)
             }
         }
         return token
@@ -1250,10 +1305,12 @@ final class PrebufferProxyServer: @unchecked Sendable {
 
     func localPlaylistURL(content: String,
                           headers: [String: String],
-                          cacheKey: String? = nil) async -> String? {
+                          cacheKey: String? = nil,
+                          quarkFast: Bool = false) async -> String? {
         guard let port = await ensureStarted() else { return nil }
         let token = registerSession(headers: headers, localContent: content,
-                                    cacheKey: cacheKey, hls: true)
+                                    cacheKey: cacheKey, hls: true,
+                                    quarkFast: quarkFast)
         let result = "http://127.0.0.1:\(port)/localplaylist.m3u8?t=\(token)"
             + (cacheKey.map { "&k=\($0)" } ?? "")
         return PrebufferCacheService.isValidProxyURL(
@@ -1265,8 +1322,13 @@ final class PrebufferProxyServer: @unchecked Sendable {
         guard PrebufferCacheService
                 .shouldProxyPlaylistUpstream(upstream),
               let port = await ensureStarted() else { return nil }
-        let token = registerSession(headers: headers, cacheKey: cacheKey,
-                                    hls: true)
+        let token = registerSession(
+            headers: headers, cacheKey: cacheKey, hls: true,
+            quarkFast: PrebufferCacheService
+                .isQuarkFastURL(upstream)
+                || PrebufferCacheService.isQuarkHost(
+                    PrebufferCacheService
+                        .validatedHTTPURL(upstream)?.host))
         let encoded = Self.base64URL(Data(upstream.utf8))
         let result = "http://127.0.0.1:\(port)/playlist.m3u8?u=\(encoded)&t=\(token)"
             + (cacheKey.map { "&k=\($0)" } ?? "")
@@ -1705,6 +1767,9 @@ final class PrebufferProxyServer: @unchecked Sendable {
                                      contentType: "text/plain")
         }
         let headers = queue.sync { sessions[request.query["t"] ?? ""] ?? [:] }
+        let sessionQuarkFast = queue.sync {
+            quarkFastSessions.contains(request.query["t"] ?? "")
+        }
         if request.path == "/playlist.m3u8" {
             // 跨 token 共享：键 upstream+headers 指纹，
             // 详情备机/预载/正式同地址同头只拉上游一次
@@ -1716,21 +1781,25 @@ final class PrebufferProxyServer: @unchecked Sendable {
             // 时效短，旧版无 TTL 恒 serve 旧表，分片全
             // 400、预载 0KB（2026-12-24 热播线路二，
             // 正式重解析 time 参数变了才绕开缓存）。
-            let quarkUpstream = PrebufferCacheService
-                .isQuarkHost(upstreamURL.host)
+            let quarkUpstream = sessionQuarkFast
+                || PrebufferCacheService
+                    .isQuarkHost(upstreamURL.host)
                 || PrebufferCacheService
                     .isQuarkFastURL(upstream)
             // 单飞：warm 后台/备机/首段同拉同一
             // playlist 时首拉者 claim，后到者轮询等
-            // 缓存落地（封顶 5 秒，等满兜底自拉），
-            // 不双拉上游二次消费短时效签名。
+            // 缓存落地。极速真单拉：等首拉落地共享
+            // 成功/失败，绝不等满兜底自拉第二遍
+            // （见 playlistSingleFlightAction）；
+            // 非极速封顶 5 秒兜底自拉旧口径。
             var cachedPlaylist: (text: String, base: URL)?
             var claimedPlaylistFetch = false
             var singleFlightWaited: TimeInterval = 0
             while true {
                 let lookup = queue.sync {
                     () -> (hit: (text: String, base: URL)?,
-                           wait: Bool, seeded: Bool) in
+                           wait: Bool, seeded: Bool,
+                           previouslyFailed: Bool) in
                     // 夸克极速 playlist 无 TTL 共享
                     // （1df 能播口径）：同会话只拉一次，
                     // 不因 TTL 到期二拉消费签名；其余
@@ -1740,14 +1809,16 @@ final class PrebufferProxyServer: @unchecked Sendable {
                         || Date().timeIntervalSince(
                            entry.fetchedAt) < 60 {
                         return ((entry.text, entry.base),
-                                false, entry.seeded)
+                                false, entry.seeded, false)
                     }
                     playlistCache.removeValue(forKey: cacheID)
                     if playlistInFlight.contains(cacheID) {
-                        return (nil, true, false)
+                        return (nil, true, false, false)
                     }
                     playlistInFlight.insert(cacheID)
-                    return (nil, false, false)
+                    return (nil, false, false,
+                            quarkPlaylistFailed
+                                .contains(cacheID))
                 }
                 if let hit = lookup.hit {
                     cachedPlaylist = hit
@@ -1769,11 +1840,37 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     }
                     break
                 }
-                if lookup.wait, singleFlightWaited < 5 {
+                let action = PrebufferCacheService
+                    .playlistSingleFlightAction(
+                        quarkFast: quarkUpstream,
+                        waitedSeconds: singleFlightWaited,
+                        inFlight: lookup.wait,
+                        hasCache: false,
+                        previouslyFailed:
+                            lookup.previouslyFailed)
+                if action == .wait {
                     try? await Task.sleep(
                         nanoseconds: 100_000_000)
                     singleFlightWaited += 0.1
                     continue
+                }
+                if action == .sharedFailure {
+                    // 首拉已失败/等超上限：共享失败
+                    // 回 502，不自拉第二遍上游。lookup
+                    // 已顺手 claim 的一并摘掉。
+                    if !lookup.wait {
+                        queue.sync {
+                            playlistInFlight.remove(cacheID)
+                        }
+                    }
+                    Task { @MainActor in
+                        AppDiagnosticStore.shared
+                            .appendCacheNote(
+                                "极速playlist单飞共享首拉失败 等\(Int(singleFlightWaited * 1000))ms 不自拉回502")
+                    }
+                    return response(
+                        status: 502, body: Data(),
+                        contentType: "text/plain")
                 }
                 claimedPlaylistFetch = !lookup.wait
                 if lookup.wait {
@@ -1792,6 +1889,19 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     playlistInFlight.remove(cacheID)
                 }
             }
+            // 极速首拉失败登记：同地址后续请求共享
+            // 失败不二拉（见 quarkPlaylistFailed）。
+            func noteQuarkPlaylistFailure() {
+                guard quarkUpstream else { return }
+                queue.sync {
+                    if !quarkPlaylistFailed.contains(cacheID) {
+                        quarkPlaylistFailed.append(cacheID)
+                    }
+                    while quarkPlaylistFailed.count > 128 {
+                        quarkPlaylistFailed.removeFirst()
+                    }
+                }
+            }
             let text: String
             let baseURL: URL
             if let cachedPlaylist {
@@ -1804,8 +1914,10 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 // 真因。只有连响应都拿不到才回 502。
                 guard var (data, http) = await Self.fetch(
                         url: upstreamURL, headers: headers,
-                        route: "playlist", allowAnyStatus: true)
+                        route: "playlist", allowAnyStatus: true,
+                        quarkFast: quarkUpstream)
                 else {
+                    noteQuarkPlaylistFailure()
                     releasePlaylistFetchClaim()
                     return response(
                         status: 502, body: Data(),
@@ -1866,11 +1978,13 @@ final class PrebufferProxyServer: @unchecked Sendable {
                                 .appendCacheNote(
                                     "playlist非清单 HTTP\(http.statusCode) \(data.count)B \(Self.nonPlaylistTitleNote(data)) 回502")
                         }
+                        noteQuarkPlaylistFailure()
                         releasePlaylistFetchClaim()
                         return response(
                             status: 502, body: Data(),
                             contentType: "text/plain")
                     }
+                    noteQuarkPlaylistFailure()
                     releasePlaylistFetchClaim()
                     return response(
                         status: http.statusCode, body: data,
@@ -1929,6 +2043,25 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     range: request.range,
                     headOnly: request.method == "HEAD")
             }
+            // 极速分片真单拉：首拉失败同片再请求
+            // 直接 502，不重拉消费签名（探针/生产者
+            // 二次请求、预缓存重试都收口在此）。
+            let segQuarkFast = sessionQuarkFast
+                || PrebufferCacheService
+                    .isQuarkHost(upstreamURL.host)
+                || PrebufferCacheService
+                    .isQuarkFastURL(upstream)
+            if segQuarkFast,
+               queue.sync(execute: {
+                   quarkSegFailed.contains(upstream)
+               }) {
+                Task { @MainActor in
+                    AppDiagnosticStore.shared.appendCacheNote(
+                        "极速分片失败负缓存命中 不重拉回502")
+                }
+                return response(status: 502, body: Data(),
+                                         contentType: "text/plain")
+            }
             let segKey = queue.sync(execute: {
                 sessionCacheKeys[request.query["t"] ?? ""]
             })
@@ -1946,7 +2079,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 let task = Task<Data?, Never> {
                     let result = await Self.fetch(
                         url: upstreamURL, headers: headers,
-                        route: "seg")
+                        route: "seg", quarkFast: segQuarkFast)
                     guard let data = result?.0,
                           !data.isEmpty else { return nil }
                     // 落盘受设置上限守卫：超上限淘汰后
@@ -1986,12 +2119,23 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 }
             }
             guard let data = fetchedData else {
+                if segQuarkFast {
+                    queue.sync {
+                        if !quarkSegFailed.contains(upstream) {
+                            quarkSegFailed.append(upstream)
+                        }
+                        while quarkSegFailed.count > 512 {
+                            quarkSegFailed.removeFirst()
+                        }
+                    }
+                }
                 // 分片上游拒绝多为签名过期：失效含该分片
                 // 的 playlist 缓存，下次拉表拿新鲜签名。
                 // 夸克极速不失效（1df 能播口径）：旧表
-                // 保留共享，不二拉 playlist。
-                if !PrebufferCacheService.isQuarkHost(
-                    upstreamURL.host) {
+                // 保留共享，不二拉 playlist。极速身份认
+                // 会话标记，不只认分片 host——异域分片
+                // 旧版在此失效旧表，下次拉表二拉上游。
+                if !segQuarkFast {
                 queue.sync {
                     // 分片行常是相对 URI，原文不含绝对
                     // upstream，旧 contains 恒不命中、旧表
@@ -1999,7 +2143,11 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     // 同表反复 serve）。按解析出的绝对
                     // 分片清单匹配。
                     playlistCache = playlistCache.filter { entry in
-                        !entry.value.text.contains(upstream)
+                        !PrebufferCacheService.isQuarkFastURL(
+                            String(entry.key.split(
+                                separator: "|",
+                                maxSplits: 1).first ?? ""))
+                            && !entry.value.text.contains(upstream)
                             && !Self.playlistSegments(
                                 entry.value.text,
                                 base: entry.value.base)
@@ -2289,7 +2437,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
     private static func fetch(url: URL,
                               headers: [String: String],
                               route: String = "seg",
-                              allowAnyStatus: Bool = false) async -> (Data, HTTPURLResponse)? {
+                              allowAnyStatus: Bool = false,
+                              quarkFast: Bool = false) async -> (Data, HTTPURLResponse)? {
         let host = url.host?.lowercased() ?? ""
         // 夸克极速单拉（阶梯试错消费签名），头集对齐
         // 参考壳（2026-12-24 用户证 UZN/ReelFlow AE
@@ -2306,7 +2455,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
         // 代理直连全 400，裸 okhttp+identity+上下文
         // 合并是未试组合。cookie/referer 原样保留
         // （摘头 playlist 412 已证伪）。
-        if (PrebufferCacheService.isQuarkHost(host)
+        if (quarkFast
+                || PrebufferCacheService.isQuarkHost(host)
                 || PrebufferCacheService
                     .isQuarkFastURL(url.absoluteString)),
            route == "playlist" || route == "seg" {

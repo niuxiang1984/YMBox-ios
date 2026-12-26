@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadConfig } from "../src/config.mjs";
 import { createGateway } from "../src/server.mjs";
+import { readRawWarehouseCredentials } from "../src/catvod-manager.mjs";
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 function episode(mode = "original") {
   return Buffer.from(JSON.stringify({ providerId: "quark", shareId: "fixture-share", fileId: "fixture-file",
@@ -20,7 +24,8 @@ async function setup(t, options = {}) {
       return options.sourceResult || { url: "", message: "source has no cookie" }; }, close() {} },
     fetchValue: async (rawURL, request) => {
       const url = new URL(rawURL);
-      assert.equal(url.hostname, "drive.quark.cn", "Only Quark receives account credentials");
+      assert.ok(["drive-pc.quark.cn", "drive.quark.cn"].includes(url.hostname),
+        "Only Quark receives account credentials");
       assert.equal(request.headers.cookie, observed.expectedCookie
         || "__pus=fixture-cookie-value");
       observed.requests.push(url.pathname);
@@ -242,4 +247,90 @@ test("Cat source Baidu playback is returned untouched without gateway requests",
   assert.deepEqual(result.body, sourceResult);
   assert.equal(observed.sourceCalls, 1);
   assert.deepEqual(observed.requests, []);
+});
+
+test("Raw warehouse read takes db.json quarkCookie verbatim, not longest candidate", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "ym-raw-warehouse-"));
+  const digest = "a".repeat(64);
+  const configId = "b".repeat(32);
+  const dir = path.join(root, digest, configId);
+  await mkdir(dir, { recursive: true });
+  const rawPair = "__pus=raw-pus-value; __puus=raw-puus-value";
+  await writeFile(path.join(dir, "db.json"), JSON.stringify({
+    quarkCookie: rawPair,
+    nested: { quarkCookie: "__pus=nested-longer-pus-value; __puus=nested-longer-puus; ctoken=x" },
+    pan: { baidu: { config: JSON.stringify({ cookie: "BDUSS=raw-bduss-value" }) } }
+  }));
+  const raw = await readRawWarehouseCredentials(root, digest, configId);
+  assert.equal(raw.values.quarkCookie, rawPair);
+  assert.equal(raw.sources.quarkCookie, "quarkCookie");
+  assert.equal(raw.values.baiduCookie, "BDUSS=raw-bduss-value");
+  assert.equal(await readRawWarehouseCredentials(root, digest, "c".repeat(32)), null);
+  assert.equal(await readRawWarehouseCredentials(root, "../etc", configId), null);
+});
+
+test("Push credentials come from current warehouse db.json raw value over host cloudConfig", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "ym-raw-push-"));
+  const digest = "d".repeat(64);
+  const configId = "e".repeat(32);
+  const dir = path.join(root, digest, configId);
+  await mkdir(dir, { recursive: true });
+  const rawPair = "__pus=warehouse-raw-pus; __puus=warehouse-raw-puus";
+  await writeFile(path.join(dir, "db.json"),
+    JSON.stringify({ quarkCookie: rawPair }));
+  const seenCookies = [];
+  const gateway = createGateway(loadConfig({
+    token: "fixture-gateway",
+    nodeBundleRuntimeDir: root,
+    cloudConfig: { quarkCookie: "_UP_X=1; ctoken=host-ctoken; __pus=host-pus-value; __puus=host-puus-value" }
+  }), {
+    nodeBundleCache: { resolve: async () => ({ path: "fixture", digest }) },
+    catVod: { invoke: async () => ({ url: "" }), close() {} },
+    fetchValue: async (rawURL, request) => {
+      const url = new URL(rawURL);
+      seenCookies.push(request.headers.cookie || "");
+      if (url.pathname.endsWith("/share/sharepage/detail")) {
+        return Response.json({ data: { list: [{
+          fid: "fixture-file", share_fid_token: "fixture-fresh-file-token",
+          file_name: "movie.mp4", size: 10 * 1024 * 1024 }] } });
+      }
+      if (url.pathname.endsWith("/file/sort")) {
+        return Response.json({ data: { list: [] } });
+      }
+      if (url.pathname.endsWith("/file")) {
+        return Response.json({ data: { fid: "fixture-cache" } });
+      }
+      if (url.pathname.endsWith("/share/sharepage/save")) {
+        return Response.json({ data: { task_id: "fixture-task" } });
+      }
+      if (url.pathname.endsWith("/task")) {
+        return Response.json({ data: { save_as: { save_as_top_fids: ["saved-file"] } } });
+      }
+      if (url.pathname.endsWith("/file/download")) {
+        return Response.json({ data: [{ fid: "saved-file",
+          download_url: "https://media.quark.cn/original.mp4" }] });
+      }
+      assert.fail(`Unexpected ${url}`);
+    }
+  });
+  await new Promise(resolve => gateway.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => gateway.close());
+  const response = await fetch(
+    `http://127.0.0.1:${gateway.server.address().port}/v1/spider/invoke`, {
+      method: "POST",
+      headers: { "content-type": "application/json",
+        authorization: "Bearer fixture-gateway" },
+      body: JSON.stringify({ version: 1, action: "player", configId,
+        site: { key: "fixture", api: "/spider/wogg/3",
+          jar: "https://example.test/index.js.md5", ext: "" },
+        arguments: { flag: "fixture", id: episode(), vipFlags: [] } })
+    });
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.ok(seenCookies.length > 0);
+  assert.ok(seenCookies.every(cookie => cookie === rawPair),
+    `sent cookies must be the warehouse raw value, got ${seenCookies[0]}`);
+  // Source comparison is lengths/key names only, never values.
+  assert.match(body.diagnostic || "", /直读仓db\.json quarkCookie\(quarkCookie\)原始长\d+键2\[__pus,__puus\] 主机长\d+键4\[_UP_X,ctoken,__pus,__puus\] 异值/);
+  assert.doesNotMatch(body.diagnostic || "", /warehouse-raw|host-pus/);
 });

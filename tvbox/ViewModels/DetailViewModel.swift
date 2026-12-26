@@ -747,7 +747,7 @@ class DetailViewModel: ObservableObject {
                             .appendPreloadNote(
                                 "极速旧链恢复 自家代理原头单拉 "
                                 + "playlist只拉一次会话共享 "
-                                + "native关 探针2MiB/2s 缓存条保留")
+                                + "native关 探针2MiB/2s 真单拉预缓存停拉")
                     }
                 }
             } else if needsProxy, finalURL.hasPrefix("file://"),
