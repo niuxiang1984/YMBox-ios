@@ -406,6 +406,26 @@ final class SparseMediaCache: @unchecked Sendable {
         // 全速，不再保持期长 hold、不再卡缓冲领先阈值。
         playing && !forceRestart && struggling
     }
+    /// 健康上报是否真停下一集预载在途块（纯函数，
+    /// 2026-12-26 E11）：正式预缓存拉满后健康门
+    /// gateArmed 不再清（拉满轮询早退不重启新轮），
+    /// 旧版第二次起 rebuffer 被 alreadyHeld 去重
+    /// 挡掉预载真停，200MB 在途块只压到 0.25MB/s
+    /// 继续占 spider 单连接至块超时，正式反复
+    /// rebuffer。真停与 alreadyHeld 去重解耦：
+    /// 播放中、过 seek 宽限时，卡顿或领先见底
+    /// （<4 墙钟秒）每次上报都真停（无在途块时
+    /// 取消为空操作）；seek 宽限内假卡顿不真停。
+    static func shouldStopPreloadFlightsOnHealthReport(
+        struggling: Bool, prefetchPlaying: Bool,
+        pastSeekGrace: Bool,
+        aheadSeconds: Double?) -> Bool {
+        guard prefetchPlaying, pastSeekGrace else {
+            return false
+        }
+        return struggling
+            || (aheadSeconds.map { $0 < 4 } ?? false)
+    }
     /// 缓存 frontier 领先播放头秒数（Rex 口径让路判据）：
     /// frontier/anchor 为分数、duration 为集时长。
     static let frontierYieldExemptSeconds: Double = 30
@@ -1435,11 +1455,62 @@ final class SparseMediaCache: @unchecked Sendable {
 
     // MARK: - 校验（跨会话复用防串片）
 
-    /// 首次用某上游地址服务前探活：Range bytes=0-0 取总长/
-    /// ETag，与已存 meta 比对，不一致整集作废重拉；上游回
-    /// 200（不支持 Range）或无总长判不可缓存，调用方
-    /// fail-open 原样转发。同上游已校验过直接放行（不重复
-    /// 探活抢连接）。返回 meta（可缓存）或 nil（不可缓存）。
+    /// 探活结论分类（纯函数，2026-12-26 E7/E8 定性）：
+    /// spider 回环地址在单连接被占/上游瞬时拒绝时回
+    /// 非 206（400/401/403/429/5xx 等），旧版一律记
+    /// 永久 uncacheableUpstream，同地址备机/首段/200MB/
+    /// 正式经代理全被毒化（首段拉满备机挂不上、首段
+    /// 0KB）。只有 200 且无 Content-Range 才是真不
+    /// 支持 Range、记永久；其余非 206 与 206 无总长
+    /// （Content-Range 缺失/总长不可解析）都按瞬时
+    /// 失败记负缓存，过期自动重试探活。
+    enum ProbeVerdict: Equatable {
+        case cacheable(total: Int64)
+        case permanentlyUncacheable
+        case transientFailure
+    }
+
+    /// 探活瞬时失败负缓存时长：旧版 30 秒，spider
+    /// 地址一过性拒绝要等满 30 秒才重试，首段/备机
+    /// 窗口内等于判死；缩到 10 秒（探活本身封顶
+    /// 8 秒，负缓存期内直转不堵连接，过期重试）。
+    static let probeFailureNegativeTTLSeconds: TimeInterval = 10
+
+    static func probeVerdict(statusCode: Int,
+                             contentRange: String?) -> ProbeVerdict {
+        if statusCode == 206,
+           let contentRange,
+           let tail = contentRange.split(separator: "/").last,
+           let total = Int64(tail), total > 0 {
+            return .cacheable(total: total)
+        }
+        let hasContentRange = contentRange.map {
+            !$0.trimmingCharacters(in: .whitespaces).isEmpty
+        } ?? false
+        if statusCode == 200, !hasContentRange {
+            return .permanentlyUncacheable
+        }
+        return .transientFailure
+    }
+
+    /// 记探活瞬时失败负缓存（无响应与非 206 共用）：
+    /// 同集同上游 TTL 内直转不重复探活，过期重试。
+    private func recordProbeFailure(key: String, upstream: URL) {
+        lock.lock()
+        probeFailureUntil[key] = (
+            upstream.absoluteString,
+            Date().addingTimeInterval(
+                Self.probeFailureNegativeTTLSeconds))
+        lock.unlock()
+    }
+
+    /// 首次用某上游地址服务前探活：Range 取总长/ETag，
+    /// 与已存 meta 比对，不一致整集作废重拉；仅上游回
+    /// 200 且无 Content-Range（真不支持 Range）判永久
+    /// 不可缓存，其余非 206/206 无总长记负缓存过期
+    /// 重试，调用方 fail-open 原样转发。同上游已校验
+    /// 过直接放行（不重复探活抢连接）。返回 meta
+    /// （可缓存）或 nil（不可缓存/负缓存期内）。
     func validate(key: String, upstream: URL,
                   headers: [String: String]) async -> (total: Int64, contentType: String)? {
         lock.lock()
@@ -1523,30 +1594,34 @@ final class SparseMediaCache: @unchecked Sendable {
                 return (total, "application/octet-stream")
             }
             // 探活失败不判死刑（可能瞬时断网）：负缓存
-            // 30 秒直转不重复探活堵连接，过期自动重试；
+            // 10 秒直转不重复探活堵连接，过期自动重试；
             // 正式转发由调用方 fail-open。
-            lock.lock()
-            probeFailureUntil[key] = (
-                upstream.absoluteString,
-                Date().addingTimeInterval(30))
-            lock.unlock()
-            noteProbe("探活失败 error=\(probeResult.errorCode.map(String.init) ?? "无") 耗时\(Int(Date().timeIntervalSince(probeStartedAt) * 1000))ms 负缓存30s 集键\(String(key.prefix(8))) 上游\(AppDiagnosticStore.maskedURL(upstream.absoluteString))")
-            log("缓存探活失败 本次直转不缓存 error=\(probeResult.errorCode.map(String.init) ?? "无") 耗时\(Int(Date().timeIntervalSince(probeStartedAt) * 1000))ms 负缓存30s")
+            recordProbeFailure(key: key, upstream: upstream)
+            noteProbe("探活失败 error=\(probeResult.errorCode.map(String.init) ?? "无") 耗时\(Int(Date().timeIntervalSince(probeStartedAt) * 1000))ms 负缓存\(Int(Self.probeFailureNegativeTTLSeconds))s 集键\(String(key.prefix(8))) 上游\(AppDiagnosticStore.maskedURL(upstream.absoluteString))")
+            log("缓存探活失败 本次直转不缓存 error=\(probeResult.errorCode.map(String.init) ?? "无") 耗时\(Int(Date().timeIntervalSince(probeStartedAt) * 1000))ms 负缓存\(Int(Self.probeFailureNegativeTTLSeconds))s")
             return nil
         }
-        var total: Int64 = 0
-        if http.statusCode == 206,
-           let cr = http.value(forHTTPHeaderField: "Content-Range"),
-           let tail = cr.split(separator: "/").last,
-           let value = Int64(tail) {
+        let contentRange = http.value(
+            forHTTPHeaderField: "Content-Range")
+        let total: Int64
+        switch Self.probeVerdict(statusCode: http.statusCode,
+                                 contentRange: contentRange) {
+        case .cacheable(let value):
             total = value
-        }
-        guard total > 0 else {
+        case .permanentlyUncacheable:
             lock.lock()
             uncacheableUpstream[key] = upstream.absoluteString
             lock.unlock()
-            noteProbe("不支持Range/无总长 status=\(http.statusCode) 集键\(String(key.prefix(8)))")
-            log("上游不支持Range/无总长 不缓存直转 status=\(http.statusCode)")
+            noteProbe("不支持Range(200无Content-Range) 永久不缓存 status=\(http.statusCode) 集键\(String(key.prefix(8)))")
+            log("上游不支持Range(200无Content-Range) 永久不缓存直转 status=\(http.statusCode)")
+            return nil
+        case .transientFailure:
+            // 非 206（spider 回环瞬时拒绝/单连接被占）
+            // 或 206 无总长：不记永久，负缓存过期后
+            // 同地址可重试探活自愈（E7/E8 毒化修复）。
+            recordProbeFailure(key: key, upstream: upstream)
+            noteProbe("探活瞬时失败 status=\(http.statusCode) 有Content-Range=\(contentRange != nil) 负缓存\(Int(Self.probeFailureNegativeTTLSeconds))s 集键\(String(key.prefix(8))) 上游\(AppDiagnosticStore.maskedURL(upstream.absoluteString))")
+            log("缓存探活瞬时失败 本次直转不缓存 status=\(http.statusCode) 负缓存\(Int(Self.probeFailureNegativeTTLSeconds))s")
             return nil
         }
         let etag = http.value(forHTTPHeaderField: "ETag")
@@ -2513,7 +2588,7 @@ final class SparseMediaCache: @unchecked Sendable {
     /// 含错误码与耗时。探活 -1001 超时是没缓存的头号嫌疑，
     /// 旧诊断只有一行日志、导出时可能已被刷掉。
     private var lastProbeNote = "未探活"
-    /// 探活失败负缓存：同集同上游 30 秒内不再重复 8 秒
+    /// 探活失败负缓存：同集同上游 10 秒内不再重复 8 秒
     /// 探活堵备机/正式 load（旧版每次代理请求都探活，
     /// spider 单连接被探活占满、备机 No response、正式
     /// load 失败后绕代理直连，缓存条恒空）。过期自动重试。
@@ -5179,8 +5254,8 @@ final class SparseMediaCache: @unchecked Sendable {
         // 保持期自最后一次卡顿起算 10 秒，恢复还要
         // 过领先阈值（见 shouldHoldPrefetchResume）。
         var holdAction = false
-        if struggling, prefetchPlaying,
-           Date() >= seekGraceUntil {
+        let pastSeekGrace = Date() >= seekGraceUntil
+        if struggling, prefetchPlaying, pastSeekGrace {
             let alreadyHeld = prefetchHealthGateArmed
                 && prefetchTask == nil
             prefetchHealthGateArmed = true
@@ -5215,13 +5290,26 @@ final class SparseMediaCache: @unchecked Sendable {
         // 领先见底（<4 墙钟秒）未等 phase 报卡顿先真停
         // 预载在途块：phase 卡顿上报滞后于领先耗尽，
         // 等上报时正式已饿死数秒（f066a1b 卡约 10 秒）。
-        if prefetchPlaying, Date() >= seekGraceUntil,
-           let ahead = bufferAheadSeconds, ahead < 4 {
+        // 卡顿同走此路且不认 alreadyHeld 去重（E11：
+        // 拉满后 gateArmed 不清，第二次起 rebuffer
+        // 旧版不再真停 200MB 在途块）。
+        if Self.shouldStopPreloadFlightsOnHealthReport(
+            struggling: struggling,
+            prefetchPlaying: prefetchPlaying,
+            pastSeekGrace: pastSeekGrace,
+            aheadSeconds: bufferAheadSeconds) {
             let stopped = cancelPreloadOwnedFlights()
             if stopped > 0 {
+                let ahead = bufferAheadSeconds.map {
+                    String(format: "%.1f", $0)
+                } ?? "未知"
                 logYieldThrottled(
-                    signature: "lowAheadPreloadStop",
-                    message: "正式领先见底 预载在途块真停 \(stopped)块 领先\(String(format: "%.1f", ahead))s")
+                    signature: struggling
+                        ? "strugglingPreloadStop"
+                        : "lowAheadPreloadStop",
+                    message: struggling
+                        ? "正式播放卡顿 预载在途块真停 \(stopped)块 领先\(ahead)s"
+                        : "正式领先见底 预载在途块真停 \(stopped)块 领先\(ahead)s")
             }
         }
         if changed, running {

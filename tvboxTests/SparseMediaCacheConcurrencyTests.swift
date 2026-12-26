@@ -367,6 +367,55 @@ final class SparseMediaCacheConcurrencyTests: XCTestCase {
             SparseMediaCache.contentRangeStart("bytes */123"))
     }
 
+    func testProbeVerdictOnly200WithoutContentRangeIsPermanent() {
+        // 206 + Content-Range 总长可解析才可缓存。
+        XCTAssertEqual(
+            SparseMediaCache.probeVerdict(
+                statusCode: 206,
+                contentRange: "bytes 0-1048575/5727000000"),
+            .cacheable(total: 5_727_000_000))
+        // 仅 200 且无 Content-Range 是真不支持 Range，
+        // 记永久不可缓存。
+        XCTAssertEqual(
+            SparseMediaCache.probeVerdict(
+                statusCode: 200, contentRange: nil),
+            .permanentlyUncacheable)
+        XCTAssertEqual(
+            SparseMediaCache.probeVerdict(
+                statusCode: 200, contentRange: "  "),
+            .permanentlyUncacheable)
+        // spider 回环瞬时拒绝的非 206 一律瞬时失败
+        // （负缓存重试），不许再永久毒化同地址。
+        for status in [301, 400, 401, 403, 404, 416,
+                       429, 500, 502, 503] {
+            XCTAssertEqual(
+                SparseMediaCache.probeVerdict(
+                    statusCode: status, contentRange: nil),
+                .transientFailure, "status=\(status)")
+        }
+        // 200 带 Content-Range 不是真不支持 Range
+        // 的证据，同样只记负缓存。
+        XCTAssertEqual(
+            SparseMediaCache.probeVerdict(
+                statusCode: 200,
+                contentRange: "bytes 0-1048575/5727000000"),
+            .transientFailure)
+        // 206 无总长（缺失/星号/零）按瞬时失败重试，
+        // 不记永久。
+        for cr in [nil, "bytes 0-1048575/*",
+                   "bytes 0-1048575/0"] as [String?] {
+            XCTAssertEqual(
+                SparseMediaCache.probeVerdict(
+                    statusCode: 206, contentRange: cr),
+                .transientFailure, "cr=\(cr ?? "nil")")
+        }
+        // 负缓存 TTL 已从 30 秒缩到 8~10 秒区间。
+        XCTAssertGreaterThanOrEqual(
+            SparseMediaCache.probeFailureNegativeTTLSeconds, 8)
+        XCTAssertLessThanOrEqual(
+            SparseMediaCache.probeFailureNegativeTTLSeconds, 10)
+    }
+
     func testPreloadPartialTrackerCountsPartialBytes() {
         // 百分比计部分字节：涓流未凑满整块也推进，
         // 块完成摘部分计数不重复计。
@@ -622,6 +671,49 @@ extension SparseMediaCacheConcurrencyTests {
                 durationSeconds: 2700), 0)
         XCTAssertEqual(
             SparseMediaCache.frontierYieldExemptSeconds, 30)
+    }
+
+    func testStrugglingAlwaysStopsPreloadFlights() {
+        // E11：预缓存拉满后重复 rebuffer，卡顿真停
+        // 预载不认 alreadyHeld 去重——领先还高/未知
+        // 也真停 200MB 在途块，不只压速占连接。
+        XCTAssertTrue(
+            SparseMediaCache
+                .shouldStopPreloadFlightsOnHealthReport(
+                    struggling: true, prefetchPlaying: true,
+                    pastSeekGrace: true, aheadSeconds: 30))
+        XCTAssertTrue(
+            SparseMediaCache
+                .shouldStopPreloadFlightsOnHealthReport(
+                    struggling: true, prefetchPlaying: true,
+                    pastSeekGrace: true, aheadSeconds: nil))
+        // 未卡顿但领先见底同样真停；领先健康不真停。
+        XCTAssertTrue(
+            SparseMediaCache
+                .shouldStopPreloadFlightsOnHealthReport(
+                    struggling: false, prefetchPlaying: true,
+                    pastSeekGrace: true, aheadSeconds: 3.9))
+        XCTAssertFalse(
+            SparseMediaCache
+                .shouldStopPreloadFlightsOnHealthReport(
+                    struggling: false, prefetchPlaying: true,
+                    pastSeekGrace: true, aheadSeconds: 4))
+        XCTAssertFalse(
+            SparseMediaCache
+                .shouldStopPreloadFlightsOnHealthReport(
+                    struggling: false, prefetchPlaying: true,
+                    pastSeekGrace: true, aheadSeconds: nil))
+        // seek 宽限内假卡顿/暂停口径不真停。
+        XCTAssertFalse(
+            SparseMediaCache
+                .shouldStopPreloadFlightsOnHealthReport(
+                    struggling: true, prefetchPlaying: true,
+                    pastSeekGrace: false, aheadSeconds: 0))
+        XCTAssertFalse(
+            SparseMediaCache
+                .shouldStopPreloadFlightsOnHealthReport(
+                    struggling: true, prefetchPlaying: false,
+                    pastSeekGrace: true, aheadSeconds: 0))
     }
 }
 
