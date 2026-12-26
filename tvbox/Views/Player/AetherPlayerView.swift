@@ -4824,6 +4824,36 @@ struct AetherPlayerContentView: View {
     /// 落盘，不重置默认（用户 2026-12-17）。
     @State private var aspectLoadedKeys: Set<String> = []
     @State private var aspectFromSavedOrUser = false
+    private func handlePlayerAppear() {
+        #if os(iOS)
+        if isFullScreen {
+            if audioMode?.wrappedValue == true {
+                PlayerOrientation.enterAudioMode()
+            } else {
+                PlayerOrientation.allowLandscape()
+            }
+        }
+        #endif
+        seekPreviewFallback.configure(
+            urlString: urlString, headers: headers)
+        loadPlayAspectForShow()
+        startPlayback()
+        scheduleDanmaku()
+        chrome.wake()
+        let playing: Bool = controller.isPlaying
+        chrome.setPlaying(playing)
+    }
+
+    private func handlePlayerURLChange() {
+        endBoost()
+        scrubPreviewSeconds = nil
+        scrubPreviewImage = nil
+        seekPreviewFallback.configure(
+            urlString: urlString, headers: headers)
+        startPlayback()
+        scheduleDanmaku()
+    }
+
     private func loadPlayAspectForShow() {
         let keys = Set(aspectShowNames.map(AppSettings.aspectShowKey)
             .filter { !$0.isEmpty })
@@ -5065,40 +5095,8 @@ struct AetherPlayerContentView: View {
             scheduleDanmaku()
         }
         .onChange(of: danmakuEpisodeNumber) { _, _ in scheduleDanmaku() }
-        .onAppear {
-            #if os(iOS)
-            if isFullScreen {
-                // 详情音乐键直进音频：默认竖屏，不先抢横屏；
-                // 播放器入口进音频走下方 onChange 同口径。
-                if audioMode?.wrappedValue == true {
-                    PlayerOrientation.enterAudioMode()
-                } else {
-                    PlayerOrientation.allowLandscape()
-                }
-            }
-            #endif
-            seekPreviewFallback.configure(
-                urlString: urlString, headers: headers)
-            loadPlayAspectForShow()
-            startPlayback()
-            scheduleDanmaku()
-            chrome.wake()
-            chrome.setPlaying(controller.isPlaying)
-            // 前台不写 Now Playing（灵动岛不显示），切后台才写。
-        }
-        .onChange(of: urlString) { _, _ in
-            endBoost()
-            // 切集/换线清拖动预览：上一集拖动状态若被
-            // 手势取消吞掉，预览秒数会冻结新集进度条。
-            scrubPreviewSeconds = nil
-            scrubPreviewImage = nil
-            seekPreviewFallback.configure(
-                urlString: urlString, headers: headers)
-            startPlayback()
-            scheduleDanmaku()
-            // 切集/换线不 wake：保持切集前显隐，自动切集
-            // 后不弹控制栏，点击屏幕才出（toggleControls）。
-        }
+        .onAppear { handlePlayerAppear() }
+        .onChange(of: urlString) { _, _ in handlePlayerURLChange() }
         .onChange(of: headers) { _, _ in
             startPlayback()
         }
