@@ -367,8 +367,9 @@ struct AudioModeView: View {
     /// 且 Menu 选中必自动关闭（用户 2026-12-26 视频反馈）。
     /// 自绘卡只读 playMode/isCollected/队列数三个低频值，
     /// 父视图重绘不重建行；循环/收藏点选后保持打开并
-    /// 原地更新文案，点外面或再点三点关闭；播放列表
-    /// 打开 sheet 时关弹窗。
+    /// 原地更新文案；任一选项点了都不关（播放列表
+    /// sheet 打开时弹窗保持、sheet 关后仍在），只有
+    /// 点空白位置才关闭（用户 2026-12-26 澄清）。
     private func optionsPopup(insets: EdgeInsets,
                               size: CGSize) -> some View {
         ZStack {
@@ -398,7 +399,6 @@ struct AudioModeView: View {
                                 value: nil,
                                 enabled: !info.queueNames.isEmpty
                                     && info.onSelectQueue != nil) {
-                            showOptions = false
                             showQueue = true
                             showControls()
                         }
