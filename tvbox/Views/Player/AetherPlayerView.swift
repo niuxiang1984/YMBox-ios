@@ -4824,6 +4824,23 @@ struct AetherPlayerContentView: View {
     /// 落盘，不重置默认（用户 2026-12-17）。
     @State private var aspectLoadedKeys: Set<String> = []
     @State private var aspectFromSavedOrUser = false
+    private func handleSubtitleDelayChange(_ delay: Double) {
+        let delayText: String = String(format: "%+.1f", delay)
+        let section: String
+        if secondaryCues.isEmpty {
+            section = "第二字幕 未加载 延迟" + delayText + "s"
+        } else {
+            section = "第二字幕 外挂导入 \(secondaryCues.count)条 延迟"
+                + delayText + "s"
+        }
+        AppDiagnosticStore.shared.subtitleSecondarySection = section
+    }
+
+    private func handleCorrectedTitleChange() {
+        loadPlayAspectForShow()
+        scheduleDanmaku()
+    }
+
     private func handlePlayerAppear() {
         #if os(iOS)
         if isFullScreen {
@@ -5065,15 +5082,9 @@ struct AetherPlayerContentView: View {
                                text: "字幕已加载：\(title)")
             }
         }
-        .onChange(of: danmakuOn) { _, on in
-            loadDanmaku()
-        }
+        .onChange(of: danmakuOn) { _, _ in loadDanmaku() }
         .onChange(of: subtitleDelay) { _, delay in
-            AppDiagnosticStore.shared.subtitleSecondarySection =
-                secondaryCues.isEmpty
-                ? "第二字幕 未加载 延迟\(String(format: "%+.1f", delay))s"
-                : "第二字幕 外挂导入 \(secondaryCues.count)条"
-                    + " 延迟\(String(format: "%+.1f", delay))s"
+            handleSubtitleDelayChange(delay)
         }
         #if os(iOS)
         .onChange(of: audioMode?.wrappedValue) { _, audio in
@@ -5091,8 +5102,7 @@ struct AetherPlayerContentView: View {
         // TMDB 匹配迟到/集映射补齐：以校正档重拉（旧弹幕保留
         // 至新结果落地，Loader key 含校正信息防同 key 吞掉）。
         .onChange(of: danmakuCorrectedTitle) { _, _ in
-            loadPlayAspectForShow()
-            scheduleDanmaku()
+            handleCorrectedTitleChange()
         }
         .onChange(of: danmakuEpisodeNumber) { _, _ in scheduleDanmaku() }
         .onAppear { handlePlayerAppear() }
