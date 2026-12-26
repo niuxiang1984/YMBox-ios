@@ -976,9 +976,22 @@ export async function createCatVodEngine(bundlePath, options = {}) {
     let value;
     if (!response.body || response.body.trim() === "") value = {};
     else {
-      try { value = response.json(); } catch { throw new Error(`CatVod returned invalid JSON for ${route}`); }
+      try { value = response.json(); } catch {
+        // A non-JSON error body (plain-text 404 from a bundle
+        // without the route) must keep its status code for the
+        // caller instead of masking it as invalid JSON.
+        if (response.statusCode < 400) {
+          throw new Error(`CatVod returned invalid JSON for ${route}`);
+        }
+        value = {};
+      }
     }
-    if (response.statusCode >= 400) throw new Error(value?.message || `CatVod returned HTTP ${response.statusCode}`);
+    if (response.statusCode >= 400) {
+      const error = new Error(value?.message || value?.error
+        || `CatVod returned HTTP ${response.statusCode}`);
+      error.statusCode = response.statusCode;
+      throw error;
+    }
     return value;
   }
 
@@ -1048,7 +1061,24 @@ export async function createCatVodEngine(bundlePath, options = {}) {
     if (initialized.get(site.api) !== initKey) {
       // A failed init may already have changed provider state.
       initialized.delete(site.api);
-      await inject("post", `${site.api.replace(/\/$/, "")}/init`, { ext: parseInitExt(site.ext || "") });
+      try {
+        const initResult = await inject("post", `${site.api.replace(/\/$/, "")}/init`, { ext: parseInitExt(site.ext || "") });
+        if (typeof initResult?.error === "string"
+            && initResult.error.includes("站点或接口不存在")) {
+          recordStage("init 404 跳过");
+        }
+      } catch (error) {
+        // Some sites have no init route at all (mini engine:
+        // 7 of 69 sites): a 404, or an error saying the site /
+        // interface does not exist, means "no init needed", not
+        // a dead site. Mark it initialized below and continue
+        // with the action; every other init error still throws.
+        if (error?.statusCode !== 404
+            && !String(error?.message || error).includes("站点或接口不存在")) {
+          throw error;
+        }
+        recordStage("init 404 跳过");
+      }
       initialized.set(site.api, initKey);
     }
     const request = actionRequest(site, message.action, message.arguments);
