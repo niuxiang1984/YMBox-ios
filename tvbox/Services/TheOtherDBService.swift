@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CryptoKit
 import ImageIO
 #if os(macOS)
 import AppKit
@@ -267,6 +268,261 @@ enum TheOtherDBService {
     }
 }
 
+/// 雪碧图分片落盘缓存：按分片 URL 哈希命名，跨集/
+ /// 跨会话复用（同剧多集分片地址不同但重播/切回
+ /// 命中；预热拉到的分片起播直接用）。容量上限
+ /// 128MB/1024 片，先淘汰最旧（mtime，读命中刷新）。
+enum TheOtherDBSheetDiskCache {
+    static let byteLimit = 128 * 1024 * 1024
+    static let fileLimit = 1024
+
+    static func fileName(for url: URL) -> String {
+        SHA256.hash(data: Data(url.absoluteString.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+            + ".img"
+    }
+
+    private static var directory: URL {
+        FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(
+                "TheOtherDBSheets", isDirectory: true)
+    }
+
+    static func read(_ url: URL) -> Data? {
+        let file = directory.appendingPathComponent(
+            fileName(for: url))
+        guard let data = try? Data(contentsOf: file),
+              !data.isEmpty else { return nil }
+        try? FileManager.default.setAttributes(
+            [.modificationDate: Date()],
+            ofItemAtPath: file.path)
+        return data
+    }
+
+    static func write(_ data: Data, for url: URL) {
+        let dir = directory
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent(
+            fileName(for: url))
+        try? data.write(to: file, options: .atomic)
+        evictIfNeeded()
+    }
+
+    private static func evictIfNeeded() {
+        let dir = directory
+        guard let files = try? FileManager.default
+            .contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [
+                    .fileSizeKey, .contentModificationDateKey])
+        else { return }
+        var entries: [(url: URL, size: Int, date: Date)] = []
+        var total = 0
+        for file in files {
+            let values = try? file.resourceValues(forKeys: [
+                .fileSizeKey, .contentModificationDateKey])
+            let size = values?.fileSize ?? 0
+            total += size
+            entries.append((file, size,
+                values?.contentModificationDate ?? .distantPast))
+        }
+        entries.sort { $0.date < $1.date }
+        var count = entries.count
+        for entry in entries
+        where total > byteLimit || count > fileLimit {
+            try? FileManager.default.removeItem(at: entry.url)
+            total -= entry.size
+            count -= 1
+        }
+    }
+
+    /// 分片数据加载：落盘命中直接回，未命中单拉一次
+    /// （失败不重试，防风暴）并落盘。回数据与 HTTP
+    /// 状态供调用方记失败诊断。
+    static func load(
+        _ url: URL
+    ) async -> (data: Data?, status: Int?) {
+        if let cached = await Task.detached(
+            priority: .utility, operation: { read(url) }
+        ).value {
+            return (cached, 200)
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        guard let (data, response) = try? await URLSession
+            .shared.data(for: request) else {
+            return (nil, nil)
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode
+        guard status == 200,
+              CGImageSourceCreateWithData(
+                data as CFData, nil).map({
+                    CGImageSourceCreateImageAtIndex($0, 0, nil)
+                        != nil
+                }) == true
+        else { return (nil, status) }
+        Task.detached(priority: .utility) {
+            write(data, for: url)
+        }
+        return (data, status)
+    }
+}
+
+/// 详情预热仓：详情页身份已知即后台查候选版本、
+/// 预拉至多 3 版 VTT、并行预拉首选候选分片落盘，
+/// 起播时会话直接吃预热结果，雪碧图起播即全量
+/// 就绪、少靠本地抽帧。选版仍等真实时长校验，
+/// 预热只进缓存不发布，错版不上屏。
+@MainActor
+final class TheOtherDBPrewarm {
+    static let shared = TheOtherDBPrewarm()
+
+    struct Entry {
+        var versions: [TheOtherDBVersion]
+        var cuesByVTT: [URL: [TheOtherDBSpriteCue]]
+        var date: Date
+    }
+
+    private var entries: [String: Entry] = [:]
+    private var order: [String] = []
+    private var tasks: [String: Task<Void, Never>] = [:]
+    private var sheetTasks: [String: Task<Void, Never>] = [:]
+
+    func entry(
+        for identity: TheOtherDBIdentity
+    ) -> Entry? {
+        guard let entry = entries[identity.cacheKey],
+              Date().timeIntervalSince(entry.date) < 1800
+        else { return nil }
+        return entry
+    }
+
+    func pendingTask(
+        for identity: TheOtherDBIdentity
+    ) -> Task<Void, Never>? {
+        tasks[identity.cacheKey]
+    }
+
+    func prewarm(identity: TheOtherDBIdentity) {
+        guard identity.isValid,
+              AppSettings.theOtherDBMarkers
+                || AppSettings.seekPreviewThumbnail,
+              entry(for: identity) == nil,
+              tasks[identity.cacheKey] == nil
+        else { return }
+        let key = identity.cacheKey
+        tasks[key] = Task { @MainActor [weak self] in
+            let started = Date()
+            let versions = await TheOtherDBService
+                .fetchVersions(identity: identity)
+            guard let self else { return }
+            var cuesByVTT: [URL: [TheOtherDBSpriteCue]] = [:]
+            if AppSettings.seekPreviewThumbnail {
+                let urls = versions.prefix(3)
+                    .compactMap(\.spriteVTTURL)
+                await withTaskGroup(
+                    of: (URL, [TheOtherDBSpriteCue]).self
+                ) { group in
+                    for url in urls {
+                        group.addTask {
+                            let (cues, _) = await TheOtherDBSession
+                                .fetchCues(vttURL: url)
+                            return (url, cues)
+                        }
+                    }
+                    for await (url, cues) in group
+                    where !cues.isEmpty {
+                        cuesByVTT[url] = cues
+                    }
+                }
+            }
+            self.store(Entry(
+                versions: versions, cuesByVTT: cuesByVTT,
+                date: Date()), key: key)
+            self.tasks.removeValue(forKey: key)
+            let cueCount = cuesByVTT.values
+                .map(\.count).max() ?? 0
+            AppDiagnosticStore.shared.appendSeekPreviewNote(
+                "TheOtherDB预热 tmdb\(identity.tmdbId) "
+                + "\(identity.mediaType) S\(identity.season)"
+                + "E\(identity.episode) 候选\(versions.count) "
+                + "cue\(cueCount) 耗时"
+                + "\(Int(Date().timeIntervalSince(started) * 1000))ms")
+            self.prewarmSheets(
+                identity: identity, versions: versions,
+                cuesByVTT: cuesByVTT)
+        }
+    }
+
+    private func store(_ entry: Entry, key: String) {
+        if entries[key] == nil { order.append(key) }
+        entries[key] = entry
+        while order.count > 8 {
+            entries.removeValue(forKey: order.removeFirst())
+        }
+    }
+
+    /// 首选候选（首个带雪碧图版本）分片 6 路并行
+    /// 预拉落盘；选版若落到别的版本，分片仍可经
+    /// 落盘缓存复用同址片。
+    private func prewarmSheets(
+        identity: TheOtherDBIdentity,
+        versions: [TheOtherDBVersion],
+        cuesByVTT: [URL: [TheOtherDBSpriteCue]]
+    ) {
+        guard AppSettings.seekPreviewThumbnail,
+              let vttURL = versions.compactMap(\.spriteVTTURL)
+                .first,
+              let cues = cuesByVTT[vttURL]
+        else { return }
+        var seen = Set<URL>()
+        let urls = Array(cues.map(\.imageURL).filter {
+            seen.insert($0).inserted
+        }.prefix(64))
+        guard !urls.isEmpty else { return }
+        let key = identity.cacheKey
+        sheetTasks[key]?.cancel()
+        sheetTasks[key] = Task { @MainActor [weak self] in
+            let started = Date()
+            var ready = 0
+            await withTaskGroup(of: Bool.self) { group in
+                var nextIndex = 0
+                while nextIndex < min(6, urls.count) {
+                    let url = urls[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        await TheOtherDBSheetDiskCache
+                            .load(url).data != nil
+                    }
+                }
+                while let ok = await group.next() {
+                    if ok { ready += 1 }
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        return
+                    }
+                    if nextIndex < urls.count {
+                        let url = urls[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            await TheOtherDBSheetDiskCache
+                                .load(url).data != nil
+                        }
+                    }
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.sheetTasks.removeValue(forKey: key)
+            AppDiagnosticStore.shared.appendSeekPreviewNote(
+                "TheOtherDB预热分片就绪 \(ready)/\(urls.count) "
+                + "并行6路 耗时"
+                + "\(Int(Date().timeIntervalSince(started) * 1000))ms")
+        }
+    }
+}
+
 /// 单集会话：身份查询与起播并行，真实时长到齐后选版；
 /// 标记/雪碧图只在选版通过时长校验后发布，选不准
 /// 宁可不用（剪辑版本错位比没有更糟）。
@@ -347,6 +603,29 @@ final class TheOtherDBSession: ObservableObject {
                 || AppSettings.seekPreviewThumbnail
         else { return }
         fetchTask = Task { [weak self] in
+            // 详情预热在途先等它（查询+VTT 段），
+            // 预热命中零等待吃版本与 cue。
+            if let pending = TheOtherDBPrewarm.shared
+                .pendingTask(for: identity) {
+                await pending.value
+            }
+            guard !Task.isCancelled, let self,
+                  self.identity == identity else { return }
+            if let entry = TheOtherDBPrewarm.shared
+                .entry(for: identity) {
+                self.versions = entry.versions
+                self.prefetchedCues = entry.cuesByVTT
+                AppDiagnosticStore.shared
+                    .appendSeekPreviewNote(
+                        "TheOtherDB预热命中 候选"
+                        + "\(entry.versions.count) cue"
+                        + "\(entry.cuesByVTT.values.map(\.count).max() ?? 0)")
+                self.prefetchSprites(identity: identity)
+                if self.lastDuration > 60 {
+                    self.updateDuration(self.lastDuration)
+                }
+                return
+            }
             let fetched = await TheOtherDBService
                 .fetchVersions(identity: identity)
             guard !Task.isCancelled, let self,
@@ -494,7 +773,7 @@ final class TheOtherDBSession: ObservableObject {
 
     /// VTT 拉取：8 秒超时、失败重试一次，失败原因
     /// 带回写诊断（HTTP 码/网络错误/非 UTF-8/解析 0）。
-    private static func fetchCues(
+    static func fetchCues(
         vttURL: URL
     ) async -> ([TheOtherDBSpriteCue], String?) {
         var failure = "未知"
@@ -545,17 +824,46 @@ final class TheOtherDBSession: ObservableObject {
         guard !urls.isEmpty else { return }
         let identity = self.identity
         sheetPrefetchTask = Task { @MainActor [weak self] in
+            // 6 路并行预拉（旧串行逐片 await，几十片
+            // 几十秒，拖动大半程靠本地抽帧）；路数
+            // 克制不抢正式播放，失败单拉不重试。
+            let started = Date()
             var ready = 0
-            for url in urls {
-                if Task.isCancelled { return }
-                guard let self, self.identity == identity
-                else { return }
-                if await self.sheetData(url) != nil {
-                    ready += 1
+            await withTaskGroup(of: Bool.self) { group in
+                var nextIndex = 0
+                while nextIndex < min(6, urls.count) {
+                    let url = urls[nextIndex]
+                    nextIndex += 1
+                    group.addTask { @MainActor [weak self] in
+                        guard let self,
+                              self.identity == identity
+                        else { return false }
+                        return await self.sheetData(url) != nil
+                    }
+                }
+                while let ok = await group.next() {
+                    if ok { ready += 1 }
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        return
+                    }
+                    if nextIndex < urls.count {
+                        let url = urls[nextIndex]
+                        nextIndex += 1
+                        group.addTask { @MainActor [weak self] in
+                            guard let self,
+                                  self.identity == identity
+                            else { return false }
+                            return await self.sheetData(url) != nil
+                        }
+                    }
                 }
             }
+            guard !Task.isCancelled else { return }
             AppDiagnosticStore.shared.appendSeekPreviewNote(
-                "TheOtherDB雪碧图分片就绪 \(ready)/\(urls.count)")
+                "TheOtherDB雪碧图分片就绪 \(ready)/\(urls.count) "
+                + "并行6路 耗时"
+                + "\(Int(Date().timeIntervalSince(started) * 1000))ms")
         }
     }
 
@@ -694,23 +1002,20 @@ final class TheOtherDBSession: ObservableObject {
         }
         let identity = self.identity
         let task = Task<Data?, Never> { @MainActor [weak self] in
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 10
-            let fetched = try? await URLSession.shared
-                .data(for: request)
+            // 落盘缓存优先（预热/跨集/跨会话复用），
+            // 未命中单拉并落盘。
+            let fetched = await TheOtherDBSheetDiskCache
+                .load(url)
             guard let self, self.identity == identity
             else { return nil }
             self.sheetTasks.removeValue(forKey: url)
-            guard let (data, response) = fetched,
-                (response as? HTTPURLResponse)?.statusCode == 200,
-                Self.decodeSheet(data) != nil
+            guard let data = fetched.data,
+                  Self.decodeSheet(data) != nil
             else {
                 if self.loggedSheetFailures.insert(url).inserted {
-                    let status = (fetched?.1 as? HTTPURLResponse)?
-                        .statusCode
                     AppDiagnosticStore.shared.appendSeekPreviewNote(
                         "TheOtherDB雪碧图分片失败 "
-                        + "\(status.map { "HTTP\($0)" } ?? "网络/解码")"
+                        + "\(fetched.status.map { "HTTP\($0)" } ?? "网络/解码")"
                         + " 本地抽帧兜底")
                 }
                 return nil

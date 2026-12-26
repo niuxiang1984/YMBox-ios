@@ -111,6 +111,19 @@ final class TheOtherDBServiceTests: XCTestCase {
         XCTAssertEqual(version.creditsStart, 2580)
     }
 
+    func testSheetDiskCacheFileNameStablePerURL() {
+        let a = TheOtherDBSheetDiskCache.fileName(
+            for: URL(string: "https://cdn.example.com/s1.webp")!)
+        let b = TheOtherDBSheetDiskCache.fileName(
+            for: URL(string: "https://cdn.example.com/s1.webp")!)
+        let c = TheOtherDBSheetDiskCache.fileName(
+            for: URL(string: "https://cdn.example.com/s2.webp")!)
+        XCTAssertEqual(a, b)
+        XCTAssertNotEqual(a, c)
+        XCTAssertTrue(a.hasSuffix(".img"))
+        XCTAssertEqual(a.count, 64 + 4)
+    }
+
     func testIdentityValidation() {
         XCTAssertTrue(TheOtherDBIdentity(
             tmdbId: 1, mediaType: "movie", season: 0,

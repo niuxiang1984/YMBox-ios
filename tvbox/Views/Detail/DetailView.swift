@@ -476,6 +476,31 @@ struct DetailView: View {
         ApiConfig.shared.getSource(key: effectiveVideo.sourceKey)?.isDanmakuEnabled ?? true
     }
 
+    /// 详情身份（TMDB 匹配 + 当前集季集映射）：
+    /// 播放器身份与详情预热共用同一构造。
+    private var theOtherDBDetailIdentity: TheOtherDBIdentity? {
+        tmdbMatch.map { match in
+            TheOtherDBIdentity(
+                tmdbId: match.id,
+                mediaType: match.mediaType,
+                season: match.mediaType == "movie" ? 0
+                    : (tmdbEpisodeByIndex[
+                        viewModel.selectedEpisodeIndex]?
+                        .seasonNumber
+                       ?? parsedEpisodeRef(
+                        index: viewModel.selectedEpisodeIndex)?
+                        .season ?? 1),
+                episode: match.mediaType == "movie" ? 0
+                    : (tmdbEpisodeByIndex[
+                        viewModel.selectedEpisodeIndex]?
+                        .episodeNumber
+                       ?? parsedEpisodeRef(
+                        index: viewModel.selectedEpisodeIndex)?
+                        .episode
+                       ?? viewModel.selectedEpisodeIndex + 1))
+        }
+    }
+
     private var danmakuPreloadKey: String {
         let context = fullScreenHostContext
         return [displayName, context.episodeName,
@@ -1312,6 +1337,16 @@ struct DetailView: View {
         // （在途合并+缓存去重，不重复打源站）。
         .task(id: danmakuPreloadKey) {
             await preloadDanmaku()
+        }
+        // 雪碧图预热：身份已知即后台查版本/VTT 并
+        // 并行预拉首选分片落盘，起播即全量就绪；
+        // 选集快速滑动 300ms 防抖，预热仓内去重。
+        .task(id: theOtherDBDetailIdentity?.cacheKey) {
+            guard let identity = theOtherDBDetailIdentity
+            else { return }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            TheOtherDBPrewarm.shared.prewarm(identity: identity)
         }
         .onAppear {
             detailAppeared = true
@@ -4043,26 +4078,7 @@ struct DetailView: View {
                 .seasonNumber ?? 0,
             danmakuEpisodeNumber: tmdbEpisodeByIndex[
                 viewModel.selectedEpisodeIndex]?.episodeNumber ?? 0,
-            theOtherDBIdentity: tmdbMatch.map { match in
-                TheOtherDBIdentity(
-                    tmdbId: match.id,
-                    mediaType: match.mediaType,
-                    season: match.mediaType == "movie" ? 0
-                        : (tmdbEpisodeByIndex[
-                            viewModel.selectedEpisodeIndex]?
-                            .seasonNumber
-                           ?? parsedEpisodeRef(
-                            index: viewModel.selectedEpisodeIndex)?
-                            .season ?? 1),
-                    episode: match.mediaType == "movie" ? 0
-                        : (tmdbEpisodeByIndex[
-                            viewModel.selectedEpisodeIndex]?
-                            .episodeNumber
-                           ?? parsedEpisodeRef(
-                            index: viewModel.selectedEpisodeIndex)?
-                            .episode
-                           ?? viewModel.selectedEpisodeIndex + 1))
-            },
+            theOtherDBIdentity: theOtherDBDetailIdentity,
             // 身份自解析提示：详情未匹配时播放器内兜底
             // 查 TMDB（详情身份优先，提示不覆盖）。
             theOtherDBIdentityHint: TheOtherDBIdentityHint(
