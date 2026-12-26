@@ -206,6 +206,10 @@ class DetailViewModel: ObservableObject {
     /// 旧版回写 guard 登记存在直接丢弃，轮询永不
     /// 可消费必等满 8 秒（见 consume 0KB 分支）。
     private var pendingPreparedFetchedBytes: [String: Int] = [:]
+    /// 社区标记晚到守望任务（key 同 preparedKey）：
+    /// 预备时片头尾未知（预热未落仓/身份未登记）
+    /// 先按文件头备，标记到齐后修正备机起播点。
+    private var markerWatchTasks: [String: Task<Void, Never>] = [:]
     private var detailPreloadTask: Task<Void, Never>?
     private var detailPreloadArmedKey: String?
     private var nextPreloadTask: Task<Void, Never>?
@@ -1919,6 +1923,32 @@ class DetailViewModel: ObservableObject {
             AppDiagnosticStore.shared.appendPreloadNote(
                 "\(source)极速线路仍挂备机 第\(index + 1)集 flag含极速 quarkFast判定\(quarkFast) 地址HLS\(PrebufferCacheService.isHLSContent(resolvedURL)) 后缀.\(URL(string: resolvedURL)?.pathExtension.lowercased() ?? "")")
         }
+        // 备机回退直连地址（两挂载点+标记晚到重挂
+        // 共用）：经代理预热失败回退原始直连预热
+        // （采集直链代理 load No response、直连
+        // 可播）；HLS 代理失败直连会丢净化/分片
+        // 代理口径，不回退。
+        let standbyFallbackURLString =
+            PrebufferCacheService.isOwnProxyURL(finalURL)
+            && !PrebufferCacheService.isHLS(resolvedURL)
+            && PrebufferCacheService
+                .validatedHTTPURL(resolvedURL) != nil
+            ? resolvedURL : nil
+        // 社区片头尾晚到守望：预备时未知（有界等
+        // 预热超时/身份未登记/多版待选）先按文件头
+        // 备，标记到齐后把备机起播点修正到片头尾
+        // （已挂载同址重 load、未挂载改登记供串行
+        // 链挂载读），切集不再文件头起播 1 秒再
+        // 社区 seek。手动片头已设/自动标记关不守望。
+        // 串行拉取锚点停在文件头是片头尾的超集
+        // （含片头段），不重启拉取浪费已拉字节。
+        if manualIntroSeconds == 0,
+           communityMarkers.introEnd == nil,
+           AppSettings.theOtherDBMarkers {
+            watchLateCommunityMarker(
+                key: key, index: index, source: source,
+                fallbackURLString: standbyFallbackURLString)
+        }
         let kind = PrebufferCacheService.isHLSContent(resolvedURL)
             ? "HLS" : "直链"
         if source == "预载下一集" {
@@ -2108,20 +2138,20 @@ class DetailViewModel: ObservableObject {
             CrashLogStore.breadcrumb(
                 "首段完成挂备机调用 第\(index + 1)集 "
                 + SparseMediaCache.shared.formalHealthNote)
+            // 挂载起播点读登记最新值：社区标记在
+            // 首段拉取期间晚到时守望已修正登记，
+            // 不用预备时捕获的文件头旧点挂机。
+            let mountStart = preparedPlaybacks[key]?
+                .standbyStartPosition ?? standbyStart
             AetherPlayerSessionController.preloadStandby(
                 url: standbyURL, headers: headers,
                 subtitles: subtitles, source: source,
-                startPosition: standbyStart,
+                startPosition: mountStart,
                 showKeys: showNameCandidates,
-                fallbackURLString: PrebufferCacheService
-                    .isOwnProxyURL(finalURL)
-                    && !PrebufferCacheService.isHLS(resolvedURL)
-                    && PrebufferCacheService
-                        .validatedHTTPURL(resolvedURL) != nil
-                    ? resolvedURL : nil,
+                fallbackURLString: standbyFallbackURLString,
                 episodeIndex: index)
             AppDiagnosticStore.shared.appendPreloadNote(
-                "\(source)备机挂上秒切 第\(index + 1)集 \(kind) 起播点\(Int(standbyStart))s 首段\(fetched / 1024)KB secondary 领先门30s")
+                "\(source)备机挂上秒切 第\(index + 1)集 \(kind) 起播点\(Int(mountStart))s 首段\(fetched / 1024)KB secondary 领先门30s")
             CrashLogStore.breadcrumb(
                 "预载下一集备机挂上 第\(index + 1)集")
             // 备机只管秒切，200MB 预缓存宿主续拉：
@@ -2199,18 +2229,10 @@ class DetailViewModel: ObservableObject {
         AetherPlayerSessionController.preloadStandby(
             url: standbyURL, headers: headers,
             subtitles: subtitles, source: source,
-            startPosition: standbyStart,
+            startPosition: preparedPlaybacks[key]?
+                .standbyStartPosition ?? standbyStart,
             showKeys: showNameCandidates,
-            // 经代理预热失败回退原始直连预热
-            // （采集直链代理 load No response、
-            // 直连可播）；HLS 代理失败直连会丢
-            // 净化/分片代理口径，不回退。
-            fallbackURLString: PrebufferCacheService
-                .isOwnProxyURL(finalURL)
-                && !PrebufferCacheService.isHLS(resolvedURL)
-                && PrebufferCacheService
-                    .validatedHTTPURL(resolvedURL) != nil
-                ? resolvedURL : nil,
+            fallbackURLString: standbyFallbackURLString,
             episodeIndex: index)
         AppDiagnosticStore.shared.appendPreloadNote(
             "\(source)备机引擎预热启动 第\(index + 1)集 \(kind) 起播点\(Int(standbyStart))s\(standbyStart > effectiveIntroSeconds ? "(续播点)" : manualIntroSeconds > 0 ? "(手动片头点)" : communityMarkers.introEnd != nil ? "(社区片头尾)" : "(文件头)") 详情无正式播放备机秒切 领先门30s 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
@@ -2224,6 +2246,81 @@ class DetailViewModel: ObservableObject {
         // watch 判死后调度限次重备/切集正式解析。
         preloadSucceeded = true
         return true
+    }
+
+    /// 社区片头尾晚到守望：预备登记后每 2 秒窥
+    /// 预热仓（身份可能晚登记、预热可能晚落仓），
+    /// 片头尾到齐即把备机起播点从文件头修正到
+    /// 片头尾，与正式起播同点。已挂载备机同址
+    /// 起播点变化重 load（load 初始定位，不接管
+    /// 补 seek）；未挂载只改登记，串行链挂载读
+    /// 新点。登记被消费/作废、本集已正式播放、
+    /// 自动标记被关、手动片头后设即停；最长守
+    /// 240 秒（下一集预载到切集窗内），多版选版
+    /// 仍歧义时不修正、正式晚到 seek 兜底。
+    private func watchLateCommunityMarker(
+        key: String, index: Int, source: String,
+        fallbackURLString: String?
+    ) {
+        markerWatchTasks[key]?.cancel()
+        markerWatchTasks[key] = Task { [weak self] in
+            for _ in 0..<120 {
+                try? await Task.sleep(
+                    nanoseconds: 2_000_000_000)
+                guard let self, !Task.isCancelled,
+                      AppSettings.theOtherDBMarkers,
+                      AppSettings.skipMarks(
+                        anyOf: self.showNameCandidates)
+                        .intro == 0,
+                      var prepared =
+                        self.preparedPlaybacks[key],
+                      prepared.index == index,
+                      !(self.isPlaying
+                        && self.selectedEpisodeIndex
+                            == index)
+                else { return }
+                guard let identity = self
+                    .theOtherDBIdentitiesByIndex[index]
+                else { continue }
+                let markers = TheOtherDBPrewarm.shared
+                    .knownMarkers(
+                        for: identity,
+                        durationHint:
+                            self.lastKnownDurationSeconds)
+                guard let introEnd = TheOtherDBIntroPolicy
+                    .validated(markers.introEnd)
+                else { continue }
+                let desired = max(
+                    prepared.standbyStartPosition, introEnd)
+                guard desired
+                    - prepared.standbyStartPosition > 2
+                else { return }
+                let oldStart = prepared.standbyStartPosition
+                prepared.standbyStartPosition = desired
+                self.preparedPlaybacks[key] = prepared
+                let mounted = AetherPlayerSessionController
+                    .standbyMounted(for: prepared.playURL)
+                if mounted,
+                   let standbyURL = URL(
+                    string: prepared.playURL) {
+                    AetherPlayerSessionController
+                        .preloadStandby(
+                            url: standbyURL,
+                            headers: prepared.headers,
+                            subtitles: prepared.subtitles,
+                            source: source,
+                            startPosition: desired,
+                            showKeys:
+                                self.showNameCandidates,
+                            fallbackURLString:
+                                fallbackURLString,
+                            episodeIndex: index)
+                }
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "\(source)社区片头尾晚到修正 第\(index + 1)集 备机点\(Int(oldStart))s→\(Int(desired))s \(mounted ? "已挂载同址重load" : "未挂载改登记挂载读新点") 与正式起播同点")
+                return
+            }
+        }
     }
 
     /// Spider 地址解析（35 秒超时），正式起播与预载共用。

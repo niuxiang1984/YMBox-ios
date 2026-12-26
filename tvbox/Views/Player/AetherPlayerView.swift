@@ -702,6 +702,16 @@ final class AetherPlayerSessionController: ObservableObject {
         standbyReady && standbyURLString == urlString
     }
 
+    /// 备机是否已挂载该地址（在途/可接管/就绪）：
+    /// 社区标记晚到修正只重挂已挂载备机，未挂载
+    /// 只更新预备登记、串行链挂载时读新起播点，
+    /// 不提前挂机挤串行首段。
+    static func standbyMounted(for urlString: String) -> Bool {
+        standbyURLString == urlString
+            && (standbyInFlight || standbyAdoptable
+                || standbyReady)
+    }
+
     /// 备机可接管（领先未满 30s 也可手动接管）：
     /// 百分比 100% 判定用——可接管但未就绪时不
     /// 置绿，等领先门达标。
