@@ -4924,167 +4924,278 @@ struct AetherPlayerContentView: View {
         PlayAspectRatioMode.from(raw: playAspectRatioRaw)
     }
 
+    // MARK: - 播放器视图拆分
+    //
+    // 原 body 是一条约 265 行的单表达式修饰链（surface +
+    // 五层 overlay + 弹窗 + 二十余个 onChange），CI
+    // xcode-27 在链中段报 unable to type-check in
+    // reasonable time。此处按原顺序拆成独立 computed
+    // View 逐级叠加：每级只加一层 overlay / 一组
+    // onChange，单个表达式显著减小；叠加顺序、条件与
+    // 回调与拆分前逐项一致，不改变行为。
+
     var body: some View {
+        playerWithArtworkHandler
+            .onChange(of: scenePhase) { _, phase in
+                handleScenePhaseChange(phase)
+            }
+            .onDisappear { handleDisappear() }
+    }
+
+    // MARK: Surface
+
+    private var playerSurface: some View {
         ZStack {
             Color.black
-            #if canImport(AetherEngine)
-            if let engine = controller.engine {
-                AetherPlayerSurface(engine: engine)
-                    .id(controller.surfaceRevision)
-                    .playAspectRatioFrame(interactive ? playAspectRatio : .original)
-                    .scaleEffect(videoZoomScale)
-                // 切集盖层：旧引擎 surface 整层保尾帧
-                // 盖新 surface 重建黑窗，新集首帧呈现
-                // 后直撤（无 transition/crossfade）；
-                // 正式 load 同机换源用尾帧图盖。盖层
-                // 不吃触摸，控制栏/手势层在其上照常。
-                if let coverEngine = controller.switchCoverEngine,
-                   coverEngine !== engine {
-                    AetherPlayerSurface(engine: coverEngine)
-                        .playAspectRatioFrame(interactive ? playAspectRatio : .original)
-                        .scaleEffect(videoZoomScale)
-                        .allowsHitTesting(false)
-                } else if let coverImage = controller.switchCoverImage {
-                    #if os(iOS)
-                    Image(uiImage: coverImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .allowsHitTesting(false)
-                    #else
-                    Image(nsImage: coverImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .allowsHitTesting(false)
-                    #endif
-                }
-            } else {
-                Text(controller.playbackError ?? "AetherEngine 内核不可用")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
-            }
-            #else
-            Text(controller.playbackError ?? "AetherEngine 内核不可用")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.white.opacity(0.85))
-            #endif
+            playerSurfaceContent
         }
-        .overlay {
-            #if canImport(AetherEngine)
-            if interactive, audioMode?.wrappedValue != true {
-                AetherSubtitleOverlay(
-                    cues: controller.subtitleCues,
-                    sourceTime: controller.subtitleSourceTime,
-                    secondaryText: ExternalSubtitleParser.activeText(
-                        in: secondaryCues,
-                        at: controller.currentTimeSeconds,
-                        delay: subtitleDelay))
-            }
-            #endif
+    }
+
+    @ViewBuilder
+    private var playerSurfaceContent: some View {
+        #if canImport(AetherEngine)
+        if let engine = controller.engine {
+            engineSurface(engine)
+            switchCoverContent(engine: engine)
+        } else {
+            engineUnavailableText
         }
-        .overlay {
-            if interactive, danmakuOn, danmakuSiteEnabled,
-               audioMode?.wrappedValue != true {
-                DanmakuOverlay(
-                    items: danmakuLoader.items,
-                    currentTime: controller.currentTimeSeconds,
-                    isPlaying: controller.isPlaying,
-                    playbackRate: Double(controller.effectivePlaybackRate))
-            }
+        #else
+        engineUnavailableText
+        #endif
+    }
+
+    private var engineUnavailableText: some View {
+        Text(controller.playbackError ?? "AetherEngine 内核不可用")
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(.white.opacity(0.85))
+    }
+
+    #if canImport(AetherEngine)
+    private func engineSurface(_ engine: AetherEngine) -> some View {
+        AetherPlayerSurface(engine: engine)
+            .id(controller.surfaceRevision)
+            .playAspectRatioFrame(interactive ? playAspectRatio : .original)
+            .scaleEffect(videoZoomScale)
+    }
+
+    // 切集盖层：旧引擎 surface 整层保尾帧盖新 surface
+    // 重建黑窗，新集首帧呈现后直撤（无 transition/
+    // crossfade）；正式 load 同机换源用尾帧图盖。盖层
+    // 不吃触摸，控制栏/手势层在其上照常。
+    @ViewBuilder
+    private func switchCoverContent(engine: AetherEngine) -> some View {
+        if let coverEngine = controller.switchCoverEngine,
+           coverEngine !== engine {
+            AetherPlayerSurface(engine: coverEngine)
+                .playAspectRatioFrame(interactive ? playAspectRatio : .original)
+                .scaleEffect(videoZoomScale)
+                .allowsHitTesting(false)
+        } else if let coverImage = controller.switchCoverImage {
+            switchCoverImageView(coverImage)
         }
+    }
+
+    @ViewBuilder
+    private func switchCoverImageView(
+        _ coverImage: PlatformImage
+    ) -> some View {
         #if os(iOS)
-        // 手势面在控制栏之下：控制栏按钮先命中，空白区
-        // 穿透到 UIKit 手势面（单击隐藏/双击暂停靠真实
-        // bounds 判定；压在控制栏上靠转发命中会吞掉
-        // SwiftUI 按钮，手机按键全失效，2026-12-21）。
-        .overlay {
-            PlayerGestureLayer(
-                onSeekPreview: { seconds in
-                    scrubPreviewSeconds = seconds
-                    requestScrubPreview(seconds: seconds)
-                },
-                onSeekCommit: { controller.seek(to: $0) },
-                onDoubleTap: handleDoubleTap,
-                onToggleControls: { chrome.toggleControls() },
-                onZoomChanged: { scale in
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        videoZoomScale = scale
-                    }
-                },
-                onLongPressStart: startBoost,
-                onLongPressEnd: endBoost,
-                isLocked: chrome.locked,
-                seekPreviewImage: seekPreviewThumbnail
-                    ? scrubPreviewImage ?? seekPreviewFallback.image
-                    : nil,
-                seekPreviewEnabled: seekPreviewThumbnail,
-                controlsVisible: chrome.showControls,
-                popupPresented: chrome.popupPresented,
-                isFullScreen: isFullScreen,
-                enabled: interactive && audioMode?.wrappedValue != true,
-                centerPlayButtonVisible: chrome.centerPlayButtonVisible && !controller.isPlaying,
-                lockButtonVisible: chrome.lockButtonVisible,
-                errorPresented: controller.playbackError != nil,
-                currentTime: controller.currentTimeSeconds,
-                duration: controller.durationSeconds
-            )
+        Image(uiImage: coverImage)
+            .resizable()
+            .aspectRatio(contentMode: .fit)
+            .allowsHitTesting(false)
+        #else
+        Image(nsImage: coverImage)
+            .resizable()
+            .aspectRatio(contentMode: .fit)
+            .allowsHitTesting(false)
+        #endif
+    }
+    #endif
+
+    // MARK: Overlay 层（顺序同拆分前）
+
+    private var playerWithSubtitleOverlay: some View {
+        playerSurface.overlay { subtitleOverlayContent }
+    }
+
+    @ViewBuilder
+    private var subtitleOverlayContent: some View {
+        #if canImport(AetherEngine)
+        if interactive, audioMode?.wrappedValue != true {
+            AetherSubtitleOverlay(
+                cues: controller.subtitleCues,
+                sourceTime: controller.subtitleSourceTime,
+                secondaryText: secondarySubtitleText)
         }
         #endif
-        .overlay {
-            if interactive, audioMode?.wrappedValue != true {
-                PlayerChromeOverlay(
-                    state: chrome,
-                    context: chromeContext,
-                    model: chromeModel,
-                    actions: chromeActions
-                ) {
-                    EmptyView()
+    }
+
+    private var secondarySubtitleText: String? {
+        ExternalSubtitleParser.activeText(
+            in: secondaryCues,
+            at: controller.currentTimeSeconds,
+            delay: subtitleDelay)
+    }
+
+    private var playerWithDanmakuOverlay: some View {
+        playerWithSubtitleOverlay.overlay { danmakuOverlayContent }
+    }
+
+    @ViewBuilder
+    private var danmakuOverlayContent: some View {
+        if interactive, danmakuOn, danmakuSiteEnabled,
+           audioMode?.wrappedValue != true {
+            DanmakuOverlay(
+                items: danmakuLoader.items,
+                currentTime: controller.currentTimeSeconds,
+                isPlaying: controller.isPlaying,
+                playbackRate: Double(controller.effectivePlaybackRate))
+        }
+    }
+
+    // 手势面在控制栏之下：控制栏按钮先命中，空白区
+    // 穿透到 UIKit 手势面（单击隐藏/双击暂停靠真实
+    // bounds 判定；压在控制栏上靠转发命中会吞掉
+    // SwiftUI 按钮，手机按键全失效，2026-12-21）。
+    @ViewBuilder
+    private var playerWithGestureOverlay: some View {
+        #if os(iOS)
+        playerWithDanmakuOverlay.overlay { gestureLayer }
+        #else
+        playerWithDanmakuOverlay
+        #endif
+    }
+
+    #if os(iOS)
+    private var gestureLayer: some View {
+        PlayerGestureLayer(
+            onSeekPreview: { seconds in
+                scrubPreviewSeconds = seconds
+                requestScrubPreview(seconds: seconds)
+            },
+            onSeekCommit: { controller.seek(to: $0) },
+            onDoubleTap: handleDoubleTap,
+            onToggleControls: { chrome.toggleControls() },
+            onZoomChanged: { scale in
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    videoZoomScale = scale
                 }
+            },
+            onLongPressStart: startBoost,
+            onLongPressEnd: endBoost,
+            isLocked: chrome.locked,
+            seekPreviewImage: gestureSeekPreviewImage,
+            seekPreviewEnabled: seekPreviewThumbnail,
+            controlsVisible: chrome.showControls,
+            popupPresented: chrome.popupPresented,
+            isFullScreen: isFullScreen,
+            enabled: interactive && audioMode?.wrappedValue != true,
+            centerPlayButtonVisible: chrome.centerPlayButtonVisible && !controller.isPlaying,
+            lockButtonVisible: chrome.lockButtonVisible,
+            errorPresented: controller.playbackError != nil,
+            currentTime: controller.currentTimeSeconds,
+            duration: controller.durationSeconds
+        )
+    }
+
+    private var gestureSeekPreviewImage: PlatformImage? {
+        seekPreviewThumbnail
+            ? scrubPreviewImage ?? seekPreviewFallback.image
+            : nil
+    }
+    #endif
+
+    private var playerWithChromeOverlay: some View {
+        playerWithGestureOverlay.overlay { chromeOverlayContent }
+    }
+
+    @ViewBuilder
+    private var chromeOverlayContent: some View {
+        if interactive, audioMode?.wrappedValue != true {
+            PlayerChromeOverlay(
+                state: chrome,
+                context: chromeContext,
+                model: chromeModel,
+                actions: chromeActions
+            ) {
+                EmptyView()
             }
         }
-        // 音频层必须在手势面/控制栏之上（同控制栏口径）：
-        // 音频时手势面停用、hitTest 返回 nil，但 iPad 上
-        // SwiftUI overlay 容器仍吞掉下层命中，音频返回钮
-        // 点了没反应（2026-12-21 iPad 实证；控制栏提到
-        // 手势面之上后按键恢复，音频层漏了同一步）。
-        // 音频/控制栏互斥显隐，提层不改画面。
-        .overlay {
-            if audioMode?.wrappedValue == true, let audioInfo {
-                AudioModeView(info: audioInfo, playback: AudioModePlayback(
-                    isPlaying: controller.isPlaying,
-                    isPreparing: controller.isPreparing,
-                    currentTime: controller.currentTimeSeconds,
-                    duration: controller.durationSeconds,
-                    rate: controller.playbackRate,
-                    onTogglePlayPause: { controller.togglePlayback() },
-                    onSeekTo: { controller.seek(to: $0) },
-                    onSelectRate: { controller.setPlaybackRate($0) }))
-            }
+    }
+
+    // 音频层必须在手势面/控制栏之上（同控制栏口径）：
+    // 音频时手势面停用、hitTest 返回 nil，但 iPad 上
+    // SwiftUI overlay 容器仍吞掉下层命中，音频返回钮
+    // 点了没反应（2026-12-21 iPad 实证；控制栏提到
+    // 手势面之上后按键恢复，音频层漏了同一步）。
+    // 音频/控制栏互斥显隐，提层不改画面。
+    private var playerWithAudioOverlay: some View {
+        playerWithChromeOverlay.overlay { audioOverlayContent }
+    }
+
+    @ViewBuilder
+    private var audioOverlayContent: some View {
+        if audioMode?.wrappedValue == true, let audioInfo {
+            AudioModeView(info: audioInfo, playback: audioModePlayback)
         }
-        // 弹幕弹窗走播放器内 overlay（非系统 sheet）：系统
-        // sheet dimming 会把整屏压黑且 SwiftUI 关不掉，
-        // overlay 单层轻 scrim 下播放画面保留可见。
-        .danmakuSettingsOverlay(
+    }
+
+    private var audioModePlayback: AudioModePlayback {
+        AudioModePlayback(
+            isPlaying: controller.isPlaying,
+            isPreparing: controller.isPreparing,
+            currentTime: controller.currentTimeSeconds,
+            duration: controller.durationSeconds,
+            rate: controller.playbackRate,
+            onTogglePlayPause: { controller.togglePlayback() },
+            onSeekTo: { controller.seek(to: $0) },
+            onSelectRate: { controller.setPlaybackRate($0) })
+    }
+
+    // MARK: 弹窗 / 导入（顺序同拆分前）
+
+    // 弹幕弹窗走播放器内 overlay（非系统 sheet）：系统
+    // sheet dimming 会把整屏压黑且 SwiftUI 关不掉，
+    // overlay 单层轻 scrim 下播放画面保留可见。
+    private var playerWithDanmakuSettings: some View {
+        playerWithAudioOverlay.danmakuSettingsOverlay(
             isPresented: $showDanmakuSettings,
             loader: danmakuLoader,
-            // 在线搜索预填优先 TMDB 校正标题/映射集号。
-            title: danmakuCorrectedTitle.isEmpty
-                ? danmakuTitle : danmakuCorrectedTitle,
-            episode: danmakuEpisodeNumber > 0
-                ? "第\(danmakuEpisodeNumber)集" : danmakuEpisode,
+            title: danmakuSettingsTitle,
+            episode: danmakuSettingsEpisode,
             danmakuOn: $danmakuOn,
             onPresentedChange: { chrome.setPopupPresented($0) })
-        .fileImporter(
+    }
+
+    // 在线搜索预填优先 TMDB 校正标题/映射集号。
+    private var danmakuSettingsTitle: String {
+        danmakuCorrectedTitle.isEmpty
+            ? danmakuTitle : danmakuCorrectedTitle
+    }
+
+    private var danmakuSettingsEpisode: String {
+        danmakuEpisodeNumber > 0
+            ? "第\(danmakuEpisodeNumber)集" : danmakuEpisode
+    }
+
+    private var playerWithSubtitleImporter: some View {
+        playerWithDanmakuSettings.fileImporter(
             isPresented: $showSubtitleImporter,
             allowedContentTypes: [.data],
             allowsMultipleSelection: false
         ) { result in
             handleSubtitleImport(result)
         }
-        .sheet(isPresented: $showOnlineSubtitle) {
+    }
+
+    private var playerWithOnlineSubtitleSheet: some View {
+        playerWithSubtitleImporter.sheet(
+            isPresented: $showOnlineSubtitle
+        ) {
             OnlineSubtitlePanel(
-                initialQuery: (danmakuCorrectedTitle.isEmpty
-                    ? danmakuTitle : danmakuCorrectedTitle)
-                    + (danmakuEpisode.isEmpty ? "" : " " + danmakuEpisode)
+                initialQuery: onlineSubtitleQuery
             ) { fileURL, title in
                 controller.addExternalSubtitle(url: fileURL, title: title,
                                                origin: "在线字幕")
@@ -5092,102 +5203,175 @@ struct AetherPlayerContentView: View {
                                text: "字幕已加载：\(title)")
             }
         }
-        .onChange(of: danmakuOn) { _, _ in loadDanmaku() }
-        .onChange(of: subtitleDelay) { _, delay in
-            handleSubtitleDelayChange(delay)
-        }
+    }
+
+    private var onlineSubtitleQuery: String {
+        danmakuSettingsTitle
+            + (danmakuEpisode.isEmpty ? "" : " " + danmakuEpisode)
+    }
+
+    // MARK: 生命周期 / onChange（顺序同拆分前）
+
+    private var playerWithDanmakuToggleHandlers: some View {
+        playerWithOnlineSubtitleSheet
+            .onChange(of: danmakuOn) { _, _ in loadDanmaku() }
+            .onChange(of: subtitleDelay) { _, delay in
+                handleSubtitleDelayChange(delay)
+            }
+    }
+
+    @ViewBuilder
+    private var playerWithAudioModeHandler: some View {
         #if os(iOS)
-        .onChange(of: audioMode?.wrappedValue) { _, audio in
-            guard isFullScreen else { return }
-            if audio == true {
-                PlayerOrientation.enterAudioMode()
-            } else {
-                PlayerOrientation.exitAudioModeToVideo()
+        playerWithDanmakuToggleHandlers
+            .onChange(of: audioMode?.wrappedValue) { _, audio in
+                handleAudioModeChange(audio)
             }
-        }
+        #else
+        playerWithDanmakuToggleHandlers
         #endif
-        .onChange(of: chromeContext?.showName) { _, _ in loadPlayAspectForShow() }
-        .onChange(of: danmakuTitle) { _, _ in scheduleDanmaku() }
-        .onChange(of: danmakuEpisode) { _, _ in scheduleDanmaku() }
-        // TMDB 匹配迟到/集映射补齐：以校正档重拉（旧弹幕保留
-        // 至新结果落地，Loader key 含校正信息防同 key 吞掉）。
-        .onChange(of: danmakuCorrectedTitle) { _, _ in
-            handleCorrectedTitleChange()
+    }
+
+    #if os(iOS)
+    private func handleAudioModeChange(_ audio: Bool?) {
+        guard isFullScreen else { return }
+        if audio == true {
+            PlayerOrientation.enterAudioMode()
+        } else {
+            PlayerOrientation.exitAudioModeToVideo()
         }
-        .onChange(of: danmakuEpisodeNumber) { _, _ in scheduleDanmaku() }
-        .onAppear { handlePlayerAppear() }
-        .onChange(of: urlString) { _, _ in handlePlayerURLChange() }
-        .onChange(of: headers) { _, _ in
-            startPlayback()
-        }
-        // 选版晚到：社区标记同步进控制器，晚到 seek
-        // 的锚点范围与落点一致；只写控制器不触
-        // chrome，控制栏保持原显隐不被唤出。
-        .onChange(of: passedEffectiveIntroSeconds) { _, value in
-            controller.passedEffectiveIntroSeconds = value
-        }
-        .onChange(of: passedEffectiveOutroSeconds) { _, value in
-            controller.passedEffectiveOutroSeconds = value
-        }
-        .onChange(of: controller.isPlaying) { _, playing in
-            if playing, danmakuPending {
-                danmakuPending = false
-                danmakuDelayTask?.cancel()
-                loadDanmaku()
+    }
+    #endif
+
+    private var playerWithDanmakuIdentityHandlers: some View {
+        playerWithAudioModeHandler
+            .onChange(of: chromeContext?.showName) { _, _ in
+                loadPlayAspectForShow()
             }
-            chrome.setPlaying(playing)
-            PlayerIdleTimer.shared.setActive(playing, owner: sleepPreventionOwner)
-            updateNowPlaying()
-        }
-        .onChange(of: controller.currentTimeSeconds) { _, _ in
-            updateNowPlaying()
-        }
-        .onChange(of: controller.netSpeedText) { _, text in
-            onNetSpeedChanged?(text)
-        }
-        .onChange(of: controller.playbackRate) { _, rate in
-            updateNowPlaying()
-            AppSettings.setPlaybackRate(
-                show: danmakuTitle.isEmpty ? (chromeContext?.showName ?? "") : danmakuTitle,
-                rate: Double(rate))
-        }
-        .onChange(of: audioInfo?.posterURL) { _, url in
-            // 切歌封面跟随锁屏（前台 owner 已清时内部忽略）。
-            PlayerNowPlaying.shared.updateArtwork(
-                owner: sleepPreventionOwner, artworkURL: url)
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                CrashLogStore.breadcrumb("回前台播放恢复")
-                controller.refreshSurface(
-                    resyncAfterBackground: wentToBackground)
-                // 回前台清除灵动岛（视频/音频前台均不显示）；
-                // 不停用音频会话——前台播放中停用后无人重激活，
-                // 上滑瞬间才 activate 可能晚于系统自动 PiP 判定。
-                PlayerNowPlaying.shared.end(
-                    owner: sleepPreventionOwner,
-                    deactivateSession: false)
-                // 暂停进后台回播放界面自动播放（设置开关）。
-                if interactive, wentToBackground {
-                    wentToBackground = false
-                    controller.resumePlaybackOnForeground()
-                }
-            } else if interactive {
-                // 切后台才写 Now Playing，灵动岛/锁屏显示。
-                beginNowPlaying()
-                if phase == .background {
-                    wentToBackground = true
-                    controller.noteBackgrounded()
-                }
-                // 上滑进后台自动画中画（设置开关，音频模式不进）。
-                #if os(iOS)
-                if audioMode?.wrappedValue != true {
-                    controller.startPictureInPictureForBackground()
-                }
-                #endif
+            .onChange(of: danmakuTitle) { _, _ in scheduleDanmaku() }
+            .onChange(of: danmakuEpisode) { _, _ in scheduleDanmaku() }
+    }
+
+    // TMDB 匹配迟到/集映射补齐：以校正档重拉（旧弹幕保留
+    // 至新结果落地，Loader key 含校正信息防同 key 吞掉）。
+    private var playerWithDanmakuCorrectionHandlers: some View {
+        playerWithDanmakuIdentityHandlers
+            .onChange(of: danmakuCorrectedTitle) { _, _ in
+                handleCorrectedTitleChange()
             }
+            .onChange(of: danmakuEpisodeNumber) { _, _ in
+                scheduleDanmaku()
+            }
+    }
+
+    private var playerWithPlaybackStartHandlers: some View {
+        playerWithDanmakuCorrectionHandlers
+            .onAppear { handlePlayerAppear() }
+            .onChange(of: urlString) { _, _ in handlePlayerURLChange() }
+            .onChange(of: headers) { _, _ in
+                startPlayback()
+            }
+    }
+
+    // 选版晚到：社区标记同步进控制器，晚到 seek
+    // 的锚点范围与落点一致；只写控制器不触
+    // chrome，控制栏保持原显隐不被唤出。
+    private var playerWithIntroOutroHandlers: some View {
+        playerWithPlaybackStartHandlers
+            .onChange(of: passedEffectiveIntroSeconds) { _, value in
+                controller.passedEffectiveIntroSeconds = value
+            }
+            .onChange(of: passedEffectiveOutroSeconds) { _, value in
+                controller.passedEffectiveOutroSeconds = value
+            }
+    }
+
+    private var playerWithPlayingHandler: some View {
+        playerWithIntroOutroHandlers
+            .onChange(of: controller.isPlaying) { _, playing in
+                handlePlayingChange(playing)
+            }
+    }
+
+    private func handlePlayingChange(_ playing: Bool) {
+        if playing, danmakuPending {
+            danmakuPending = false
+            danmakuDelayTask?.cancel()
+            loadDanmaku()
         }
-        .onDisappear { handleDisappear() }
+        chrome.setPlaying(playing)
+        PlayerIdleTimer.shared.setActive(playing, owner: sleepPreventionOwner)
+        updateNowPlaying()
+    }
+
+    private var playerWithProgressHandlers: some View {
+        playerWithPlayingHandler
+            .onChange(of: controller.currentTimeSeconds) { _, _ in
+                updateNowPlaying()
+            }
+            .onChange(of: controller.netSpeedText) { _, text in
+                onNetSpeedChanged?(text)
+            }
+    }
+
+    private var playerWithPlaybackRateHandler: some View {
+        playerWithProgressHandlers
+            .onChange(of: controller.playbackRate) { _, rate in
+                handlePlaybackRateChange(rate)
+            }
+    }
+
+    private func handlePlaybackRateChange(_ rate: Float) {
+        updateNowPlaying()
+        AppSettings.setPlaybackRate(
+            show: playbackRateShowName,
+            rate: Double(rate))
+    }
+
+    private var playbackRateShowName: String {
+        danmakuTitle.isEmpty
+            ? (chromeContext?.showName ?? "") : danmakuTitle
+    }
+
+    private var playerWithArtworkHandler: some View {
+        playerWithPlaybackRateHandler
+            .onChange(of: audioInfo?.posterURL) { _, url in
+                // 切歌封面跟随锁屏（前台 owner 已清时内部忽略）。
+                PlayerNowPlaying.shared.updateArtwork(
+                    owner: sleepPreventionOwner, artworkURL: url)
+            }
+    }
+
+    private func handleScenePhaseChange(_ phase: ScenePhase) {
+        if phase == .active {
+            CrashLogStore.breadcrumb("回前台播放恢复")
+            controller.refreshSurface(
+                resyncAfterBackground: wentToBackground)
+            // 回前台清除灵动岛（视频/音频前台均不显示）；
+            // 不停用音频会话——前台播放中停用后无人重激活，
+            // 上滑瞬间才 activate 可能晚于系统自动 PiP 判定。
+            PlayerNowPlaying.shared.end(
+                owner: sleepPreventionOwner,
+                deactivateSession: false)
+            // 暂停进后台回播放界面自动播放（设置开关）。
+            if interactive, wentToBackground {
+                wentToBackground = false
+                controller.resumePlaybackOnForeground()
+            }
+        } else if interactive {
+            // 切后台才写 Now Playing，灵动岛/锁屏显示。
+            beginNowPlaying()
+            if phase == .background {
+                wentToBackground = true
+                controller.noteBackgrounded()
+            }
+            // 上滑进后台自动画中画（设置开关，音频模式不进）。
+            #if os(iOS)
+            if audioMode?.wrappedValue != true {
+                controller.startPictureInPictureForBackground()
+            }
+            #endif
+        }
     }
 
     private func handleDisappear() {
