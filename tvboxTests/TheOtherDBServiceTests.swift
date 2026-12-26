@@ -124,6 +124,118 @@ final class TheOtherDBServiceTests: XCTestCase {
         XCTAssertEqual(a.count, 64 + 4)
     }
 
+    func testKnownMarkersDirectStartSelection() {
+        func version(_ runtime: Double?, _ intro: Double?,
+                     _ credits: Double? = nil)
+            -> TheOtherDBVersion {
+            var markers: [TheOtherDBMarker] = []
+            if let intro {
+                markers.append(TheOtherDBMarker(
+                    type: "intro", start: 0, end: intro))
+            }
+            if let credits {
+                markers.append(TheOtherDBMarker(
+                    type: "credits", start: credits, end: nil))
+            }
+            return TheOtherDBVersion(
+                runtime: runtime, markers: markers,
+                spriteVTTURL: nil)
+        }
+        // 单候选无时长提示：已知即作起播点（94s）。
+        XCTAssertEqual(TheOtherDBIntroPolicy.knownMarkers(
+            versions: [version(2700, 94, 2580)])
+            .introEnd, 94)
+        XCTAssertEqual(TheOtherDBIntroPolicy.knownMarkers(
+            versions: [version(2700, 94, 2580)])
+            .creditsStart, 2580)
+        // 多版片头一致（±2s）：无歧义可用。
+        XCTAssertEqual(TheOtherDBIntroPolicy.knownMarkers(
+            versions: [version(2700, 94),
+                       version(2760, 95)]).introEnd, 95)
+        // 多版片头不一致且无提示：不猜，等选版晚到。
+        XCTAssertNil(TheOtherDBIntroPolicy.knownMarkers(
+            versions: [version(2700, 94),
+                       version(2400, 30)]).introEnd)
+        // 有时长提示按选版口径挑版（上一集时长）。
+        XCTAssertEqual(TheOtherDBIntroPolicy.knownMarkers(
+            versions: [version(2700, 94, 2580),
+                       version(2400, 30)],
+            durationHint: 2680).introEnd, 94)
+        // 提示与各版都差超容差：整版不用。
+        XCTAssertNil(TheOtherDBIntroPolicy.knownMarkers(
+            versions: [version(2700, 94)],
+            durationHint: 1800).introEnd)
+        // 无 runtime 多候选不选；片头越界不用。
+        XCTAssertNil(TheOtherDBIntroPolicy.knownMarkers(
+            versions: [version(nil, 94),
+                       version(2700, 94)],
+            durationHint: 2700).introEnd)
+        XCTAssertNil(TheOtherDBIntroPolicy.knownMarkers(
+            versions: [version(2700, 900)]).introEnd)
+    }
+
+    func testEffectiveIntroManualPriorityAndLateSeek() {
+        // 手动优先，社区只补未设。
+        XCTAssertEqual(TheOtherDBIntroPolicy
+            .effectiveIntroSeconds(
+                manualIntroSeconds: 139,
+                communityIntroEnd: 94), 139)
+        XCTAssertEqual(TheOtherDBIntroPolicy
+            .effectiveIntroSeconds(
+                manualIntroSeconds: 0,
+                communityIntroEnd: 94), 94)
+        XCTAssertEqual(TheOtherDBIntroPolicy
+            .effectiveIntroSeconds(
+                manualIntroSeconds: 0,
+                communityIntroEnd: nil), 0)
+        // 选版晚到且仍在片头区间：seek 片头尾。
+        XCTAssertEqual(TheOtherDBIntroPolicy.lateSeekTarget(
+            manualIntroSeconds: 0, alreadyHandled: false,
+            introEnd: 94, seconds: 1, startPosition: 0), 94)
+        // 已播过片头尾/续播已过/手动已设/已处理：不跳。
+        XCTAssertNil(TheOtherDBIntroPolicy.lateSeekTarget(
+            manualIntroSeconds: 0, alreadyHandled: false,
+            introEnd: 94, seconds: 95, startPosition: 0))
+        XCTAssertNil(TheOtherDBIntroPolicy.lateSeekTarget(
+            manualIntroSeconds: 0, alreadyHandled: false,
+            introEnd: 94, seconds: 1, startPosition: 500))
+        XCTAssertNil(TheOtherDBIntroPolicy.lateSeekTarget(
+            manualIntroSeconds: 139, alreadyHandled: false,
+            introEnd: 94, seconds: 1, startPosition: 0))
+        XCTAssertNil(TheOtherDBIntroPolicy.lateSeekTarget(
+            manualIntroSeconds: 0, alreadyHandled: true,
+            introEnd: 94, seconds: 1, startPosition: 0))
+        // 有效片尾：手动优先，社区 credits 换算。
+        XCTAssertEqual(TheOtherDBIntroPolicy
+            .effectiveOutroSeconds(
+                manualOutroSeconds: 120,
+                creditsStart: 2580, duration: 2700), 120)
+        XCTAssertEqual(TheOtherDBIntroPolicy
+            .effectiveOutroSeconds(
+                manualOutroSeconds: 0,
+                creditsStart: 2580, duration: 2700), 120)
+        XCTAssertEqual(TheOtherDBIntroPolicy
+            .effectiveOutroSeconds(
+                manualOutroSeconds: 0,
+                creditsStart: 100, duration: 2700), 0)
+    }
+
+    func testMetadataIncludesMarkersGate() {
+        // 自动标记关：只查雪碧图，完全不查 marker。
+        XCTAssertEqual(TheOtherDBService.metadataIncludes(
+            markersEnabled: false, previewEnabled: true),
+            ["sprite"])
+        XCTAssertEqual(TheOtherDBService.metadataIncludes(
+            markersEnabled: true, previewEnabled: true),
+            ["marker", "sprite"])
+        XCTAssertEqual(TheOtherDBService.metadataIncludes(
+            markersEnabled: true, previewEnabled: false),
+            ["marker"])
+        XCTAssertEqual(TheOtherDBService.metadataIncludes(
+            markersEnabled: false, previewEnabled: false),
+            [])
+    }
+
     func testIdentityValidation() {
         XCTAssertTrue(TheOtherDBIdentity(
             tmdbId: 1, mediaType: "movie", season: 0,

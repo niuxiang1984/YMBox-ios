@@ -81,21 +81,159 @@ struct TheOtherDBVersion: Equatable {
     }
 }
 
+/// 社区片头起播口径（纯函数）：标记在 load 前已知
+/// （详情预热命中）时直接作起播点，首帧前定位，
+/// 不先播文件头约 1 秒再 seek 跳片头尾（用户
+/// 2026-12-26 归因：社区片头跳过 1s→94s、首帧后
+/// +1024ms seek94s）。选版仍守时长校验：有时长
+/// 提示（上一集/历史时长）按选版口径挑版；无提示
+/// 只认单候选或各版片头尾一致（±2s），多版不一致
+/// 宁可等真实时长选版后晚到 seek，不拿错版标记
+/// 当起播点。手动片头恒优先，社区只补未设时。
+enum TheOtherDBIntroPolicy {
+    static func validated(_ introEnd: Double?) -> Double? {
+        guard let introEnd, introEnd.isFinite,
+              introEnd > 5, introEnd <= 600
+        else { return nil }
+        return introEnd
+    }
+
+    /// 按真实/提示时长选版：runtime 最接近者，偏差
+    /// 超过 max(120s, 时长 10%) 判版本不符整版不用；
+    /// 无 runtime 的版本仅在单候选时可用。与会话
+    /// updateDuration 同一口径，防起播点与选版分叉。
+    static func selectedVersion(
+        versions: [TheOtherDBVersion], duration: Double
+    ) -> TheOtherDBVersion? {
+        guard duration > 60, !versions.isEmpty else { return nil }
+        let tolerance = max(120, duration * 0.1)
+        let ranked = versions.sorted {
+            abs(($0.runtime ?? .infinity) - duration)
+                < abs(($1.runtime ?? .infinity) - duration)
+        }
+        guard let best = ranked.first else { return nil }
+        if let runtime = best.runtime,
+           abs(runtime - duration) > tolerance {
+            return nil
+        }
+        if best.runtime == nil, versions.count > 1 { return nil }
+        return best
+    }
+
+    /// load 前已知标记：有时长提示走选版；无提示只
+    /// 认无歧义标记（单候选，或每版都有片头尾且
+    /// 极差 ≤2s 取中位版值）。credits 同版同出，
+    /// 预载片尾终点与正式片尾触发同源。
+    static func knownMarkers(
+        versions: [TheOtherDBVersion],
+        durationHint: Double = 0
+    ) -> (introEnd: Double?, creditsStart: Double?) {
+        if durationHint > 60 {
+            guard let best = selectedVersion(
+                versions: versions, duration: durationHint)
+            else { return (nil, nil) }
+            return (validated(best.introEnd),
+                    best.creditsStart)
+        }
+        guard !versions.isEmpty else { return (nil, nil) }
+        if versions.count == 1 {
+            return (validated(versions[0].introEnd),
+                    versions[0].creditsStart)
+        }
+        let intros = versions.compactMap {
+            validated($0.introEnd)
+        }
+        guard intros.count == versions.count,
+              let lo = intros.min(), let hi = intros.max(),
+              hi - lo <= 2
+        else { return (nil, nil) }
+        let sorted = intros.sorted()
+        return (sorted[sorted.count / 2], nil)
+    }
+
+    /// 有效片头秒数：手动优先（>0），未设用社区。
+    static func effectiveIntroSeconds(
+        manualIntroSeconds: Int,
+        communityIntroEnd: Double?
+    ) -> Double {
+        manualIntroSeconds > 0
+            ? Double(manualIntroSeconds)
+            : (validated(communityIntroEnd) ?? 0)
+    }
+
+    /// 有效片尾秒数：手动优先，未设用社区 credits
+    /// 起点换算距尾（须在后半程、距尾 5...600s，
+    /// 与 PlayerView.effectiveOutroSeconds 同口径）。
+    static func effectiveOutroSeconds(
+        manualOutroSeconds: Int,
+        creditsStart: Double?, duration: Double
+    ) -> Double {
+        if manualOutroSeconds > 0 {
+            return Double(manualOutroSeconds)
+        }
+        guard let creditsStart, duration > 60,
+              creditsStart > duration * 0.5
+        else { return 0 }
+        let outro = duration - creditsStart
+        return (5...600).contains(outro) ? outro : 0
+    }
+
+    /// 选版晚到 seek 目标：仅手动未设、本集未处理、
+    /// 起播点与当前进度都还在片头区间内才跳。已播
+    /// 过片头尾（或续播点已过）不回跳；调用方见
+    /// 进度越过片头尾即消费本集标记，用户拖回片头
+    /// 不重跳。seek 本身不唤控制栏（控制栏显隐只
+    /// 认点按/切集前状态，见 PlayerChromeState）。
+    static func lateSeekTarget(
+        manualIntroSeconds: Int, alreadyHandled: Bool,
+        introEnd: Double?, seconds: Double,
+        startPosition: Double
+    ) -> Double? {
+        guard manualIntroSeconds == 0, !alreadyHandled,
+              let introEnd = validated(introEnd),
+              seconds >= 0.5, seconds < introEnd - 2,
+              startPosition < introEnd - 2
+        else { return nil }
+        return introEnd
+    }
+}
+
 enum TheOtherDBService {
     private static let endpoint = URL(
         string: "https://playback.theotherdb.org/api/metadata")!
+
+    /// 查询内容口径（纯函数）：自动片头片尾关时
+    /// 完全不查标记，includes 只带雪碧图（拖动
+    /// 预览独立开关）；两开关都关不查。手动标记
+    /// 不受此开关影响（用户 2026-12-26 定性：
+    /// 关自动标记后手动片头仍生效、社区标记
+    /// 不得漏进起播/片尾/预载）。
+    static func metadataIncludes(
+        markersEnabled: Bool, previewEnabled: Bool
+    ) -> [String] {
+        var includes: [String] = []
+        if markersEnabled { includes.append("marker") }
+        if previewEnabled { includes.append("sprite") }
+        return includes
+    }
 
     /// 按身份查全部候选版本（多版本时长选版在会话层
     /// 等真实时长到齐后做）。失败/未命中回空数组。
     static func fetchVersions(
         identity: TheOtherDBIdentity
     ) async -> [TheOtherDBVersion] {
-        guard identity.isValid else { return [] }
+        let markersEnabled = AppSettings.theOtherDBMarkers
+        let includes = metadataIncludes(
+            markersEnabled: markersEnabled,
+            previewEnabled: AppSettings.seekPreviewThumbnail)
+        guard identity.isValid, !includes.isEmpty else {
+            return []
+        }
         var body: [String: Any] = [
             "platform_type": identity.mediaType == "movie"
                 ? "tmdb_id_movie" : "tmdb_id_tv",
             "platform_value": String(identity.tmdbId),
-            "includes": ["marker", "sprite"],
+            "includes": includes,
             "page": 1,
             "page_size": 10,
         ]
@@ -130,7 +268,10 @@ enum TheOtherDBService {
                 .first
             return TheOtherDBVersion(
                 runtime: number(item["version_runtime"]),
-                markers: markers,
+                // 自动标记关：即使服务端无视 includes
+                // 回了 marker 也整段剥掉，预热仓/会话
+                // 无从漏用。
+                markers: markersEnabled ? markers : [],
                 spriteVTTURL: (sprite?["vtt_url"] as? String)
                     .flatMap(URL.init(string:)))
         }.filter { !$0.markers.isEmpty || $0.spriteVTTURL != nil }
@@ -405,6 +546,56 @@ final class TheOtherDBPrewarm {
         tasks[identity.cacheKey]
     }
 
+    /// 同步窥预热仓已知标记（起播点/body 求值用，
+    /// 不等网络）：详情预热已拿到 marker 时切集/
+    /// 点播直接以片头尾为起播点 load；未预热/多版
+    /// 有歧义回 nil，走选版晚到 seek 兜底。
+    func knownMarkers(
+        for identity: TheOtherDBIdentity,
+        durationHint: Double = 0
+    ) -> (introEnd: Double?, creditsStart: Double?) {
+        // 自动标记关时预热仓可能只有雪碧图版本，
+        // 不得把社区片头尾漏进起播点。
+        guard AppSettings.theOtherDBMarkers,
+              let entry = entry(for: identity) else {
+            return (nil, nil)
+        }
+        return TheOtherDBIntroPolicy.knownMarkers(
+            versions: entry.versions,
+            durationHint: durationHint)
+    }
+
+    /// 预备（备机/预载）等预热标记：未启动先启动，
+    /// 有界等待预热落仓再取已知标记，备机 load 起点
+    /// 与正式起播同带片头尾，不再备机文件头、正式
+    /// 片头尾错位接管补 seek。超时回 nil 不挡预备
+    /// （正式选版晚到 seek 兜底）；等待可取消。
+    func markersAwaitingPrewarm(
+        for identity: TheOtherDBIdentity,
+        durationHint: Double = 0,
+        timeoutSeconds: Double
+    ) async -> (introEnd: Double?, creditsStart: Double?) {
+        // 自动标记关：不启动预热、不等待，备机起播点
+        // 只认手动片头/续播点。
+        guard AppSettings.theOtherDBMarkers else {
+            return (nil, nil)
+        }
+        let known = knownMarkers(
+            for: identity, durationHint: durationHint)
+        if known.introEnd != nil || known.creditsStart != nil {
+            return known
+        }
+        prewarm(identity: identity)
+        let deadline = Date().addingTimeInterval(
+            max(timeoutSeconds, 0))
+        while Date() < deadline, !Task.isCancelled {
+            if entry(for: identity) != nil { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return knownMarkers(
+            for: identity, durationHint: durationHint)
+    }
+
     func prewarm(identity: TheOtherDBIdentity) {
         guard identity.isValid,
               AppSettings.theOtherDBMarkers
@@ -418,6 +609,12 @@ final class TheOtherDBPrewarm {
             let versions = await TheOtherDBService
                 .fetchVersions(identity: identity)
             guard let self else { return }
+            // 版本先落仓：片头尾标记不等 VTT/雪碧图
+            // 预拉完才可用，点播/备机窥仓即知起播点；
+            // cue 齐后同键覆盖补全，会话仍等整任务。
+            self.store(Entry(
+                versions: versions, cuesByVTT: [:],
+                date: Date()), key: key)
             var cuesByVTT: [URL: [TheOtherDBSpriteCue]] = [:]
             if AppSettings.seekPreviewThumbnail {
                 let urls = versions.prefix(3)
@@ -647,17 +844,28 @@ final class TheOtherDBSession: ObservableObject {
     /// runtime 的版本仅在单候选时可用。
     func updateDuration(_ duration: Double) {
         if duration > 60 { lastDuration = duration }
+        // 自动标记关（含播放中关）：已发布标记清掉，
+        // 选版只供雪碧图。
+        if !AppSettings.theOtherDBMarkers {
+            introEnd = nil
+            creditsStart = nil
+        }
         guard selected == nil, duration > 60,
               !versions.isEmpty else { return }
-        let tolerance = max(120, duration * 0.1)
-        let ranked = versions.sorted {
-            abs(($0.runtime ?? .infinity) - duration)
-                < abs(($1.runtime ?? .infinity) - duration)
-        }
-        guard let best = ranked.first else { return }
-        if let runtime = best.runtime,
-           abs(runtime - duration) > tolerance {
-            if !loggedSelection {
+        guard let best = TheOtherDBIntroPolicy
+            .selectedVersion(
+                versions: versions, duration: duration)
+        else {
+            // 时长不符日志：最近候选 runtime 偏差超
+            // 容差才记（无 runtime 多候选静默等）。
+            let ranked = versions.sorted {
+                abs(($0.runtime ?? .infinity) - duration)
+                    < abs(($1.runtime ?? .infinity) - duration)
+            }
+            if let runtime = ranked.first?.runtime,
+               abs(runtime - duration)
+                > max(120, duration * 0.1),
+               !loggedSelection {
                 loggedSelection = true
                 AppDiagnosticStore.shared.appendSeekPreviewNote(
                     "TheOtherDB版本时长不符 候选\(Int(runtime))s "
@@ -665,11 +873,15 @@ final class TheOtherDBSession: ObservableObject {
             }
             return
         }
-        if best.runtime == nil, versions.count > 1 { return }
         selected = best
         if AppSettings.theOtherDBMarkers {
             introEnd = best.introEnd
             creditsStart = best.creditsStart
+        } else {
+            // 播放中关自动标记：已发布标记立即清，
+            // 不再驱动片头 seek/片尾切集。
+            introEnd = nil
+            creditsStart = nil
         }
         AppDiagnosticStore.shared.appendSeekPreviewNote(
             "TheOtherDB选版 runtime\(best.runtime.map { "\(Int($0))s" } ?? "未知") "

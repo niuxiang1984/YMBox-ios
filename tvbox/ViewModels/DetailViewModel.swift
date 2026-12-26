@@ -74,6 +74,11 @@ class DetailViewModel: ObservableObject {
     /// TMDB 刮削名（详情页回填）：片头标记可能按此名保存，
     /// 备机按片头点预 load 时与资源名/清洗名一并试。
     var tmdbTitleForSkipMarks: String = ""
+    /// TheOtherDB 身份按集下标登记（详情页回填当前集
+    /// +下一集）：备机/预载取社区片头尾作起播点与
+    /// 串行拉取锚点，与正式起播同身份同标记。
+    var theOtherDBIdentitiesByIndex:
+        [Int: TheOtherDBIdentity] = [:]
 
     /// 解析开始：记起点。预载命中同步消费时随即结束，
     /// 占位不显示（诊断记时长）。
@@ -1127,13 +1132,38 @@ class DetailViewModel: ObservableObject {
             let desiredStart = max(
                 prepared.standbyStartPosition, resumeSeconds)
             guard resumeSeconds > 2,
-                  prepared.fetchedBytes == 0,
-                  !prepared.prewarmed,
-                  abs(desiredStart
-                      - prepared.standbyStartPosition) > 2
+                  !EpisodeStartPolicy.standbyMatchesStart(
+                    standbyStart: prepared.standbyStartPosition,
+                    startPosition: desiredStart)
             else {
                 AppDiagnosticStore.shared.appendPreloadNote(
                     "详情预载跳过 第\(index + 1)集 已预备")
+                return
+            }
+            if prepared.fetchedBytes > 0 || prepared.prewarmed {
+                // 已落盘/已暖：不作废登记重解析，直接按
+                // 续播点重挂备机（load 初始位置=续播点，
+                // 同址错位重 load 见 preloadStandby），
+                // 接管同点直切、不补 seek。旧版此路被
+                // fetched/prewarmed 守卫挡住，备机停在
+                // 片头点、接管 seek 到续播点黑闪。
+                var updated = prepared
+                updated.standbyStartPosition = desiredStart
+                preparedPlaybacks[key] = updated
+                if let standbyURL = URL(
+                    string: prepared.playURL) {
+                    AetherPlayerSessionController
+                        .preloadStandby(
+                            url: standbyURL,
+                            headers: prepared.headers,
+                            subtitles: prepared.subtitles,
+                            source: "详情预载",
+                            startPosition: desiredStart,
+                            showKeys: showNameCandidates,
+                            episodeIndex: index)
+                }
+                AppDiagnosticStore.shared.appendPreloadNote(
+                    "详情预载续播点重挂备机 第\(index + 1)集 续播点\(Int(desiredStart))s 旧备机点\(Int(prepared.standbyStartPosition))s load初始定位不补seek")
                 return
             }
             preparedPlaybacks.removeValue(forKey: key)
@@ -1185,10 +1215,24 @@ class DetailViewModel: ObservableObject {
         }
     }
 
-    /// 本剧片尾秒数：站点剧名/清洗剧名/TMDB 名三候选
-    /// 取最大值，换站后仍读得到片尾标记。
+    /// 本集有效片尾秒数（预载触发窗用）：手动三候选
+    /// 取最大优先，未设用当前集社区 credits 按本集
+    /// 时长换算，与正式片尾自动切集同一终点，预载
+    /// 不再等到集尾 600s 才触发、串行链来不及。
     private var skipOutroSecondsMax: Int {
-        AppSettings.skipMarks(anyOf: showNameCandidates).outro
+        let manual = AppSettings.skipMarks(
+            anyOf: showNameCandidates).outro
+        if manual > 0 { return manual }
+        guard let identity = theOtherDBIdentitiesByIndex[
+            selectedEpisodeIndex] else { return 0 }
+        let markers = TheOtherDBPrewarm.shared.knownMarkers(
+            for: identity,
+            durationHint: lastKnownDurationSeconds)
+        return Int(TheOtherDBIntroPolicy
+            .effectiveOutroSeconds(
+                manualOutroSeconds: 0,
+                creditsStart: markers.creditsStart,
+                duration: lastKnownDurationSeconds))
     }
 
     /// 本剧剧名候选（站点名/清洗名/TMDB 名）：片头
@@ -1758,23 +1802,64 @@ class DetailViewModel: ObservableObject {
             }
         }
         guard !Task.isCancelled else { return false }
-        let introSeconds = [vodInfo?.name ?? "",
+        let manualIntroSeconds = [vodInfo?.name ?? "",
                             TmdbService.cleanTitle(vodInfo?.name ?? ""),
                             tmdbTitleForSkipMarks]
             .map { AppSettings.skipMarks(show: $0).intro }
             .max() ?? 0
+        // 社区标记（手动未设时）：有界等详情预热落仓
+        // 再定起播点/锚点，备机 load 起点带片头尾与
+        // 正式一致，串行首段/200MB 同锚点起拉，不拉
+        // 片头段、不接管补 seek。时长提示用本集时长
+        // （下一集同剧接近/详情历史时长），与正式
+        // childStartPosition 同一提示同一选版。超时
+        // 不挡预备，正式选版晚到 seek 兜底。
+        let manualOutroSeconds = AppSettings.skipMarks(
+            anyOf: showNameCandidates).outro
+        var communityMarkers:
+            (introEnd: Double?, creditsStart: Double?)
+            = (nil, nil)
+        // 自动片头片尾关：不查不用社区标记，备机
+        // 起播点只认手动片头/续播点（markersAwaiting-
+        // Prewarm 内亦有同门，双保险防等待）。
+        if AppSettings.theOtherDBMarkers,
+           manualIntroSeconds == 0 || manualOutroSeconds == 0,
+           let identity = theOtherDBIdentitiesByIndex[index] {
+            communityMarkers = await TheOtherDBPrewarm
+                .shared.markersAwaitingPrewarm(
+                    for: identity,
+                    durationHint: lastKnownDurationSeconds,
+                    timeoutSeconds:
+                        source == "预载下一集" ? 8 : 2)
+            guard !Task.isCancelled else { return false }
+        }
+        let effectiveIntroSeconds = TheOtherDBIntroPolicy
+            .effectiveIntroSeconds(
+                manualIntroSeconds: manualIntroSeconds,
+                communityIntroEnd: communityMarkers.introEnd)
+        // 串行拉取锚点秒数（Int 口径）：有效片头截断，
+        // 起始片/落点块含片头尾所在片/块。
+        let introSeconds = Int(effectiveIntroSeconds)
+        let effectiveOutroSeconds = Int(
+            TheOtherDBIntroPolicy.effectiveOutroSeconds(
+                manualOutroSeconds: manualOutroSeconds,
+                creditsStart: communityMarkers.creditsStart,
+                duration: lastKnownDurationSeconds))
         _ = initialLimit
         // 详情预热按续播点 load（2026-12-23 项5）：
         // 有续播进度时起播点=续播点（与正式起播
-        // max(续播,片头) 同口径），备机不再片头点
+        // max(续播,有效片头) 同口径），备机不再片头点
         // load、接管补 seek 远跳（起播101续播2284
-        // 补seek1643ms）。下一集预载无续播、片头点。
+        // 补seek1643ms）。下一集预载无续播、有效片头点
+        // （手动优先，未设社区片头尾）。
         let standbyStart = source == "预载下一集"
-            ? Double(introSeconds)
-            : max(Double(introSeconds),
+            ? effectiveIntroSeconds
+            : max(effectiveIntroSeconds,
                   (flag == selectedFlag
                    && index == selectedEpisodeIndex)
                     ? resumeSeconds : 0)
+        AppDiagnosticStore.shared.appendPreloadNote(
+            "\(source)起播点口径 第\(index + 1)集 手动片头\(manualIntroSeconds)s 社区片头尾\(communityMarkers.introEnd.map { String(Int($0)) } ?? "无") 有效片头\(Int(effectiveIntroSeconds))s 备机点\(Int(standbyStart))s 有效片尾\(effectiveOutroSeconds)s")
         preparedPlaybacks[key] = PreparedPlayback(
             flag: flag, index: index, episodeID: episodeID,
             playURL: finalURL, headers: headers, subtitles: subtitles,
@@ -1854,7 +1939,9 @@ class DetailViewModel: ObservableObject {
             // 兜底（封顶 32MB，续拉同样受限并在
             // 诊断明说），其余宿主续拉到 200MB。
             let effectiveTarget = byteLimit
-            let outroSeconds = skipOutroSecondsMax
+            // 串行拉取终点认本集有效片尾（手动优先/
+            // 社区 credits），与正式预缓存范围同终点。
+            let outroSeconds = effectiveOutroSeconds
             // 下一集时长估算：同剧集时长接近，用本集
             // 时长估片头落点字节/片尾终点比例。
             let estimatedDurationSeconds =
@@ -2126,7 +2213,7 @@ class DetailViewModel: ObservableObject {
                 ? resolvedURL : nil,
             episodeIndex: index)
         AppDiagnosticStore.shared.appendPreloadNote(
-            "\(source)备机引擎预热启动 第\(index + 1)集 \(kind) 起播点\(Int(standbyStart))s\(standbyStart > Double(introSeconds) ? "(续播点)" : "(片头点)") 详情无正式播放备机秒切 领先门30s 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
+            "\(source)备机引擎预热启动 第\(index + 1)集 \(kind) 起播点\(Int(standbyStart))s\(standbyStart > effectiveIntroSeconds ? "(续播点)" : manualIntroSeconds > 0 ? "(手动片头点)" : communityMarkers.introEnd != nil ? "(社区片头尾)" : "(文件头)") 详情无正式播放备机秒切 领先门30s 总耗时\(Int(Date().timeIntervalSince(startedAt) * 1000))ms")
         AppDiagnosticStore.shared.preloadRealDataSection =
             "\(source) 第\(index + 1)集 \(kind)"
             + " 详情备机预热"

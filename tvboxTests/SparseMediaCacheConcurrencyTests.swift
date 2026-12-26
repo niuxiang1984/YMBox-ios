@@ -693,6 +693,13 @@ extension SparseMediaCacheConcurrencyTests {
             SparseMediaCache.prefetchRange(
                 durationSeconds: 0, introSeconds: 98,
                 outroSeconds: 120), 0...1)
+        // 社区长片头（>300s）范围下界与起播锚点同点，
+        // 不被旧 300 封顶错位留洞。
+        XCTAssertEqual(
+            SparseMediaCache.prefetchRange(
+                durationSeconds: 2700, introSeconds: 400,
+                outroSeconds: 0).lowerBound,
+            400.0 / 2700, accuracy: 0.0001)
         // 短集范围不足 10 秒整集，不空转。
         XCTAssertEqual(
             SparseMediaCache.prefetchRange(

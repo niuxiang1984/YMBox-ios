@@ -74,6 +74,24 @@ final class AetherPlayerSessionController: ObservableObject {
     @Published private(set) var liveEdgeSeconds: Double = 0
     static let liveDvrWindowSeconds: Double = 1800
     @Published private(set) var surfaceRevision = 0
+    /// 切集盖层（黑闪交棒）：接管时旧引擎 surface
+    /// 整层盖在新 surface 之上保尾帧，新集首帧
+    /// 已呈现后直撤（去 crossfade，同退场快照
+    /// 终帧直换口径）；正式 load 同机换源无旧
+    /// surface 可盖，用切集前异步抓的尾帧图盖。
+    /// 盖层只保帧不吃触摸，reveal 时机见
+    /// scheduleSwitchCoverReveal。
+    @Published private(set) var switchCoverEngine: AetherEngine?
+    @Published private(set) var switchCoverImage: PlatformImage?
+    private var switchCoverTask: Task<Void, Never>?
+    private var switchCoverCaptureTask: Task<Void, Never>?
+    private var switchCoverGeneration = 0
+    /// 盖层图晚于 startLoad 到达时的待 reveal 登记：
+    /// schedule 时无盖先记下，图落盖即按此排撤，
+    /// 防尾帧图盖住已起播新集不撤。
+    private var switchCoverPendingReveal:
+        (generation: Int, minimumHold: TimeInterval,
+         timeout: TimeInterval)?
     /// 画中画可用（原生路线有 nativePlayerLayer 或软件
     /// 路线有 softwarePiPSource）：顶栏按钮据此渲染，
     /// 不可用不放假按钮。
@@ -103,6 +121,26 @@ final class AetherPlayerSessionController: ObservableObject {
     private var currentSubtitles: [SourceSubtitle] = []
     /// 字幕按剧记忆键（视图层起播前写入，与画面比例同口径）。
     var subtitleShowKey = ""
+    /// 本集有效片头/片尾秒数（视图层多候选手动优先、
+    /// 未设社区补位后起播前写入，选版晚到 onChange
+    /// 同步）：自动切集钳制与连续预缓存范围认有效
+    /// 片头尾，不再社区起播点 94s 被单键手动 0 钳回
+    /// 文件头、锚点从 0 拉片头段。播放中手动改标记
+    /// 写单键存档，控制器现读手动优先于下传旧值。
+    var passedEffectiveIntroSeconds: Double = 0
+    var passedEffectiveOutroSeconds: Double = 0
+    private var effectiveIntroSeconds: Double {
+        let manual = AppSettings.skipMarks(
+            show: subtitleShowKey).intro
+        return manual > 0 ? Double(manual)
+            : max(passedEffectiveIntroSeconds, 0)
+    }
+    private var effectiveOutroSeconds: Double {
+        let manual = AppSettings.skipMarks(
+            show: subtitleShowKey).outro
+        return manual > 0 ? Double(manual)
+            : max(passedEffectiveOutroSeconds, 0)
+    }
     /// 本剧字幕是否要开：未选过（nil）默认关，不自动开
     /// 内嵌/在线字幕；手动开过才在切集时自动选轨。
     private var subtitleWanted: Bool {
@@ -489,12 +527,6 @@ final class AetherPlayerSessionController: ObservableObject {
     private var prefetchStartBreadcrumbGeneration = -1
     /// 大领先卡顿诊断节流时刻。
     private var lastStallDiagnosticAt = Date.distantPast
-    /// 备机接管待补 seek（续播点≠备机片头点）：
-    /// finishAdoptedStandby 里先 await seek 再 play，
-    /// 不在 adopt 内起 seekTask 与紧随的 play 并发
-    /// 打同一台刚接管的引擎（续播 2301s 远 seek +
-    /// play 并发是本次崩溃头号嫌疑）。
-    private var pendingAdoptSeekPosition: Double?
     private var lastBadgeFactsRefreshAt: Date?
     /// 文件头探针结果（补 AE 不暴露的编码/位深/帧率/轨语言）。
     private var badgeProbe: BadgeMediaProbe.Result?
@@ -601,10 +633,11 @@ final class AetherPlayerSessionController: ObservableObject {
         breadcrumbEpisodeIndex >= 0
             ? "第\(breadcrumbEpisodeIndex + 1)集" : "集号未知"
     }
-    /// 备机 load 的起播点（片头跳过点）：切集起播点与之
-    /// 一致时接管零 seek；不一致接管后 seek 补齐，不再
-    /// 因起播点 >0 整段跳过接管走正式 load（自动切集
-    /// 设了片头时缓冲约 3 秒带花瓣即此）。
+    /// 备机 load 的起播点（手动片头/社区片头尾/
+    /// 续播点，load 初始位置）：切集起播点与之
+    /// 同点（±2s）才接管零 seek；错位不接管补
+    /// seek，走正式 load 初始定位（补 seek +
+    /// surface 重建即黑闪半秒再续播片头）。
     private static var standbyStartPosition: Double = 0
     /// 备机 load 在途（切集时可短等接管，见 play）。
     private static var standbyInFlight = false
@@ -798,11 +831,26 @@ final class AetherPlayerSessionController: ObservableObject {
         // 实际 load 地址可为回退直连：接管/就绪判定
         // 认身份地址，引擎读直连不影响消费命中。
         let identity = identityURLString ?? url.absoluteString
-        // 同地址已就绪/在途不重启：重复触发曾取消重 load，
-        // 备机永远差几秒就绪、切集只能等超时转正式 load。
+        // 同地址同起播点已就绪/在途不重启：重复触发
+        // 曾取消重 load，备机永远差几秒就绪、切集
+        // 只能等超时转正式 load。同址起播点变了
+        // （手动片头后设/续播点后到/社区标记后知）
+        // 必须按新点重 load：旧版无条件复用，备机
+        // 停在文件头/旧片头点，接管再 seek 到设置
+        // 片头/续播点，surface 重建黑闪半秒。
         if standbyURLString == identity,
            standbyReady || standbyAdoptable
-            || standbyInFlight { return }
+            || standbyInFlight {
+            if EpisodeStartPolicy.standbyMatchesStart(
+                standbyStart: standbyStartPosition,
+                startPosition: startPosition) {
+                return
+            }
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "备机同址起播点变化重load \(source) 第\(episodeIndex + 1)集 旧点\(safeSeconds(standbyStartPosition))s 新点\(safeSeconds(startPosition))s load初始定位不接管补seek")
+            CrashLogStore.breadcrumb(
+                "备机同址起播点变化重load 第\(episodeIndex + 1)集 旧点\(safeSeconds(standbyStartPosition))s 新点\(safeSeconds(startPosition))s")
+        }
         cancelStandby(reason: "换备机目标")
         standbyFailedURLString = nil
         standbyDirectFallbackURLString = nil
@@ -1175,10 +1223,13 @@ final class AetherPlayerSessionController: ObservableObject {
         }
     }
 
-    /// 接管备机：URL 命中且已 load 完成时换引擎。
-    /// 起播点与备机 load 点不一致（片头/续播）也接管，
-    /// 接管后 seek 补齐——旧版起播点 >0 直接跳过接管
-    /// 走正式 load，自动切集缓冲约 3 秒带花瓣。
+    /// 接管备机：URL 命中、已 load 完成且备机 load
+    /// 点与正式起播点同点（±2s）时换引擎。错位
+    /// 不接管补 seek（load 后 seek + surface 重建
+    /// 黑闪半秒再从设置片头续播，用户 2026-12-26
+    /// 定性，自动标记关同路）：play 入口先取消
+    /// 错位备机走正式 load，起播点作 load 初始
+    /// 位置首帧前定位，吃已落盘缓存。
     private func adoptStandbyIfReady(url: URL,
                                      startPosition: Double,
                                      requireLeadGate: Bool = false)
@@ -1188,18 +1239,45 @@ final class AetherPlayerSessionController: ObservableObject {
         guard Self.standbyAdoptable,
               !requireLeadGate || Self.standbyReady,
               Self.standbyURLString == url.absoluteString,
+              EpisodeStartPolicy.standbyMatchesStart(
+                standbyStart: Self.standbyStartPosition,
+                startPosition: startPosition),
               let standby = Self.standbyEngine else { return false }
         let standbyStart = Self.standbyStartPosition
         let standbyEpisode = Self.standbyEpisodeIndex
         CrashLogStore.breadcrumb(
             "备机接管开始 第\(standbyEpisode + 1)集 gen=\(loadGeneration) standbyGen=\(Self.standbyGeneration) 领先门要求\(requireLeadGate) 就绪\(Self.standbyReady) 缓冲到\(Self.safeSeconds(standby.clock.bufferedPosition))s 领先\(Self.safeSeconds(standby.clock.bufferedPosition - standbyStart))s 停旧引擎")
-        // 先断旧引擎订阅再 stop：stop 期间的 state/clock
-        // 回调写已切集状态是竞态闪退嫌疑。
+        // 先断旧引擎订阅再处置旧机：stop 期间的
+        // state/clock 回调写已切集状态是竞态闪退嫌疑。
+        // 旧机有尾帧时先暂停作切集盖层保帧（surface
+        // 整层盖新 surface），stop 推迟到盖层 reveal
+        // 直撤时（clearSwitchCover）；无首帧无帧可保
+        // 照旧立即 stop。
         cancellables.removeAll()
-        let stopStartedAt = Date()
-        engine?.stop()
-        CrashLogStore.breadcrumb(
-            "备机接管 旧引擎已停 第\(standbyEpisode + 1)集 gen=\(loadGeneration) stop耗时\(Int(Date().timeIntervalSince(stopStartedAt) * 1000))ms")
+        if let oldEngine = engine,
+           oldEngine !== standby,
+           oldEngine.hasFirstFrameReadyForDisplay {
+            oldEngine.pause()
+            // 连切：上一盖层引擎未 reveal 先停，不泄漏。
+            if let previousCover = switchCoverEngine,
+               previousCover !== oldEngine,
+               previousCover !== standby {
+                previousCover.stop()
+            }
+            switchCoverTask?.cancel()
+            switchCoverTask = nil
+            switchCoverPendingReveal = nil
+            switchCoverGeneration += 1
+            switchCoverEngine = oldEngine
+            switchCoverImage = nil
+            CrashLogStore.breadcrumb(
+                "备机接管 旧引擎作盖层保尾帧 第\(standbyEpisode + 1)集 gen=\(loadGeneration) 新surface下挂载首帧呈现后直撤")
+        } else {
+            let stopStartedAt = Date()
+            engine?.stop()
+            CrashLogStore.breadcrumb(
+                "备机接管 旧引擎已停 第\(standbyEpisode + 1)集 gen=\(loadGeneration) stop耗时\(Int(Date().timeIntervalSince(stopStartedAt) * 1000))ms")
+        }
         Self.standbyGeneration += 1
         Self.standbyWatchdog?.cancel()
         Self.standbyWatchdog = nil
@@ -1230,16 +1308,6 @@ final class AetherPlayerSessionController: ObservableObject {
             "备机接管完成 第\(standbyEpisode + 1)集 gen=\(loadGeneration) 已订阅备机 时长\(Self.safeSeconds(durationSeconds))s 播放点\(Self.safeSeconds(currentTimeSeconds))s")
         AppDiagnosticStore.shared.appendPreloadNote(
             "备机接管切集 只切换播放 起播点\(Self.safeSeconds(startPosition))s 备机点\(Self.safeSeconds(standbyStart))s 缓冲到\(Self.safeSeconds(standby.clock.bufferedPosition))s")
-        if abs(startPosition - standbyStart) > 2 {
-            // 不在此起 seekTask：finish 紧随 play，
-            // seek/play 并发打刚接管引擎。存待补点，
-            // finish 里 await seek 完成再 play。
-            pendingAdoptSeekPosition = startPosition
-            currentTimeSeconds = startPosition
-            bufferedSeconds = nil
-        } else {
-            pendingAdoptSeekPosition = nil
-        }
         return true
     }
 
@@ -1340,8 +1408,10 @@ final class AetherPlayerSessionController: ObservableObject {
         // 外不拦）。
         let previousRemaining = durationSeconds > 0
             ? durationSeconds - currentTimeSeconds : -1
-        let outroSeconds = AppSettings.skipMarks(
-            show: subtitleShowKey).outro
+        // 片尾窗启发式认有效片尾（手动优先/社区
+        // credits）：社区片尾自动切集不经 ended 标记
+        // 时同样判自动等备机领先门，不误判手动。
+        let outroSeconds = effectiveOutroSeconds
         let autoFlagFresh = Self.nextPlayAutoSwitchAt.map {
             Date().timeIntervalSince($0) < 30 } ?? false
         Self.nextPlayAutoSwitchAt = nil
@@ -1352,21 +1422,22 @@ final class AetherPlayerSessionController: ObservableObject {
                     && previousRemaining <= 2)
                 || (outroSeconds > 0 && previousRemaining >= 0
                     && previousRemaining
-                        <= Double(outroSeconds) + 5))
-        // 自动切集起播钳到片头点：旧集位置漏进
+                        <= outroSeconds + 5))
+        // 自动切集起播钳到有效片头点（手动优先，
+        // 未设用社区片头尾）：旧集位置漏进
         // startPosition 时接管补 seek 会把新集 seek
         // 进片尾窗、再自动切一集（真机 ep11 只播
-        // 1 秒被跳）。手动选集/续播不钳。
-        let introSeconds = AppSettings.skipMarks(
-            show: subtitleShowKey).intro
+        // 1 秒被跳）；社区已知时起播点本就是片头尾，
+        // 钳制不回文件头。手动选集/续播不钳。
+        let introSeconds = effectiveIntroSeconds
         let effectiveStartPosition = EpisodeStartPolicy
             .autoSwitchStart(
                 startPosition: startPosition,
-                introSeconds: Double(introSeconds),
+                introSeconds: introSeconds,
                 isAutoSwitch: isAutoSwitch)
         if effectiveStartPosition != startPosition {
             CrashLogStore.breadcrumb(
-                "自动切集起播钳制 \(Self.breadcrumbEpisodeText) 原起播点\(Self.safeSeconds(startPosition))s 钳到片头\(introSeconds)s")
+                "自动切集起播钳制 \(Self.breadcrumbEpisodeText) 原起播点\(Self.safeSeconds(startPosition))s 钳到片头\(Self.safeSeconds(introSeconds))s")
         }
         if currentURLString != url.absoluteString {
             continuousCacheURL = nil
@@ -1379,6 +1450,24 @@ final class AetherPlayerSessionController: ObservableObject {
         durationSeconds = 0
         CrashLogStore.breadcrumb(
             "播放器play判定 \(Self.breadcrumbEpisodeText) gen=\(loadGeneration) 自动切集\(isAutoSwitch) ended标记\(autoFlagFresh) 引擎ended\(engineEnded) 旧集剩余\(Self.safeSeconds(previousRemaining))s 片尾\(outroSeconds)s 备机就绪\(Self.standbyReady) 可接管\(Self.standbyAdoptable) 在途\(Self.standbyInFlight)")
+        // 错位备机先取消：备机 load 点与正式起播点
+        // （手动片头/社区片头尾/续播点）差 >2s 时
+        // 不接管、不等领先门，正式 load 以起播点作
+        // 初始位置首帧前定位。旧路接管后补 seek +
+        // surface 重建，黑闪半秒再续播设置片头。
+        if !isLive,
+           Self.standbyURLString == url.absoluteString,
+           Self.standbyInFlight || Self.standbyAdoptable,
+           !EpisodeStartPolicy.standbyMatchesStart(
+            standbyStart: Self.standbyStartPosition,
+            startPosition: effectiveStartPosition) {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "备机起播点错位不接管 \(Self.breadcrumbEpisodeText) 备机点\(Self.safeSeconds(Self.standbyStartPosition))s 起播点\(Self.safeSeconds(effectiveStartPosition))s 取消备机正式load初始定位")
+            CrashLogStore.breadcrumb(
+                "备机起播点错位不接管 \(Self.breadcrumbEpisodeText) 备机点\(Self.safeSeconds(Self.standbyStartPosition))s 起播点\(Self.safeSeconds(effectiveStartPosition))s 正式load")
+            Self.cancelStandby(
+                reason: "起播点错位正式load初始定位")
+        }
         if !isLive,
            adoptStandbyIfReady(
             url: url, startPosition: effectiveStartPosition,
@@ -1590,52 +1679,17 @@ final class AetherPlayerSessionController: ObservableObject {
         loadReturnedAt = Date()
         lastBadgeFactsRefreshAt = nil
         badgeRuntimeSources = []
-        // 补 seek 时先不重建 surface：备机片头帧先上屏
-        // 播几秒、seek 落点黑屏重播即用户闪黑。seek
-        // 完成再换 surface 一次落点出画。
-        if pendingAdoptSeekPosition == nil {
-            surfaceRevision += 1
-            notePostFirstFrameEvent("surface重建接管")
-        }
+        // 新 surface 在旧尾帧盖层下重建挂载：盖层
+        // 不撤、新集首帧呈现后直撤交棒（去
+        // crossfade），重建黑窗被盖层挡住。接管只
+        // 认同点备机，无补 seek 分支。
+        surfaceRevision += 1
+        notePostFirstFrameEvent("surface重建接管盖层下")
         let generation = loadGeneration
-        if let seekPosition = pendingAdoptSeekPosition,
-           let engine {
-            pendingAdoptSeekPosition = nil
-            isPreparing = true
-            CrashLogStore.breadcrumb(
-                "备机接管补seek \(Self.breadcrumbEpisodeText) gen=\(generation) \(Self.safeSeconds(seekPosition))s 先seek后play")
-            seekTask?.cancel()
-            seekTask = Task { @MainActor [weak self] in
-                await engine.seek(to: seekPosition)
-                guard let self, !Task.isCancelled,
-                      self.loadGeneration == generation,
-                      self.isOwner else { return }
-                CrashLogStore.breadcrumb(
-                    "备机接管补seek完成 \(Self.breadcrumbEpisodeText) gen=\(generation) play")
-                self.isPreparing = false
-                self.surfaceRevision += 1
-                self.notePostFirstFrameEvent("surface重建接管seek后")
-                if self.wantsPlay {
-                    engine.play()
-                    CrashLogStore.breadcrumb(
-                        "接管后play返回 \(Self.breadcrumbEpisodeText) gen=\(generation) 状态\(String(describing: engine.state)) 首帧\(engine.hasFirstFrameReadyForDisplay)")
-                    self.applyPlaybackRate()
-                }
-                if engine.hasFirstFrameReadyForDisplay {
-                    self.recordFirstFrame()
-                }
-                self.restartPrefetchAfterTakeoverNow()
-                self.refreshTracksAndFacts()
-                self.ensurePlayingAfterSwitch(
-                    generation: generation)
-            }
-            refreshTracksAndFacts()
-            CrashLogStore.breadcrumb(
-                "备机接管收尾完成 \(Self.breadcrumbEpisodeText) gen=\(generation) 等seek")
-            return
-        }
-        pendingAdoptSeekPosition = nil
         engine?.play()
+        scheduleSwitchCoverReveal(
+            generation: generation, minimumHold: 0.12,
+            timeout: 2.5)
         CrashLogStore.breadcrumb(
             "接管后play返回 \(Self.breadcrumbEpisodeText) gen=\(generation) 状态\(String(describing: engine?.state)) 首帧\(engine?.hasFirstFrameReadyForDisplay ?? false) 缓冲到\(engine.map { Self.safeSeconds($0.clock.bufferedPosition) } ?? 0)s")
         applyPlaybackRate()
@@ -1647,6 +1701,110 @@ final class AetherPlayerSessionController: ObservableObject {
         ensurePlayingAfterSwitch(generation: loadGeneration)
         CrashLogStore.breadcrumb(
             "备机接管收尾完成 \(Self.breadcrumbEpisodeText) gen=\(generation) 已play")
+    }
+
+    /// 切集盖层 reveal：新集首帧已记（呈现信号）
+    /// + 最小保持（新 surface 挂载呈现窗）后直撤
+    /// 盖层交棒，去 crossfade（双段淡出明暗呼吸
+    /// 是残留轻闪来源，同退场快照直换口径）。
+    /// 超时硬撤：接管 2.5s/正式 load 4s 首帧未到
+    /// 露出黑底+花瓣如实显加载，不冻结尾帧装死。
+    private func scheduleSwitchCoverReveal(
+        generation: Int, minimumHold: TimeInterval,
+        timeout: TimeInterval
+    ) {
+        switchCoverPendingReveal = (
+            generation, minimumHold, timeout)
+        guard switchCoverEngine != nil
+            || switchCoverImage != nil else { return }
+        switchCoverTask?.cancel()
+        let coverGeneration = switchCoverGeneration
+        let startedAt = Date()
+        switchCoverTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self,
+                      self.switchCoverGeneration
+                        == coverGeneration else { return }
+                let elapsed = Date()
+                    .timeIntervalSince(startedAt)
+                let firstFrameRecorded =
+                    self.firstFrameRecordedGeneration
+                    == generation
+                if firstFrameRecorded,
+                   elapsed >= minimumHold {
+                    self.clearSwitchCover(
+                        reason: "新集首帧呈现直撤交棒")
+                    return
+                }
+                if elapsed >= timeout {
+                    self.clearSwitchCover(
+                        reason: "盖层超时硬撤露加载态")
+                    return
+                }
+                try? await Task.sleep(
+                    nanoseconds: 30_000_000)
+            }
+        }
+    }
+
+    /// 直撤盖层（无动画事务，防宿主 withAnimation
+    /// 把撤层做成 crossfade）：盖层旧引擎此时才
+    /// stop，尾帧保到交棒最后一刻。
+    private func clearSwitchCover(reason: String) {
+        guard switchCoverEngine != nil
+            || switchCoverImage != nil else { return }
+        switchCoverTask?.cancel()
+        switchCoverTask = nil
+        switchCoverPendingReveal = nil
+        switchCoverGeneration += 1
+        let coverEngine = switchCoverEngine
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            switchCoverEngine = nil
+            switchCoverImage = nil
+        }
+        if let coverEngine, coverEngine !== engine {
+            coverEngine.stop()
+        }
+        CrashLogStore.breadcrumb(
+            "切集盖层撤除 \(Self.breadcrumbEpisodeText) \(reason) 去crossfade直换")
+    }
+
+    /// 切集前抓尾帧图（正式 load 同机换源盖层用）：
+    /// AE 缓存帧异步抓当前点，不挡切集；接管路有
+    /// 旧 surface 盖层时图作废。抓不到静默无盖
+    /// （正式 load 黑底+花瓣原口径）。
+    private func captureSwitchCoverImage() {
+        guard let engine,
+              engine.hasFirstFrameReadyForDisplay,
+              engine.supportsCacheBackedStills,
+              currentTimeSeconds > 0 else { return }
+        switchCoverGeneration += 1
+        switchCoverPendingReveal = nil
+        let coverGeneration = switchCoverGeneration
+        let seconds = currentTimeSeconds
+        switchCoverCaptureTask?.cancel()
+        switchCoverCaptureTask = Task { @MainActor [weak self] in
+            guard let frame = await engine.scrubThumbnail(
+                atSeconds: seconds),
+                  let self, !Task.isCancelled,
+                  self.switchCoverGeneration == coverGeneration,
+                  self.switchCoverEngine == nil
+            else { return }
+            // 新集已起播才抓到图：盖上去会冻住画面，
+            // 直接作废。
+            guard !self.isPlaying else { return }
+            self.switchCoverImage = UIImage(cgImage: frame)
+            if let pending = self.switchCoverPendingReveal {
+                self.scheduleSwitchCoverReveal(
+                    generation: pending.generation,
+                    minimumHold: pending.minimumHold,
+                    timeout: pending.timeout)
+            }
+            CrashLogStore.breadcrumb(
+                "切集尾帧图盖层就绪 \(Self.breadcrumbEpisodeText) \(Self.safeSeconds(seconds))s")
+        }
     }
 
     /// 切集后自动播放保证（无论设没设片头片尾）：ended
@@ -1734,6 +1892,11 @@ final class AetherPlayerSessionController: ObservableObject {
         scrubPreviewCache.removeAll()
         surfaceRevision += 1
         notePostFirstFrameEvent("surface重建正式load")
+        // 尾帧图盖层（切集前预抓）盖住重建黑窗，
+        // 新集首帧呈现后直撤；无图无盖原口径。
+        scheduleSwitchCoverReveal(
+            generation: generation, minimumHold: 0.05,
+            timeout: 4)
 
         var options = LoadOptions()
         options.httpHeaders = Self.effectiveHeaders(
@@ -2099,9 +2262,16 @@ final class AetherPlayerSessionController: ObservableObject {
         didReportEnded = true
         engine?.pause()
         isPlaying = false
+        // 尾帧图盖层预抓：正式 load 同机换源时盖
+        // surface 重建黑窗；接管路旧 surface 盖层
+        // 优先，图自动作废。
+        captureSwitchCoverImage()
     }
 
     func stop() {
+        clearSwitchCover(reason: "退出播放撤盖层")
+        switchCoverCaptureTask?.cancel()
+        switchCoverCaptureTask = nil
         Self.releaseStandby()
         PowerDiagnosticMonitor.shared.sessionEnded()
         SparseMediaCache.shared.cancelPrefetch(
@@ -2322,10 +2492,15 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 存档键与字幕同口径，设置中途改由 5 秒轮询带
     /// 新范围进缓存层重启截停/起拉。
     private var cachePrefetchRange: ClosedRange<Double> {
-        let marks = AppSettings.skipMarks(show: subtitleShowKey)
-        return SparseMediaCache.prefetchRange(
+        // 范围认有效片头尾（手动优先/社区补位）：
+        // 社区直达起播时锚点=片头尾、范围下界同点，
+        // 锚点→片尾连续判定不含片头洞；选版晚到
+        // seek 时范围随社区值更新，startPrefetch
+        // 见范围变化真换锚点重启。
+        SparseMediaCache.prefetchRange(
             durationSeconds: durationSeconds,
-            introSeconds: marks.intro, outroSeconds: marks.outro)
+            introSeconds: Int(effectiveIntroSeconds),
+            outroSeconds: Int(effectiveOutroSeconds))
     }
 
     private func startCachePrefetch(forceRestart: Bool = false) {
@@ -4287,6 +4462,7 @@ final class AetherPlayerSessionController: ObservableObject {
         didReportFailure = true
         isPlaying = false
         isPreparing = false
+        clearSwitchCover(reason: "播放失败撤盖层露错误态")
         let urlString = currentURLString ?? ""
         let stage = urlString.contains("127.0.0.1")
             && urlString.contains("/direct")
@@ -4570,6 +4746,10 @@ struct AetherPlayerContentView: View {
     var danmakuSiteEnabled: Bool = true
     /// TheOtherDB 会话（服务器预览优先，本地抽帧兜底）。
     var theOtherDB: TheOtherDBSession? = nil
+    /// 本集有效片头/片尾秒数（手动优先/社区补位，
+    /// 起播前同步进控制器供钳制/锚点范围）。
+    var passedEffectiveIntroSeconds: Double = 0
+    var passedEffectiveOutroSeconds: Double = 0
     var audioMode: Binding<Bool>? = nil
     var audioInfo: AudioModeInfo? = nil
     var onShowAudioMode: (() -> Void)? = nil
@@ -4696,6 +4876,30 @@ struct AetherPlayerContentView: View {
                     .id(controller.surfaceRevision)
                     .playAspectRatioFrame(interactive ? playAspectRatio : .original)
                     .scaleEffect(videoZoomScale)
+                // 切集盖层：旧引擎 surface 整层保尾帧
+                // 盖新 surface 重建黑窗，新集首帧呈现
+                // 后直撤（无 transition/crossfade）；
+                // 正式 load 同机换源用尾帧图盖。盖层
+                // 不吃触摸，控制栏/手势层在其上照常。
+                if let coverEngine = controller.switchCoverEngine,
+                   coverEngine !== engine {
+                    AetherPlayerSurface(engine: coverEngine)
+                        .playAspectRatioFrame(interactive ? playAspectRatio : .original)
+                        .scaleEffect(videoZoomScale)
+                        .allowsHitTesting(false)
+                } else if let coverImage = controller.switchCoverImage {
+                    #if os(iOS)
+                    Image(uiImage: coverImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .allowsHitTesting(false)
+                    #else
+                    Image(nsImage: coverImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .allowsHitTesting(false)
+                    #endif
+                }
             } else {
                 Text(controller.playbackError ?? "AetherEngine 内核不可用")
                     .font(.system(size: 14, weight: .medium))
@@ -4897,6 +5101,15 @@ struct AetherPlayerContentView: View {
         }
         .onChange(of: headers) { _, _ in
             startPlayback()
+        }
+        // 选版晚到：社区标记同步进控制器，晚到 seek
+        // 的锚点范围与落点一致；只写控制器不触
+        // chrome，控制栏保持原显隐不被唤出。
+        .onChange(of: passedEffectiveIntroSeconds) { _, value in
+            controller.passedEffectiveIntroSeconds = value
+        }
+        .onChange(of: passedEffectiveOutroSeconds) { _, value in
+            controller.passedEffectiveOutroSeconds = value
         }
         .onChange(of: controller.isPlaying) { _, playing in
             if playing, danmakuPending {
@@ -5382,6 +5595,9 @@ struct AetherPlayerContentView: View {
                 .min(by: { abs($0 - savedRate) < abs($1 - savedRate) }) ?? 1.0)
             : 1.0
         controller.subtitleShowKey = aspectShowKey
+        controller.passedEffectiveIntroSeconds = passedEffectiveIntroSeconds
+        controller.passedEffectiveOutroSeconds =
+            passedEffectiveOutroSeconds
         controller.play(
             url: url,
             startPosition: max(startPosition, 0),

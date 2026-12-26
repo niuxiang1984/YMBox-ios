@@ -886,8 +886,12 @@ final class SparseMediaCache: @unchecked Sendable {
         -> ClosedRange<Double> {
         guard durationSeconds > 0, durationSeconds.isFinite
         else { return 0...1 }
-        let intro = min(max(Double(introSeconds), 0), 300)
-        let outro = min(max(Double(outroSeconds), 0), 300)
+        // 上限 600 与社区标记校验口径一致（手动
+        // 存档本身封顶 300，社区片头尾可达 600）：
+        // 旧封顶 300 使长片头范围下界与起播锚点
+        // 错位，锚点→片尾连续判定留洞。
+        let intro = min(max(Double(introSeconds), 0), 600)
+        let outro = min(max(Double(outroSeconds), 0), 600)
         guard intro > 0 || outro > 0 else { return 0...1 }
         let lower = intro / durationSeconds
         let upper = 1 - outro / durationSeconds

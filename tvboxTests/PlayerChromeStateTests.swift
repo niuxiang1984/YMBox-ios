@@ -182,9 +182,38 @@ final class PlayerChromeStateTests: XCTestCase {
         XCTAssertEqual(EpisodeStartPolicy.autoSwitchStart(
             startPosition: 2576, introSeconds: 139,
             isAutoSwitch: true), 139)
+        // 社区片头尾作起播点：换集首帧直达 94s，
+        // 自动切集钳制认有效片头不回文件头。
+        XCTAssertEqual(EpisodeStartPolicy.resolve(
+            identityMatches: false, retrying: false,
+            playbackStarted: false, lastKnownPosition: 2576,
+            startPosition: 0, introSeconds: 94), 94)
+        XCTAssertEqual(EpisodeStartPolicy.autoSwitchStart(
+            startPosition: 94, introSeconds: 94,
+            isAutoSwitch: true), 94)
+        XCTAssertEqual(EpisodeStartPolicy.autoSwitchStart(
+            startPosition: 2576, introSeconds: 94,
+            isAutoSwitch: true), 94)
         XCTAssertEqual(EpisodeStartPolicy.autoSwitchStart(
             startPosition: 2576, introSeconds: 139,
             isAutoSwitch: false), 2576)
+        // 宿主给 0、手动片头 139：抬到片头作 load
+        // 初始位置，不文件头起播再 seek（自动标记
+        // 关时手动片头同路）。
+        XCTAssertEqual(EpisodeStartPolicy.autoSwitchStart(
+            startPosition: 0, introSeconds: 139,
+            isAutoSwitch: true), 139)
+        // 无片头标记：续播点不被钳回文件头。
+        XCTAssertEqual(EpisodeStartPolicy.autoSwitchStart(
+            startPosition: 500, introSeconds: 0,
+            isAutoSwitch: true), 500)
+        // 备机同点判定：±2s 内接管，错位不补 seek。
+        XCTAssertTrue(EpisodeStartPolicy.standbyMatchesStart(
+            standbyStart: 139, startPosition: 140))
+        XCTAssertFalse(EpisodeStartPolicy.standbyMatchesStart(
+            standbyStart: 0, startPosition: 139))
+        XCTAssertFalse(EpisodeStartPolicy.standbyMatchesStart(
+            standbyStart: 139, startPosition: 2284))
     }
 
     func testPreloadProgressModelKeyGuardAndMonotonic() {

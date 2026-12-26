@@ -476,29 +476,43 @@ struct DetailView: View {
         ApiConfig.shared.getSource(key: effectiveVideo.sourceKey)?.isDanmakuEnabled ?? true
     }
 
-    /// 详情身份（TMDB 匹配 + 当前集季集映射）：
-    /// 播放器身份与详情预热共用同一构造。
-    private var theOtherDBDetailIdentity: TheOtherDBIdentity? {
+    /// 详情身份（TMDB 匹配 + 指定集季集映射）：
+    /// 播放器身份、详情预热、下一集预热/备机共用
+    /// 同一构造，防各处季集口径分叉标记错集。
+    private func theOtherDBIdentity(
+        for index: Int
+    ) -> TheOtherDBIdentity? {
         tmdbMatch.map { match in
             TheOtherDBIdentity(
                 tmdbId: match.id,
                 mediaType: match.mediaType,
                 season: match.mediaType == "movie" ? 0
-                    : (tmdbEpisodeByIndex[
-                        viewModel.selectedEpisodeIndex]?
+                    : (tmdbEpisodeByIndex[index]?
                         .seasonNumber
-                       ?? parsedEpisodeRef(
-                        index: viewModel.selectedEpisodeIndex)?
+                       ?? parsedEpisodeRef(index: index)?
                         .season ?? 1),
                 episode: match.mediaType == "movie" ? 0
-                    : (tmdbEpisodeByIndex[
-                        viewModel.selectedEpisodeIndex]?
+                    : (tmdbEpisodeByIndex[index]?
                         .episodeNumber
-                       ?? parsedEpisodeRef(
-                        index: viewModel.selectedEpisodeIndex)?
+                       ?? parsedEpisodeRef(index: index)?
                         .episode
-                       ?? viewModel.selectedEpisodeIndex + 1))
+                       ?? index + 1))
         }
+    }
+
+    private var theOtherDBDetailIdentity: TheOtherDBIdentity? {
+        theOtherDBIdentity(
+            for: viewModel.selectedEpisodeIndex)
+    }
+
+    /// 下一集身份：播放中预热其社区标记，自动切集
+    /// 时片头尾已已知、直接作起播点，不先播文件头
+    /// 再 seek；备机/预载同认此身份取标记。
+    private var theOtherDBNextIdentity: TheOtherDBIdentity? {
+        let next = viewModel.selectedEpisodeIndex + 1
+        guard viewModel.currentEpisodes.indices
+            .contains(next) else { return nil }
+        return theOtherDBIdentity(for: next)
     }
 
     private var danmakuPreloadKey: String {
@@ -1338,15 +1352,35 @@ struct DetailView: View {
         .task(id: danmakuPreloadKey) {
             await preloadDanmaku()
         }
-        // 雪碧图预热：身份已知即后台查版本/VTT 并
-        // 并行预拉首选分片落盘，起播即全量就绪；
+        // 标记/雪碧图预热：当前集+下一集身份已知即
+        // 后台查版本/VTT 并并行预拉首选分片落盘，
+        // 起播/自动切集时片头尾已已知直接作起播点；
+        // 身份同步登记进 VM 供备机/预载取标记（登记
+        // 不等防抖，预备可能先于预热任务启动）。
         // 选集快速滑动 300ms 防抖，预热仓内去重。
-        .task(id: theOtherDBDetailIdentity?.cacheKey) {
-            guard let identity = theOtherDBDetailIdentity
+        .task(id: "\(theOtherDBDetailIdentity?.cacheKey ?? "")|\(theOtherDBNextIdentity?.cacheKey ?? "")") {
+            let selected = viewModel.selectedEpisodeIndex
+            if let identity = theOtherDBDetailIdentity {
+                viewModel.theOtherDBIdentitiesByIndex[
+                    selected] = identity
+            }
+            if let nextIdentity = theOtherDBNextIdentity {
+                viewModel.theOtherDBIdentitiesByIndex[
+                    selected + 1] = nextIdentity
+            }
+            guard theOtherDBDetailIdentity != nil
+                || theOtherDBNextIdentity != nil
             else { return }
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
-            TheOtherDBPrewarm.shared.prewarm(identity: identity)
+            if let identity = theOtherDBDetailIdentity {
+                TheOtherDBPrewarm.shared
+                    .prewarm(identity: identity)
+            }
+            if let nextIdentity = theOtherDBNextIdentity {
+                TheOtherDBPrewarm.shared
+                    .prewarm(identity: nextIdentity)
+            }
         }
         .onAppear {
             detailAppeared = true
@@ -4003,7 +4037,12 @@ struct DetailView: View {
         sharedSystemController.stop()
         sharedAetherController.pauseForEpisodeSwitch()
         var moved = false
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+        // 切集不带动画事务：surface 身份切换被
+        // withAnimation 做成 crossfade 是黑闪来源，
+        // 盖层交棒直换（见 Aether 切集盖层）。
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
             moved = viewModel.playPrevious()
         }
         if moved {
@@ -4079,6 +4118,8 @@ struct DetailView: View {
             danmakuEpisodeNumber: tmdbEpisodeByIndex[
                 viewModel.selectedEpisodeIndex]?.episodeNumber ?? 0,
             theOtherDBIdentity: theOtherDBDetailIdentity,
+            theOtherDBDurationHint:
+                viewModel.lastKnownDurationSeconds,
             // 身份自解析提示：详情未匹配时播放器内兜底
             // 查 TMDB（详情身份优先，提示不覆盖）。
             theOtherDBIdentityHint: TheOtherDBIdentityHint(
@@ -4164,7 +4205,9 @@ struct DetailView: View {
               viewModel.currentEpisodes.indices.contains(index)
         else { return }
         sharedAetherController.pauseForEpisodeSwitch()
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
             viewModel.selectEpisode(index: index)
         }
         saveHistoryForCurrentEpisode()
@@ -4433,7 +4476,9 @@ struct DetailView: View {
         sharedSystemController.stop()
         sharedAetherController.pauseForEpisodeSwitch()
         var moved = false
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
             moved = viewModel.playNext()
         }
 
@@ -4761,6 +4806,9 @@ struct FullScreenHostContext {
     /// TheOtherDB 身份（TMDB ID+类型+季集；无匹配 nil，
     /// 社区标记/雪碧图不查，手动标记与本地抽帧照常）。
     var theOtherDBIdentity: TheOtherDBIdentity? = nil
+    /// 时长提示（上一集/历史时长）：load 前选版取
+    /// 社区片头尾作起播点，与备机同一提示。
+    var theOtherDBDurationHint: Double = 0
     /// 身份自解析提示（身份缺失时播放器内兜底）。
     var theOtherDBIdentityHint: TheOtherDBIdentityHint? = nil
     var flagName: String
@@ -4957,6 +5005,8 @@ struct FullScreenPlayerView: View {
                 theOtherDBIdentity: hostContext?.theOtherDBIdentity,
                 theOtherDBIdentityHint:
                     hostContext?.theOtherDBIdentityHint,
+                theOtherDBDurationHint:
+                    hostContext?.theOtherDBDurationHint ?? 0,
                 audioMode: audioMode,
                 audioInfo: audioInfo,
                 onShowAudioMode: {

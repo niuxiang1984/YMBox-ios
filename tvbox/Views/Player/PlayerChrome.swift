@@ -622,7 +622,28 @@ enum EpisodeStartPolicy {
         guard isAutoSwitch else {
             return max(startPosition, 0)
         }
-        return max(min(startPosition, introSeconds), 0)
+        // 自动切集起播点=有效片头本身（手动优先/社区
+        // 已知）：宿主给 0 时抬到片头作 load 初始位置，
+        // 旧 min 口径把 0 钳回文件头、再靠 load 后
+        // seek 跳片头（黑闪半秒）；宿主漏进旧集片尾
+        // 位置时压回片头。无片头标记（手动未设且
+        // 自动标记关/未命中）认宿主起播点（续播点
+        // 不被钳回文件头）。
+        if introSeconds > 0 {
+            return introSeconds
+        }
+        return max(startPosition, 0)
+    }
+
+    /// 备机 load 点与正式起播点是否同点（±2s 容差，
+    /// 与接管判定同口径）：错位备机不接管补 seek，
+    /// 起播点必须作 load 初始位置首帧前定位——
+    /// 错位走正式 load（吃已落盘缓存），手动片头/
+    /// 社区片头尾/续播点三路同认。
+    static func standbyMatchesStart(
+        standbyStart: Double, startPosition: Double
+    ) -> Bool {
+        abs(standbyStart - startPosition) <= 2
     }
 }
 

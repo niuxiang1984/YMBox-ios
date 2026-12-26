@@ -168,6 +168,10 @@ struct PlayerView: View {
     /// nil 时用提示在播放器内自解析兜底。
     var theOtherDBIdentity: TheOtherDBIdentity? = nil
     var theOtherDBIdentityHint: TheOtherDBIdentityHint? = nil
+    /// 时长提示（上一集/历史时长，宿主下传）：load 前
+    /// 按提示选版取社区片头尾作起播点，与备机/预载
+    /// 同一提示同一选版，防正式/备机起播点分叉。
+    var theOtherDBDurationHint: Double = 0
     /// 音频模式（唱片页）开关与宿主信息；nil 无音频入口（下载等）。
     var audioMode: Binding<Bool>? = nil
     var audioInfo: AudioModeInfo? = nil
@@ -218,6 +222,10 @@ struct PlayerView: View {
     @State private var theOtherDBSelfTask: Task<Void, Never>?
     /// 身份来源诊断去重（详情/自解析/无只记变化）。
     @State private var theOtherDBLoggedKey: String?
+    /// 本集真实时长（进度回调）：选版后有效片尾按
+    /// 真实时长换算同步控制器锚点范围，提示时长
+    /// 只用于 load 前选版/起播点。
+    @State private var lastDurationSeconds: Double = 0
 
     private var preferredEngine: PlayerEngine {
         let defaults = UserDefaults.standard
@@ -250,17 +258,80 @@ struct PlayerView: View {
             showName, TmdbService.cleanTitle(showName),
             danmakuCorrectedTitle])
     }
+    /// 本集 TheOtherDB 身份（详情下传优先；自解析
+    /// 只认签名与当前提示一致的已解析身份，防切集
+    /// 首帧 body 拿上一集身份窥预热仓错位起播）。
+    private var currentTheOtherDBIdentity: TheOtherDBIdentity? {
+        if let theOtherDBIdentity { return theOtherDBIdentity }
+        guard let hint = theOtherDBIdentityHint,
+              let resolved = theOtherDBSelfResolved,
+              resolved.signature == [
+                hint.title, hint.year, hint.altName,
+                String(hint.episodeIndex),
+                String(hint.episodeCount),
+                hint.episodeName].joined(separator: "|")
+        else { return nil }
+        return resolved.identity
+    }
+
+    /// load 前已知社区标记：同步窥详情预热仓（详情
+    /// 预热当前集+下一集，见 DetailView），会话已
+    /// 选版且属本址时以会话为准。已知即作起播点，
+    /// 不先播文件头再 seek（2026-12-26 用户归因）。
+    private var knownCommunityMarkers:
+        (introEnd: Double?, creditsStart: Double?) {
+        // 自动片头片尾关：社区标记完全不用（会话
+        // 残留/预热仓都不漏），有效片头尾只认手动。
+        guard AppSettings.theOtherDBMarkers else {
+            return (nil, nil)
+        }
+        if theOtherDBIdentityURL == urlString,
+           theOtherDB.introEnd != nil
+            || theOtherDB.creditsStart != nil {
+            return (theOtherDB.introEnd,
+                    theOtherDB.creditsStart)
+        }
+        guard let identity = currentTheOtherDBIdentity
+        else { return (nil, nil) }
+        return TheOtherDBPrewarm.shared.knownMarkers(
+            for: identity,
+            durationHint: theOtherDBDurationHint)
+    }
+
+    /// 有效片头秒数：手动优先，未设用已知社区片头尾。
+    private var effectiveIntroSeconds: Double {
+        TheOtherDBIntroPolicy.effectiveIntroSeconds(
+            manualIntroSeconds: skipMarks.intro,
+            communityIntroEnd: knownCommunityMarkers.introEnd)
+    }
+
+    /// 有效片尾秒数（提示口径）：手动优先，未设用
+    /// 已知社区 credits 按时长提示换算，供预缓存
+    /// 范围终点与正式片尾触发同源；真实时长选版后
+    /// effectiveOutroSeconds(duration:) 接管。
+    private var effectiveOutroSecondsHint: Double {
+        TheOtherDBIntroPolicy.effectiveOutroSeconds(
+            manualOutroSeconds: skipMarks.outro,
+            creditsStart: knownCommunityMarkers.creditsStart,
+            duration: lastDurationSeconds > 60
+                ? lastDurationSeconds
+                : theOtherDBDurationHint)
+    }
+
     private var childStartPosition: Double {
         // 身份守卫：同址重试的 reloadToken/lastKnown
         // 只认同地址；换集首帧 body 先于 onChange
         // 重置求值，旧集片尾位置不得当新集起播点。
+        // 片头取有效值（手动优先/社区已知）：起播点
+        // 首帧前定位片头尾，自动切集同理（控制器
+        // 自动钳制同认有效片头，见 Aether play）。
         EpisodeStartPolicy.resolve(
             identityMatches: lastKnownURL == urlString,
             retrying: overrideEngine != nil || reloadToken > 0,
             playbackStarted: playbackStarted,
             lastKnownPosition: lastKnownPosition,
             startPosition: startPosition,
-            introSeconds: Double(skipMarks.intro))
+            introSeconds: effectiveIntroSeconds)
     }
 
     private func handleProgress(_ seconds: Double, _ duration: Double?) {
@@ -271,6 +342,9 @@ struct PlayerView: View {
             lastKnownPosition = seconds
         }
         if let duration, duration > 0 {
+            if abs(duration - lastDurationSeconds) > 1 {
+                lastDurationSeconds = duration
+            }
             theOtherDB.updateDuration(duration)
         }
         checkCommunityIntro(seconds: seconds)
@@ -278,26 +352,45 @@ struct PlayerView: View {
         onProgressChanged?(seconds, duration)
     }
 
-    /// 社区片头跳过：手动片头优先（起播点已落片头尾），
-    /// 手动未设且 TheOtherDB intro 标记迟到/在播时，
-    /// 进度仍在片头区间内才跳到片头尾，每集一次；
-    /// 续播点已过片头不回跳。
+    /// 社区片头晚到跳过（兜底）：标记 load 前已知时
+    /// 已作起播点直达片头尾（childStartPosition），
+    /// 不走这里；仅选版晚到（预热未命中/多版等真实
+    /// 时长选版/自解析迟到）且进度仍在片头区间内才
+    /// seek，每集一次。已播过片头尾即消费标记不回
+    /// 跳，用户拖回片头不重跳。seek 不唤控制栏
+    /// （controller.seek 不触 chrome，显隐保持切集
+    /// 前状态）；锚点随 seek 真换（seek 内以落点
+    /// forceRestart 连续预缓存，范围认有效片头尾）。
     private func checkCommunityIntro(seconds: Double) {
-        guard skipMarks.intro == 0,
+        guard AppSettings.theOtherDBMarkers,
+              skipMarks.intro == 0,
               communityIntroSkippedURL != urlString,
-              let introEnd = theOtherDB.introEnd,
-              introEnd > 5, introEnd <= 600,
-              seconds >= 0.5, seconds < introEnd - 2,
-              startPosition < introEnd - 2
+              theOtherDBIdentityURL == urlString,
+              let introEnd = TheOtherDBIntroPolicy
+                .validated(theOtherDB.introEnd)
+        else { return }
+        if seconds >= introEnd - 2
+            || startPosition >= introEnd - 2 {
+            // 直达起播/续播已过片头：消费不跳。
+            communityIntroSkippedURL = urlString
+            return
+        }
+        guard let target = TheOtherDBIntroPolicy
+            .lateSeekTarget(
+                manualIntroSeconds: skipMarks.intro,
+                alreadyHandled:
+                    communityIntroSkippedURL == urlString,
+                introEnd: introEnd, seconds: seconds,
+                startPosition: startPosition)
         else { return }
         communityIntroSkippedURL = urlString
         AppDiagnosticStore.shared.appendSeekPreviewNote(
-            "TheOtherDB社区片头跳过 \(Int(seconds))s→\(Int(introEnd))s")
+            "TheOtherDB社区片头选版晚到seek \(Int(seconds))s→\(Int(target))s 不唤控制栏 锚点随seek换")
         if let aetherController {
-            aetherController.seek(to: introEnd)
+            aetherController.seek(to: target)
         } else if let player = systemController?.player {
             player.seek(
-                to: CMTime(seconds: introEnd, preferredTimescale: 600),
+                to: CMTime(seconds: target, preferredTimescale: 600),
                 toleranceBefore: .zero, toleranceAfter: .zero)
         }
     }
@@ -305,12 +398,14 @@ struct PlayerView: View {
     /// 有效片尾秒数：手动标记优先，未设用社区 credits
     /// 起点换算距尾（须在后半程、距尾 5...600s）。
     private func effectiveOutroSeconds(duration: Double) -> Double {
-        let manual = Double(skipMarks.outro)
-        if manual > 0 { return manual }
-        guard let credits = theOtherDB.creditsStart,
-              credits > duration * 0.5 else { return 0 }
-        let outro = duration - credits
-        return (5...600).contains(outro) ? outro : 0
+        TheOtherDBIntroPolicy.effectiveOutroSeconds(
+            manualOutroSeconds: skipMarks.outro,
+            creditsStart: !AppSettings.theOtherDBMarkers
+                ? nil
+                : theOtherDBIdentityURL == urlString
+                ? theOtherDB.creditsStart
+                : knownCommunityMarkers.creditsStart,
+            duration: duration)
     }
 
     /// 跳过片尾（播放设置）：距尾达片尾点时走与播完相同的 onPlaybackEnded
@@ -471,6 +566,10 @@ struct PlayerView: View {
                     danmakuEpisodeNumber: danmakuEpisodeNumber,
                     danmakuSiteEnabled: danmakuSiteEnabled,
                     theOtherDB: theOtherDB,
+                    passedEffectiveIntroSeconds:
+                        effectiveIntroSeconds,
+                    passedEffectiveOutroSeconds:
+                        effectiveOutroSecondsHint,
                     audioMode: audioMode,
                     audioInfo: audioInfo,
                     onShowAudioMode: onShowAudioMode,
@@ -509,6 +608,7 @@ struct PlayerView: View {
             allEnginesFailed = false
             reloadToken = 0
             lastKnownPosition = 0
+            lastDurationSeconds = 0
             lastKnownURL = urlString
             outroArmedURL = nil
             outroTriggeredURL = nil
