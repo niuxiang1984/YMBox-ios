@@ -628,7 +628,7 @@ final class TheOtherDBSession: ObservableObject {
             }
             let fetched = await TheOtherDBService
                 .fetchVersions(identity: identity)
-            guard !Task.isCancelled, let self,
+            guard !Task.isCancelled,
                   self.identity == identity else { return }
             self.versions = fetched
             AppDiagnosticStore.shared.appendSeekPreviewNote(
