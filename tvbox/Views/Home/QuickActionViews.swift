@@ -220,10 +220,50 @@ struct CloudDrivePushView: View {
             defer { isParsing = false }
             do {
                 let vodId = try link.vodId(password: pwd)
-                let video = Movie.Video(id: vodId, name: "网盘推送",
-                                        sourceKey: SourceBean.cloudPanKey)
-                guard let info = try await SourceService.shared.getDetail(
-                    sourceBean: .cloudPan, vodId: vodId, verifyResource: true),
+                // 改路由（2026-12-26）：优先接口网盘聚合蜘蛛
+                // （cloudpan/mypan/网盘聚合名），detail/player 全走
+                // 蜘蛛自带轮换 cookie；自有 cloud-pan 绕开轮换是
+                // 31004 结构性候选（ReelFlow 全委托猫源）。蜘蛛
+                // detail 入参先试同形态 base64 payload，mypan 再试
+                // 分享链接原文；任一出线路即用该站，无聚合站或全
+                // 失败才回退内置自有站。
+                var resolved: (SourceBean, VodInfo)?
+                let candidates = await MainActor.run {
+                    ApiConfig.shared.sourceBeanList.filter { bean in
+                        bean.key != SourceBean.cloudPanKey && bean.type == 3
+                            && (bean.api == "/spider/cloudpan/3"
+                                || bean.api == "/spider/mypan/3"
+                                || bean.name.contains("网盘聚合")
+                                || bean.name.contains("我的网盘"))
+                    }
+                }
+                for bean in candidates where resolved == nil {
+                    var ids = [vodId]
+                    if bean.api == "/spider/mypan/3" { ids.append(link.url) }
+                    for candidateId in ids where resolved == nil {
+                        if let info = try? await SourceService.shared.getDetail(
+                            sourceBean: bean, vodId: candidateId,
+                            verifyResource: true),
+                           !info.playFlags.isEmpty {
+                            resolved = (bean, info)
+                            CrashLogStore.breadcrumb(
+                                "网盘推送走接口聚合蜘蛛 key=\(bean.key) api=\(bean.api) id形态=\(candidateId == vodId ? "payload" : "链接原文") 线路\(info.playFlags.count)")
+                        }
+                    }
+                }
+                if resolved == nil {
+                    CrashLogStore.breadcrumb(
+                        "网盘推送无聚合蜘蛛可用（候选\(candidates.count)站），回退自有cloud-pan")
+                }
+                let video = Movie.Video(
+                    id: vodId, name: "网盘推送",
+                    sourceKey: resolved?.0.key ?? SourceBean.cloudPanKey)
+                let builtinInfo = resolved == nil
+                    ? try await SourceService.shared.getDetail(
+                        sourceBean: .cloudPan, vodId: vodId,
+                        verifyResource: true)
+                    : nil
+                guard let info = resolved?.1 ?? builtinInfo,
                       !info.playFlags.isEmpty else {
                     errorMessage = "未解析出可播放文件，请确认链接有效、提取码正确，且配置中心已配该网盘凭据。"
                     return

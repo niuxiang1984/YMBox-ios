@@ -388,6 +388,6 @@ test("Push credentials come from current warehouse db.json raw value over host c
   assert.ok(seenCookies.every(cookie => cookie === rawPair),
     `sent cookies must be the warehouse raw value, got ${seenCookies[0]}`);
   // Source comparison is lengths/key names only, never values.
-  assert.match(body.diagnostic || "", /直读仓db\.json quarkCookie\(quarkCookie\)原始长\d+键2\[__pus,__puus\] 主机长\d+键4\[_UP_X,ctoken,__pus,__puus\] 异值/);
+  assert.match(body.diagnostic || "", /直读仓 quarkCookie:[^ ]+ 长\d+\/键2 主机长\d+\/键4异值/);
   assert.doesNotMatch(body.diagnostic || "", /warehouse-raw|host-pus/);
 });

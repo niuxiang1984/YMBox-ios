@@ -256,7 +256,7 @@ function rawCredentialString(raw, depth = 0) {
 }
 
 export async function readRawWarehouseCredentials(
-  runtimeRoot, digest, configId) {
+  runtimeRoot, digest, configId, options = {}) {
   if (!runtimeRoot
       || !/^[a-f0-9]{8,128}$/.test(digest || "")
       || !/^[a-f0-9]{8,64}$/.test(configId || "")) return null;
@@ -269,23 +269,88 @@ export async function readRawWarehouseCredentials(
     parsed = JSON.parse(await readFile(file, "utf8"));
   } catch { return null; }
   // 轮换仓未必写在 db.json：蜘蛛 localDb 可能落同仓其它
-  // 状态文件（*config.json/*.db.json/*-auth）。2026-12-26
-  // 真机直读同值却无 +轮换仓——只扫 db.json 是嫌疑之一。
-  // 同仓（同 digest+configId，隔离不变）状态文件一并进
-  // 轮换查找池，凭据本体仍只认 db.json 原始键。
-  const rotationDocs = [parsed];
-  try {
-    for (const name of await readdir(warehouseDir)) {
-      if (name === "db.json" || !isStateFileName(name)) continue;
+  // 状态文件（*config.json/*.db.json/*-auth），也可能经
+  // scopedFS 残余绕过落 cwd 根真身 wexfnwconfig.json
+  // （2026-12-26 诊断：仓内 db.json 只有 5 凭据键、无
+  // 轮换键，cwd 真身 128 键——扩扫同仓仍无 +轮换仓）。
+  // cwd 状态文件只进轮换查找池，命中仍须 md5 精确键+
+  // __pus 同源双门，别账号/别接口轮换值不串用；凭据
+  // 本体仍只认仓内 db.json 原始键。
+  const rotationDocs = [{ name: "db.json", origin: "仓", doc: parsed }];
+  const inventoryParts = [];
+  const fileTypeNote = (name) => {
+    const lower = name.toLowerCase();
+    if (lower === "db.json") return "db.json";
+    if (lower.endsWith(".db.json")) return "*.db.json";
+    if (lower.includes("config") && lower.endsWith(".json")) return "*config.json";
+    if (isAuthStateName(lower)) return "*-auth";
+    const dot = lower.lastIndexOf(".");
+    return dot > 0 ? `*${lower.slice(dot)}` : "无后缀";
+  };
+  const keyShapeNote = (doc) => {
+    let keys = 0, md5Keys = 0, rotationKeys = 0, nested = 0;
+    const walkKeys = (node, depth) => {
+      if (depth > 6 || node === null || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const item of node) walkKeys(item, depth + 1);
+        return;
+      }
+      for (const [key, raw] of Object.entries(node)) {
+        keys += 1;
+        if (/^[a-f0-9]{32}$/.test(key)) md5Keys += 1;
+        if (/^\/?(quark|uc)\/[a-f0-9]{32}$/.test(key)) rotationKeys += 1;
+        if (raw && typeof raw === "object") {
+          nested += 1;
+          walkKeys(raw, depth + 1);
+        } else if (typeof raw === "string"
+            && raw.trim().startsWith("{") && raw.length <= 256 * 1024) {
+          try { walkKeys(JSON.parse(raw), depth + 1); } catch { /* 非JSON */ }
+        }
+      }
+    };
+    walkKeys(doc, 0);
+    return `键${keys}/md5键${md5Keys}/轮换键${rotationKeys}/嵌套${nested}`;
+  };
+  inventoryParts.push(`仓db.json:${keyShapeNote(parsed)}`);
+  const scanStateDir = async (dir, origin) => {
+    let names = [];
+    try { names = await readdir(dir); } catch { return; }
+    for (const name of names.sort()) {
+      if (origin === "仓" && name === "db.json") continue;
+      if (name !== "db.json" && !isStateFileName(name)) continue;
+      // cwd 只认已知真身名，防扫到无关 config 噪声/误读。
+      if (origin === "cwd"
+          && !["db.json", "wexfnwconfig.json", "default.db.json",
+               ".guazi-auth.json"].includes(name.toLowerCase())
+          && !isAuthStateName(name.toLowerCase())) continue;
       try {
-        const sibling = path.join(warehouseDir, name);
+        const sibling = path.join(dir, name);
         const info = await stat(sibling);
-        if (!info.isFile() || info.size > CONFIG_DB_MAX_BYTES) continue;
+        if (!info.isFile() || info.size > CONFIG_DB_MAX_BYTES) {
+          inventoryParts.push(`${origin}${fileTypeNote(name)}:超限/非文件`);
+          continue;
+        }
         const doc = JSON.parse(await readFile(sibling, "utf8"));
-        if (doc && typeof doc === "object") rotationDocs.push(doc);
-      } catch { /* 单文件坏不拖垮直读 */ }
+        if (doc && typeof doc === "object") {
+          rotationDocs.push({ name, origin, doc });
+          inventoryParts.push(
+            `${origin}${fileTypeNote(name)}:${keyShapeNote(doc)}`);
+        } else {
+          inventoryParts.push(`${origin}${fileTypeNote(name)}:非对象`);
+        }
+      } catch {
+        inventoryParts.push(`${origin}${fileTypeNote(name)}:解析失败`);
+      }
     }
-  } catch { /* 目录不可读只用 db.json */ }
+  };
+  await scanStateDir(warehouseDir, "仓");
+  const cwdRoot = options.cwdRoot; // 仅调用方显式传（真机入口），桌面/测试不扫 cwd
+  if (cwdRoot && path.resolve(cwdRoot) !== path.resolve(warehouseDir)) {
+    await scanStateDir(cwdRoot, "cwd");
+  }
+  // 盘点只报结构（文件类型/键数/md5键/轮换键/嵌套），
+  // 不报文件名全称与任何值；限长防诊断 1000 字截断。
+  const inventory = [...new Set(inventoryParts)].join(",").slice(0, 260);
   if (!parsed || typeof parsed !== "object") return null;
   const best = new Map();
   const walk = (node, depth) => {
@@ -341,12 +406,25 @@ export async function readRawWarehouseCredentials(
       seen.add(name);
       return true;
     });
-    const minimal = pairs.filter(part =>
-      /^__(pus|puus)=/.test(part)).join("; ");
-    const bases = [baseValue, baseValue.trim(), pairs.join("; "),
-      deduped.join("; "), minimal].filter(Boolean);
-    const ckeys = new Set(bases.map(value =>
-      createHash("md5").update(value).digest("hex")));
+    const minimalPairs = pairs.filter(part =>
+      /^__(pus|puus)=/.test(part));
+    const minimal = minimalPairs.join("; ");
+    // 蜘蛛 cfg.cookie 形态未知：原始/归一/去重/最小对
+    // 及无空格、尾分号、最小对逆序、键排序变体全试
+    // md5（只扩查找键，命中仍双门校验不串账号）。
+    const baseVariants = [
+      ["原始", baseValue], ["trim", baseValue.trim()],
+      ["归一", pairs.join("; ")], ["归一无空格", pairs.join(";")],
+      ["去重", deduped.join("; ")],
+      ["去重无空格", deduped.join(";")],
+      ["最小对", minimal],
+      ["最小对无空格", minimalPairs.join(";")],
+      ["最小对逆序", [...minimalPairs].reverse().join("; ")],
+      ["尾分号", `${pairs.join("; ")};`],
+      ["键排序", [...deduped].sort().join("; ")]
+    ].filter(([, value]) => value);
+    const ckeyVariants = new Map(baseVariants.map(([label, value]) =>
+      [createHash("md5").update(value).digest("hex"), label]));
     let found = null;
     const consider = (key, value) => {
       if (found || typeof value !== "string") return;
@@ -355,10 +433,11 @@ export async function readRawWarehouseCredentials(
       const basePus = baseValue.match(/(?:^|;\s*)__pus=([^;]*)/)?.[1];
       const foundPus = text.match(/(?:^|;\s*)__pus=([^;]*)/)?.[1];
       if (!basePus || foundPus !== basePus) return;
-      for (const ckey of ckeys) {
+      for (const [ckey, variant] of ckeyVariants) {
         if (key === ckey || key === `/${provider}/${ckey}`
             || key === `${provider}/${ckey}`) {
-          found = text;
+          found = { value: text, variant,
+            keyForm: key === ckey ? "裸md5键" : "路径键" };
           return;
         }
       }
@@ -380,17 +459,29 @@ export async function readRawWarehouseCredentials(
         }
       }
     };
-    for (const doc of rotationDocs) walkRotated(doc, 0);
-    return found;
+    for (const entry of rotationDocs) {
+      walkRotated(entry.doc, 0);
+      if (found) {
+        return { ...found, fileType: entry.origin
+          + (entry.name === "db.json" ? "db.json"
+            : entry.name.toLowerCase().includes("config")
+              ? "*config.json" : "状态文件") };
+      }
+    }
+    return null;
   };
   const values = {};
   const sources = {};
+  const rotation = {};
   for (const [canonical, entry] of best) {
     const rotated = rotatedFor(canonical, entry.value);
-    values[canonical] = rotated || entry.value;
+    values[canonical] = rotated?.value || entry.value;
     sources[canonical] = rotated ? `${entry.key}+轮换仓` : entry.key;
+    rotation[canonical] = rotated
+      ? `命中${rotated.fileType}/${rotated.keyForm}/${rotated.variant}md5`
+      : "未命中";
   }
-  return { values, sources };
+  return { values, sources, rotation, inventory };
 }
 
 // 诊断判层只报键名：顶层键名（限量、限长、字符白名单）

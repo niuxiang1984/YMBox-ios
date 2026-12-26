@@ -621,11 +621,11 @@ extension PrebufferCacheTests {
         XCTAssertTrue(PrebufferCacheService
             .quarkPlaylistFailureActive(
                 failedAt: failedAt,
-                now: failedAt.addingTimeInterval(5)))
+                now: failedAt.addingTimeInterval(3)))
         XCTAssertFalse(PrebufferCacheService
             .quarkPlaylistFailureActive(
                 failedAt: failedAt,
-                now: failedAt.addingTimeInterval(11)))
+                now: failedAt.addingTimeInterval(6)))
         // 发起者类别只报类不报 UA 值。
         XCTAssertEqual(PrebufferCacheService
             .proxyRequesterClassNote(
@@ -638,6 +638,40 @@ extension PrebufferCacheTests {
         XCTAssertEqual(PrebufferCacheService
             .proxyRequesterClassNote(userAgent: nil),
             "无UA")
+    }
+
+    func testQuarkPlaylistStallRetryOnce() {
+        // 收体停滞只重试一次且只限极速 playlist：
+        // 分片慢速线不误杀、非极速不改口径。
+        XCTAssertTrue(PrebufferCacheService
+            .shouldRetryQuarkPlaylistStall(
+                quarkFast: true, route: "playlist",
+                attempt: 0, stalled: true))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldRetryQuarkPlaylistStall(
+                quarkFast: true, route: "playlist",
+                attempt: 1, stalled: true))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldRetryQuarkPlaylistStall(
+                quarkFast: true, route: "seg",
+                attempt: 0, stalled: true))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldRetryQuarkPlaylistStall(
+                quarkFast: false, route: "playlist",
+                attempt: 0, stalled: true))
+        XCTAssertFalse(PrebufferCacheService
+            .shouldRetryQuarkPlaylistStall(
+                quarkFast: true, route: "playlist",
+                attempt: 0, stalled: false))
+        // 停滞阈值须远小于硬截止/看门狗 15s，
+        // 重试才赶得上首帧窗。
+        XCTAssertLessThan(
+            PrebufferCacheService
+                .quarkPlaylistBodyStallSeconds
+                + PrebufferCacheService
+                    .quarkPlaylistResponseStallSeconds,
+            PrebufferCacheService
+                .playlistFetchDeadlineSeconds)
     }
 
     func testQuarkSegGatewayRouting() {

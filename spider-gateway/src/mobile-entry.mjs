@@ -23,7 +23,10 @@ export async function startMobileGateway(bridge, dependencies = {}) {
     // Resident session: the engine's own /website config center listens
     // on 9988 and must stay reachable (browser/WebView) while the app is
     // foreground; its config database persists under configRoot.
-    catVodMaxSessions: 1, catVodIdleMs: 0, catVodPersistentRuntime: true
+    catVodMaxSessions: 1, catVodIdleMs: 0, catVodPersistentRuntime: true,
+    // 蜘蛛真身 cwd 根（绕 scopedFS 的状态文件落点）：仅真机
+    // 入口显式传，桌面/测试不扫 process.cwd() 防误读本地配置。
+    spiderCwdRoot: process.cwd()
   });
   const nodeBundleCache = new NodeBundleCache(config);
   // Same-isolate CatVod (Arcane-style model, our own implementation):

@@ -80,9 +80,12 @@ export const cloudPanSite = Object.freeze({
 });
 
 export function isCloudPanSite(site) {
-  // 独立命名空间标记：key 是自有站身份，api 相同但 key 不同的
-  // 接口站不算内置站（目录去重按 key，见 server catalog）。
-  return site?.key === cloudPanSite.key || site?.api === CLOUD_PAN_API;
+  // 只有内置站走自有 cloud-pan。接口包自带 /spider/cloudpan/3
+  // 蜘蛛（同 api 不同 key）必须原样走蜘蛛：它自己带轮换 cookie
+  // 做 save/play，自有解析绕开轮换正是推送 31004 的结构性候选
+  // （ReelFlow 无自有网盘形态、全委托猫源，2026-12-13 静态分析；
+  // player 侧同口径见 server 猫源原样解析注释）。
+  return site?.key === cloudPanSite.key;
 }
 
 function encodePayload(value) {
@@ -520,8 +523,9 @@ export function credentialDiagnostic(cookie) {
     }).filter(Boolean).join(" ");
   const duplicates = [...new Set(keys.filter(
     (key, index) => keys.indexOf(key) !== index))];
-  return `凭据长 ${value.length}，键 ${keys.length}`
-    + (keys.length ? `（${keys.join(",")}）` : "")
+  // 键名清单不再全列（14 键挤爆诊断 1000 字截断，
+  // 步骤尾被截没）：只报长/键数/关键键长/重复键。
+  return `凭据长${value.length}/键${keys.length}`
     + (authLengths ? ` ${authLengths}` : "")
     + (duplicates.length ? ` 重复键[${duplicates.join(",")}]` : "");
 }
@@ -541,15 +545,24 @@ function updateQuarkCookie(credentials, response, cfg = QUARK_CFG) {
   // [^;\s] not [^;,\s]: a comma inside the value must not
   // truncate the rotated __puus.
   const refreshed = setCookie.match(/(?:^|[;,]\s*)__puus=([^;\s]+)/)?.[1];
+  // 捕获通道可见性：getSetCookie 条数/combined 长/
+  // 捕获长进步骤尾，判 NodeMobile 双通道哪条活着。
+  if (credentials && typeof credentials === "object") {
+    credentials.__setCookieCapture =
+      `捕获getSetCookie${parts.length}条/combined长${combined?.length || 0}`
+      + `/__puus${refreshed ? `长${refreshed.length}` : "无"}`;
+  }
   if (!refreshed) return "";
   if (!credentials?.[cfg.cookieKey]) return refreshed;
   // Rotation is best-effort: never let a credential-store write fail an
   // otherwise successful API call.
   try {
     if (/(?:^|;\s*)__puus=[^;]*/.test(credentials[cfg.cookieKey])) {
+      // 重复 __puus 全替换：只换首个时尾部过期重复键
+      // 可能被服务端读到（web cookie 双组键实测）。
       credentials[cfg.cookieKey] = credentials[cfg.cookieKey].replace(
-        /(?:^|;\s*)__puus=[^;]*/,
-        (value) => `${value.startsWith(";") ? "; " : ""}__puus=${refreshed}`
+        /(^|;\s*)__puus=[^;]*/g,
+        (value, sep) => `${sep}__puus=${refreshed}`
       );
     } else {
       credentials[cfg.cookieKey] = `${credentials[cfg.cookieKey]}; __puus=${refreshed}`;
@@ -560,8 +573,8 @@ function updateQuarkCookie(credentials, response, cfg = QUARK_CFG) {
 
 function withRefreshedPuus(cookie, refreshed) {
   if (/(?:^|;\s*)__puus=[^;]*/.test(cookie)) {
-    return cookie.replace(/(?:^|;\s*)__puus=[^;]*/,
-      (value) => `${value.startsWith(";") ? "; " : ""}__puus=${refreshed}`);
+    return cookie.replace(/(^|;\s*)__puus=[^;]*/g,
+      (value, sep) => `${sep}__puus=${refreshed}`);
   }
   return cookie ? `${cookie}; __puus=${refreshed}` : `__puus=${refreshed}`;
 }
@@ -593,7 +606,13 @@ async function refreshQuarkPuusViaConfig(credentials, fetchValue, cfg, cookie) {
         signal: AbortSignal.timeout(15_000),
         headers: quarkHeaders(stripped, false, cfg)
       });
-    } catch {
+    } catch (error) {
+      if (credentials && typeof credentials === "object") {
+        const steps = Array.isArray(credentials.__cloudPanSteps)
+          ? credentials.__cloudPanSteps : [];
+        steps.push(`${cfg.label}config刷新 网络错误${error?.name || "fetch"} ${host}·去__puus 未重发__puus`);
+        credentials.__cloudPanSteps = steps.slice(-20);
+      }
       continue;
     }
     const refreshed = updateQuarkCookie(credentials, response, cfg);
@@ -607,7 +626,10 @@ async function refreshQuarkPuusViaConfig(credentials, fetchValue, cfg, cookie) {
         ? credentials.__cloudPanSteps : [];
       steps.push(`${cfg.label}config刷新 HTTP ${response.status}`
         + `${code !== undefined ? ` code ${code}` : ""} ${host}·去__puus`
-        + (refreshed ? ` 重发__puus长${refreshed.length}` : " 未重发__puus"));
+        + ` 头键[${Object.keys(quarkHeaders(stripped, false, cfg)).join(",")}]`
+        + (refreshed ? ` 重发__puus长${refreshed.length}` : " 未重发__puus")
+        + (credentials.__setCookieCapture
+          ? ` ${credentials.__setCookieCapture}` : ""));
       credentials.__cloudPanSteps = steps.slice(-20);
     }
     if (refreshed) return refreshed;
@@ -637,11 +659,10 @@ async function quarkJSON(pathValue, {
     credentials[cfg.cookieKey] = normalizeCloudCookie(credentials[cfg.cookieKey]);
   }
   const cookie = credentials?.[cfg.cookieKey] || "";
-  const sourceNote = credentials?.__credentialSource
-    ? `，${credentials.__credentialSource}` : "";
-  const shapeNote = sourceNote
-    + (/(?:^|;\s*)__(?:pus|puus)=/.test(cookie)
-      ? "" : `，${rawShape}`);
+  // 来源只进步骤尾一处（旧版 shapeNote 再复制一份，
+  // 两份长注记把诊断 1000 字截断、config 步骤看不到）。
+  const shapeNote = /(?:^|;\s*)__(?:pus|puus)=/.test(cookie)
+    ? "" : `，${rawShape}`;
   // Ladder, auth-rejection only: spider shape first (drive-pc
   // host + full cookie verbatim, exactly what QuarkApi sends),
   // then minimal pair, then stripped __puus (__puus is a
@@ -805,7 +826,8 @@ async function quarkJSON(pathValue, {
     // __cloudPanSteps，抛错时诊断看不到刷新结果，无法判层。
     const stepsTail = Array.isArray(credentials?.__cloudPanSteps)
       ? credentials.__cloudPanSteps.filter(step =>
-          step.includes("config刷新") || step.includes("凭据来源")).slice(-3)
+          step.includes("config刷新") || step.includes("凭据来源"))
+          .slice(-3).map(step => step.slice(0, 420))
       : [];
     const stepsNote = stepsTail.length ? `，步骤[${stepsTail.join(" | ")}]` : "";
     if (!response.ok) {

@@ -357,14 +357,39 @@ final class PrebufferCacheService {
     /// 502、load 101ms sourceOpenFailed，永远
     /// 没机会重试。TTL 内挡引擎重试风暴，过期后
     /// 重解析的新一轮允许再 claim 首拉一次。
+    /// 2026-12-26 收体停滞已有同址快速重试，
+    /// 负缓存再缩到 5s：一次上游抖动不把整集
+    /// 锁满换线+重解析一轮。
     nonisolated static let quarkPlaylistFailureTTLSeconds:
-        TimeInterval = 10
+        TimeInterval = 5
 
     nonisolated static func quarkPlaylistFailureActive(
         failedAt: Date, now: Date
     ) -> Bool {
         now.timeIntervalSince(failedAt)
             < quarkPlaylistFailureTTLSeconds
+    }
+
+    /// 极速 playlist 收体/首字节停滞阈值（秒）：
+    /// 2026-12-26 74e3768 首字节 221ms 后收体
+    /// 挂满 15s 硬截止 -1001，同链上一包 664ms
+    /// 成功、再上一包 seg400——形态在成功/收体
+    /// 挂/分片拒之间漂移，h2 流在收体中途停滞
+    /// 时等满硬截止必死且吃掉起播看门狗 15s。
+    /// 首字节 6s 无响应/收体 4s 无进展即判停滞
+    /// 取消，同址快速重试一次（共享会话新流），
+    /// 两次都停滞才共享失败走换线。
+    nonisolated static let quarkPlaylistResponseStallSeconds:
+        TimeInterval = 6
+    nonisolated static let quarkPlaylistBodyStallSeconds:
+        TimeInterval = 4
+
+    nonisolated static func shouldRetryQuarkPlaylistStall(
+        quarkFast: Bool, route: String, attempt: Int,
+        stalled: Bool
+    ) -> Bool {
+        quarkFast && route == "playlist"
+            && attempt == 0 && stalled
     }
 
     /// 代理请求发起者类别（只记类别不记 UA 值）：
@@ -1488,6 +1513,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     }
                     listener.start(queue: self.queue)
                 } catch {
+                    self.listener = nil
                     let waiters = self.startWaiters
                     self.startWaiters = []
                     waiters.forEach { $0(nil) }
@@ -2761,7 +2787,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
                               headers: [String: String],
                               route: String = "seg",
                               allowAnyStatus: Bool = false,
-                              quarkFast: Bool = false) async -> (Data, HTTPURLResponse)? {
+                              quarkFast: Bool = false,
+                              attempt: Int = 0) async -> (Data, HTTPURLResponse)? {
         var request = URLRequest(url: url)
         request.timeoutInterval = route == "playlist" ? 15 : 30
         // 显式口径（旧版靠默认）：不等待连通性
@@ -2807,23 +2834,41 @@ final class PrebufferProxyServer: @unchecked Sendable {
         // 同时收集 body/连接指标（DNS/连接/TLS/
         // 首字节分段）供首拉挂住定性，session.data
         // 拿不到 taskMetrics。
-        let delegate = ProxyFetchDelegate(
-            headers: PrebufferCacheService.collectionHeaders(headers))
-        let session = URLSession(configuration: config,
-                                 delegate: delegate,
-                                 delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+        // 极速 playlist+分片共享同一 URLSession/连接池
+        // （2026-12-26 单变量）：旧版每拉 ephemeral 新
+        // 会话 invalidateAndCancel，playlist 与分片各建
+        // h2 连接、cookie jar 不连续；UZN/ReelFlow 都是
+        // 长命会话复用连接。共享会话只给极速，非极速
+        // 保持每拉独立（头档阶梯/采集隔离不变）。
+        let delegate: ProxyFetchDelegate
+        let session: URLSession
+        if quarkFast {
+            delegate = ProxyFetchDelegate.sharedQuarkDelegate
+            session = ProxyFetchDelegate.sharedQuarkSession
+        } else {
+            delegate = ProxyFetchDelegate()
+            session = URLSession(configuration: config,
+                                     delegate: delegate,
+                                     delegateQueue: nil)
+        }
+        defer { if !quarkFast { session.invalidateAndCancel() } }
         let fetchStartedAt = Date()
         do {
-            let (data, response) = try await Self
+            let fetched = try await Self
                 .fetchData(session: session,
                            request: request,
+                           headers: PrebufferCacheService
+                               .collectionHeaders(headers),
                            delegate: delegate,
                            deadlineSeconds:
                                route == "playlist"
                                ? PrebufferCacheService
                                    .playlistFetchDeadlineSeconds
-                               : nil)
+                               : nil,
+                           stallWatch: quarkFast
+                               && route == "playlist")
+            let data = fetched.data
+            let response = fetched.response
             guard let http = response as? HTTPURLResponse else {
                 logFetchFailure(route: route, url: url,
                                 detail: "非HTTP响应", headers: headers)
@@ -2852,7 +2897,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                         .joined(separator: ",") ?? ""
                     Task { @MainActor in
                         AppDiagnosticStore.shared.appendCacheNote(
-                            "极速分片上游失败指纹 HTTP\(http.statusCode) 方法GET Range无 头键[\(keys)] 后缀.\(ext) 查询键[\(queryKeys)] \(delegate.metricsNote)")
+                            "极速分片上游失败指纹 HTTP\(http.statusCode) 方法GET Range无 头键[\(keys)] 后缀.\(ext) 查询键[\(queryKeys)] \(fetched.metricsNote) 共享会话\(quarkFast) 尝试\(attempt)")
                     }
                 }
                 logFetchFailure(route: route, url: url,
@@ -2895,7 +2940,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     ?? ""
                 Task { @MainActor in
                     AppDiagnosticStore.shared.appendCacheNote(
-                        "极速分片上游成功 指纹 方法GET Range无 头键[\(keys)] \(delegate.metricsNote)")
+                        "极速分片上游成功 指纹 方法GET Range无 头键[\(keys)] \(fetched.metricsNote) 共享会话\(quarkFast) 尝试\(attempt)")
                 }
             }
             if route == "playlist" {
@@ -2906,7 +2951,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 let elapsedMs = Int(Date()
                     .timeIntervalSince(fetchStartedAt)
                     * 1000)
-                let metrics = delegate.metricsNote
+                let metrics = fetched.metricsNote + " 共享会话\(quarkFast) 尝试\(attempt)"
                 Task { @MainActor in
                     AppDiagnosticStore.shared
                         .appendCacheNote(
@@ -2917,10 +2962,24 @@ final class PrebufferProxyServer: @unchecked Sendable {
         } catch {
             let elapsedMs = Int(Date()
                 .timeIntervalSince(fetchStartedAt) * 1000)
+            let stall = error as? ProxyFetchStallError
             logFetchFailure(
                 route: route, url: url,
-                detail: "错误码\((error as NSError).code) 耗时\(elapsedMs)ms \(delegate.metricsNote)",
+                detail: "错误码\((error as NSError).code) 耗时\(elapsedMs)ms \(stall?.metricsNote ?? "指标无") 共享会话\(quarkFast) 尝试\(attempt)\(stall.map { " 停滞已收\($0.receivedBytes)B" } ?? "")",
                 headers: headers)
+            if PrebufferCacheService
+                .shouldRetryQuarkPlaylistStall(
+                    quarkFast: quarkFast, route: route,
+                    attempt: attempt, stalled: stall != nil) {
+                Task { @MainActor in
+                    AppDiagnosticStore.shared.appendCacheNote(
+                        "极速playlist停滞同址快速重试 已收\(stall?.receivedBytes ?? 0)B 共享会话新流")
+                }
+                return await fetchOnce(
+                    url: url, headers: headers, route: route,
+                    allowAnyStatus: allowAnyStatus,
+                    quarkFast: quarkFast, attempt: attempt + 1)
+            }
             return nil
         }
     }
@@ -2932,31 +2991,58 @@ final class PrebufferProxyServer: @unchecked Sendable {
     /// didCompleteWithError 单次）。
     private static func fetchData(
         session: URLSession, request: URLRequest,
+        headers: [String: String],
         delegate: ProxyFetchDelegate,
-        deadlineSeconds: TimeInterval?
-    ) async throws -> (Data, URLResponse) {
+        deadlineSeconds: TimeInterval?,
+        stallWatch: Bool = false
+    ) async throws -> (data: Data, response: URLResponse,
+                       metricsNote: String) {
         try await withCheckedThrowingContinuation {
             continuation in
-            delegate.onComplete = { data, response, error in
+            let task = session.dataTask(with: request)
+            let taskID = task.taskIdentifier
+            delegate.register(
+                taskID: taskID, headers: headers
+            ) { data, response, error, metricsNote, stalled, bytes in
                 if let error {
-                    continuation.resume(throwing: error)
+                    if stalled {
+                        continuation.resume(throwing:
+                            ProxyFetchStallError(
+                                metricsNote: metricsNote,
+                                receivedBytes: bytes))
+                    } else {
+                        continuation.resume(throwing: error)
+                    }
                 } else if let response {
-                    continuation.resume(
-                        returning: (data, response))
+                    continuation.resume(returning:
+                        (data, response, metricsNote))
                 } else {
-                    continuation.resume(
-                        throwing: URLError(.badServerResponse))
+                    continuation.resume(throwing:
+                        URLError(.badServerResponse))
                 }
             }
-            let task = session.dataTask(with: request)
             task.resume()
-            if let deadlineSeconds {
+            if deadlineSeconds != nil || stallWatch {
                 Task {
-                    try? await Task.sleep(
-                        nanoseconds: UInt64(
-                            deadlineSeconds
-                                * 1_000_000_000))
-                    task.cancel()
+                    let startedAt = Date()
+                    while !task.progress.isFinished {
+                        try? await Task.sleep(
+                            nanoseconds: 250_000_000)
+                        if task.progress.isFinished { break }
+                        let elapsed = Date()
+                            .timeIntervalSince(startedAt)
+                        if let deadlineSeconds,
+                           elapsed >= deadlineSeconds {
+                            task.cancel()
+                            break
+                        }
+                        if stallWatch,
+                           delegate.isStalled(taskID: taskID) {
+                            delegate.markStalled(taskID: taskID)
+                            task.cancel()
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -3530,34 +3616,111 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
 
 /// 代理拉取 delegate：证书接受（自配源）+ 重定向保留
 /// 会话头（防采集 CDN 302 落点丢 UA/Referer/Cookie）。
+final class ProxyFetchStallError: Error {
+    let metricsNote: String
+    let receivedBytes: Int
+    init(metricsNote: String, receivedBytes: Int) {
+        self.metricsNote = metricsNote
+        self.receivedBytes = receivedBytes
+    }
+}
+
+/// 代理拉取 delegate：证书接受（自配源）+ 重定向保留
+/// 会话头（防采集 CDN 302 落点丢 UA/Referer/Cookie）。
+/// 多任务路由（taskIdentifier -> 上下文）：极速
+/// playlist+分片共享同一 URLSession/连接池时并发
+/// 分片不串 body/头/指标；非极速每拉独立会话同走
+/// 本 delegate 单任务。
 final class ProxyFetchDelegate: NSObject, URLSessionDataDelegate,
     @unchecked Sendable {
-    private let headers: [String: String]
-    /// 完成回调（fetchData 续体）：body/响应/错误。
-    var onComplete: ((Data, HTTPURLResponse?, Error?) -> Void)?
-    /// 连接阶段分段（只记毫秒与复用/协议，
-    /// 不记地址）：DNS/连接/TLS/请求/首字节，
-    /// 首拉挂住分清连接没建上还是上游不回。
-    private(set) var metricsNote = "指标无"
-    private var body = Data()
-    private var httpResponse: HTTPURLResponse?
-    private var redirectCount = 0
-    init(headers: [String: String]) {
-        self.headers = headers
+    /// 极速共享会话：长命 ephemeral（无落盘缓存，
+    /// cookie jar/连接池在 playlist 与分片间连续，
+    /// h2 多路复用）。只给极速 playlist/seg。
+    static let sharedQuarkDelegate = ProxyFetchDelegate()
+    static let sharedQuarkSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 6
+        return URLSession(
+            configuration: config,
+            delegate: sharedQuarkDelegate,
+            delegateQueue: nil)
+    }()
+
+    private struct Context {
+        var headers: [String: String]
+        var onComplete: ((Data, HTTPURLResponse?, Error?,
+                          String, Bool, Int) -> Void)?
+        var body = Data()
+        var httpResponse: HTTPURLResponse?
+        var redirectCount = 0
+        var metricsNote = "指标无"
+        var startedAt = Date()
+        var responseAt: Date?
+        var lastDataAt: Date?
+        var stalled = false
+    }
+    private let lock = NSLock()
+    private var contexts: [Int: Context] = [:]
+
+    func register(
+        taskID: Int, headers: [String: String],
+        onComplete: @escaping (Data, HTTPURLResponse?, Error?,
+                               String, Bool, Int) -> Void
+    ) {
+        lock.lock()
+        contexts[taskID] = Context(
+            headers: headers, onComplete: onComplete)
+        lock.unlock()
+    }
+
+    /// 停滞判定：首字节（响应头）6s 未到，或响应已到
+    /// 收体 4s 无新数据。只对极速 playlist 启用
+    /// （fetchData stallWatch），分片整段下载慢速
+    /// 线路不误杀。
+    func isStalled(taskID: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let ctx = contexts[taskID] else { return false }
+        let now = Date()
+        if let responseAt = ctx.responseAt {
+            let last = ctx.lastDataAt ?? responseAt
+            return now.timeIntervalSince(last)
+                >= PrebufferCacheService
+                    .quarkPlaylistBodyStallSeconds
+        }
+        return now.timeIntervalSince(ctx.startedAt)
+            >= PrebufferCacheService
+                .quarkPlaylistResponseStallSeconds
+    }
+
+    func markStalled(taskID: Int) {
+        lock.lock()
+        contexts[taskID]?.stalled = true
+        lock.unlock()
     }
 
     func urlSession(_ session: URLSession,
                     dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        httpResponse = response as? HTTPURLResponse
+        lock.lock()
+        contexts[dataTask.taskIdentifier]?.httpResponse =
+            response as? HTTPURLResponse
+        contexts[dataTask.taskIdentifier]?.responseAt = Date()
+        lock.unlock()
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession,
                     dataTask: URLSessionDataTask,
                     didReceive data: Data) {
-        body.append(data)
+        lock.lock()
+        contexts[dataTask.taskIdentifier]?.body.append(data)
+        contexts[dataTask.taskIdentifier]?.lastDataAt = Date()
+        lock.unlock()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -3568,7 +3731,11 @@ final class ProxyFetchDelegate: NSObject, URLSessionDataDelegate,
             guard let start, let end else { return "-" }
             return "\(Int(end.timeIntervalSince(start) * 1000))"
         }
-        metricsNote = "重定向\(redirectCount) 复用连接\(tx.isReusedConnection)"
+        lock.lock()
+        let redirects = contexts[task.taskIdentifier]?
+            .redirectCount ?? 0
+        contexts[task.taskIdentifier]?.metricsNote =
+            "重定向\(redirects) 复用连接\(tx.isReusedConnection)"
             + " 协议\(tx.networkProtocolName ?? "-")"
             + " DNS\(ms(tx.domainLookupStartDate, tx.domainLookupEndDate))ms"
             + " 连接\(ms(tx.connectStartDate, tx.connectEndDate))ms"
@@ -3576,13 +3743,19 @@ final class ProxyFetchDelegate: NSObject, URLSessionDataDelegate,
             + " 请求\(ms(tx.requestStartDate, tx.requestEndDate))ms"
             + " 首字节\(ms(tx.requestEndDate, tx.responseStartDate))ms"
             + " 收体\(ms(tx.responseStartDate, tx.responseEndDate))ms"
+        lock.unlock()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
-        let complete = onComplete
-        onComplete = nil
-        complete?(body, httpResponse, error)
+        lock.lock()
+        let ctx = contexts.removeValue(
+            forKey: task.taskIdentifier)
+        lock.unlock()
+        ctx?.onComplete?(
+            ctx?.body ?? Data(), ctx?.httpResponse, error,
+            ctx?.metricsNote ?? "指标无",
+            ctx?.stalled ?? false, ctx?.body.count ?? 0)
     }
 
     func urlSession(_ session: URLSession,
@@ -3601,9 +3774,6 @@ final class ProxyFetchDelegate: NSObject, URLSessionDataDelegate,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        // 远程重定向落本机不跟；上游本身是 spider
-        // 回环时站内重定向落回环正常放行（与 fetch
-        // 落点口径一致），只挡自家代理成环。
         let originalIsLoopback = task.originalRequest?.url.map {
             PrebufferCacheService.isLoopbackHost($0.host)
         } ?? false
@@ -3615,7 +3785,10 @@ final class ProxyFetchDelegate: NSObject, URLSessionDataDelegate,
             completionHandler(nil)
             return
         }
-        redirectCount += 1
+        lock.lock()
+        contexts[task.taskIdentifier]?.redirectCount += 1
+        let headers = contexts[task.taskIdentifier]?.headers ?? [:]
+        lock.unlock()
         var redirected = request
         for (key, value) in PrebufferCacheService
             .effectiveHeaders(headers) {

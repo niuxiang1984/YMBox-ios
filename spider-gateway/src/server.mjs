@@ -201,7 +201,8 @@ export function createGateway(config, dependencies = {}) {
         try {
           const { digest } = await nodeBundleCache.resolve(invoke.site.jar);
           rawWarehouse = await readRawWarehouseCredentials(
-            config.nodeBundleRuntimeDir, digest, invoke.configId);
+            config.nodeBundleRuntimeDir, digest, invoke.configId,
+            { cwdRoot: config.spiderCwdRoot });
         } catch { /* 直读失败回退主机凭据 */ }
       }
       const requestCredentials = credentialsSnapshot(
@@ -209,19 +210,24 @@ export function createGateway(config, dependencies = {}) {
         rawWarehouse ? { ...hostCloudConfig, ...rawWarehouse.values }
           : hostCloudConfig);
       if (rawWarehouse) {
+        // 来源注记压缩（2026-12-26 诊断 1000 字截断把
+        // 轮换/config 步骤尾挤掉）：只记形态/长/键数+
+        // 轮换命中与否+仓结构盘点，不记键名清单/值。
         const shape = (value) => {
           const text = String(value || "");
           const keys = text.split(";")
             .map(part => part.split("=")[0].trim()).filter(Boolean);
-          return `长${text.length}键${keys.length}`
-            + (keys.length ? `[${keys.join(",")}]` : "");
+          return `长${text.length}/键${keys.length}`;
         };
-        requestCredentials.__credentialSource = "直读仓db.json "
+        requestCredentials.__credentialSource = "直读仓 "
           + Object.entries(rawWarehouse.values).map(([key, value]) =>
-            `${key}(${rawWarehouse.sources[key]})原始${shape(value)}`
-            + ` 主机${shape(hostCloudConfig[key])}`
-            + (value === hostCloudConfig[key] ? " 同值" : " 异值")
-          ).join("；");
+            `${key}:${rawWarehouse.sources[key]}`
+            + `(${rawWarehouse.rotation?.[key] || "?"})`
+            + ` ${shape(value)} 主机${shape(hostCloudConfig[key])}`
+            + (value === hostCloudConfig[key] ? "同值" : "异值")
+          ).join(";")
+          + (rawWarehouse.inventory
+            ? ` 盘点[${rawWarehouse.inventory}]` : "");
       }
       if (invoke.action === "player" && invoke.arguments.verifyResource === true
         && requiresPlaybackConfirmation(invoke.site, invoke.arguments)) {
