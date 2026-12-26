@@ -164,7 +164,10 @@ export function createGateway(config, dependencies = {}) {
         let sites = Array.isArray(result?.sites)
           ? result.sites.map((site) => ({ ...site, type: 3, jar: catalog.bundle }))
           : [];
-        if (!sites.some((site) => isCloudPanSite(site))) {
+        // 去重按自有 key：接口包自带 /spider/cloudpan/3 站
+        // （同 api 不同 key）不得顶掉内置网盘聚合/推送站，
+        // 否则详情 getSource(builtin_cloudpan) 落空或串站。
+        if (!sites.some((site) => site.key === cloudPanSite.key)) {
           sites = [...sites, { ...cloudPanSite, jar: catalog.bundle }];
         }
         sendJSON(response, 200, {
@@ -177,6 +180,13 @@ export function createGateway(config, dependencies = {}) {
       }
 
       const invoke = validateInvokeRequest(body);
+      // 解析路由面包屑（2026-12-26 用户洞察来源显示网盘聚合）：
+      // 错误尾标明走 cloud-pan 自有解析还是接口蜘蛛站，
+      // 不再靠来源名猜。只报 key/api，不报参数。
+      request.__routeNote = `解析路由 ${isCloudPanSite(invoke.site)
+        ? "cloud-pan自有" : isPanSearchSite(invoke.site)
+          ? "pan-search自有" : "接口蜘蛛站"}`
+        + `(key=${invoke.site.key || "?"} api=${invoke.site.api || "?"} action=${invoke.action})`;
       // 接口隔离：cloudConfig 随请求刷新为当前接口凭据，
       // 换接口后内置网盘不再吃上一接口的 cookie。invoke
       // 未带 cloudConfig 时回退 bridge 刷新的 config 值。
@@ -293,7 +303,10 @@ export function createGateway(config, dependencies = {}) {
       }
     } catch (error) {
       const gatewayError = asGatewayError(error);
-      sendJSON(response, gatewayError.status, { code: gatewayError.code, message: gatewayError.message });
+      const routeNote = request.__routeNote
+        && !gatewayError.message.includes("解析路由")
+        ? `（${request.__routeNote}）` : "";
+      sendJSON(response, gatewayError.status, { code: gatewayError.code, message: gatewayError.message + routeNote });
     }
   });
   server.requestTimeout = Math.max(

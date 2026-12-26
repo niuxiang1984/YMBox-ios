@@ -269,6 +269,63 @@ test("Raw warehouse read takes db.json quarkCookie verbatim, not longest candida
   assert.equal(await readRawWarehouseCredentials(root, "../etc", configId), null);
 });
 
+test("Raw warehouse read prefers spider rotated store keyed by md5(cookie)", async () => {
+  // Spider init loads {"/quark/<md5(config cookie)>": rotated}
+  // and keeps splicing fresh __puus there; the config original
+  // never updates and its __puus expires in ~3h (push 31004).
+  const { createHash } = await import("node:crypto");
+  const root = await mkdtemp(path.join(os.tmpdir(), "ym-raw-rotated-"));
+  const digest = "f".repeat(64);
+  const configId = "1".repeat(32);
+  const dir = path.join(root, digest, configId);
+  await mkdir(dir, { recursive: true });
+  const base = "_UP_X=1; __pus=base-pus-value; __puus=stale-puus-value";
+  const rotated = "_UP_X=1; __pus=base-pus-value; __puus=fresh-puus-value";
+  const ckey = createHash("md5").update(base).digest("hex");
+  await writeFile(path.join(dir, "db.json"), JSON.stringify({
+    quarkCookie: base,
+    [`/quark/${ckey}`]: rotated,
+    // Another account's rotated store must never be borrowed.
+    [`/quark/${"0".repeat(32)}`]: "__pus=other-pus; __puus=other-puus",
+    ucCookie: "__pus=uc-base-pus; __puus=uc-stale-puus",
+    uc: { cookie: JSON.stringify({
+      [createHash("md5").update("__pus=uc-base-pus; __puus=uc-stale-puus")
+        .digest("hex")]: "__pus=uc-base-pus; __puus=uc-fresh-puus"
+    }) }
+  }));
+  const raw = await readRawWarehouseCredentials(root, digest, configId);
+  assert.equal(raw.values.quarkCookie, rotated);
+  assert.equal(raw.sources.quarkCookie, "quarkCookie+轮换仓");
+  assert.equal(raw.values.ucCookie, "__pus=uc-base-pus; __puus=uc-fresh-puus");
+  assert.equal(raw.sources.ucCookie, "ucCookie+轮换仓");
+});
+
+test("Rotated store found in sibling state file via normalized md5 variant", async () => {
+  // 2026-12-26 device: direct read same value, no +轮换仓 —
+  // rotation may live outside db.json and/or keyed by the
+  // spider-normalized cookie md5, not the raw string md5.
+  const { createHash } = await import("node:crypto");
+  const root = await mkdtemp(path.join(os.tmpdir(), "ym-raw-rotated-sibling-"));
+  const digest = "a".repeat(64);
+  const configId = "2".repeat(32);
+  const dir = path.join(root, digest, configId);
+  await mkdir(dir, { recursive: true });
+  const base = "__pus=sib-pus;__puus=stale-puus;ctoken=x";
+  const normalized = "__pus=sib-pus; __puus=stale-puus; ctoken=x";
+  const rotated = "__pus=sib-pus; __puus=fresh-puus; ctoken=x";
+  const ckey = createHash("md5").update(normalized).digest("hex");
+  await writeFile(path.join(dir, "db.json"),
+    JSON.stringify({ quarkCookie: base }));
+  await writeFile(path.join(dir, "wexfnwconfig.json"), JSON.stringify({
+    [`/quark/${ckey}`]: rotated,
+    // Same key shape, different __pus: never borrow.
+    [`/quark/${"3".repeat(32)}`]: "__pus=other; __puus=other-fresh"
+  }));
+  const raw = await readRawWarehouseCredentials(root, digest, configId);
+  assert.equal(raw.values.quarkCookie, rotated);
+  assert.equal(raw.sources.quarkCookie, "quarkCookie+轮换仓");
+});
+
 test("Push credentials come from current warehouse db.json raw value over host cloudConfig", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "ym-raw-push-"));
   const digest = "d".repeat(64);

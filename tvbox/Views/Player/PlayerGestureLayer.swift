@@ -140,6 +140,42 @@ struct PlayerGestureLayer: View {
         return .none
     }
 
+    /// 拖动手势种类：一次触摸首次分类即锁定，整段
+    /// 触摸只归一种。旧版每次 changed 重分类，横滑
+    /// scrub 斜走/回程时竖直分量反超即翻成亮度/音量
+    /// （预览卡在屏同时弹音量/亮度 HUD，2026-12-26
+    /// 视频实锤），反之竖滑也会翻成 scrub。
+    enum PlayerDragKind: Equatable {
+        case seeking, brightness, volume
+    }
+
+    static func kind(of mode: PlayerGestureMode) -> PlayerDragKind? {
+        switch mode {
+        case .seeking: return .seeking
+        case .adjustingBrightness: return .brightness
+        case .adjustingVolume: return .volume
+        case .none: return nil
+        }
+    }
+
+    /// 锁定种类后只按该种类算量：位移回小/斜走不
+    /// 换种类，scrub 预览不消失、亮度音量不串台。
+    static func lockedMode(
+        kind: PlayerDragKind,
+        containerWidth: CGFloat,
+        translation: CGSize
+    ) -> PlayerGestureMode {
+        switch kind {
+        case .seeking:
+            let offset = Double(translation.width / containerWidth) * 120.0
+            return .seeking(offset: offset)
+        case .brightness:
+            return .adjustingBrightness(delta: -translation.height / 300.0)
+        case .volume:
+            return .adjustingVolume(delta: -translation.height / 300.0)
+        }
+    }
+
     /// 计算快进快退目标时间（带边界钳制）
     static func computeSeekTarget(
         currentTime: Double,
@@ -473,6 +509,7 @@ struct PlayerGestureSurfaceView: UIViewRepresentable {
         private var startVolume: CGFloat = 0.5
         private var volumeValue: CGFloat = 0.5
         private var dragMoved = false
+        private var dragLockedKind: PlayerGestureLayer.PlayerDragKind?
         private var longPressing = false
         private var pinching = false
 
@@ -517,6 +554,7 @@ struct PlayerGestureSurfaceView: UIViewRepresentable {
             }
             gestureMode = .none
             dragMoved = false
+            dragLockedKind = nil
         }
 
         // 拖动/长按/捏合可同时识别（逻辑守卫互斥）；
@@ -610,6 +648,7 @@ struct PlayerGestureSurfaceView: UIViewRepresentable {
                     x: location.x - translation.x,
                     y: location.y - translation.y)
                 dragMoved = false
+                dragLockedKind = nil
             case .changed:
                 guard !config.isLocked, !longPressing, !pinching,
                       recognizer.numberOfTouches <= 1,
@@ -629,19 +668,31 @@ struct PlayerGestureSurfaceView: UIViewRepresentable {
                     || dragStartLocation.x > view.bounds.width - 16 {
                     return
                 }
-                let mode = PlayerGestureLayer.classifyGesture(
-                    startX: dragStartLocation.x,
-                    containerWidth: view.bounds.width,
-                    translation: CGSize(width: translation.x,
-                                        height: translation.y))
-                guard mode != .none else { return }
-                if config.disableGestures {
-                    switch mode {
-                    case .adjustingBrightness, .adjustingVolume:
-                        return
-                    case .none, .seeking:
-                        break
+                let mode: PlayerGestureMode
+                if let locked = dragLockedKind {
+                    mode = PlayerGestureLayer.lockedMode(
+                        kind: locked,
+                        containerWidth: view.bounds.width,
+                        translation: CGSize(width: translation.x,
+                                            height: translation.y))
+                } else {
+                    let classified = PlayerGestureLayer.classifyGesture(
+                        startX: dragStartLocation.x,
+                        containerWidth: view.bounds.width,
+                        translation: CGSize(width: translation.x,
+                                            height: translation.y))
+                    guard classified != .none else { return }
+                    if config.disableGestures {
+                        switch classified {
+                        case .adjustingBrightness, .adjustingVolume:
+                            // 禁用竖滑不锁定，横滑仍可接管。
+                            return
+                        case .none, .seeking:
+                            break
+                        }
                     }
+                    dragLockedKind = PlayerGestureLayer.kind(of: classified)
+                    mode = classified
                 }
                 gestureMode = mode
                 switch mode {
@@ -674,6 +725,7 @@ struct PlayerGestureSurfaceView: UIViewRepresentable {
                 }
                 gestureMode = .none
                 dragMoved = false
+                dragLockedKind = nil
                 publishIndicator()
             default:
                 break

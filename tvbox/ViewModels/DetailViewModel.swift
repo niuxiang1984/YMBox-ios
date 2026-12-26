@@ -1825,6 +1825,15 @@ class DetailViewModel: ObservableObject {
                     .warmPlaylist(proxyURLString: warmURL)
             }
         }
+        // 备机挂载前定性面包屑：极速线路却走到
+        // 这里挂备机（2026-12-26 第11集极速备机
+        // load Invalid data）时，flag/判定/地址
+        // 形态一眼分漏判原因（flag 不含极速/
+        // .mp3 查询排除/解析回直链）。
+        if flag.contains("极速") {
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "\(source)极速线路仍挂备机 第\(index + 1)集 flag含极速 quarkFast判定\(quarkFast) 地址HLS\(PrebufferCacheService.isHLSContent(resolvedURL)) 后缀.\(URL(string: resolvedURL)?.pathExtension.lowercased() ?? "")")
+        }
         let kind = PrebufferCacheService.isHLSContent(resolvedURL)
             ? "HLS" : "直链"
         if source == "预载下一集" {

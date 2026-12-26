@@ -1306,10 +1306,14 @@ final class PrebufferProxyServer: @unchecked Sendable {
     /// 新一轮再 claim（见
     /// quarkPlaylistFailureTTLSeconds）。
     private var quarkPlaylistFailed: [String: Date] = [:]
-    /// 极速分片首拉失败 upstream 集：同片再请求
-    /// 直接 502 不重拉（探针/生产者/预缓存重试
-    /// 都不再消费同一签名片）。
-    private var quarkSegFailed: [String] = []
+    /// 极速分片首拉失败 upstream->时刻：TTL 内
+    /// 同片再请求直接 502 不重拉（探针/生产者
+    /// 重试风暴收口）；旧版无过期，一次 400 把
+    /// 整集钉死（2026-12-26 5baca58：首片 400
+    /// 后负缓存连环 502 满 32s nativeItemFailed，
+    /// 重解析同址也永不重试）。TTL 同 playlist
+    /// 负缓存 10s，过期后引擎/重解析可再拉一次。
+    private var quarkSegFailed: [String: Date] = [:]
 
     private func registerSession(headers: [String: String],
                                  localContent: String? = nil,
@@ -2197,7 +2201,11 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     .isQuarkFastURL(upstream)
             if segQuarkFast,
                queue.sync(execute: {
-                   quarkSegFailed.contains(upstream)
+                   quarkSegFailed[upstream].map {
+                       PrebufferCacheService
+                           .quarkPlaylistFailureActive(
+                               failedAt: $0, now: Date())
+                   } ?? false
                }) {
                 Task { @MainActor in
                     AppDiagnosticStore.shared.appendCacheNote(
@@ -2265,11 +2273,13 @@ final class PrebufferProxyServer: @unchecked Sendable {
             guard let data = fetchedData else {
                 if segQuarkFast {
                     queue.sync {
-                        if !quarkSegFailed.contains(upstream) {
-                            quarkSegFailed.append(upstream)
-                        }
-                        while quarkSegFailed.count > 512 {
-                            quarkSegFailed.removeFirst()
+                        quarkSegFailed[upstream] = Date()
+                        while quarkSegFailed.count > 512,
+                              let oldest = quarkSegFailed
+                                .min(by: { $0.value < $1.value })?
+                                .key {
+                            quarkSegFailed.removeValue(
+                                forKey: oldest)
                         }
                     }
                 }
@@ -2622,7 +2632,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
             }
             return await fetchOnce(
                 url: url, headers: headers, route: route,
-                allowAnyStatus: allowAnyStatus)
+                allowAnyStatus: allowAnyStatus,
+                quarkFast: true)
         }
         var variants = PrebufferCacheService.headerVariants(headers)
         if route == "seg" {
@@ -2749,7 +2760,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
     private static func fetchOnce(url: URL,
                               headers: [String: String],
                               route: String = "seg",
-                              allowAnyStatus: Bool = false) async -> (Data, HTTPURLResponse)? {
+                              allowAnyStatus: Bool = false,
+                              quarkFast: Bool = false) async -> (Data, HTTPURLResponse)? {
         var request = URLRequest(url: url)
         request.timeoutInterval = route == "playlist" ? 15 : 30
         // 显式口径（旧版靠默认）：不等待连通性
@@ -2761,7 +2773,15 @@ final class PrebufferProxyServer: @unchecked Sendable {
         // httpMaximumConnectionsPerHost 每拉独立
         // session 不共享连接池，分片并发不挤占
         // playlist 首拉的池内名额。
-        request.cachePolicy = .reloadIgnoringLocalCacheData
+        // 极速不设 cachePolicy：参考包（dc5cbdd）
+        // 无此行，reloadIgnoringLocalCacheData 会
+        // 让 URLSession 附 Cache-Control: no-cache，
+        // 是分片请求形态与参考包的已知差异之一，
+        // 恢复参考形态单变量排除（ephemeral 本无
+        // 缓存，不设不 serve 旧响应）。
+        if !quarkFast {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         // playlist/seg 上游无 UA 一律 okhttp（与
         // 会话注册同口径，防调用方漏补又发浏览器）。
         for (key, value) in PrebufferCacheService
@@ -2821,6 +2841,20 @@ final class PrebufferProxyServer: @unchecked Sendable {
                    || (200..<300).contains(http.statusCode)),
                   !finalIsOwnProxy, !redirectedToLoopback
             else {
+                if route == "seg", quarkFast {
+                    let keys = request.allHTTPHeaderFields?
+                        .keys.sorted().joined(separator: ",")
+                        ?? ""
+                    let ext = url.pathExtension.lowercased()
+                    let queryKeys = URLComponents(
+                        url: url, resolvingAgainstBaseURL: false)?
+                        .queryItems?.map(\.name)
+                        .joined(separator: ",") ?? ""
+                    Task { @MainActor in
+                        AppDiagnosticStore.shared.appendCacheNote(
+                            "极速分片上游失败指纹 HTTP\(http.statusCode) 方法GET Range无 头键[\(keys)] 后缀.\(ext) 查询键[\(queryKeys)] \(delegate.metricsNote)")
+                    }
+                }
                 logFetchFailure(route: route, url: url,
                                 detail: "HTTP \(http.statusCode)",
                                 headers: headers)
@@ -2851,6 +2885,19 @@ final class PrebufferProxyServer: @unchecked Sendable {
             }
             SparseMediaCache.shared
                 .noteUpstreamReceived(bytes: Int64(data.count))
+            if route == "seg", quarkFast {
+                // 分片上游请求形态指纹（只记形态不记
+                // 值/地址参数）：方法/Range 有无/头键
+                // 序/协议/重定向，与 playlist 首拉
+                // 成功形态对照判 seg400 卡在哪层。
+                let keys = request.allHTTPHeaderFields?
+                    .keys.sorted().joined(separator: ",")
+                    ?? ""
+                Task { @MainActor in
+                    AppDiagnosticStore.shared.appendCacheNote(
+                        "极速分片上游成功 指纹 方法GET Range无 头键[\(keys)] \(delegate.metricsNote)")
+                }
+            }
             if route == "playlist" {
                 // 首拉成功分段面包屑：耗时/状态/
                 // 字节/重定向/连接阶段，慢首拉

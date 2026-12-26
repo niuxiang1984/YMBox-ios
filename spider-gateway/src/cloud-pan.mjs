@@ -80,7 +80,9 @@ export const cloudPanSite = Object.freeze({
 });
 
 export function isCloudPanSite(site) {
-  return site?.api === CLOUD_PAN_API;
+  // 独立命名空间标记：key 是自有站身份，api 相同但 key 不同的
+  // 接口站不算内置站（目录去重按 key，见 server catalog）。
+  return site?.key === cloudPanSite.key || site?.api === CLOUD_PAN_API;
 }
 
 function encodePayload(value) {
@@ -799,10 +801,17 @@ async function quarkJSON(pathValue, {
       }
     }
     const triedNote = tried.length ? `，已试${tried.join("/")}` : "";
+    // 步骤尾（config 刷新重发与否等）进错误尾：此前只进
+    // __cloudPanSteps，抛错时诊断看不到刷新结果，无法判层。
+    const stepsTail = Array.isArray(credentials?.__cloudPanSteps)
+      ? credentials.__cloudPanSteps.filter(step =>
+          step.includes("config刷新") || step.includes("凭据来源")).slice(-3)
+      : [];
+    const stepsNote = stepsTail.length ? `，步骤[${stepsTail.join(" | ")}]` : "";
     if (!response.ok) {
       if (authRejected) {
         throw new GatewayError("CLOUD_AUTH_REQUIRED",
-          `${cfg.label}请求被拒（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}，${credentialDiagnostic(cookie)}${shapeNote}）`, 401);
+          `${cfg.label}请求被拒（${step} HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}${triedNote}${stepsNote}，${credentialDiagnostic(cookie)}${shapeNote}）`, 401);
       }
       if ([429, 503].includes(response.status)) throw new GatewayError("CLOUD_BUSY", `${cfg.label}暂时繁忙（${step} HTTP ${response.status}）`, 503);
       throw new Error(`${cfg.label}${step}返回 HTTP ${response.status}${failureCode !== undefined ? `，code ${failureCode}` : ""}`);
@@ -810,7 +819,7 @@ async function quarkJSON(pathValue, {
     if (failureCode !== undefined && ![0, 200].includes(Number(failureCode))) {
       if (authRejected) {
         throw new GatewayError("CLOUD_AUTH_REQUIRED",
-          `${cfg.label}请求被拒（${step} HTTP ${response.status}，code ${failureCode}${triedNote}，${credentialDiagnostic(cookie)}${shapeNote}）`, 401);
+          `${cfg.label}请求被拒（${step} HTTP ${response.status}，code ${failureCode}${triedNote}${stepsNote}，${credentialDiagnostic(cookie)}${shapeNote}）`, 401);
       }
       throw new Error(`${cfg.label}${step}失败（code ${failureCode}）`);
     }

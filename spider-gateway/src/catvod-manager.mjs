@@ -260,13 +260,32 @@ export async function readRawWarehouseCredentials(
   if (!runtimeRoot
       || !/^[a-f0-9]{8,128}$/.test(digest || "")
       || !/^[a-f0-9]{8,64}$/.test(configId || "")) return null;
-  const file = path.join(runtimeRoot, digest, configId, "db.json");
+  const warehouseDir = path.join(runtimeRoot, digest, configId);
+  const file = path.join(warehouseDir, "db.json");
   let parsed;
   try {
     const info = await stat(file);
     if (!info.isFile() || info.size > CONFIG_DB_MAX_BYTES) return null;
     parsed = JSON.parse(await readFile(file, "utf8"));
   } catch { return null; }
+  // 轮换仓未必写在 db.json：蜘蛛 localDb 可能落同仓其它
+  // 状态文件（*config.json/*.db.json/*-auth）。2026-12-26
+  // 真机直读同值却无 +轮换仓——只扫 db.json 是嫌疑之一。
+  // 同仓（同 digest+configId，隔离不变）状态文件一并进
+  // 轮换查找池，凭据本体仍只认 db.json 原始键。
+  const rotationDocs = [parsed];
+  try {
+    for (const name of await readdir(warehouseDir)) {
+      if (name === "db.json" || !isStateFileName(name)) continue;
+      try {
+        const sibling = path.join(warehouseDir, name);
+        const info = await stat(sibling);
+        if (!info.isFile() || info.size > CONFIG_DB_MAX_BYTES) continue;
+        const doc = JSON.parse(await readFile(sibling, "utf8"));
+        if (doc && typeof doc === "object") rotationDocs.push(doc);
+      } catch { /* 单文件坏不拖垮直读 */ }
+    }
+  } catch { /* 目录不可读只用 db.json */ }
   if (!parsed || typeof parsed !== "object") return null;
   const best = new Map();
   const walk = (node, depth) => {
@@ -309,13 +328,33 @@ export async function readRawWarehouseCredentials(
     const provider = canonical === "quarkCookie" ? "quark"
       : canonical === "ucCookie" ? "uc" : null;
     if (!provider || !baseValue.includes("__pus=")) return null;
-    const ckeys = new Set([baseValue, baseValue.trim()].map(value =>
+    // md5 基底变体：蜘蛛 init 拿到的配置 cookie 可能已经过
+    // 其归一（分号空格拼接/去重）或只剩最小对，原始串
+    // md5 对不上就查不到轮换仓。变体只扩查找键，命中仍
+    // 要求 __pus 同源（consider 内校验），不串账号。
+    const pairs = baseValue.split(";").map(part => part.trim())
+      .filter(part => part.includes("="));
+    const seen = new Set();
+    const deduped = pairs.filter(part => {
+      const name = part.split("=")[0].trim();
+      if (seen.has(name)) return false;
+      seen.add(name);
+      return true;
+    });
+    const minimal = pairs.filter(part =>
+      /^__(pus|puus)=/.test(part)).join("; ");
+    const bases = [baseValue, baseValue.trim(), pairs.join("; "),
+      deduped.join("; "), minimal].filter(Boolean);
+    const ckeys = new Set(bases.map(value =>
       createHash("md5").update(value).digest("hex")));
     let found = null;
     const consider = (key, value) => {
       if (found || typeof value !== "string") return;
       const text = value.trim();
       if (!text.includes("__pus=") || text === baseValue.trim()) return;
+      const basePus = baseValue.match(/(?:^|;\s*)__pus=([^;]*)/)?.[1];
+      const foundPus = text.match(/(?:^|;\s*)__pus=([^;]*)/)?.[1];
+      if (!basePus || foundPus !== basePus) return;
       for (const ckey of ckeys) {
         if (key === ckey || key === `/${provider}/${ckey}`
             || key === `${provider}/${ckey}`) {
@@ -341,7 +380,7 @@ export async function readRawWarehouseCredentials(
         }
       }
     };
-    walkRotated(parsed, 0);
+    for (const doc of rotationDocs) walkRotated(doc, 0);
     return found;
   };
   const values = {};

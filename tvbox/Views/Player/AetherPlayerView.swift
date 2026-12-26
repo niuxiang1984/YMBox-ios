@@ -474,6 +474,13 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 重算与接管 seek/play 叠加（2026-12-22 接管后
     /// SIGABRT 嫌疑之一）。
     private var firstFrameRecordedGeneration = -1
+    /// 首帧时刻（闪断窗面包屑锚点）：起播数秒后画面
+    /// 闪一下像重新解析（2026-12-26 用户视频，一直
+    /// 有），首帧后 10s 内所有 load/surface 重建/
+    /// route/尺寸/格式/PiP 重建/seek 事件带 +ms 记
+    /// 面包屑，下份诊断定位唯一触发者。
+    private var firstFrameAt: Date?
+    private var lastNotedVideoRoute: String?
     /// 接管后正式预缓存待重启代次：接管时时长未知
     /// 先记下，duration sink/recordFirstFrame 补
     /// 立即重启，不等 5 秒轮询（28s 空窗）。
@@ -1260,6 +1267,7 @@ final class AetherPlayerSessionController: ObservableObject {
         wantsPlay = true
         let startPosition = startPosition.isFinite
             ? max(startPosition, 0) : 0
+        notePostFirstFrameEvent("play调用起播点\(Self.safeSeconds(startPosition))s")
         CrashLogStore.breadcrumb(
             "播放器play 起播点\(Self.safeSeconds(startPosition))s 直播\(isLive)")
         // 耗电诊断会话（切集同会话不重开，stop 时结算）。
@@ -1587,6 +1595,7 @@ final class AetherPlayerSessionController: ObservableObject {
         // 完成再换 surface 一次落点出画。
         if pendingAdoptSeekPosition == nil {
             surfaceRevision += 1
+            notePostFirstFrameEvent("surface重建接管")
         }
         let generation = loadGeneration
         if let seekPosition = pendingAdoptSeekPosition,
@@ -1605,6 +1614,7 @@ final class AetherPlayerSessionController: ObservableObject {
                     "备机接管补seek完成 \(Self.breadcrumbEpisodeText) gen=\(generation) play")
                 self.isPreparing = false
                 self.surfaceRevision += 1
+                self.notePostFirstFrameEvent("surface重建接管seek后")
                 if self.wantsPlay {
                     engine.play()
                     CrashLogStore.breadcrumb(
@@ -1688,6 +1698,7 @@ final class AetherPlayerSessionController: ObservableObject {
 
     private func startLoad(url: URL, startPosition: Double,
                            forceIngest: Bool = false) {
+        notePostFirstFrameEvent("startLoad起播点\(Self.safeSeconds(startPosition))s")
         currentStartPosition = startPosition
         guard let engine else { return }
         loadGeneration += 1
@@ -1722,6 +1733,7 @@ final class AetherPlayerSessionController: ObservableObject {
         badgeRuntimeSources = []
         scrubPreviewCache.removeAll()
         surfaceRevision += 1
+        notePostFirstFrameEvent("surface重建正式load")
 
         var options = LoadOptions()
         options.httpHeaders = Self.effectiveHeaders(
@@ -2512,6 +2524,7 @@ final class AetherPlayerSessionController: ObservableObject {
     }
 
     func seek(to seconds: Double) {
+        notePostFirstFrameEvent("seek目标\(Self.safeSeconds(seconds))s")
         guard let engine, isOwner else { return }
         guard seconds.isFinite else { return }
         let target = durationSeconds > 0 ? min(max(seconds, 0), durationSeconds) : max(seconds, 0)
@@ -3342,6 +3355,7 @@ final class AetherPlayerSessionController: ObservableObject {
         }
         AppDiagnosticStore.shared.appendPiPNote(
             "建PiP控制器 possible=\(pip.isPictureInPicturePossible)")
+        notePostFirstFrameEvent("PiP控制器新建")
         let delegate = AetherPiPDelegate(engine: engine)
         pictureInPictureDelegate = delegate
         pip.delegate = delegate
@@ -3602,7 +3616,10 @@ final class AetherPlayerSessionController: ObservableObject {
                 if width > 0, height > 0 {
                     let size = CGSize(width: CGFloat(width),
                                       height: CGFloat(height))
-                    if self.videoSize != size { self.videoSize = size }
+                    if self.videoSize != size {
+                        self.videoSize = size
+                        self.notePostFirstFrameEvent("尺寸变化\(Int(size.width))x\(Int(size.height))")
+                    }
                 }
                 self.refreshTracksAndFacts()
             }
@@ -3618,6 +3635,11 @@ final class AetherPlayerSessionController: ObservableObject {
                 guard let self, self.isOwner else { return }
                 if route == .audio { self.isAudioOnly = true }
                 else if self.engine?.sourceVideoWidth ?? 0 > 0 { self.isAudioOnly = false }
+                // 同 route 重发不重建 PiP（重建换控制器
+                // 是首帧后闪断嫌疑之一）；真切换记闪断窗。
+                guard self.lastNotedVideoRoute != route.rawValue else { return }
+                self.lastNotedVideoRoute = route.rawValue
+                self.notePostFirstFrameEvent("route切换\(route.rawValue)")
                 self.refreshTracksAndFacts()
                 self.rebuildPictureInPictureController()
             }
@@ -3723,6 +3745,7 @@ final class AetherPlayerSessionController: ObservableObject {
         if !subtitleTracks.isEmpty,
            subtitleTracksPublishedAt == nil {
             subtitleTracksPublishedAt = Date()
+            notePostFirstFrameEvent("字幕轨发布\(subtitleTracks.count)条")
         }
         selectedSubtitleTrackID = subtitleWanted
             ? engine.activeSubtitleTrackIndex : nil
@@ -3899,12 +3922,21 @@ final class AetherPlayerSessionController: ObservableObject {
     /// 起播分段计时进诊断：解析/净化代理段由详情页写入
     /// startupTimingNote，探活耗时在解析诊断里，这里补
     /// load 调用→load 返回→首帧，真机可定位慢在哪一段。
+    private func notePostFirstFrameEvent(_ event: String) {
+        guard let firstFrameAt else { return }
+        let ms = Int(Date().timeIntervalSince(firstFrameAt) * 1000)
+        guard ms >= 0, ms <= 10_000 else { return }
+        CrashLogStore.breadcrumb(
+            "首帧后闪断窗 +\(ms)ms \(event) gen=\(loadGeneration) 路径\(switchPath) 进度\(Self.safeSeconds(currentTimeSeconds))s route=\(engine.map { $0.videoRoute.rawValue } ?? "无") 尺寸\(Int(videoSize.width))x\(Int(videoSize.height)) surfaceRev=\(surfaceRevision)")
+    }
+
     private func recordFirstFrame(
         seedProgressAdvance: Bool = true
     ) {
         guard let loadStartedAt,
               firstFrameRecordedGeneration != loadGeneration else { return }
         firstFrameRecordedGeneration = loadGeneration
+        firstFrameAt = Date()
         firstFrameURLString = currentURLString
         // 首帧种子推进戳：首帧后 0.25 媒体秒内迟到
         // error 也能进宽限观察（吞与否看观察期持续

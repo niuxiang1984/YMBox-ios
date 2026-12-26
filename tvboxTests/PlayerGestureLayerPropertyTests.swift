@@ -268,4 +268,30 @@ struct AdjustmentClampingPropertyTests {
         #expect(result == 1.0, "Should clamp to 1.0 at upper bound, got \(result)")
     }
 }
+// MARK: - 拖动种类锁定（2026-12-26 scrub 串台亮度/音量）
+
+@Suite("Drag kind lock")
+struct PlayerDragKindLockTests {
+    @Test("seeking lock ignores vertical drift")
+    func seekingLockIgnoresVertical() {
+        let mode = PlayerGestureLayer.lockedMode(
+            kind: .seeking, containerWidth: 400,
+            translation: CGSize(width: 40, height: -200))
+        guard case .seeking = mode else {
+            Issue.record("expected seeking, got \(mode)")
+            return
+        }
+    }
+
+    @Test("volume lock ignores horizontal drift")
+    func volumeLockIgnoresHorizontal() {
+        let mode = PlayerGestureLayer.lockedMode(
+            kind: .volume, containerWidth: 400,
+            translation: CGSize(width: 300, height: -60))
+        guard case .adjustingVolume = mode else {
+            Issue.record("expected volume, got \(mode)")
+            return
+        }
+    }
+}
 #endif
