@@ -23,7 +23,17 @@ const QUARK_DOMAINS = new Set(["pan.quark.cn"]);
 // spider shape leads and the drive host stays as an
 // auth-rejection fallback rung (earlier drive-pc failure was
 // with uc_param_str and a pre-extraction credential, not this
-// exact shape).
+// exact shape). 2026-12-26 device: direct-read warehouse
+// value == host value (1114 chars/14 keys) yet every form
+// still 401/31004 — shape/cookie-source excluded; the spider
+// actually sends its rotated-store cookie ({md5(cookie):
+// rotated}, __puus spliced per response, ~3h expiry, server
+// re-issues only on a __puus-less config call, AList #9596),
+// while push read the pre-rotation original. Fixes: rotated
+// store lookup in readRawWarehouseCredentials + config
+// refresh rung in quarkJSON. __kp/__kps/ctoken ride in the
+// cookie only in every spider/AList shape (never query);
+// uc_param_str appears only on file/download (Java spider).
 const QUARK_API_BASE = "https://drive-pc.quark.cn/1/clouddrive/";
 const QUARK_ALT_API_BASE = "https://drive.quark.cn/1/clouddrive/";
 const QUARK_QUERY = "pr=ucpro&fr=pc";
@@ -515,9 +525,17 @@ export function credentialDiagnostic(cookie) {
 }
 
 function updateQuarkCookie(credentials, response, cfg = QUARK_CFG) {
-  const setCookie = typeof response.headers.getSetCookie === "function"
-    ? response.headers.getSetCookie().join(";")
-    : response.headers.get("set-cookie") || "";
+  // Merge both accessors: some runtimes expose getSetCookie
+  // but return [] while get("set-cookie") carries the value
+  // (and vice versa); a missed rotation capture reads exactly
+  // like a dead credential on the next rung.
+  const parts = [];
+  if (typeof response.headers.getSetCookie === "function") {
+    try { parts.push(...response.headers.getSetCookie()); } catch { /* fall through */ }
+  }
+  const combined = response.headers.get("set-cookie");
+  if (combined) parts.push(combined);
+  const setCookie = parts.join(";");
   // [^;\s] not [^;,\s]: a comma inside the value must not
   // truncate the rotated __puus.
   const refreshed = setCookie.match(/(?:^|[;,]\s*)__puus=([^;\s]+)/)?.[1];
@@ -552,6 +570,48 @@ function quarkStepName(pathValue, cfg = QUARK_CFG) {
 }
 
 const QUARK_AUTH_CODES = [31001, 31004, 32003];
+
+// __puus 约 3 小时过期，服务端仅在请求不带 __puus 时重发
+// （AList quark_uc #9596 实测）：带过期 __puus 的 file/sort
+// 被拒 401/31004 且响应不下发新值，去 __puus 直打 file/sort
+// 同样不重发——重发口是 GET config（去 __puus 全量 cookie）。
+// 蜘蛛靠轮换仓 {md5(cookie): 轮换值} 续命、从不走这步；
+// 推送读不到轮换仓（或轮换值也过期）时靠 config 刷新兜底。
+// 只报长度/状态，绝不报值。
+async function refreshQuarkPuusViaConfig(credentials, fetchValue, cfg, cookie) {
+  const stripped = stripQuarkPuus(cookie);
+  if (!/(?:^|;\s*)__pus=/.test(stripped)) return "";
+  for (const apiBase of cfg.apiBases || [cfg.apiBase]) {
+    const host = new URL(apiBase).hostname.replace(/\.quark\.cn$/, "");
+    let response;
+    try {
+      response = await fetchValue(new URL(`config?${cfg.query}`, apiBase), {
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.timeout(15_000),
+        headers: quarkHeaders(stripped, false, cfg)
+      });
+    } catch {
+      continue;
+    }
+    const refreshed = updateQuarkCookie(credentials, response, cfg);
+    let code;
+    try {
+      const value = await readBoundedJSON(response);
+      code = value?.code ?? value?.status;
+    } catch { /* keep HTTP status only */ }
+    if (credentials && typeof credentials === "object") {
+      const steps = Array.isArray(credentials.__cloudPanSteps)
+        ? credentials.__cloudPanSteps : [];
+      steps.push(`${cfg.label}config刷新 HTTP ${response.status}`
+        + `${code !== undefined ? ` code ${code}` : ""} ${host}·去__puus`
+        + (refreshed ? ` 重发__puus长${refreshed.length}` : " 未重发__puus"));
+      credentials.__cloudPanSteps = steps.slice(-20);
+    }
+    if (refreshed) return refreshed;
+  }
+  return "";
+}
 
 async function quarkJSON(pathValue, {
   body,
@@ -626,6 +686,7 @@ async function quarkJSON(pathValue, {
   const shareRead = ["share/sharepage/token", "share/sharepage/detail"].includes(step);
   if (shareRead && cookie) forms.push({ cookie: "", label: "匿名分享读取", apiBase: cfg.apiBase, anonymousRetry: true });
   const tried = [];
+  let configRefreshTried = false;
   for (let formIndex = 0; formIndex < forms.length; formIndex += 1) {
     const form = forms[formIndex];
     let response;
@@ -682,7 +743,8 @@ async function quarkJSON(pathValue, {
       }
       steps.push(`${cfg.label}${step} HTTP ${response.status}`
         + `${failureCode !== undefined ? ` code ${failureCode}` : ""}`
-        + ` ${form.label} ${credentialDiagnostic(form.cookie)}`);
+        + ` ${form.label} ${credentialDiagnostic(form.cookie)}`
+        + (refreshedPuus ? ` set-cookie__puus长${refreshedPuus.length}` : ""));
       credentials.__cloudPanSteps = steps.slice(-20);
     }
     if (originalDownload && Number(failureCode) === 23018) {
@@ -709,6 +771,31 @@ async function quarkJSON(pathValue, {
         tried.push(`${form.label} HTTP ${response.status}`
           + `${failureCode !== undefined ? ` code ${failureCode}` : ""}`);
         continue;
+      }
+      // All cookie forms rejected: the stored __puus is the
+      // spider's pre-rotation original (expired ~3h, server
+      // re-issues only on a __puus-less config call). Refresh
+      // once via config and retry this step with the fresh
+      // __puus spliced into the full cookie.
+      if (!shareRead && !configRefreshTried && cookie) {
+        configRefreshTried = true;
+        const fresh = await refreshQuarkPuusViaConfig(
+          credentials, fetchValue, cfg, cookie);
+        const storedPuus = cookie.match(/(?:^|;\s*)__puus=([^;]*)/)?.[1];
+        if (fresh && fresh !== storedPuus) {
+          tried.push(`${form.label} HTTP ${response.status}`
+            + `${failureCode !== undefined ? ` code ${failureCode}` : ""}`);
+          for (const apiBase of cfg.apiBases || [cfg.apiBase]) {
+            const host = new URL(apiBase).hostname
+              .replace(/\.quark\.cn$/, "");
+            forms.push({
+              cookie: withRefreshedPuus(cookie, fresh),
+              label: `${host}·config刷新新__puus`,
+              apiBase, refreshedRetry: true
+            });
+          }
+          continue;
+        }
       }
     }
     const triedNote = tried.length ? `，已试${tried.join("/")}` : "";

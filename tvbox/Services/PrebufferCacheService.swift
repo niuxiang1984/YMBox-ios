@@ -329,6 +329,64 @@ final class PrebufferCacheService {
         return waitedSeconds < 5 ? .wait : .fallbackFetch
     }
 
+    /// playlist 首拉硬截止（秒）：timeoutInterval-
+    /// ForRequest=15 是空闲超时（等下一包），连接
+    /// 建立/重定向链/慢滴时不触发，旧版首拉可挂满
+    /// timeoutIntervalForResource=60；单飞等待上限
+    /// 20s 先到，等待者（AE 第二 reader）被 502 杀、
+    /// load sourceOpenFailed，首拉后来成功也无人接
+    /// （2026-12-26 3d568fb：首拉 03:20:23、等待者
+    /// 等满 20000ms 共享失败、-1001 迟到）。硬截止
+    /// 15s 总时长取消任务，等待上限 20s 恒大于硬
+    /// 截止+改写余量，等待者必先看到首拉落地
+    /// （成功共享缓存/失败共享失败），不再被等待
+    /// 上限误杀。参考包无单飞等待杀、慢但能播，
+    /// 本口径恢复「慢归慢、不误杀」。
+    nonisolated static let playlistFetchDeadlineSeconds:
+        TimeInterval = 15
+    /// 单飞 claim 泄漏保险（秒）：硬截止后 claim
+    /// 必释放，超过硬截止+10s 仍在途只可能是
+    /// claim 泄漏（owner 任务被取消未走释放路径），
+    /// 后到者接管 claim 重拉，好过同地址永久 502。
+    /// 正常路径永不触发，触发即面包屑明记。
+    nonisolated static let playlistClaimStaleSeconds:
+        TimeInterval = 25
+    /// 极速 playlist 失败负缓存 TTL（秒）：旧版
+    /// 无过期，失败链重解析若回同一地址（签名
+    /// 确定性生成时 cacheID 不变）立即共享失败
+    /// 502、load 101ms sourceOpenFailed，永远
+    /// 没机会重试。TTL 内挡引擎重试风暴，过期后
+    /// 重解析的新一轮允许再 claim 首拉一次。
+    nonisolated static let quarkPlaylistFailureTTLSeconds:
+        TimeInterval = 10
+
+    nonisolated static func quarkPlaylistFailureActive(
+        failedAt: Date, now: Date
+    ) -> Bool {
+        now.timeIntervalSince(failedAt)
+            < quarkPlaylistFailureTTLSeconds
+    }
+
+    /// 代理请求发起者类别（只记类别不记 UA 值）：
+    /// 区分正式引擎 reader/宿主 warm·预拉/
+    /// AVPlayer 抽帧谁在首拉、谁在单飞等待。
+    nonisolated static func proxyRequesterClassNote(
+        userAgent: String?
+    ) -> String {
+        let ua = (userAgent ?? "").lowercased()
+        if ua.isEmpty { return "无UA" }
+        if ua.contains("lavf") || ua.contains("ffmpeg")
+            || ua.contains("aether") {
+            return "引擎reader"
+        }
+        if ua.contains("cfnetwork") || ua.contains("darwin") {
+            return "宿主URLSession"
+        }
+        if ua.contains("okhttp") { return "okhttp" }
+        if ua.contains("mozilla") { return "浏览器/AVPlayer" }
+        return "自定义UA"
+    }
+
     /// 是否应套自家 playlist 缓存代理：HLS 内容且不是自家
     /// 代理地址（防套自己成环）。spider 回环 HLS 要套：
     /// 分片经 /seg 落盘、预缓存按分片拉；净化层另有回环
@@ -1228,7 +1286,10 @@ final class PrebufferProxyServer: @unchecked Sendable {
     /// playlist 上游拉取单飞键（cacheID 同上）：
     /// warm 后台与备机/首段同拉同一 playlist 时
     /// 后到者等缓存落地，不双拉上游消费签名。
-    private var playlistInFlight: Set<String> = []
+    /// 值=claim 时刻，供等待者面包屑报首拉已进行
+    /// 时长、泄漏保险判 stale（见
+    /// playlistClaimStaleSeconds）。
+    private var playlistInFlight: [String: Date] = [:]
     /// /seg 在途单飞：备机先行与并行分片预取同片只拉
     /// 一次上游，后到者等同一结果（防双路抢采集源）。
     private var segInFlight: [String: Task<Data?, Never>] = [:]
@@ -1241,7 +1302,10 @@ final class PrebufferProxyServer: @unchecked Sendable {
     /// 极速 playlist 首拉失败 cacheID 集：同地址
     /// 再请求共享失败回 502，不二拉上游；新解析
     /// 新地址 cacheID 不同，不受影响。
-    private var quarkPlaylistFailed: [String] = []
+    /// 值=失败登记时刻，TTL 过期后允许重解析
+    /// 新一轮再 claim（见
+    /// quarkPlaylistFailureTTLSeconds）。
+    private var quarkPlaylistFailed: [String: Date] = [:]
     /// 极速分片首拉失败 upstream 集：同片再请求
     /// 直接 502 不重拉（探针/生产者/预缓存重试
     /// 都不再消费同一签名片）。
@@ -1555,6 +1619,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
         var range: String?
         var keepAlive: Bool
         var contentLength: Int
+        var userAgent: String?
     }
 
     /// HTTP 保活判定：1.1 默认保活（Connection: close
@@ -1602,6 +1667,7 @@ final class PrebufferProxyServer: @unchecked Sendable {
         var range: String?
         var connection: String?
         var contentLength = 0
+        var userAgent: String?
         for line in lines.dropFirst() {
             let lower = line.lowercased()
             if lower.hasPrefix("range:") {
@@ -1610,6 +1676,10 @@ final class PrebufferProxyServer: @unchecked Sendable {
             } else if lower.hasPrefix("connection:") {
                 connection = line.dropFirst(11)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if lower.hasPrefix("user-agent:") {
+                userAgent = line.dropFirst(11)
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines)
             } else if lower.hasPrefix("content-length:") {
                 contentLength = max(Int(line.dropFirst(15)
                     .trimmingCharacters(
@@ -1622,7 +1692,8 @@ final class PrebufferProxyServer: @unchecked Sendable {
             query: query, range: range,
             keepAlive: shouldKeepAlive(httpVersion: version,
                                        connection: connection),
-            contentLength: contentLength)
+            contentLength: contentLength,
+            userAgent: userAgent)
         return (request, headerRange.upperBound)
     }
 
@@ -1795,11 +1866,18 @@ final class PrebufferProxyServer: @unchecked Sendable {
             var cachedPlaylist: (text: String, base: URL)?
             var claimedPlaylistFetch = false
             var singleFlightWaited: TimeInterval = 0
+            let requesterClass = PrebufferCacheService
+                .proxyRequesterClassNote(
+                    userAgent: request.userAgent)
             while true {
                 let lookup = queue.sync {
                     () -> (hit: (text: String, base: URL)?,
                            wait: Bool, seeded: Bool,
-                           previouslyFailed: Bool) in
+                           previouslyFailed: Bool,
+                           claimAgeSeconds: TimeInterval,
+                           failedAgeSeconds: TimeInterval?,
+                           staleClaimTaken: Bool,
+                           failureExpired: Bool) in
                     // 夸克极速 playlist 无 TTL 共享
                     // （1df 能播口径）：同会话只拉一次，
                     // 不因 TTL 到期二拉消费签名；其余
@@ -1809,16 +1887,52 @@ final class PrebufferProxyServer: @unchecked Sendable {
                         || Date().timeIntervalSince(
                            entry.fetchedAt) < 60 {
                         return ((entry.text, entry.base),
-                                false, entry.seeded, false)
+                                false, entry.seeded, false,
+                                0, nil, false, false)
                     }
                     playlistCache.removeValue(forKey: cacheID)
-                    if playlistInFlight.contains(cacheID) {
-                        return (nil, true, false, false)
+                    let now = Date()
+                    var staleClaimTaken = false
+                    if let claimedAt =
+                        playlistInFlight[cacheID] {
+                        let age = now
+                            .timeIntervalSince(claimedAt)
+                        if age < PrebufferCacheService
+                            .playlistClaimStaleSeconds {
+                            return (nil, true, false,
+                                    false, age, nil,
+                                    false, false)
+                        }
+                        // claim 泄漏保险：硬截止后仍
+                        // 在途超 25s 只可能是 owner
+                        // 未释放，接管重拉（面包屑
+                        // 明记，正常永不触发）。
+                        playlistInFlight
+                            .removeValue(forKey: cacheID)
+                        staleClaimTaken = true
                     }
-                    playlistInFlight.insert(cacheID)
-                    return (nil, false, false,
+                    playlistInFlight[cacheID] = now
+                    var failedAge: TimeInterval?
+                    var failureExpired = false
+                    if let failedAt =
+                        quarkPlaylistFailed[cacheID] {
+                        failedAge = now
+                            .timeIntervalSince(failedAt)
+                        if !PrebufferCacheService
+                            .quarkPlaylistFailureActive(
+                                failedAt: failedAt,
+                                now: now) {
                             quarkPlaylistFailed
-                                .contains(cacheID))
+                                .removeValue(forKey: cacheID)
+                            failureExpired = true
+                        }
+                    }
+                    return (nil, false, false,
+                            failedAge != nil
+                                && !failureExpired,
+                            0, failedAge,
+                            staleClaimTaken,
+                            failureExpired)
                 }
                 if let hit = lookup.hit {
                     cachedPlaylist = hit
@@ -1860,19 +1974,45 @@ final class PrebufferProxyServer: @unchecked Sendable {
                     // 已顺手 claim 的一并摘掉。
                     if !lookup.wait {
                         queue.sync {
-                            playlistInFlight.remove(cacheID)
+                            playlistInFlight
+                                .removeValue(forKey: cacheID)
                         }
                     }
+                    // 共享失败三因分开记：负缓存命中
+                    // （没等过/距失败时长）/等首拉
+                    // 落地失败/等满上限首拉仍在途，
+                    // 旧版一条日志分不清（101ms
+                    // sourceOpenFailed 定性盲区）。
+                    let reason = lookup.previouslyFailed
+                        ? "负缓存命中 距失败\(Int((lookup.failedAgeSeconds ?? 0) * 1000))ms"
+                        : (lookup.wait
+                           ? "等满上限首拉仍在途 首拉已进行\(Int(lookup.claimAgeSeconds * 1000))ms"
+                           : "等首拉落地失败")
                     Task { @MainActor in
                         AppDiagnosticStore.shared
                             .appendCacheNote(
-                                "极速playlist单飞共享首拉失败 等\(Int(singleFlightWaited * 1000))ms 不自拉回502")
+                                "极速playlist单飞共享首拉失败 原因=\(reason) 发起者=\(requesterClass) 等\(Int(singleFlightWaited * 1000))ms 不自拉回502")
                     }
                     return response(
                         status: 502, body: Data(),
                         contentType: "text/plain")
                 }
                 claimedPlaylistFetch = !lookup.wait
+                if claimedPlaylistFetch {
+                    // 首拉 claim 面包屑：谁发起/等了
+                    // 多久才 claim/是否接管泄漏
+                    // claim/负缓存是否刚过期放行。
+                    let staleNote = lookup.staleClaimTaken
+                        ? " 接管泄漏claim" : ""
+                    let expiredNote = lookup.failureExpired
+                        ? " 负缓存过期放行 距失败\(Int((lookup.failedAgeSeconds ?? 0) * 1000))ms"
+                        : ""
+                    Task { @MainActor in
+                        AppDiagnosticStore.shared
+                            .appendCacheNote(
+                                "playlist首拉claim 发起者=\(requesterClass) 极速\(quarkUpstream) 等\(Int(singleFlightWaited * 1000))ms\(staleNote)\(expiredNote)")
+                    }
+                }
                 if lookup.wait {
                     Task { @MainActor in
                         AppDiagnosticStore.shared
@@ -1886,19 +2026,23 @@ final class PrebufferProxyServer: @unchecked Sendable {
                 guard claimedPlaylistFetch else { return }
                 claimedPlaylistFetch = false
                 queue.sync {
-                    playlistInFlight.remove(cacheID)
+                    playlistInFlight.removeValue(forKey: cacheID)
                 }
             }
-            // 极速首拉失败登记：同地址后续请求共享
-            // 失败不二拉（见 quarkPlaylistFailed）。
+            // 极速首拉失败登记：TTL 内同地址后续
+            // 请求共享失败不二拉，过期后重解析新
+            // 一轮可再 claim（见
+            // quarkPlaylistFailureTTLSeconds）。
             func noteQuarkPlaylistFailure() {
                 guard quarkUpstream else { return }
                 queue.sync {
-                    if !quarkPlaylistFailed.contains(cacheID) {
-                        quarkPlaylistFailed.append(cacheID)
-                    }
-                    while quarkPlaylistFailed.count > 128 {
-                        quarkPlaylistFailed.removeFirst()
+                    quarkPlaylistFailed[cacheID] = Date()
+                    while quarkPlaylistFailed.count > 128,
+                          let oldest = quarkPlaylistFailed
+                            .min(by: { $0.value < $1.value })?
+                            .key {
+                        quarkPlaylistFailed
+                            .removeValue(forKey: oldest)
                     }
                 }
             }
@@ -2608,6 +2752,16 @@ final class PrebufferProxyServer: @unchecked Sendable {
                               allowAnyStatus: Bool = false) async -> (Data, HTTPURLResponse)? {
         var request = URLRequest(url: url)
         request.timeoutInterval = route == "playlist" ? 15 : 30
+        // 显式口径（旧版靠默认）：不等待连通性
+        // （waitsForConnectivity 默认 false，挂起
+        // 等网络会把首拉拖过单飞等待上限）、不读
+        // 本地缓存（ephemeral 本无缓存，签名地址
+        // 绝不 serve 旧响应）。Accept 不手工加，
+        // URLSession 默认 */* 与参考包同口径；
+        // httpMaximumConnectionsPerHost 每拉独立
+        // session 不共享连接池，分片并发不挤占
+        // playlist 首拉的池内名额。
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         // playlist/seg 上游无 UA 一律 okhttp（与
         // 会话注册同口径，防调用方漏补又发浏览器）。
         for (key, value) in PrebufferCacheService
@@ -2616,18 +2770,40 @@ final class PrebufferProxyServer: @unchecked Sendable {
         }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = request.timeoutInterval
-        config.timeoutIntervalForResource = 60
+        // playlist 资源总时长=硬截止（旧版 60s：
+        // 空闲超时 15s 在连接建立/重定向/慢滴时
+        // 不触发，首拉挂满 60s 才 -1001，单飞
+        // 等待者 20s 先被误杀）；分片整段下载
+        // 保持 60s 不变。
+        config.timeoutIntervalForResource =
+            route == "playlist"
+            ? PrebufferCacheService
+                .playlistFetchDeadlineSeconds
+            : 60
+        config.waitsForConnectivity = false
         // 每拉取独立 delegate：证书接受 + 302 时把会话头
         // 重新带上（URLSession 跨域重定向默认丢手工
-        // Cookie/Referer，采集 CDN 落点无头即拒）。
+        // Cookie/Referer，采集 CDN 落点无头即拒）；
+        // 同时收集 body/连接指标（DNS/连接/TLS/
+        // 首字节分段）供首拉挂住定性，session.data
+        // 拿不到 taskMetrics。
         let delegate = ProxyFetchDelegate(
             headers: PrebufferCacheService.collectionHeaders(headers))
         let session = URLSession(configuration: config,
                                  delegate: delegate,
                                  delegateQueue: nil)
         defer { session.invalidateAndCancel() }
+        let fetchStartedAt = Date()
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await Self
+                .fetchData(session: session,
+                           request: request,
+                           delegate: delegate,
+                           deadlineSeconds:
+                               route == "playlist"
+                               ? PrebufferCacheService
+                                   .playlistFetchDeadlineSeconds
+                               : nil)
             guard let http = response as? HTTPURLResponse else {
                 logFetchFailure(route: route, url: url,
                                 detail: "非HTTP响应", headers: headers)
@@ -2675,12 +2851,67 @@ final class PrebufferProxyServer: @unchecked Sendable {
             }
             SparseMediaCache.shared
                 .noteUpstreamReceived(bytes: Int64(data.count))
+            if route == "playlist" {
+                // 首拉成功分段面包屑：耗时/状态/
+                // 字节/重定向/连接阶段，慢首拉
+                // 卡在哪一段一眼分（只记打码
+                // host 与头形态，不记地址参数）。
+                let elapsedMs = Int(Date()
+                    .timeIntervalSince(fetchStartedAt)
+                    * 1000)
+                let metrics = delegate.metricsNote
+                Task { @MainActor in
+                    AppDiagnosticStore.shared
+                        .appendCacheNote(
+                            "playlist首拉成功 耗时\(elapsedMs)ms HTTP\(http.statusCode) \(data.count)B \(metrics)")
+                }
+            }
             return (data, http)
         } catch {
-            logFetchFailure(route: route, url: url,
-                            detail: "错误码\((error as NSError).code)",
-                            headers: headers)
+            let elapsedMs = Int(Date()
+                .timeIntervalSince(fetchStartedAt) * 1000)
+            logFetchFailure(
+                route: route, url: url,
+                detail: "错误码\((error as NSError).code) 耗时\(elapsedMs)ms \(delegate.metricsNote)",
+                headers: headers)
             return nil
+        }
+    }
+
+    /// 带硬截止的数据拉取：deadline 到取消任务
+    /// （-1001/-999 由调用方按耗时定性），不靠
+    /// 空闲超时猜。delegate 收 body/响应/指标，
+    /// 完成回调只触发一次（URLSession 保证
+    /// didCompleteWithError 单次）。
+    private static func fetchData(
+        session: URLSession, request: URLRequest,
+        delegate: ProxyFetchDelegate,
+        deadlineSeconds: TimeInterval?
+    ) async throws -> (Data, URLResponse) {
+        try await withCheckedThrowingContinuation {
+            continuation in
+            delegate.onComplete = { data, response, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let response {
+                    continuation.resume(
+                        returning: (data, response))
+                } else {
+                    continuation.resume(
+                        throwing: URLError(.badServerResponse))
+                }
+            }
+            let task = session.dataTask(with: request)
+            task.resume()
+            if let deadlineSeconds {
+                Task {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(
+                            deadlineSeconds
+                                * 1_000_000_000))
+                    task.cancel()
+                }
+            }
         }
     }
 
@@ -2776,7 +3007,12 @@ final class PrebufferProxyServer: @unchecked Sendable {
                                         headers: [String: String]) {
         fetchLogLock.lock()
         let now = Date()
-        let shouldLog = now.timeIntervalSince(lastFetchFailureLog) > 10
+        // playlist 失败不节流：10s 节流曾把首拉
+        // -1001 迟到/吞掉，时间线对不上（首拉
+        // 03:20:23、失败日志 03:21:39）。分片
+        // 失败量大保持节流。
+        let shouldLog = route == "playlist"
+            || now.timeIntervalSince(lastFetchFailureLog) > 10
         if shouldLog { lastFetchFailureLog = now }
         fetchLogLock.unlock()
         guard shouldLog else { return }
@@ -3250,8 +3486,56 @@ final class DirectProxyStream: NSObject, URLSessionDataDelegate,
 final class ProxyFetchDelegate: NSObject, URLSessionDataDelegate,
     @unchecked Sendable {
     private let headers: [String: String]
+    /// 完成回调（fetchData 续体）：body/响应/错误。
+    var onComplete: ((Data, HTTPURLResponse?, Error?) -> Void)?
+    /// 连接阶段分段（只记毫秒与复用/协议，
+    /// 不记地址）：DNS/连接/TLS/请求/首字节，
+    /// 首拉挂住分清连接没建上还是上游不回。
+    private(set) var metricsNote = "指标无"
+    private var body = Data()
+    private var httpResponse: HTTPURLResponse?
+    private var redirectCount = 0
     init(headers: [String: String]) {
         self.headers = headers
+    }
+
+    func urlSession(_ session: URLSession,
+                    dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        httpResponse = response as? HTTPURLResponse
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession,
+                    dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        body.append(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard let tx = metrics.transactionMetrics.last
+        else { return }
+        func ms(_ start: Date?, _ end: Date?) -> String {
+            guard let start, let end else { return "-" }
+            return "\(Int(end.timeIntervalSince(start) * 1000))"
+        }
+        metricsNote = "重定向\(redirectCount) 复用连接\(tx.isReusedConnection)"
+            + " 协议\(tx.networkProtocolName ?? "-")"
+            + " DNS\(ms(tx.domainLookupStartDate, tx.domainLookupEndDate))ms"
+            + " 连接\(ms(tx.connectStartDate, tx.connectEndDate))ms"
+            + " TLS\(ms(tx.secureConnectionStartDate, tx.secureConnectionEndDate))ms"
+            + " 请求\(ms(tx.requestStartDate, tx.requestEndDate))ms"
+            + " 首字节\(ms(tx.requestEndDate, tx.responseStartDate))ms"
+            + " 收体\(ms(tx.responseStartDate, tx.responseEndDate))ms"
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        let complete = onComplete
+        onComplete = nil
+        complete?(body, httpResponse, error)
     }
 
     func urlSession(_ session: URLSession,
@@ -3284,6 +3568,7 @@ final class ProxyFetchDelegate: NSObject, URLSessionDataDelegate,
             completionHandler(nil)
             return
         }
+        redirectCount += 1
         var redirected = request
         for (key, value) in PrebufferCacheService
             .effectiveHeaders(headers) {

@@ -603,6 +603,43 @@ extension PrebufferCacheTests {
                        .claimFetch)
     }
 
+    func testQuarkPlaylistFailureTTLAndDeadline() {
+        // 硬截止必须小于单飞等待上限 20s，等待者
+        // 不再被等待上限误杀（3d568fb 首拉挂
+        // 60s 资源超时、等待者 20s 先 502）。
+        XCTAssertLessThan(
+            PrebufferCacheService
+                .playlistFetchDeadlineSeconds, 20)
+        XCTAssertGreaterThan(
+            PrebufferCacheService
+                .playlistClaimStaleSeconds,
+            PrebufferCacheService
+                .playlistFetchDeadlineSeconds)
+        // 失败负缓存 TTL 内挡重试、过期放行重解析
+        // 新一轮（同地址重解析不再永久 502）。
+        let failedAt = Date(timeIntervalSince1970: 1000)
+        XCTAssertTrue(PrebufferCacheService
+            .quarkPlaylistFailureActive(
+                failedAt: failedAt,
+                now: failedAt.addingTimeInterval(5)))
+        XCTAssertFalse(PrebufferCacheService
+            .quarkPlaylistFailureActive(
+                failedAt: failedAt,
+                now: failedAt.addingTimeInterval(11)))
+        // 发起者类别只报类不报 UA 值。
+        XCTAssertEqual(PrebufferCacheService
+            .proxyRequesterClassNote(
+                userAgent: "Lavf/60.16.100"),
+            "引擎reader")
+        XCTAssertEqual(PrebufferCacheService
+            .proxyRequesterClassNote(
+                userAgent: "CFNetwork/1498 Darwin/23"),
+            "宿主URLSession")
+        XCTAssertEqual(PrebufferCacheService
+            .proxyRequesterClassNote(userAgent: nil),
+            "无UA")
+    }
+
     func testQuarkSegGatewayRouting() {
         // 实验单变量：只换极速分片拉取执行者，
         // playlist 仍宿主拉、非夸克分片不动。

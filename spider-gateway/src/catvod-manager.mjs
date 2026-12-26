@@ -295,11 +295,61 @@ export async function readRawWarehouseCredentials(
   };
   walk(parsed, 0);
   if (best.size === 0) return null;
+  // 蜘蛛轮换仓（2026-12-26 推送 401/31004 根因层）：夸克/UC
+  // 蜘蛛 init 时以 ckey=md5(配置 cookie) 查 localDb 轮换仓
+  // {"/quark/<ckey>": "<轮换后 cookie>"}（Java QuarkApi
+  // local "quark"/"cookie" {ckey: cookie} 同形），命中就用
+  // 轮换值、每次响应 Set-Cookie __puus 拼接后回写轮换仓；
+  // 配置里的原始 cookie 永不更新。__puus 约 3 小时过期且
+  // 服务端仅在请求不带 __puus 时重发（AList #9596），所以
+  // 原始仓 __puus 早已失效而蜘蛛靠轮换仓一直能播——直读
+  // 只取原始键必然 31004。只认 md5(原始值) 精确命中的
+  // 轮换键（隔离：别账号/别接口的轮换值不串用）。
+  const rotatedFor = (canonical, baseValue) => {
+    const provider = canonical === "quarkCookie" ? "quark"
+      : canonical === "ucCookie" ? "uc" : null;
+    if (!provider || !baseValue.includes("__pus=")) return null;
+    const ckeys = new Set([baseValue, baseValue.trim()].map(value =>
+      createHash("md5").update(value).digest("hex")));
+    let found = null;
+    const consider = (key, value) => {
+      if (found || typeof value !== "string") return;
+      const text = value.trim();
+      if (!text.includes("__pus=") || text === baseValue.trim()) return;
+      for (const ckey of ckeys) {
+        if (key === ckey || key === `/${provider}/${ckey}`
+            || key === `${provider}/${ckey}`) {
+          found = text;
+          return;
+        }
+      }
+    };
+    const walkRotated = (node, depth) => {
+      if (found || depth > 6 || node === null
+          || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const item of node) walkRotated(item, depth + 1);
+        return;
+      }
+      for (const [key, raw] of Object.entries(node)) {
+        consider(key, raw);
+        if (raw && typeof raw === "object") walkRotated(raw, depth + 1);
+        else if (typeof raw === "string"
+            && raw.trim().startsWith("{") && raw.length <= 64 * 1024) {
+          try { walkRotated(JSON.parse(raw), depth + 1); }
+          catch { /* 非 JSON 字符串 */ }
+        }
+      }
+    };
+    walkRotated(parsed, 0);
+    return found;
+  };
   const values = {};
   const sources = {};
   for (const [canonical, entry] of best) {
-    values[canonical] = entry.value;
-    sources[canonical] = entry.key;
+    const rotated = rotatedFor(canonical, entry.value);
+    values[canonical] = rotated || entry.value;
+    sources[canonical] = rotated ? `${entry.key}+轮换仓` : entry.key;
   }
   return { values, sources };
 }
