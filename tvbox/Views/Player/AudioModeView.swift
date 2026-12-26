@@ -96,6 +96,8 @@ struct AudioModeView: View {
     @State private var showMarkPopup = false
     @State private var showLyricSearch = false
     @State private var showQueue = false
+    /// 三点选项弹窗（自绘，见 optionsPopup 注释）。
+    @State private var showOptions = false
     /// 循环档：进页读持久化（默认顺序），菜单点按轮换落盘。
     @State private var playMode: MusicPlayMode = AppSettings.musicPlayMode
     @State private var candidates: [LyricCandidate] = []
@@ -191,8 +193,11 @@ struct AudioModeView: View {
                     }
                 }
                 .environment(\.pageIsActive,
-                             !showLyricSearch && !showMarkPopup && !showQueue)
+                             !showLyricSearch && !showMarkPopup && !showQueue && !showOptions)
                 topBar(insets: insets, size: size)
+                if showOptions {
+                    optionsPopup(insets: insets, size: size)
+                }
                 if showMarkPopup {
                     markPopup(insets: insets)
                 }
@@ -208,6 +213,9 @@ struct AudioModeView: View {
             if !shown { showControls() }
         }
         .onChange(of: showQueue) { _, shown in
+            if !shown { showControls() }
+        }
+        .onChange(of: showOptions) { _, shown in
             if !shown { showControls() }
         }
         .onChange(of: scrubSeconds) { _, scrubbing in
@@ -333,35 +341,12 @@ struct AudioModeView: View {
     }
 
     private var optionsMenu: some View {
-        Menu {
-            Button {
-                playMode = playMode.next
-                AppSettings.musicPlayMode = playMode
-                showControls()
-            } label: {
-                Label("循环模式：\(playMode.label)",
-                      systemImage: playMode.icon)
+        Button {
+            withAnimation(reduceMotion ? nil
+                          : .easeInOut(duration: 0.2)) {
+                showOptions.toggle()
             }
-            Button {
-                showQueue = true
-                showControls()
-            } label: {
-                Label(info.queueNames.isEmpty
-                        ? "播放列表"
-                        : "播放列表（\(info.queueNames.count)首）",
-                      systemImage: "music.note.list")
-            }
-            .disabled(info.queueNames.isEmpty
-                      || info.onSelectQueue == nil)
-            Button {
-                info.onToggleCollect?()
-                showControls()
-            } label: {
-                Label(info.isCollected ? "取消收藏" : "收藏",
-                      systemImage: info.isCollected
-                        ? "heart.fill" : "heart")
-            }
-            .disabled(info.onToggleCollect == nil)
+            showControls()
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 18, weight: .semibold))
@@ -372,7 +357,74 @@ struct AudioModeView: View {
                 .glassCircle(interactive: true, clear: true)
                 .contentShape(Circle())
         }
+        .buttonStyle(.plain)
         .accessibilityLabel("更多选项")
+    }
+
+    /// 三点选项弹窗（自绘玻璃卡，不用 SwiftUI Menu）：
+    /// Menu 内容随父视图高频重绘（进度/歌词 tick）重建，
+    /// 真机表现为文字闪烁、首点被重绘吞掉要点两次，
+    /// 且 Menu 选中必自动关闭（用户 2026-12-26 视频反馈）。
+    /// 自绘卡只读 playMode/isCollected/队列数三个低频值，
+    /// 父视图重绘不重建行；循环/收藏点选后保持打开并
+    /// 原地更新文案，点外面或再点三点关闭；播放列表
+    /// 打开 sheet 时关弹窗。
+    private func optionsPopup(insets: EdgeInsets,
+                              size: CGSize) -> some View {
+        ZStack {
+            Color.black.opacity(0.001)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(reduceMotion ? nil
+                                  : .easeInOut(duration: 0.2)) {
+                        showOptions = false
+                    }
+                }
+            VStack {
+                HStack {
+                    Spacer()
+                    VStack(spacing: 0) {
+                        markRow(icon: playMode.icon,
+                                title: "循环模式：\(playMode.label)",
+                                value: nil) {
+                            playMode = playMode.next
+                            AppSettings.musicPlayMode = playMode
+                            showControls()
+                        }
+                        markRow(icon: "music.note.list",
+                                title: info.queueNames.isEmpty
+                                    ? "播放列表"
+                                    : "播放列表（\(info.queueNames.count)首）",
+                                value: nil,
+                                enabled: !info.queueNames.isEmpty
+                                    && info.onSelectQueue != nil) {
+                            showOptions = false
+                            showQueue = true
+                            showControls()
+                        }
+                        markRow(icon: info.isCollected
+                                    ? "heart.fill" : "heart",
+                                title: info.isCollected
+                                    ? "取消收藏" : "收藏",
+                                value: nil,
+                                enabled: info.onToggleCollect != nil) {
+                            info.onToggleCollect?()
+                            showControls()
+                        }
+                    }
+                    .frame(width: 216)
+                    .padding(.vertical, 6)
+                    .trueGlass(in: RoundedRectangle(cornerRadius: 18),
+                               interactive: true, clear: true)
+                }
+                .padding(.trailing, insets.trailing + 16)
+                Spacer()
+            }
+            // 三点钮正下方：顶栏行 top+8 高 44，卡顶再留 8。
+            .padding(.top, Self.pinnedTopInset(insets, size: size)
+                     + 8 + 44 + 8)
+        }
+        .transition(.opacity)
     }
 
     // MARK: 播放列表（照安卓底部弹窗：当前曲主题色加粗+
@@ -451,7 +503,7 @@ struct AudioModeView: View {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             if Task.isCancelled { return }
-            if showMarkPopup || showLyricSearch || showQueue
+            if showMarkPopup || showLyricSearch || showQueue || showOptions
                 || scrubSeconds != nil {
                 continue
             }
