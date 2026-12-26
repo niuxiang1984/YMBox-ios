@@ -935,12 +935,6 @@ struct AudioModeView: View {
                             }
                             showMarkPopup = false
                         }
-                        markRow(icon: "text.magnifyingglass", title: "搜索歌词",
-                                value: nil) {
-                            showMarkPopup = false
-                            showLyricSearch = true
-                            Task { await searchCandidates() }
-                        }
                         markRow(icon: "trash", title: "清空", value: nil,
                                 danger: true,
                                 enabled: skipIntroSeconds > 0 || skipOutroSeconds > 0) {
