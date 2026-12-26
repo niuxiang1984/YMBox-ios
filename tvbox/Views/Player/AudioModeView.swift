@@ -402,6 +402,13 @@ struct AudioModeView: View {
                             showQueue = true
                             showControls()
                         }
+                        markRow(icon: "text.magnifyingglass",
+                                title: "搜索歌词",
+                                value: nil) {
+                            showLyricSearch = true
+                            Task { await searchCandidates() }
+                            showControls()
+                        }
                         markRow(icon: info.isCollected
                                     ? "heart.fill" : "heart",
                                 title: info.isCollected
