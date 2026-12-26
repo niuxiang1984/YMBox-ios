@@ -12,6 +12,40 @@ import UIKit
 // 随机位改倍速、循环位改片头片尾（照 YMBox 安卓音频页：
 // 倍速 1.0→1.5→2.0→3.0 循环、片头片尾玻璃弹窗四行）。
 
+/// 音乐模式循环档（照 YMBox 安卓 MusicPlayMode：无随机档，
+/// 默认顺序播放，点按轮换 顺序→单曲→列表→顺序，
+/// 持久化键 music_play_mode 同安卓）。
+enum MusicPlayMode: String {
+    case order = "ORDER"
+    case list = "LIST"
+    case single = "SINGLE"
+
+    var label: String {
+        switch self {
+        case .order: return "顺序播放"
+        case .list: return "列表循环"
+        case .single: return "单曲循环"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .order: return "list.number"
+        case .list: return "repeat"
+        case .single: return "repeat.1"
+        }
+    }
+
+    /// 点按轮换（安卓 toggled：SINGLE→LIST→ORDER→SINGLE）。
+    var next: MusicPlayMode {
+        switch self {
+        case .order: return .single
+        case .single: return .list
+        case .list: return .order
+        }
+    }
+}
+
 /// 音频模式宿主信息（详情页经全屏播放器传入）。
 struct AudioModeInfo {
     var title: String = ""
@@ -21,6 +55,16 @@ struct AudioModeInfo {
     var canNext: Bool = false
     var onPrevious: (() -> Void)? = nil
     var onNext: (() -> Void)? = nil
+    /// 播放队列（当前线路曲目名表 + 当前序位，照安卓
+    /// queueList = 当前 playFlag 的 series 表）；点播走宿主
+    /// 选集，同序位宿主自行忽略（安卓 playAt 同位 no-op）。
+    var queueNames: [String] = []
+    var queueIndex: Int = 0
+    var onSelectQueue: ((Int) -> Void)? = nil
+    /// 收藏（整张专辑/影片级，照安卓 collectRepository 以
+    /// sourceKey+vodId 为键；状态与切换由详情宿主持有）。
+    var isCollected: Bool = false
+    var onToggleCollect: (() -> Void)? = nil
     /// 左上返回：详情入口回详情停播，播放器入口回视频继续播，
     /// 语义由宿主决定。
     var onBack: () -> Void = {}
@@ -51,6 +95,9 @@ struct AudioModeView: View {
     @State private var loadedLyricKey = ""
     @State private var showMarkPopup = false
     @State private var showLyricSearch = false
+    @State private var showQueue = false
+    /// 循环档：进页读持久化（默认顺序），菜单点按轮换落盘。
+    @State private var playMode: MusicPlayMode = AppSettings.musicPlayMode
     @State private var candidates: [LyricCandidate] = []
     @State private var candidatesSearching = false
     @State private var scrubSeconds: Double?
@@ -144,8 +191,8 @@ struct AudioModeView: View {
                     }
                 }
                 .environment(\.pageIsActive,
-                             !showLyricSearch && !showMarkPopup)
-                backButton(insets: insets, size: size)
+                             !showLyricSearch && !showMarkPopup && !showQueue)
+                topBar(insets: insets, size: size)
                 if showMarkPopup {
                     markPopup(insets: insets)
                 }
@@ -158,6 +205,9 @@ struct AudioModeView: View {
             if !shown { showControls() }
         }
         .onChange(of: showLyricSearch) { _, shown in
+            if !shown { showControls() }
+        }
+        .onChange(of: showQueue) { _, shown in
             if !shown { showControls() }
         }
         .onChange(of: scrubSeconds) { _, scrubbing in
@@ -184,6 +234,9 @@ struct AudioModeView: View {
         .sheet(isPresented: $showLyricSearch) {
             lyricCandidateSheet
         }
+        .sheet(isPresented: $showQueue) {
+            queueSheet
+        }
     }
 
     // MARK: 背景（模糊封面 + 黑 0.2 + 白色流光，无封面流光底）
@@ -206,10 +259,10 @@ struct AudioModeView: View {
                             .blur(radius: 40)
                     }
                     .overlay { Color.black.opacity(0.32) }
-                    .overlay { AudioWhiteFlowingLight(paused: showLyricSearch || showMarkPopup) }
+                    .overlay { AudioWhiteFlowingLight(paused: showLyricSearch || showMarkPopup || showQueue) }
                     .clipped()
             } else {
-                AudioWhiteFlowingLight(paused: showLyricSearch || showMarkPopup)
+                AudioWhiteFlowingLight(paused: showLyricSearch || showMarkPopup || showQueue)
             }
         }
         .ignoresSafeArea()
@@ -238,9 +291,15 @@ struct AudioModeView: View {
         }
     }
 
-    // MARK: 左上返回液态玻璃圆钮（同详情返回钮：clear 玻璃、52 命中）
+    // MARK: 顶栏一行（左返回 / 右三点选项，同高同玻璃圆钮）
+    //
+    // 返回钮同详情返回钮（clear 玻璃、44×44）；三点钮与它
+    // 同行右侧对齐（用户 2026-12-26），菜单三项照安卓
+    // 底部四键里的循环/列表/收藏（投屏不搬）：循环行显
+    // 当前档、点按轮换下一档；收藏行以实心心+「取消收藏」
+    // 显已收藏态。两钮都不随控制栏 5 秒隐藏。
 
-    private func backButton(insets: EdgeInsets, size: CGSize) -> some View {
+    private func topBar(insets: EdgeInsets, size: CGSize) -> some View {
         VStack {
             HStack {
                 Button {
@@ -256,6 +315,7 @@ struct AudioModeView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("返回")
                 Spacer()
+                optionsMenu
             }
             Spacer()
         }
@@ -265,10 +325,112 @@ struct AudioModeView: View {
         // 写死兜底 59，横屏对齐站点钮 top 8）。
         .padding(.top, Self.pinnedTopInset(insets, size: size) + 8)
         .padding(.leading, insets.leading + 16)
+        .padding(.trailing, insets.trailing + 16)
         .onAppear {
             AppDiagnosticStore.shared.audioInsetNote =
                 "音频返回钮 inset top=\(Int(insets.top)) leading=\(Int(insets.leading)) 钉死top=\(Int(Self.pinnedTopInset(insets, size: size) + 8))"
         }
+    }
+
+    private var optionsMenu: some View {
+        Menu {
+            Button {
+                playMode = playMode.next
+                AppSettings.musicPlayMode = playMode
+                showControls()
+            } label: {
+                Label("循环模式：\(playMode.label)",
+                      systemImage: playMode.icon)
+            }
+            Button {
+                showQueue = true
+                showControls()
+            } label: {
+                Label(info.queueNames.isEmpty
+                        ? "播放列表"
+                        : "播放列表（\(info.queueNames.count)首）",
+                      systemImage: "music.note.list")
+            }
+            .disabled(info.queueNames.isEmpty
+                      || info.onSelectQueue == nil)
+            Button {
+                info.onToggleCollect?()
+                showControls()
+            } label: {
+                Label(info.isCollected ? "取消收藏" : "收藏",
+                      systemImage: info.isCollected
+                        ? "heart.fill" : "heart")
+            }
+            .disabled(info.onToggleCollect == nil)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.white)
+                // 竖排三点与首页顶栏搜索设置钮同形态。
+                .rotationEffect(.degrees(90))
+                .frame(width: 44, height: 44)
+                .glassCircle(interactive: true, clear: true)
+                .contentShape(Circle())
+        }
+        .accessibilityLabel("更多选项")
+    }
+
+    // MARK: 播放列表（照安卓底部弹窗：当前曲主题色加粗+
+    // 播放图标、打开自动滚到当前曲、点选关弹窗切歌、无删除）
+
+    private var queueSheet: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                List {
+                    ForEach(Array(info.queueNames.enumerated()),
+                            id: \.offset) { index, name in
+                        let current = index == info.queueIndex
+                        Button {
+                            showQueue = false
+                            info.onSelectQueue?(index)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text(name.isEmpty
+                                        ? "第 \(index + 1) 首" : name)
+                                    .font(.system(
+                                        size: 16,
+                                        weight: current
+                                            ? .bold : .regular))
+                                    .foregroundStyle(current
+                                        ? AppTheme.primary : Color.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                if current {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 14,
+                                                      weight: .semibold))
+                                        .foregroundStyle(AppTheme.primary)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .id(index)
+                    }
+                }
+                .onAppear {
+                    if info.queueNames.indices
+                        .contains(info.queueIndex) {
+                        proxy.scrollTo(info.queueIndex, anchor: .center)
+                    }
+                }
+            }
+            .navigationTitle("播放列表")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { showQueue = false } label: { Text("关闭") }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 
     private static func pinnedTopInset(_ insets: EdgeInsets,
@@ -289,7 +451,8 @@ struct AudioModeView: View {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             if Task.isCancelled { return }
-            if showMarkPopup || showLyricSearch || scrubSeconds != nil {
+            if showMarkPopup || showLyricSearch || showQueue
+                || scrubSeconds != nil {
                 continue
             }
             controlsVisible = false

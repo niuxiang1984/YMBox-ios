@@ -45,6 +45,9 @@ struct HawkConfig {
     /// 音乐播放页自动打开（默认开，对齐 Android music_auto_open_page）：
     /// 纯音频内容起播自动进音频模式。
     static let MUSIC_AUTO_OPEN_PAGE = "music_auto_open_page"
+    /// 音乐模式循环档（对齐 Android MusicSettings music_play_mode）：
+    /// ORDER 顺序播放（默认）/ LIST 列表循环 / SINGLE 单曲循环。
+    static let MUSIC_PLAY_MODE = "music_play_mode"
     /// M3U8 净化去广告（临时默认关：2026-12-12 真机全资源
     /// 起播失败，恢复直连可播后再逐项恢复默认开）。
     static let M3U8_PURIFY = "m3u8_purify"
@@ -340,6 +343,20 @@ enum AppSettings {
         return defaults.object(forKey: HawkConfig.MUSIC_AUTO_OPEN_PAGE) == nil
             ? true
             : defaults.bool(forKey: HawkConfig.MUSIC_AUTO_OPEN_PAGE)
+    }
+
+    /// 音乐模式循环档（默认顺序播放，跨页面/重启保留，
+    /// 对齐 Android MusicSettings.playMode）。
+    static var musicPlayMode: MusicPlayMode {
+        get {
+            MusicPlayMode(
+                rawValue: UserDefaults.standard.string(
+                    forKey: HawkConfig.MUSIC_PLAY_MODE) ?? "") ?? .order
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue.rawValue, forKey: HawkConfig.MUSIC_PLAY_MODE)
+        }
     }
 
     /// 播放安全模式迁移（2026-12-12）：预缓冲代理/去广告净化/

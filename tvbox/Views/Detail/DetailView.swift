@@ -1366,11 +1366,18 @@ struct DetailView: View {
             guard !resolving, let pending = pendingAutoNextURL
             else { return }
             pendingAutoNextURL = nil
-            if pending == viewModel.playUrl,
-               AppSettings.autoPlayNext {
-                AppDiagnosticStore.shared.appendPreloadNote(
-                    "片尾自动切集排队执行 解析已结束")
-                playNextEpisodeIfNeeded()
+            if pending == viewModel.playUrl {
+                if audioMode {
+                    // 排队期间在音频模式：按循环档执行，
+                    // 不受自动连播开关管（同 handleMusicPlaybackEnded）。
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "音乐播完排队执行 解析已结束")
+                    handleMusicPlaybackEnded()
+                } else if AppSettings.autoPlayNext {
+                    AppDiagnosticStore.shared.appendPreloadNote(
+                        "片尾自动切集排队执行 解析已结束")
+                    playNextEpisodeIfNeeded()
+                }
             }
         }
         .onChange(of: sharedAetherController.isAudioOnly) { _, audioOnly in
@@ -4124,14 +4131,27 @@ struct DetailView: View {
                 return switched
             },
             onSelectEpisode: { index in
-                guard index != viewModel.selectedEpisodeIndex else { return }
-                sharedAetherController.pauseForEpisodeSwitch()
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                    viewModel.selectEpisode(index: index)
-                }
-                saveHistoryForCurrentEpisode()
-            }
+                selectEpisodeForPlayback(index: index)
+            },
+            isCollected: isCollected,
+            // 音频页收藏不弹票根/提示（详情在全屏层下，
+            // 动画与 toast 都看不见），只落库+刷新状态，
+            // 回详情心形即新态。
+            onToggleCollect: { toggleCollect(showFeedback: false) }
         )
+    }
+
+    /// 选集点播（选集弹窗/音频播放列表/列表循环回首共用）：
+    /// 同集忽略（安卓 playAt 同位 no-op），切集暂停保帧。
+    private func selectEpisodeForPlayback(index: Int) {
+        guard index != viewModel.selectedEpisodeIndex,
+              viewModel.currentEpisodes.indices.contains(index)
+        else { return }
+        sharedAetherController.pauseForEpisodeSwitch()
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+            viewModel.selectEpisode(index: index)
+        }
+        saveHistoryForCurrentEpisode()
     }
 
     /// 音乐播放页自动打开（对齐 YMBox，开关默认开）：纯音频
@@ -4284,7 +4304,7 @@ struct DetailView: View {
         )
     }
 
-    private func toggleCollect() {
+    private func toggleCollect(showFeedback: Bool = true) {
         if isCollected {
             CacheStore.shared.removeCollect(
                 vodId: effectiveVideo.id,
@@ -4292,14 +4312,14 @@ struct DetailView: View {
                 context: modelContext
             )
             refreshCollectState()
-            showRemovedToast("已移出收藏夹")
+            if showFeedback { showRemovedToast("已移出收藏夹") }
         } else {
             var target = effectiveVideo
             target.name = displayName
             target.pic = displayPic
             CacheStore.shared.addCollect(target, context: modelContext)
             refreshCollectState()
-            showTicket()
+            if showFeedback { showTicket() }
         }
     }
 
@@ -4328,6 +4348,12 @@ struct DetailView: View {
         // 解析中收到的同集触发排队，解析结束执行
         // （旧版直接丢弃且触发方已消费，到片尾不切）。
         guard viewModel.playUrl == url else { return false }
+        // 音频模式播完/片尾由循环档决定（照安卓音乐页
+        // onSongCompleted，不受自动连播开关管）；视频
+        // 模式维持自动连播口径不变。
+        if audioMode {
+            return handleMusicPlaybackEnded()
+        }
         guard AppSettings.autoPlayNext, canPlayNextEpisode
         else { return false }
         if viewModel.isResolvingPlayback {
@@ -4337,6 +4363,47 @@ struct DetailView: View {
             return true
         }
         return playNextEpisodeIfNeeded()
+    }
+
+    /// 音频模式播完分流（照安卓 songCompletedAction）：
+    /// 单曲重播本曲；列表下一曲、末曲回首曲、单曲表重播；
+    /// 顺序下一曲、末曲停住（返回 false 不消费片尾触发，
+    /// 播到自然结束停，安卓 playAt 越界 no-op 同义）。
+    @discardableResult
+    private func handleMusicPlaybackEnded() -> Bool {
+        if viewModel.isResolvingPlayback {
+            pendingAutoNextURL = viewModel.playUrl
+            AppDiagnosticStore.shared.appendPreloadNote(
+                "音乐播完排队 解析中待执行 档=\(AppSettings.musicPlayMode.label)")
+            return true
+        }
+        switch AppSettings.musicPlayMode {
+        case .single:
+            replayCurrentEpisode()
+            return true
+        case .list:
+            if viewModel.currentEpisodes.count <= 1 {
+                replayCurrentEpisode()
+            } else if canPlayNextEpisode {
+                playNextEpisodeIfNeeded()
+            } else {
+                selectEpisodeForPlayback(index: 0)
+            }
+            return true
+        case .order:
+            return canPlayNextEpisode
+                ? playNextEpisodeIfNeeded() : false
+        }
+    }
+
+    /// 单曲重播（照安卓 replayCurrent：清本曲进度从头播）。
+    /// AE ended 态 seek(0) 走 reloadAt(0) 重载起播、片尾
+    /// 触发时 seek(0) 继续播；系统核（macOS）同义重播。
+    private func replayCurrentEpisode() {
+        sharedAetherController.seek(to: 0)
+        sharedSystemController.replayFromStart()
+        lastPersistedProgress = 0
+        saveHistoryForCurrentEpisode(progressOverride: 0)
     }
 
     @discardableResult
@@ -4705,6 +4772,9 @@ struct FullScreenHostContext {
     var onSelectQuality: (PlaybackQualityOption) -> Void
     var onAutoSwitchLine: () -> Bool = { false }
     var onSelectEpisode: (Int) -> Void
+    /// 音频模式收藏（整张专辑/影片级，详情持有状态与切换）。
+    var isCollected: Bool = false
+    var onToggleCollect: () -> Void = {}
 }
 
 /// 全屏播放器：顶栏/底栏由共享 PlayerChrome 渲染（随控制栏显隐），
@@ -4830,6 +4900,11 @@ struct FullScreenPlayerView: View {
             canNext: canPlayNext,
             onPrevious: hostContext.onPlayPrevious,
             onNext: onPlayNext,
+            queueNames: hostContext.episodes.map(\.name),
+            queueIndex: hostContext.selectedIndex,
+            onSelectQueue: hostContext.onSelectEpisode,
+            isCollected: hostContext.isCollected,
+            onToggleCollect: hostContext.onToggleCollect,
             onBack: {
                 if audioReturnToDetail.wrappedValue {
                     close()

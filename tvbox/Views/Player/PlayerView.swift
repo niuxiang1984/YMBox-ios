@@ -106,6 +106,18 @@ final class SystemPlayerSessionController: ObservableObject {
         mediaHeaders = headers
     }
 
+    /// 单曲循环重播（系统核/macOS）：回 0 起播，速率沿用
+    /// defaultRate；无播放器（iOS 走 AE 核）时 no-op。
+    func replayFromStart() {
+        guard let player else { return }
+        player.seek(to: .zero, toleranceBefore: .zero,
+                    toleranceAfter: .zero) { finished in
+            guard finished else { return }
+            player.playImmediately(
+                atRate: player.defaultRate > 0 ? player.defaultRate : 1)
+        }
+    }
+
     func stop() {
         subtitles.reset()
         let stoppingPlayer = player
